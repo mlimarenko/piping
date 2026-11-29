@@ -1,6 +1,6 @@
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::extras::config_context_repository::{ConfigContextRepository, SqlxConfigContextRepository};
-use piping_backend::contexts::inventory::domain::ConfigContextBinding;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::config_context_repository::{ConfigContextRepository, SqlxConfigContextRepository};
+use piping_inventory_domain::inventory::domain::ConfigContextBinding;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -272,7 +272,7 @@ async fn vm_matching_tracks_tags_and_combines_categories() -> Result<(), Box<dyn
     let deletion = delete_inventory_record(&pool, "inventory_tag", tag2).await;
     assert!(matches!(
         deletion,
-        Err(piping_backend::errors::AppError::DeleteBlocked(_))
+        Err(piping_inventory_domain::errors::AppError::DeleteBlocked(_))
     ));
     let list = repo.list_for_scope_hierarchy("vm", vm).await?;
     let ids: Vec<_> = list.iter().map(|c| c.id).collect();
@@ -290,10 +290,9 @@ async fn vm_matching_tracks_tags_and_combines_categories() -> Result<(), Box<dyn
     let target_contexts = repo
         .list_for_scope_hierarchy("connection_target", vm)
         .await?;
-    let rendered =
-        piping_backend::contexts::inventory::application::resolve_config_contexts_ordered(
-            &target_contexts,
-        );
+    let rendered = piping_inventory_domain::inventory::application::resolve_config_contexts_ordered(
+        &target_contexts,
+    );
     assert_eq!(rendered["winner"], "local");
     let device_ids: Vec<_> = repo
         .list_for_scope_hierarchy("device", device)

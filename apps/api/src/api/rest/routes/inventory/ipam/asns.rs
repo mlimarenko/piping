@@ -1,7 +1,14 @@
 //! ASN REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `AsnRepository` on `AppState`.
+//! `AsnRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate, the hydrated RIR and tenant names are gated by their
+//! own classes' read scopes, and every mutation is decided by the canonical
+//! authorizer inside the repository's write transaction — no coarse Inventory
+//! preflight stands in for a per-object decision.
+//!
+//! `asn` is the row's stored `bigint` number, not a range membership or a count:
+//! the payload writes it as given and the response returns it as stored.
 
 use axum::{
     Extension, Json,
@@ -12,22 +19,34 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::asn_repository::AsnListParams;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::asn_repository::{
+    ASN_CONTENT_TYPE, ASN_RIR_REFERENCE_CONTENT_TYPE, ASN_TENANT_REFERENCE_CONTENT_TYPE,
+    AsnLabelVisibility, AsnListParams,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     ASN_COLUMNS, AsnListItem, AsnRecord, AsnRepository, BulkCreateResult, NewAsn, UpdateAsn,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_uuid};
 
 /// Query parameters for ASN listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -57,6 +76,7 @@ pub struct AsnUpdatePayload {
     pub asn: Option<i64>,
     pub rir_id: Option<Uuid>,
     /// Pass `null` explicitly to clear the tenant association.
+    #[serde(default, deserialize_with = "super::super::native::owners::present")]
     pub tenant_id: Option<Option<Uuid>>,
     pub description: Option<String>,
     pub comments: Option<String>,
@@ -82,8 +102,9 @@ pub struct AsnResponse {
     pub tags: Vec<String>,
 }
 
-/// Hydrated ASN list item — extends `AsnResponse` with rir/tenant names for the
-/// collection list endpoint.
+/// Hydrated ASN list item — extends `AsnResponse` with the RIR and tenant names
+/// for the collection list endpoint, each rendered only while the caller may
+/// read that referenced row.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AsnListItemResponse {
     pub id: Uuid,
@@ -147,6 +168,80 @@ fn map_bulk_asn_result(result: BulkCreateResult<AsnRecord>) -> BulkAsnResponse {
     }
 }
 
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `ipam.asn` declares no
+/// attribute keys today; deriving keeps a future typed key from being silently
+/// dropped from the read predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one ASN read. No applicable read grant is
+/// refused like the native collections; a hidden row reads as missing.
+async fn asn_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(ASN_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(state, context, ASN_CONTENT_TYPE, &facets).await? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The RIR- and tenant-label scopes of one ASN collection read. Each class is
+/// decided on its own through the canonical association helper, so a grant for
+/// an ASN never renders a RIR or tenant name the caller cannot read. No grant
+/// for a class stays the constant `Never`.
+#[derive(Default)]
+struct AsnLabelScopes {
+    rir: Option<VisibilityPredicate>,
+    tenant: Option<VisibilityPredicate>,
+}
+
+impl AsnLabelScopes {
+    fn borrow(&self) -> AsnLabelVisibility<'_> {
+        AsnLabelVisibility {
+            rir: self.rir.as_ref(),
+            tenant: self.tenant.as_ref(),
+        }
+    }
+}
+
+async fn asn_label_scopes(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<AsnLabelScopes, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let rir = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        ASN_RIR_REFERENCE_CONTENT_TYPE,
+    )
+    .await?;
+    let tenant = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        ASN_TENANT_REFERENCE_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(AsnLabelScopes {
+        rir: (!rir.is_always()).then_some(rir),
+        tenant: (!tenant.is_always()).then_some(tenant),
+    })
+}
+
 /// List ASNs.
 #[utoipa::path(
     get,
@@ -167,16 +262,14 @@ pub async fn list_asns(
     Query(query): Query<AsnListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match asn_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let labels = match asn_label_scopes(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -201,8 +294,12 @@ pub async fn list_asns(
             offset: query.offset,
             rir_ids: &rir_ids,
             tenant_ids: &tenant_ids,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
+            visibility: visibility.as_ref(),
+            labels: labels.borrow(),
         })
         .await
     {
@@ -247,24 +344,37 @@ pub async fn get_asn(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match asn_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.asns.get_by_id(id).await {
+    match state
+        .repositories
+        .asns
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_asn(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ASN not found".to_string())),
         Err(error) => handle_app_error(error),
+    }
+}
+
+/// The candidate one payload describes. The route pins the owner to `None`: the
+/// payload cannot set an owner.
+fn build_new_asn(payload: AsnCreatePayload) -> NewAsn {
+    NewAsn {
+        id: Uuid::now_v7(),
+        asn: payload.asn,
+        rir_id: payload.rir_id,
+        tenant_id: payload.tenant_id,
+        description: payload.description,
+        comments: payload.comments,
+        owner_id: None,
     }
 }
 
@@ -288,28 +398,10 @@ pub async fn create_asn(
     EnvelopeJson(payload): EnvelopeJson<AsnCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let new_asn = build_new_asn(payload);
 
-    let new_asn = NewAsn {
-        id: Uuid::now_v7(),
-        asn: payload.asn,
-        rir_id: payload.rir_id,
-        tenant_id: payload.tenant_id,
-        description: payload.description,
-        comments: payload.comments,
-        owner_id: None,
-    };
-
-    match state.repositories.asns.create(&new_asn).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.asns.create(&new_asn, &mut access).await {
         Ok(record) => (StatusCode::CREATED, Json(map_asn(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -340,16 +432,6 @@ pub async fn update_asn(
     EnvelopeJson(payload): EnvelopeJson<AsnUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -363,7 +445,13 @@ pub async fn update_asn(
         comments: payload.comments,
     };
 
-    match state.repositories.asns.update(id, &changes).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .asns
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_asn(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ASN not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -392,23 +480,16 @@ pub async fn delete_asn(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.asns.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.asns.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -432,32 +513,18 @@ pub async fn bulk_create_asns(
     EnvelopeJson(payload): EnvelopeJson<AsnBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
+
+    // The whole request is deserialized before the item savepoints start: an
+    // empty batch is a request error, not an empty partial result.
+    let items: Vec<NewAsn> = payload.items.into_iter().map(build_new_asn).collect();
+
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .asns
+        .bulk_create(&items, &mut access)
+        .await
     {
-        return handle_app_error(error);
-    }
-
-    let items: Vec<NewAsn> = payload
-        .items
-        .into_iter()
-        .map(|p| NewAsn {
-            id: Uuid::now_v7(),
-            asn: p.asn,
-            rir_id: p.rir_id,
-            tenant_id: p.tenant_id,
-            description: p.description,
-            comments: p.comments,
-            owner_id: None,
-        })
-        .collect();
-
-    match state.repositories.asns.bulk_create(&items).await {
         Ok(result) => (StatusCode::OK, Json(map_bulk_asn_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

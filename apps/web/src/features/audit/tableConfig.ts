@@ -6,17 +6,17 @@ import { buildDataTableFilterParams, type DataTableFilterParamConfig } from "@/s
  * The shared table owns the sort/filter UX (header-click cycle + the
  * `ColumnFilterMenu` funnel popover). This module is the single consumer
  * contract: it maps each rendered column `key` to the backend sort key and
- * declares which columns carry a multi-value checkbox filter and the exact
- * query dimension those values feed.
+ * declares which columns feed the exact backend query dimension. Actor, action,
+ * target type and outcome are the `IN` dimensions; the timestamp range and the
+ * named target selection are edited in the same column funnels but are not
+ * value-list dimensions, so they stay feature state.
  *
- * The audit columns render under
- * UI-friendly keys (`timestamp`, `action`, `target`), so each is mapped to its
- * backend sort key here; the three filterable columns route to the
- * backend query parameter that column drives.
+ * The audit columns render under UI-friendly keys (`timestamp`, `actor`,
+ * `action`, `target`), so each is mapped to its backend sort key here.
  */
 
-export type AuditFilterDimension = "eventTypes" | "targetTypes" | "outcomes";
-type AuditBackendFilterParam = "event_type" | "target_type" | "outcome";
+export type AuditFilterDimension = "actorIds" | "eventTypes" | "targetTypes" | "outcomes";
+type AuditBackendFilterParam = "actor_id" | "event_type" | "target_type" | "outcome";
 
 interface AuditTableConfig {
   sortKeys: string[];
@@ -35,11 +35,13 @@ export const AUDIT_TABLE_CONFIG: AuditTableConfig = {
     outcome: "outcome",
   },
   filterColumns: [
+    { colKey: "actor", param: "actor_id" },
     { colKey: "action", param: "event_type" },
     { colKey: "target", param: "target_type" },
     { colKey: "outcome", param: "outcome" },
   ],
   filterDimensionByColumn: {
+    actor: "actorIds",
     action: "eventTypes",
     target: "targetTypes",
     outcome: "outcomes",
@@ -65,6 +67,7 @@ export function buildAuditFilterParams(
   ) as Partial<Record<AuditBackendFilterParam, string[]>>;
 
   return {
+    ...(backendParams.actor_id ? { actorIds: backendParams.actor_id } : {}),
     ...(backendParams.event_type ? { eventTypes: backendParams.event_type } : {}),
     ...(backendParams.target_type ? { targetTypes: backendParams.target_type } : {}),
     ...(backendParams.outcome ? { outcomes: backendParams.outcome } : {}),

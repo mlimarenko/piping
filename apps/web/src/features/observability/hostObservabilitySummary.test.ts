@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import type {
+  HostLabelMetric,
   LatestMetricItem,
   MonitoringMetricDescriptor,
 } from "@/features/observability/api";
-import { summarizeHostObservability } from "./hostObservabilitySummary";
+import {
+  summarizeHostLabelEntry,
+  summarizeHostObservability,
+} from "./hostObservabilitySummary";
+import { metricKey } from "./metricHelpers";
 
 function descriptor(
   name: string,
@@ -47,12 +52,14 @@ function latest(query: string, value: string, valueType = "number"): LatestMetri
       },
     },
     error: null,
+    observed_at: null,
+    expires_at: null,
   };
 }
 
 function failed(query: string): LatestMetricItem {
   return {
-    ...latest(query, "0"),
+    ...latest(query, "0", "state"),
     status: "error",
     value: null,
     error: "source unavailable",
@@ -65,13 +72,12 @@ describe("summarizeHostObservability", () => {
 
     const summary = summarizeHostObservability(
       [metric],
-      new Map([["up", latest("up", "1", "state")]]),
+      new Map([[metricKey(metric), latest("up", "1", "state")]]),
       false,
     );
 
     expect(summary).toMatchObject({
       state: "normal",
-      ok: 1,
       warning: 0,
       critical: 0,
       unknown: 0,
@@ -89,8 +95,8 @@ describe("summarizeHostObservability", () => {
     const summary = summarizeHostObservability(
       metrics,
       new Map([
-        ["cpu", latest("cpu", "91", "percent")],
-        ["memory", latest("memory", "85", "percent")],
+        [metricKey(metrics[0]!), latest("cpu", "91", "percent")],
+        [metricKey(metrics[1]!), latest("memory", "85", "percent")],
       ]),
       false,
     );
@@ -100,7 +106,6 @@ describe("summarizeHostObservability", () => {
       critical: 1,
       warning: 1,
       unknown: 1,
-      ok: 0,
       total: 3,
     });
   });
@@ -108,12 +113,68 @@ describe("summarizeHostObservability", () => {
   it("treats latest query errors as critical", () => {
     const metric = descriptor("up", "state", "state");
 
-    const summary = summarizeHostObservability([metric], new Map([["up", failed("up")]]), true);
+    const summary = summarizeHostObservability([metric], new Map([[metricKey(metric), failed("up")]]), true);
 
     expect(summary).toMatchObject({
       state: "critical",
       critical: 1,
       stale: true,
+    });
+  });
+
+  it("preserves distinct values and status rules for cached metrics sharing identical query text", () => {
+    const query = "system.cpu.load";
+    const metricOk: HostLabelMetric = {
+      query,
+      label: "CPU Load 1m",
+      value: { provider: "zabbix", value: "0.2" },
+      unit: null,
+      value_type: "number",
+      widget_type: "stat",
+      list_render: "value",
+      options: {
+        display: {
+          status: {
+            mode: "numeric",
+            direction: "higher_is_worse",
+            warning: 0.8,
+            critical: 0.9,
+          },
+        },
+      },
+    };
+    const metricCritical: HostLabelMetric = {
+      query,
+      label: "CPU Load 5m",
+      value: { provider: "zabbix", value: "0.95" },
+      unit: null,
+      value_type: "number",
+      widget_type: "stat",
+      list_render: "value",
+      options: {
+        display: {
+          status: {
+            mode: "numeric",
+            direction: "higher_is_worse",
+            warning: 0.8,
+            critical: 0.9,
+          },
+        },
+      },
+    };
+
+    const summary = summarizeHostLabelEntry({
+      metrics: [metricOk, metricCritical],
+      stale: false,
+    });
+
+    expect(summary).toMatchObject({
+      state: "critical",
+      total: 2,
+      critical: 1,
+      warning: 0,
+      unknown: 0,
+      stale: false,
     });
   });
 });

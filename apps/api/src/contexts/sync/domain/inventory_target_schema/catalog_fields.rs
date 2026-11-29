@@ -37,6 +37,38 @@ macro_rules! field {
 }
 
 #[rustfmt::skip]
+pub(super) static PROVIDER_FIELDS: &[FieldSpec] = &[
+    super::owner_field(InventoryEntity::Provider),
+    field!(Provider, "name", "name", Text, false, FieldKind::Scalar, false, Reject),
+    field!(Provider, "slug", "slug", Text, false, FieldKind::Scalar, false, Reject),
+    field!(Provider, "description", "description", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(Provider, "comments", "comments", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(Provider, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
+];
+
+#[rustfmt::skip]
+pub(super) static PROVIDER_ACCOUNT_FIELDS: &[FieldSpec] = &[
+    super::owner_field(InventoryEntity::ProviderAccount),
+    field!(ProviderAccount, "account", "account", Text, false, FieldKind::Scalar, false, Reject),
+    field!(ProviderAccount, "name", "name", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderAccount, "provider", "provider_id", Uuid, false, FieldKind::ForeignKey { target: Some(InventoryEntity::Provider) }, false, Reject),
+    field!(ProviderAccount, "description", "description", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderAccount, "comments", "comments", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderAccount, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
+];
+
+#[rustfmt::skip]
+pub(super) static PROVIDER_NETWORK_FIELDS: &[FieldSpec] = &[
+    super::owner_field(InventoryEntity::ProviderNetwork),
+    field!(ProviderNetwork, "name", "name", Text, false, FieldKind::Scalar, false, Reject),
+    field!(ProviderNetwork, "provider", "provider_id", Uuid, false, FieldKind::ForeignKey { target: Some(InventoryEntity::Provider) }, false, Reject),
+    field!(ProviderNetwork, "service_id", "service_id", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderNetwork, "description", "description", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderNetwork, "comments", "comments", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(ProviderNetwork, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
+];
+
+#[rustfmt::skip]
 pub(super) static VLAN_FIELDS: &[FieldSpec] = &[
     super::owner_field(InventoryEntity::Vlan),
     field!(Vlan, "vid", "vid", SmallInt, false, FieldKind::Scalar, false, Reject),
@@ -44,13 +76,26 @@ pub(super) static VLAN_FIELDS: &[FieldSpec] = &[
     field!(Vlan, "status", "status", Text, false, FieldKind::Scalar, true, Reject),
     field!(Vlan, "description", "description", Text, false, FieldKind::Scalar, false, EmptyText),
     field!(Vlan, "comments", "comments", Text, false, FieldKind::Scalar, false, EmptyText),
-    field!(Vlan, "group", "group_id", Uuid, true, FieldKind::ForeignKey { target: None }, false, Preserve),
+    field!(Vlan, "group", "group_id", Uuid, true, FieldKind::ForeignKey { target: Some(InventoryEntity::VlanGroup) }, false, Preserve),
     field!(Vlan, "role", "role_id", Uuid, true, FieldKind::ForeignKey { target: None }, false, Preserve),
     field!(Vlan, "site", "site_id", Uuid, true, FieldKind::ForeignKey { target: Some(InventoryEntity::Site) }, false, Preserve),
     field!(Vlan, "tenant", "tenant_id", Uuid, true, FieldKind::ForeignKey { target: Some(InventoryEntity::Tenant) }, false, Preserve),
     field!(Vlan, "qinq_role", "qinq_role", Text, true, FieldKind::Scalar, true, Preserve),
     field!(Vlan, "qinq_svlan", "qinq_svlan_id", Uuid, true, FieldKind::ForeignKey { target: Some(InventoryEntity::Vlan) }, false, Preserve),
     field!(Vlan, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
+];
+
+#[rustfmt::skip]
+pub(super) static VLAN_GROUP_FIELDS: &[FieldSpec] = &[
+    super::owner_field(InventoryEntity::VlanGroup),
+    field!(VlanGroup, "name", "name", Text, false, FieldKind::Scalar, false, Reject),
+    field!(VlanGroup, "slug", "slug", Text, false, FieldKind::Scalar, false, Reject),
+    field!(VlanGroup, "description", "description", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(VlanGroup, "comments", "comments", Text, false, FieldKind::Scalar, false, EmptyText),
+    field!(VlanGroup, "vid_ranges", "vid_ranges", IntRangeArray, false, FieldKind::Scalar, false, Reject),
+    field!(VlanGroup, "scope", "scope_id", Uuid, true, FieldKind::GenericReference { type_column: "scope_type_id", source_type_field: "scope_type", allowed: &[InventoryEntity::Region, InventoryEntity::SiteGroup, InventoryEntity::Site, InventoryEntity::Location, InventoryEntity::Rack, InventoryEntity::Cluster, InventoryEntity::ClusterGroup] }, false, Preserve),
+    field!(VlanGroup, "tenant", "tenant_id", Uuid, true, FieldKind::ForeignKey { target: Some(InventoryEntity::Tenant) }, false, Preserve),
+    field!(VlanGroup, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
 ];
 
 #[rustfmt::skip]
@@ -94,7 +139,7 @@ pub(super) static CONTACT_ASSIGNMENT_FIELDS: &[FieldSpec] = &[
     field!(ContactAssignment, "contact", "contact_id", Uuid, false, FieldKind::ForeignKey { target: Some(InventoryEntity::Contact) }, false, Reject),
     field!(ContactAssignment, "role", "role_id", Uuid, false, FieldKind::ForeignKey { target: Some(InventoryEntity::ContactRole) }, false, Reject),
     field!(ContactAssignment, "priority", "priority", Text, true, FieldKind::Scalar, true, Preserve),
-    field!(ContactAssignment, "object", "object_id", Uuid, false, FieldKind::GenericReference { type_column: "object_type_id", source_type_field: "object_type", allowed: &[InventoryEntity::Site, InventoryEntity::Region, InventoryEntity::Device, InventoryEntity::Tenant, InventoryEntity::Cluster, InventoryEntity::VirtualMachine] }, false, Reject),
+    field!(ContactAssignment, "object", "object_id", Uuid, false, FieldKind::GenericReference { type_column: "object_type_id", source_type_field: "object_type", allowed: &[InventoryEntity::Site, InventoryEntity::Region, InventoryEntity::Device, InventoryEntity::Tenant, InventoryEntity::Cluster, InventoryEntity::VirtualMachine, InventoryEntity::Application] }, false, Reject),
     field!(ContactAssignment, "tags", "tags", TextArray, false, FieldKind::Tags, false, Preserve),
 ];
 
@@ -395,7 +440,7 @@ pub(super) static IP_ADDRESS_FIELDS: &[FieldSpec] = &[
     FieldSpec { entity: InventoryEntity::IpAddress, name: "description", column: "description", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: false, absent: Absent::Reject },
     FieldSpec { entity: InventoryEntity::IpAddress, name: "dns_name", column: "dns_name", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: false, absent: Absent::Reject },
     FieldSpec { entity: InventoryEntity::IpAddress, name: "nat_inside", column: "nat_inside_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::ForeignKey { target: Some(InventoryEntity::IpAddress) }, choice_normalized: false, absent: Absent::Preserve },
-    FieldSpec { entity: InventoryEntity::IpAddress, name: "role", column: "role", sql_type: PgType::Text, nullable: true, default: None, kind: FieldKind::Scalar, choice_normalized: false, absent: Absent::Preserve },
+    FieldSpec { entity: InventoryEntity::IpAddress, name: "role", column: "role", sql_type: PgType::Text, nullable: true, default: None, kind: FieldKind::Scalar, choice_normalized: true, absent: Absent::Preserve },
     FieldSpec { entity: InventoryEntity::IpAddress, name: "status", column: "status", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: true, absent: Absent::Reject },
     FieldSpec { entity: InventoryEntity::IpAddress, name: "tags", column: "tags", sql_type: PgType::TextArray, nullable: false, default: Some("ARRAY[]::text[]"), kind: FieldKind::Tags, choice_normalized: false, absent: Absent::Preserve },
     FieldSpec { entity: InventoryEntity::IpAddress, name: "tenant", column: "tenant_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::ForeignKey { target: Some(InventoryEntity::Tenant) }, choice_normalized: false, absent: Absent::Preserve },
@@ -480,7 +525,7 @@ pub(super) static CLUSTER_FIELDS: &[FieldSpec] = &[
     FieldSpec { entity: InventoryEntity::Cluster, name: "description", column: "description", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: false, absent: Absent::Reject },
     FieldSpec { entity: InventoryEntity::Cluster, name: "group", column: "group_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::ForeignKey { target: Some(InventoryEntity::ClusterGroup) }, choice_normalized: false, absent: Absent::Preserve },
     FieldSpec { entity: InventoryEntity::Cluster, name: "name", column: "name", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: false, absent: Absent::Reject },
-    FieldSpec { entity: InventoryEntity::Cluster, name: "scope", column: "scope_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::GenericReference { type_column: "scope_type_id", source_type_field: "scope_type", allowed: &[InventoryEntity::Region, InventoryEntity::SiteGroup, InventoryEntity::Site] }, choice_normalized: false, absent: Absent::Preserve },
+    FieldSpec { entity: InventoryEntity::Cluster, name: "scope", column: "scope_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::GenericReference { type_column: "scope_type_id", source_type_field: "scope_type", allowed: &[InventoryEntity::Region, InventoryEntity::SiteGroup, InventoryEntity::Site, InventoryEntity::Location] }, choice_normalized: false, absent: Absent::Preserve },
     FieldSpec { entity: InventoryEntity::Cluster, name: "status", column: "status", sql_type: PgType::Text, nullable: false, default: None, kind: FieldKind::Scalar, choice_normalized: true, absent: Absent::Reject },
     FieldSpec { entity: InventoryEntity::Cluster, name: "tags", column: "tags", sql_type: PgType::TextArray, nullable: false, default: Some("ARRAY[]::text[]"), kind: FieldKind::Tags, choice_normalized: false, absent: Absent::Preserve },
     FieldSpec { entity: InventoryEntity::Cluster, name: "tenant", column: "tenant_id", sql_type: PgType::Uuid, nullable: true, default: None, kind: FieldKind::ForeignKey { target: Some(InventoryEntity::Tenant) }, choice_normalized: false, absent: Absent::Preserve },

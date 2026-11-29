@@ -3,6 +3,11 @@
 
 mod common;
 
+#[path = "common/isolated_app.rs"]
+mod isolated_app;
+#[path = "common/project_workspace.rs"]
+mod project_workspace;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,5 +396,183 @@ async fn native_completion_seals_console_and_records_group_status()
     assert_eq!(final_sequence, Some(0));
 
     cleanup_seeded_group(&db, group_id, template_id, project_id, environment_id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn scheduled_service_principal_dispatches_native_job_and_accepts_callback()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use piping_backend::contexts::playbooks::domain::InventorySelection;
+    use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+
+    let runner = TcpListener::bind("127.0.0.1:0").await?;
+    let runner_address = runner.local_addr()?;
+    let harness = isolated_app::harness_with("pip756_dispatch", 8, |settings| {
+        settings.server.bind = "127.0.0.1:0".into();
+        settings.ansible_runner.base_url = format!("http://{runner_address}");
+        settings.ansible_runner.shared_secret = "inert-test-runner-key".into();
+        settings.playbook_runtime.self_callback_base_url = "http://127.0.0.1:1".into();
+        settings.playbook_runtime.run_poll_interval_ms = 100;
+        settings.license.base_url.clear();
+    })
+    .await?;
+    let pool = &harness.state.db_pool;
+    let workspace = project_workspace::seed_workspace(
+        pool,
+        InventorySelection::Native {
+            sources: vec!["inventory.yml".into()],
+            ssh_record_id: None,
+        },
+    )
+    .await?;
+    let principal = Uuid::now_v7();
+    let schedule = Uuid::now_v7();
+    let group = Uuid::now_v7();
+    let scheduled_for = chrono::Utc::now();
+    sqlx::query(
+        "INSERT INTO service_principal (id, name, slug, kind) VALUES ($1, $2, $2, 'playbook')",
+    )
+    .bind(principal)
+    .bind(format!("dispatch-{principal}"))
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO rbac_policy (name, effect, actions, resource_types, subjects, resources) VALUES ($1, 'allow', $2, $3, $4, $5)")
+        .bind(format!("dispatch-{principal}"))
+        .bind(json!([Action::Execute, Action::ExecuteNative]))
+        .bind(json!([ResourceType::PlaybookJobTemplate]))
+        .bind(json!([format!("service_principal:{principal}")]))
+        .bind(json!([workspace.template.id]))
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO playbook_schedule (id, template_id, targets, service_principal_id, name, cron_expression, enabled) VALUES ($1, $2, $3, $4, $5, '* * * * *', false)")
+        .bind(schedule)
+        .bind(workspace.template.id)
+        .bind(serde_json::to_value(&workspace.template.inventory)?)
+        .bind(principal)
+        .bind(format!("dispatch-{schedule}"))
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO playbook_schedule_occurrence (schedule_id, scheduled_for, fired_at, created_at, updated_at) VALUES ($1, $2, $2, now(), now())")
+        .bind(schedule)
+        .bind(scheduled_for)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO playbook_run_group (id, template_id, launch_spec, service_principal_id, trigger_kind, schedule_id, scheduled_for, status, total_runs) VALUES ($1, $2, $3, $4, 'schedule', $5, $6, 'queued', 0)")
+        .bind(group)
+        .bind(workspace.template.id)
+        .bind(serde_json::to_value(workspace.launch_spec(vec![]))?)
+        .bind(principal)
+        .bind(schedule)
+        .bind(scheduled_for)
+        .execute(pool)
+        .await?;
+
+    let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(piping_backend::app::serve(harness.state.clone(), async {
+        let _ = shutdown.await;
+    }));
+    let (mut connection, _) =
+        tokio::time::timeout(Duration::from_secs(15), runner.accept()).await??;
+    let request =
+        tokio::time::timeout(Duration::from_secs(5), read_request(&mut connection)).await?;
+    assert!(request.starts_with("POST /jobs HTTP/1.1"));
+    let (_, body) = request
+        .split_once("\r\n\r\n")
+        .ok_or("missing request body")?;
+    let job: AnsibleJobRequest = serde_json::from_str(body)?;
+    assert_eq!(job.protocol_version, RUNNER_CONTRACT_VERSION);
+    assert_eq!(job.run_group_id, group);
+    assert_eq!(job.dispatch_attempt, 1);
+    assert_eq!(job.project.project_id, workspace.project.id);
+    assert!(matches!(
+        job.launch.inventory,
+        ResolvedInventory::Native { .. }
+    ));
+    let (persisted_principal, persisted_dispatch, persisted_attempt, persisted_owner): (Option<Uuid>, Option<Uuid>, i32, Option<String>) =
+        sqlx::query_as("SELECT service_principal_id, dispatch_id, dispatch_attempt, lease_owner FROM playbook_run_group WHERE id = $1")
+            .bind(group).fetch_one(pool).await?;
+    assert_eq!(persisted_principal, Some(principal));
+    assert_eq!(persisted_dispatch, Some(job.dispatch_id));
+    assert_eq!(persisted_attempt, job.dispatch_attempt);
+    assert_eq!(persisted_owner.as_deref(), Some(job.lease_owner.as_str()));
+    let receipt = json!({"dispatch_id": job.dispatch_id, "run_group_id": group, "dispatch_attempt": job.dispatch_attempt}).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{receipt}",
+        receipt.len()
+    );
+    connection.write_all(response.as_bytes()).await?;
+    drop(connection);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tick.tick().await;
+            let running: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM playbook_run_group WHERE id=$1 \
+                 AND dispatch_id=$2 AND dispatch_attempt=$3 AND status='running')",
+            )
+            .bind(group)
+            .bind(job.dispatch_id)
+            .bind(job.dispatch_attempt)
+            .fetch_one(pool)
+            .await?;
+            if running {
+                return Ok::<_, sqlx::Error>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the worker did not persist the accepted dispatch")??;
+
+    let uri = format!("/api/v1/playbooks/run-groups/{group}/console/batch");
+    let batch = json!({"dispatch_id": job.dispatch_id, "dispatch_attempt": job.dispatch_attempt,
+        "chunks": [{"sequence": 0, "stream": "stdout", "bytes": [111, 107]}]})
+    .to_string();
+    let (status, _) = request_with_auth(
+        &harness.app,
+        "POST",
+        &uri,
+        Some(&batch),
+        None,
+        Some(&job.callbacks.group_token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT bytes FROM playbook_run_console_chunk WHERE run_group_id = $1 AND sequence = 0",
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(bytes, b"ok");
+    sqlx::query(
+        "UPDATE playbook_run_group_callback_token SET status = 'revoked' WHERE run_group_id = $1",
+    )
+    .bind(group)
+    .execute(pool)
+    .await?;
+    let second = json!({"dispatch_id": job.dispatch_id, "dispatch_attempt": job.dispatch_attempt,
+        "chunks": [{"sequence": 1, "stream": "stdout", "bytes": [110, 111]}]})
+    .to_string();
+    let (status, _) = request_with_auth(
+        &harness.app,
+        "POST",
+        &uri,
+        Some(&second),
+        None,
+        Some(&job.callbacks.group_token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_run_console_chunk WHERE run_group_id = $1",
+    )
+    .bind(group)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 1);
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(15), server).await???;
+    isolated_app::shutdown(harness).await?;
     Ok(())
 }

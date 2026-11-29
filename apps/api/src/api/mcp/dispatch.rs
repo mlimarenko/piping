@@ -3,9 +3,9 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DedicatedToolHandler {
     Capabilities,
-    GenericRest,
     ScopedRestList,
     ScopedRestCall,
+    Domain,
     Inventory,
     AccessControl,
     HostSessionClientCredentials,
@@ -19,6 +19,7 @@ enum DedicatedToolHandler {
 #[derive(Clone, Copy)]
 enum ToolNameMatcher {
     Exact(&'static str),
+    Domain,
     Inventory,
     AccessControl,
     HostSsh,
@@ -29,6 +30,7 @@ impl ToolNameMatcher {
     fn matches(self, name: &str) -> bool {
         match self {
             Self::Exact(expected) => name == expected,
+            Self::Domain => domain_tool(name).is_some(),
             Self::Inventory => InventoryToolOperation::from_name(name).is_some(),
             Self::AccessControl => AccessControlToolOperation::from_name(name).is_some(),
             Self::HostSsh => is_host_ssh_tool(name),
@@ -43,10 +45,6 @@ const DEDICATED_TOOL_ROUTES: &[(ToolNameMatcher, DedicatedToolHandler)] = &[
         DedicatedToolHandler::Capabilities,
     ),
     (
-        ToolNameMatcher::Exact(GENERIC_REST_TOOL_NAME),
-        DedicatedToolHandler::GenericRest,
-    ),
-    (
         ToolNameMatcher::Exact(SCOPED_REST_LIST_ENDPOINTS_TOOL_NAME),
         DedicatedToolHandler::ScopedRestList,
     ),
@@ -54,6 +52,7 @@ const DEDICATED_TOOL_ROUTES: &[(ToolNameMatcher, DedicatedToolHandler)] = &[
         ToolNameMatcher::Exact(SCOPED_REST_CALL_ENDPOINT_TOOL_NAME),
         DedicatedToolHandler::ScopedRestCall,
     ),
+    (ToolNameMatcher::Domain, DedicatedToolHandler::Domain),
     (ToolNameMatcher::Inventory, DedicatedToolHandler::Inventory),
     (
         ToolNameMatcher::AccessControl,
@@ -105,9 +104,11 @@ pub(super) async fn handle_tool_call(context: McpToolCallContext, params: Value)
         call.arguments = json!({});
     }
 
-    if let Some(schema) = visible_tool_input_schema(&context.request_context, call.name.as_str())
-        && let Err(error) = validate_mcp_tool_arguments(&schema, &call.arguments)
-    {
+    if let Err(error) = validate_visible_tool_call(
+        &context.request_context,
+        call.name.as_str(),
+        &call.arguments,
+    ) {
         return jsonrpc_result(
             context.id,
             tool_error(json!({
@@ -166,7 +167,6 @@ async fn handle_dedicated_tool_call(
             );
             jsonrpc_result(context.id, tool_success(capabilities))
         }
-        DedicatedToolHandler::GenericRest => handle_generic_rest_call(context, arguments).await,
         DedicatedToolHandler::ScopedRestList => {
             handle_scoped_rest_list_endpoints_tool_call(
                 context.state,
@@ -179,6 +179,9 @@ async fn handle_dedicated_tool_call(
         }
         DedicatedToolHandler::ScopedRestCall => {
             handle_scoped_rest_endpoint_tool_call(context, arguments).await
+        }
+        DedicatedToolHandler::Domain => {
+            handle_domain_tool_call(context, tool_name, arguments).await
         }
         DedicatedToolHandler::Inventory => {
             handle_inventory_tool_call(context, tool_name, arguments).await
@@ -494,7 +497,6 @@ mod tests {
                 MCP_CAPABILITIES_TOOL_NAME,
                 DedicatedToolHandler::Capabilities,
             ),
-            (GENERIC_REST_TOOL_NAME, DedicatedToolHandler::GenericRest),
             (
                 SCOPED_REST_LIST_ENDPOINTS_TOOL_NAME,
                 DedicatedToolHandler::ScopedRestList,
@@ -502,6 +504,13 @@ mod tests {
             (
                 SCOPED_REST_CALL_ENDPOINT_TOOL_NAME,
                 DedicatedToolHandler::ScopedRestCall,
+            ),
+            (
+                domain_tools()
+                    .first()
+                    .map(|tool| tool.name.as_str())
+                    .expect("a domain tool"),
+                DedicatedToolHandler::Domain,
             ),
             (
                 InventoryToolOperation::List.name(),
@@ -596,7 +605,7 @@ mod tests {
             bridged.auth_method,
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: bridged.oidc_groups,
                 api_token_scopes: bridged.api_token_scopes,
                 api_token_scope_resource_override: bridged.api_token_scope_resource_override,

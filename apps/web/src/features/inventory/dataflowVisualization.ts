@@ -1,34 +1,41 @@
-import type { Dataflow } from "./dataflows-api";
-import { dataflowEndpointKey } from "./dataflowEndpoints";
+import type { Dataflow, DataflowEndpointResponse, DataflowTransport } from "./dataflows-api";
 
 export const FLOW_STATUSES = ["active", "draft", "disabled"] as const;
 
-export function aggregateFlowStatuses(flows: readonly Dataflow[]) {
+export function transportLabel(transport: DataflowTransport, t: (key: string, options?: Record<string, unknown>) => string): string {
+  if (transport === "any") return t("dataflows.anyTransport");
+  if (transport === "tcp_udp") return t("dataflows.transportTcpUdp");
+  if (transport === "icmp") return t("dataflows.transportIcmp");
+  if (transport === "icmpv6") return t("dataflows.transportIcmpv6");
+  return transport.toUpperCase();
+}
+
+export type FlowStatusAggregate = {
+  counts: Record<(typeof FLOW_STATUSES)[number], number>;
+  status: (typeof FLOW_STATUSES)[number] | "mixed";
+};
+
+/** One owner for a bucket's status: it counts effective statuses, never the flow's own intent. */
+export function aggregateFlowStatuses(flows: readonly Dataflow[]): FlowStatusAggregate {
   const counts = { active: 0, draft: 0, disabled: 0 };
   for (const flow of flows) counts[flow.effective_status] += 1;
   const present = FLOW_STATUSES.filter(status => counts[status] > 0);
-  return { counts, status: present.length === 1 ? present[0]! : "mixed" as const };
+  return { counts, status: present.length === 1 ? present[0]! : "mixed" };
 }
 
-export type DataflowView = "list" | "overview" | "topology" | "matrix";
-export type FlowNode = { key: string; endpoint: Dataflow["sources"][number]; grouped: boolean; members: string[] };
+/** Readable status for one bucket; graph, matrix and overview label their edges through it. */
+export function flowBucketStatusLabel(summary: FlowStatusAggregate, t: (key: string, options?: Record<string, unknown>) => string): string {
+  if (summary.status !== "mixed") return t(`dataflows.statuses.${summary.status}`);
+  const parts = FLOW_STATUSES.filter(status => summary.counts[status] > 0).map(status => `${t(`dataflows.statuses.${status}`)} ${summary.counts[status]}`);
+  return parts.length ? `${t("dataflows.mixedStatuses")}: ${parts.join(", ")}` : t("dataflows.mixedStatuses");
+}
+
+export type DataflowView = "topology" | "list";
+
+/** One inventory object. Address selectors stay on the flows that contributed it. */
+export type FlowNode = { key: string; endpoint: DataflowEndpointResponse };
 export type FlowEdge = { key: string; source: string; destination: string; flows: Dataflow[] };
 export type FlowGraph = { nodes: FlowNode[]; edges: FlowEdge[]; flows: Dataflow[] };
-
-export type OverviewRelationship = {
-  key: string;
-  sourceType: Dataflow["sources"][number]["object_type"];
-  destinationType: Dataflow["sources"][number]["object_type"];
-  flows: Dataflow[];
-};
-export type OverviewObject = { node: FlowNode; incoming: number; outgoing: number; total: number };
-export type DataflowOverviewModel = {
-  relationships: OverviewRelationship[];
-  objects: OverviewObject[];
-  totalFlows: number;
-  totalObjects: number;
-  totalRelationships: number;
-};
 
 export type TopologyDirection = "incoming" | "outgoing";
 export type TopologyNeighbor = { key: string; direction: TopologyDirection; node: FlowNode; edge: FlowEdge };
@@ -41,6 +48,7 @@ export type DataflowRelations = {
   visibleEdges: FlowEdge[];
   incidentFlows: Dataflow[];
   neighbors: number;
+  shownNeighbors: number;
   pages: number;
   page: number;
 };
@@ -52,43 +60,48 @@ export type TopologyLayout = {
   width: number;
   height: number;
   nodeWidth: number;
-  nodeHeight: number;
   center: TopologyPlacement | null;
   incoming: TopologyLaneItem[];
   outgoing: TopologyLaneItem[];
-  self: TopologyPlacement | null;
   headers: { incoming: { x: number; y: number }; outgoing: { x: number; y: number } };
 };
 
-const NODE_WIDTH = 220;
-const LANE_MIN_WIDTH = NODE_WIDTH * 3 + 128 + 32;
+/** Readable floor: a graph card never renders smaller than this, whatever the viewport. */
+export const MIN_NODE_HEIGHT = 80;
+/** Bounded neighbourhood page; paging is always advertised instead of truncating silently. */
+export const NEIGHBOR_PAGE_SIZE = 6;
+
+const MIN_NODE_WIDTH = 200;
+const MAX_NODE_WIDTH = 440;
+const LANE_PADDING = 16;
 const LANE_HEADER_HEIGHT = 56;
+const LANE_HEADER_OFFSET = 32;
+const MAX_LANE_GAP = 96;
 const ROW_GAP = 16;
-const FIT_FLOOR = 0.85;
+const MIN_LAYOUT_HEIGHT = 160;
+const LANE_MIN_WIDTH = 700;
 
-function flowEndpointPairs(flow: Dataflow) {
-  return flow.sources.flatMap(source => flow.destinations.map(destination => ({ source, destination })));
+/** Graph identity is the inventory object, not its address selector or display label. */
+export function dataflowObjectKey(endpoint: Pick<DataflowEndpointResponse, "object_type" | "object_id" | "tag_object_type">): string {
+  return JSON.stringify([endpoint.object_type, endpoint.object_id ?? null, endpoint.tag_object_type ?? null]);
 }
 
-function flowDegrees(graph: FlowGraph) {
-  const degrees = new Map<string, number>();
-  for (const edge of graph.edges) for (const key of new Set([edge.source, edge.destination])) {
-    degrees.set(key, (degrees.get(key) ?? 0) + edge.flows.length);
-  }
-  return degrees;
+function compareText(left: string, right: string) {
+  const a = left.toLocaleLowerCase();
+  const b = right.toLocaleLowerCase();
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Fit scales the whole layout down to the viewport, but never below a readable floor. */
-export function fitDataflowGraph(layout: { width: number; height: number; mode?: "lanes" | "stack" }, viewport: { width: number; height: number }) {
-  if (layout.mode === "stack" || layout.width <= 0 || layout.height <= 0 || viewport.width <= 0 || viewport.height <= 0) {
-    return { zoom: 1, left: 0, top: 0 };
-  }
-  const zoom = Math.max(FIT_FLOOR, Math.min(1, viewport.width / layout.width, viewport.height / layout.height));
-  return {
-    zoom,
-    left: Math.max(0, (layout.width * zoom - viewport.width) / 2),
-    top: Math.max(0, (layout.height * zoom - viewport.height) / 2),
-  };
+function nodeTitle(node: FlowNode) {
+  return node.endpoint.label ?? node.endpoint.object_id ?? node.endpoint.object_type;
+}
+
+function compareNodes(left: FlowNode, right: FlowNode) {
+  return compareText(nodeTitle(left), nodeTitle(right)) || left.key.localeCompare(right.key);
+}
+
+function compareFlows(left: Dataflow, right: Dataflow) {
+  return compareText(left.name, right.name) || left.id.localeCompare(right.id);
 }
 
 function connector(from: { x: number; y: number }, to: { x: number; y: number }) {
@@ -96,128 +109,88 @@ function connector(from: { x: number; y: number }, to: { x: number; y: number })
   return `M ${from.x} ${from.y} C ${middle} ${from.y}, ${middle} ${to.y}, ${to.x} ${to.y}`;
 }
 
-/** Dense topology places the selected object between separate incoming and outgoing lanes. */
-export function layoutDataflowTopology(relations: DataflowRelations, availableWidth: number, measuredHeight = 72): TopologyLayout {
-  const nodeHeight = Math.max(72, measuredHeight);
-  const width = Math.max(320, availableWidth);
-  const stack = width < LANE_MIN_WIDTH;
-  if (stack) {
-    return {
-      mode: "stack",
-      width,
-      height: 0,
-      nodeWidth: Math.min(240, width - 24),
-      nodeHeight,
-      center: null,
-      incoming: [],
-      outgoing: [],
-      self: null,
-      headers: { incoming: { x: 0, y: 0 }, outgoing: { x: 0, y: 0 } },
-    };
-  }
-  const canvasWidth = Math.max(width, LANE_MIN_WIDTH);
-  const padding = 16;
-  const laneGap = 64;
-  const rowStep = nodeHeight + ROW_GAP;
-  const rows = Math.max(1, relations.incoming.length, relations.outgoing.length);
-  const centerX = canvasWidth / 2;
-  const centerY = LANE_HEADER_HEIGHT + ((rows - 1) * rowStep) / 2 + nodeHeight / 2;
-  const leftX = padding + NODE_WIDTH / 2;
-  const rightX = canvasWidth - padding - NODE_WIDTH / 2;
-  const incoming = relations.incoming.map((neighbor, index) => {
-    const y = LANE_HEADER_HEIGHT + index * rowStep + nodeHeight / 2;
-    return {
-      key: `${neighbor.direction}:${neighbor.edge.key}`,
-      neighbor,
-      x: leftX,
-      y,
-      width: NODE_WIDTH,
-      height: nodeHeight,
-      path: connector({ x: leftX + NODE_WIDTH / 2, y }, { x: centerX - NODE_WIDTH / 2, y: centerY }),
-    };
-  });
-  const outgoing = relations.outgoing.map((neighbor, index) => {
-    const y = LANE_HEADER_HEIGHT + index * rowStep + nodeHeight / 2;
-    return {
-      key: `${neighbor.direction}:${neighbor.edge.key}`,
-      neighbor,
-      x: rightX,
-      y,
-      width: NODE_WIDTH,
-      height: nodeHeight,
-      path: connector({ x: centerX + NODE_WIDTH / 2, y: centerY }, { x: rightX - NODE_WIDTH / 2, y }),
-    };
-  });
-  const lanesBottom = LANE_HEADER_HEIGHT + (rows - 1) * rowStep + nodeHeight + 16;
-  const self = relations.selfEdges.length
-    ? { key: "self", x: centerX, y: centerY + nodeHeight / 2 + 44, width: 200, height: 40 }
-    : null;
-  const height = Math.max(220, lanesBottom, self ? self.y + self.height / 2 + 16 : 0) + padding;
-  return {
-    mode: "lanes",
-    width: canvasWidth,
-    height,
-    nodeWidth: NODE_WIDTH,
-    nodeHeight,
-    center: { key: relations.center?.key ?? "center", x: centerX, y: centerY, width: NODE_WIDTH, height: nodeHeight },
-    incoming,
-    outgoing,
-    self,
-    headers: {
-      incoming: { x: leftX, y: LANE_HEADER_HEIGHT / 2 },
-      outgoing: { x: rightX, y: LANE_HEADER_HEIGHT / 2 },
-    },
-  };
-}
-
-/** Groups displayed relationships by endpoint type; display grouping never claims policy membership. */
-export function buildDataflowOverview(flows: Dataflow[]): DataflowOverviewModel {
-  const graph = buildDataflowVisualization(flows).exact;
-  const relationships = new Map<string, OverviewRelationship>();
-  const incoming = new Map<string, Set<string>>();
-  const outgoing = new Map<string, Set<string>>();
-  const incident = new Map<string, Set<string>>();
-  const add = (map: Map<string, Set<string>>, key: string, id: string) => {
-    const ids = map.get(key) ?? new Set<string>();
-    ids.add(id);
-    map.set(key, ids);
+/**
+ * Builds the readable neighbourhood graph. Every object is a node even when many
+ * flows reach it through different address selectors, and every flow id counts
+ * once per directed object pair.
+ */
+export function buildDataflowGraph(flows: readonly Dataflow[]): FlowGraph {
+  const nodes = new Map<string, FlowNode>();
+  const buckets = new Map<string, { edge: FlowEdge; ids: Set<string> }>();
+  const register = (endpoint: DataflowEndpointResponse) => {
+    const key = dataflowObjectKey(endpoint);
+    const node = nodes.get(key);
+    if (!node) nodes.set(key, { key, endpoint });
+    else if (!node.endpoint.label && endpoint.label) node.endpoint = endpoint;
+    return key;
   };
   for (const flow of flows) {
-    for (const { source, destination } of flowEndpointPairs(flow)) {
-      const key = JSON.stringify([source.object_type, destination.object_type]);
-      const relationship = relationships.get(key) ?? { key, sourceType: source.object_type, destinationType: destination.object_type, flows: [] };
-      if (!relationship.flows.some(item => item.id === flow.id)) relationship.flows.push(flow);
-      relationships.set(key, relationship);
-      add(outgoing, dataflowEndpointKey(source), flow.id);
-      add(incoming, dataflowEndpointKey(destination), flow.id);
+    for (const source of flow.sources) {
+      const sourceKey = register(source);
+      for (const destination of flow.destinations) {
+        const destinationKey = register(destination);
+        const key = JSON.stringify([sourceKey, destinationKey]);
+        const bucket = buckets.get(key) ?? { edge: { key, source: sourceKey, destination: destinationKey, flows: [] }, ids: new Set<string>() };
+        if (!bucket.ids.has(flow.id)) {
+          bucket.ids.add(flow.id);
+          bucket.edge.flows.push(flow);
+        }
+        buckets.set(key, bucket);
+      }
     }
-    for (const endpoint of [...flow.sources, ...flow.destinations]) add(incident, dataflowEndpointKey(endpoint), flow.id);
   }
-  const label = (node: FlowNode) => node.endpoint.label ?? node.endpoint.object_type;
-  return {
-    relationships: [...relationships.values()].sort((left, right) => right.flows.length - left.flows.length || left.key.localeCompare(right.key)),
-    objects: graph.nodes.map(node => ({
-      node,
-      incoming: incoming.get(node.key)?.size ?? 0,
-      outgoing: outgoing.get(node.key)?.size ?? 0,
-      total: incident.get(node.key)?.size ?? 0,
-    })).sort((left, right) => right.total - left.total || label(left.node).localeCompare(label(right.node)) || left.node.key.localeCompare(right.node.key)),
-    totalFlows: flows.length,
-    totalObjects: graph.nodes.length,
-    totalRelationships: relationships.size,
-  };
+  const edges = [...buckets.values()].map(bucket => bucket.edge);
+  for (const edge of edges) edge.flows.sort(compareFlows);
+  edges.sort((left, right) => left.source.localeCompare(right.source) || left.destination.localeCompare(right.destination));
+  return { nodes: [...nodes.values()].sort(compareNodes), edges, flows: [...flows] };
 }
 
-/** Pages unique neighbors; both directions of a reciprocal object stay distinct and self links never page away. */
-export function dataflowRelations(graph: FlowGraph, requested: string | null, page: number, pageSize = 5): DataflowRelations {
-  const degrees = flowDegrees(graph);
-  const center = graph.nodes.find(node => node.key === requested) ?? [...graph.nodes].sort((a, b) => (degrees.get(b.key) ?? 0) - (degrees.get(a.key) ?? 0) || a.key.localeCompare(b.key))[0];
-  const incidentEdges = center ? graph.edges.filter(edge => edge.source === center.key || edge.destination === center.key) : [];
-  const selfEdges = center ? incidentEdges.filter(edge => edge.source === center.key && edge.destination === center.key) : [];
-  const neighborKeys = [...new Set(incidentEdges.flatMap(edge => [edge.source, edge.destination]))].filter(key => key !== center?.key);
+/** 1-based neighbour page from the URL; anything else is not a page selection. */
+export function parseDataflowNeighborPage(value: string | null): number | null {
+  if (!value || !/^[1-9]\d*$/.test(value)) return null;
+  const page = Number(value);
+  return Number.isSafeInteger(page) ? page : null;
+}
+
+/**
+ * Selects the centred object and pages its unique neighbours. Both directions of a
+ * reciprocal object stay distinct, self links never page away, and all incident
+ * flows remain available to the drilldown regardless of the visible page.
+ */
+export function dataflowRelations(graph: FlowGraph, requested: string | null, page: number, pageSize = NEIGHBOR_PAGE_SIZE): DataflowRelations {
   const byKey = new Map(graph.nodes.map(node => [node.key, node]));
+  const degrees = new Map<string, number>();
+  for (const edge of graph.edges) {
+    for (const key of new Set([edge.source, edge.destination])) degrees.set(key, (degrees.get(key) ?? 0) + edge.flows.length);
+  }
+  const busiest = [...graph.nodes].sort((left, right) => (degrees.get(right.key) ?? 0) - (degrees.get(left.key) ?? 0) || compareNodes(left, right))[0];
+  const center = (requested ? byKey.get(requested) : undefined) ?? busiest;
+  const neighborOf = (edge: FlowEdge) => byKey.get(edge.source === center?.key ? edge.destination : edge.source);
+  const incidentEdges = center
+    ? graph.edges
+      .filter(edge => edge.source === center.key || edge.destination === center.key)
+      .sort((left, right) => {
+        const leftNode = neighborOf(left);
+        const rightNode = neighborOf(right);
+        if (leftNode && rightNode) {
+          const compared = compareNodes(leftNode, rightNode);
+          if (compared) return compared;
+        }
+        return left.key.localeCompare(right.key);
+      })
+    : [];
+  const neighborKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of incidentEdges) {
+    for (const key of [edge.source, edge.destination]) {
+      if (key === center?.key || seen.has(key)) continue;
+      seen.add(key);
+      neighborKeys.push(key);
+    }
+  }
   const pages = Math.max(1, Math.ceil(neighborKeys.length / pageSize));
-  const current = Math.min(Math.max(0, page), pages - 1);
+  const requestedPage = Number.isFinite(page) ? Math.trunc(page) : 0;
+  const current = Math.min(Math.max(0, requestedPage), pages - 1);
   const visible = new Set(neighborKeys.slice(current * pageSize, (current + 1) * pageSize));
   const incoming: TopologyNeighbor[] = [];
   const outgoing: TopologyNeighbor[] = [];
@@ -232,44 +205,109 @@ export function dataflowRelations(graph: FlowGraph, requested: string | null, pa
       if (node) outgoing.push({ key: `${edge.key}:outgoing`, direction: "outgoing", node, edge });
     }
   }
-  const visibleEdges = [...incoming.map(item => item.edge), ...outgoing.map(item => item.edge), ...selfEdges];
-  const incidentFlows = [...new Map(incidentEdges.flatMap(edge => edge.flows).map(flow => [flow.id, flow])).values()];
-  return { center, incoming, outgoing, selfEdges, incidentEdges, visibleEdges, incidentFlows, neighbors: neighborKeys.length, pages, page: current };
-}
-
-/** Kept name for Matrix and exact topology; the obsolete grouped graph is not part of the model. */
-function bucketGraph(flows: Dataflow[], keyFor: (endpoint: Dataflow["sources"][number]) => string): FlowGraph {
-  const nodes = new Map<string, FlowNode>();
-  const edges = new Map<string, FlowEdge>();
-  const edgeFlows = new Map<string, Set<string>>();
-  const register = (endpoint: Dataflow["sources"][number]) => {
-    const exact = dataflowEndpointKey(endpoint);
-    const key = keyFor(endpoint);
-    const node = nodes.get(key) ?? { key, endpoint, grouped: key !== exact, members: [] };
-    if (!node.members.includes(exact)) node.members.push(exact);
-    nodes.set(key, node);
-    return key;
+  const selfEdges = incidentEdges.filter(edge => edge.source === center?.key && edge.destination === center.key);
+  const incidentFlows = [...new Map(incidentEdges.flatMap(edge => edge.flows).map(flow => [flow.id, flow])).values()].sort(compareFlows);
+  return {
+    center,
+    incoming,
+    outgoing,
+    selfEdges,
+    incidentEdges,
+    visibleEdges: [...incoming, ...outgoing].map(item => item.edge).concat(selfEdges),
+    incidentFlows,
+    neighbors: neighborKeys.length,
+    shownNeighbors: visible.size,
+    pages,
+    page: current,
   };
-  for (const flow of flows) {
-    for (const { source: sourceEndpoint, destination: destinationEndpoint } of flowEndpointPairs(flow)) {
-      const source = register(sourceEndpoint);
-      const destination = register(destinationEndpoint);
-      const key = JSON.stringify([source, destination]);
-      const edge: FlowEdge = edges.get(key) ?? { key, source, destination, flows: [] };
-      const seen = edgeFlows.get(key) ?? new Set<string>();
-      if (!seen.has(flow.id)) {
-        edge.flows.push(flow);
-        seen.add(flow.id);
-      }
-      edgeFlows.set(key, seen);
-      edges.set(key, edge);
-    }
-  }
-  return { nodes: [...nodes.values()].sort((a, b) => a.key.localeCompare(b.key)), edges: [...edges.values()].sort((a, b) => a.key.localeCompare(b.key)), flows };
 }
 
-export function buildDataflowVisualization(flows: Dataflow[]) {
-  const exact = bucketGraph(flows, dataflowEndpointKey);
-  const matrix = bucketGraph(flows, endpoint => `type:${endpoint.object_type}`);
-  return { exact, matrix };
+/**
+ * Places the centred object between separate incoming and outgoing lanes. Each
+ * card keeps its measured height and the centre is sized independently; arrows
+ * end at the real card centres. Below the lane threshold the caller renders the
+ * same relations as a stacked column, so text is never scaled down.
+ */
+export function layoutDataflowTopology(relations: DataflowRelations, availableWidth: number, heights: ReadonlyMap<string, number> = new Map()): TopologyLayout {
+  const width = Math.max(320, availableWidth);
+  const heightOf = (key: string) => Math.max(MIN_NODE_HEIGHT, Math.round(heights.get(key) ?? MIN_NODE_HEIGHT));
+  if (width < LANE_MIN_WIDTH) {
+    return {
+      mode: "stack",
+      width,
+      height: 0,
+      nodeWidth: Math.min(360, width - 24),
+      center: null,
+      incoming: [],
+      outgoing: [],
+      headers: { incoming: { x: 0, y: 0 }, outgoing: { x: 0, y: 0 } },
+    };
+  }
+  const columns = 1 + Number(relations.incoming.length > 0) + Number(relations.outgoing.length > 0);
+  const gaps = columns - 1;
+  const nodeWidth = Math.min(MAX_NODE_WIDTH, Math.max(MIN_NODE_WIDTH, Math.floor((width - LANE_PADDING * 2 - MAX_LANE_GAP * gaps) / columns)));
+  const gap = gaps ? Math.min(MAX_LANE_GAP, Math.max(0, (width - LANE_PADDING * 2 - nodeWidth * columns) / gaps)) : 0;
+  const left = (width - nodeWidth * columns - gap * gaps) / 2;
+  const centerX = left + nodeWidth / 2 + (relations.incoming.length > 0 ? nodeWidth + gap : 0);
+  const leftX = centerX - nodeWidth - gap;
+  const rightX = centerX + nodeWidth + gap;
+  const rows = Math.max(relations.incoming.length, relations.outgoing.length);
+  // Keyed by rendered card, not by object: a reciprocal neighbour renders once
+  // per direction with different traffic labels, so its two heights can differ.
+  const rowHeights = Array.from({ length: rows }, (_, index) => {
+    const incoming = relations.incoming[index];
+    const outgoing = relations.outgoing[index];
+    return Math.max(incoming ? heightOf(incoming.key) : 0, outgoing ? heightOf(outgoing.key) : 0);
+  });
+  const rowTops: number[] = [];
+  let cursor = LANE_HEADER_HEIGHT;
+  for (const rowHeight of rowHeights) {
+    rowTops.push(cursor);
+    cursor += rowHeight + ROW_GAP;
+  }
+  const contentBottom = rows > 0 ? cursor - ROW_GAP : LANE_HEADER_HEIGHT;
+  const centerHeight = relations.center ? heightOf(relations.center.key) : MIN_NODE_HEIGHT;
+  const rawCenterY = (LANE_HEADER_HEIGHT + contentBottom) / 2;
+  const minCenterY = LANE_HEADER_HEIGHT + centerHeight / 2;
+  const maxCenterY = Math.max(minCenterY, contentBottom - centerHeight / 2);
+  const centerY = Math.min(Math.max(rawCenterY, minCenterY), maxCenterY);
+  const shift = centerY - rawCenterY;
+  const rowY = (index: number) => (rowTops[index] ?? LANE_HEADER_HEIGHT) + (rowHeights[index] ?? 0) / 2 + shift;
+  const incoming = relations.incoming.map((neighbor, index) => {
+    const y = rowY(index);
+    return {
+      key: neighbor.key,
+      neighbor,
+      x: leftX,
+      y,
+      width: nodeWidth,
+      height: heightOf(neighbor.key),
+      path: connector({ x: leftX + nodeWidth / 2, y }, { x: centerX - nodeWidth / 2, y: centerY }),
+    };
+  });
+  const outgoing = relations.outgoing.map((neighbor, index) => {
+    const y = rowY(index);
+    return {
+      key: neighbor.key,
+      neighbor,
+      x: rightX,
+      y,
+      width: nodeWidth,
+      height: heightOf(neighbor.key),
+      path: connector({ x: centerX + nodeWidth / 2, y: centerY }, { x: rightX - nodeWidth / 2, y }),
+    };
+  });
+  return {
+    mode: "lanes",
+    width,
+    height: Math.max(MIN_LAYOUT_HEIGHT, Math.max(contentBottom + shift, centerY + centerHeight / 2) + LANE_PADDING),
+    nodeWidth,
+    center: relations.center ? { key: relations.center.key, x: centerX, y: centerY, width: nodeWidth, height: centerHeight } : null,
+    incoming,
+    outgoing,
+    headers: {
+      incoming: { x: leftX, y: LANE_HEADER_OFFSET },
+      outgoing: { x: rightX, y: LANE_HEADER_OFFSET },
+    },
+  };
 }

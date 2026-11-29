@@ -9,11 +9,11 @@ owner, which stores the report and reconciles source-owned assignments.
 
 | Concern | Owner |
 | --- | --- |
-| Host identity and addresses | `DiscoveryHost` in `apps/api/src/contexts/monitoring/domain/host.rs:82-118` |
+| Host identity and addresses | `DiscoveryHost` in `crates/monitoring/src/domain/host.rs:82-118` |
 | Exporter type vocabulary | `monitoring_exporter.exporter_type`; validation in `apps/api/src/api/rest/routes/monitoring/exporters.rs:182-234` |
-| Assignment and scrape defaults | `ProfileAssignment` in `apps/api/src/contexts/monitoring/infrastructure/persistence.rs:20-49`; `effective_profile_assignments_for_host` in `application/read_model.rs:488-516` |
+| Assignment and scrape defaults | `ProfileAssignment` in `crates/monitoring/src/infrastructure/persistence.rs:20-49`; `effective_profile_assignments_for_host` in `crates/monitoring/src/application/read_model.rs:488-516` |
 | SD target rendering, dedup and order | `build_discovered_targets` and `build_target_groups` in `apps/api/src/api/rest/routes/monitoring/discovery.rs:1202-1425`; `deduplicate_targets` in `api/rest/routes/monitoring/helpers.rs:46` |
-| SSRF policy and URL provenance | `apps/api/src/contexts/monitoring/application/source_resolution.rs:165-333` |
+| SSRF policy and URL provenance | `crates/monitoring/src/application/source_resolution.rs:165-333` |
 | Job token scopes and run binding | `apps/api/src/contexts/playbooks/application/playbook_service.rs:70-118`; `JobTokenAudience` in `contexts/playbooks/domain/playbook.rs:594-644` |
 | Inventory writeback | `apps/api/docs/collected-facts.md` (unchanged by this contract) |
 
@@ -162,6 +162,10 @@ Reconciliation is a monitoring write and requires the current run owner's
 monitoring permission. `artifact:create` alone grants neither reconciliation
 nor general monitoring CRUD. Run, group, target and source binding still apply;
 revoked access is not replaced by the job's earlier launch authority.
+Network options in the callback must not expand the effective options saved in
+the run group's launch specification. Missing or invalid saved authority causes
+the callback to be rejected. Unapproved extra endpoint tuples are reported as
+skipped and are not contacted.
 
 ## Bounds
 
@@ -198,11 +202,16 @@ OpenSSH). It does not enumerate ports and does not inspect unrelated hosts.
 
 Probes touch only endpoints derived from the target's own inventory addresses or
 from configured assignment targets. There is no CIDR sweep, no port range scan
-and no caller-supplied host. Before connecting, the address is resolved and
+and no caller-supplied host. A listener reported by host inspection does not
+authorize a probe by itself: configure an assignment or a saved extra endpoint
+to probe an otherwise unconfigured port. Extra endpoints must also match a host
+inventory address. Before connecting, the address is resolved and
 pinned with the existing monitoring policy: `localhost`/`metadata` names and
 cloud-metadata addresses are always blocked, and private or internal addresses
 are allowed only with the same admin-created-source provenance used for
 monitoring query sources (`source_resolution.rs:165-333`, `shared/ssrf.rs`).
+The per-endpoint timeout covers DNS resolution, connection, response headers
+and the bounded body read together.
 
 Redirects are not followed to another origin; a redirect is recorded and leaves
 the endpoint `unverified` with reason `redirect_not_followed`. TLS certificates

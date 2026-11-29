@@ -1,7 +1,9 @@
 //! Modules REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `ModuleRepository` on `AppState`.
+//! `ModuleRepository` on `AppState`. Reads resolve the caller's typed Inventory
+//! row predicate once per request; writes pass the transaction-bound
+//! `MutationAccess` decision port.
 
 use axum::{
     Extension, Json,
@@ -12,26 +14,29 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::module_repository::ModuleFilter;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_repository::{
+    MODULE_CONTENT_TYPE, ModuleFilter,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkModuleResult, MODULE_COLUMNS, ModuleRecord, ModuleRepository, NewModule, UpdateModule,
     parse_csv_strings, parse_csv_uuids,
 };
-use crate::contexts::shared::list_query::SortSpec;
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{InventoryListEnvelope, parse_uuid};
-use crate::api::permission_helpers::{
-    ensure_access_with_resource, ensure_inventory_collection_access,
-};
 
 /// Query parameters for module listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -126,6 +131,21 @@ fn map_bulk_module_result(result: BulkModuleResult) -> BulkModuleResponse {
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one module read. The class is coarse, so only
+/// the identity and the `dcim.module` discriminator are representable.
+fn module_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(MODULE_CONTENT_TYPE, &[])?)
+}
+
 /// List modules.
 #[utoipa::path(
     get,
@@ -146,11 +166,14 @@ pub async fn list_modules(
     Query(query): Query<ModuleListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(value) => value,
@@ -177,12 +200,15 @@ pub async fn list_modules(
         Err(error) => return handle_app_error(error),
     };
     let filter = ModuleFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         device_id,
         module_bay_id,
         module_type_id,
         status,
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
     match state
         .repositories
@@ -230,22 +256,24 @@ pub async fn get_module(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    let visibility = match module_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let id = match parse_uuid(&id, "id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .modules
+        .get_visible_by_id(id, &visibility)
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.modules.get_by_id(id).await {
         Ok(Some(record)) => (StatusCode::OK, Json(map_module(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Module not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -272,11 +300,6 @@ pub async fn create_module(
     EnvelopeJson(payload): EnvelopeJson<ModuleCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let device_id = match parse_uuid(&payload.device_id, "device_id") {
         Ok(value) => value,
@@ -302,7 +325,15 @@ pub async fn create_module(
         description: payload.description,
     };
 
-    match state.repositories.modules.create(&new_module).await {
+    match state
+        .repositories
+        .modules
+        .create(
+            &new_module,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_module(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -334,20 +365,9 @@ pub async fn update_module(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let changes = UpdateModule {
         status: payload.status,
@@ -356,7 +376,16 @@ pub async fn update_module(
         description: payload.description,
     };
 
-    match state.repositories.modules.update(id, &changes).await {
+    match state
+        .repositories
+        .modules
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_module(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Module not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -386,21 +415,15 @@ pub async fn delete_module(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
     let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    match state
+        .repositories
+        .modules
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.modules.delete(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
@@ -428,11 +451,6 @@ pub async fn bulk_create_modules(
     EnvelopeJson(payload): EnvelopeJson<ModuleBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -466,7 +484,12 @@ pub async fn bulk_create_modules(
         });
     }
 
-    match state.repositories.modules.bulk_create(&items).await {
+    match state
+        .repositories
+        .modules
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_module_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

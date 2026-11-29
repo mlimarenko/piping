@@ -1,7 +1,8 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import SearchInput from "@/shared/ui-shared/SearchInput";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import {
@@ -55,6 +56,9 @@ interface Props {
   privatePresets: SavedFilterPreset[];
   publicPresets: SavedFilterPreset[];
   presetsLoading?: boolean;
+  /** Public saved filters failed to load; the known private list stays usable. */
+  presetsError?: boolean;
+  onRetryPresets?: () => void;
   savingPreset?: boolean;
   deletingPresetId?: string | null;
   onSavePreset: (name: string, visibility: FilterPresetVisibility, filters: FilterState) => void | Promise<void>;
@@ -92,6 +96,8 @@ const ConnectionsFilters = ({
   privatePresets,
   publicPresets,
   presetsLoading = false,
+  presetsError = false,
+  onRetryPresets,
   savingPreset = false,
   deletingPresetId = null,
   onSavePreset,
@@ -117,6 +123,7 @@ const ConnectionsFilters = ({
   const [presetError, setPresetError] = useState<"save" | "delete" | null>(null);
   const presetNameInputId = useId();
   const presetVisibilityId = useId();
+  const presetSaveHintId = useId();
   const optionRefs = useRef(new Map<string, HTMLButtonElement>());
   const groupRefs = useRef(new Map<FilterKey, HTMLButtonElement>());
   const pendingFocus = useRef<{ group: FilterKey; value?: string } | null>(null);
@@ -237,14 +244,13 @@ const ConnectionsFilters = ({
               key={preset.id}
               className="group/preset flex items-center gap-1 rounded-md border border-input/30 bg-accent px-1.5 py-1 transition-colors hover:border-primary/30 hover:bg-primary/8"
             >
-              <button
+              <Hint content={t("connections.filtersPanel.loadPreset")}><button
                 type="button"
                 className="min-h-11 min-w-0 flex-1 text-left"
                 onClick={() => {
                   setDraft(deserializeFilterState(preset.filters));
                   setPendingPreset(preset);
                 }}
-                title={t("connections.filtersPanel.loadPreset")}
               >
                 <span className="block truncate text-xs font-medium leading-4 text-foreground">
                   {preset.name}
@@ -254,13 +260,12 @@ const ConnectionsFilters = ({
                     count: Object.values(preset.filters).reduce((sum, values) => sum + (values?.length ?? 0), 0),
                   })}
                 </span>
-              </button>
-              <button
+              </button></Hint>
+              <Hint content={t("connections.filtersPanel.deletePreset")}><button
                 type="button"
                 className="flex size-11 shrink-0 items-center justify-center rounded text-muted-foreground opacity-70 transition-colors hover:bg-destructive/10 hover:text-destructive group-hover/preset:opacity-100"
                 onClick={() => { setPresetError(null); void (async () => { try { await onDeletePreset(preset); } catch { setPresetError("delete"); } })(); }}
                 aria-label={t("connections.filtersPanel.deleteNamedPreset", { name: preset.name })}
-                title={t("connections.filtersPanel.deletePreset")}
                 disabled={deletingPresetId === preset.id}
               >
                 {deletingPresetId === preset.id ? (
@@ -268,7 +273,7 @@ const ConnectionsFilters = ({
                 ) : (
                   <Trash2 className="h-3 w-3" />
                 )}
-              </button>
+              </button></Hint>
             </div>
           ))}
         </div>
@@ -331,27 +336,26 @@ const ConnectionsFilters = ({
               <span className="truncate text-xs font-semibold text-foreground">
                 {t("connections.filtersPanel.savedFilters")}
               </span>
-              {" "}<span className="text-xs text-muted-foreground">{totalPresetCount === 0 && !presetsLoading ? t("connections.filtersPanel.noSavedFilters") : totalPresetCount}</span>
+              {" "}<span className="text-xs text-muted-foreground">{presetsError || presetsLoading ? null : totalPresetCount === 0 ? t("connections.filtersPanel.noSavedFilters") : totalPresetCount}</span>
               <ChevronDown className="size-4 text-muted-foreground" />
             </button>
             <div className="flex shrink-0 items-center gap-1">
               {presetsLoading && <span role="status" className="text-xs text-muted-foreground">{t("connections.filtersPanel.loadingPresets")}</span>}
               <Dialog open={saveDialogOpen} onOpenChange={(open) => { setSaveDialogOpen(open); if (open) setPresetError(null); }}>
-                <DialogTrigger asChild>
+                <Hint disabled={totalSelected === 0 || savingPreset} content={
+                      totalSelected === 0
+                        ? t("connections.filtersPanel.emptyPreset")
+                        : t("connections.filtersPanel.save")
+                    }><DialogTrigger asChild aria-describedby={totalSelected === 0 ? presetSaveHintId : undefined}>
                   <button
                     type="button"
                     disabled={totalSelected === 0 || savingPreset}
                     className="flex size-11 items-center justify-center rounded-md border border-border/25 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary disabled:pointer-events-none disabled:opacity-40"
                     aria-label={t("connections.filtersPanel.save")}
-                    title={
-                      totalSelected === 0
-                        ? t("connections.filtersPanel.emptyPreset")
-                        : t("connections.filtersPanel.save")
-                    }
                   >
                     {savingPreset ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                   </button>
-                </DialogTrigger>
+                </DialogTrigger></Hint>
                 <DialogContent
                   className="surface max-w-[calc(100vw-2rem)] border-border/40 p-4 sm:max-w-sm"
                   description={t("connections.filtersPanel.saveDescription")}
@@ -367,14 +371,12 @@ const ConnectionsFilters = ({
                   </DialogHeader>
 
                   <div className="space-y-3">
-                    <div className="space-y-1.5">
-                      <FieldLabel
-                        htmlFor={presetNameInputId}
-                        className="text-xs font-medium text-muted-foreground"
-                        required
-                      >
-                        {t("connections.filtersPanel.filterName")}
-                      </FieldLabel>
+                    <FormField
+                      label={t("connections.filtersPanel.filterName")}
+                      htmlFor={presetNameInputId}
+                      labelClassName="text-xs font-medium text-muted-foreground"
+                      required
+                    >
                       <Input
                         id={presetNameInputId}
                         value={presetName}
@@ -389,7 +391,7 @@ const ConnectionsFilters = ({
                         className="h-11 text-sm"
                         autoFocus
                       />
-                    </div>
+                    </FormField>
 
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">
@@ -453,7 +455,13 @@ const ConnectionsFilters = ({
             </div>
           </div>
 
+          {totalSelected === 0 && <p id={presetSaveHintId} className="px-1 pb-1 text-xs text-muted-foreground">{t("connections.filtersPanel.emptyPreset")}</p>}
+
           {savedOpen && <div className="pb-2">
+          {presetsError && <div role="alert" className="mx-1 mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-destructive">
+            <span>{t("connections.filtersPanel.loadPresetsFailed")}</span>
+            {onRetryPresets && <Button type="button" variant="outline" size="sm" className="h-11 md:h-8" onClick={onRetryPresets}>{t("retry")}</Button>}
+          </div>}
           {presetError === "delete" && <p role="alert" className="text-sm text-destructive">{t("connections.filtersPanel.presetDeleteFailed")}</p>}
           {totalPresetCount > 0 && <div className="mt-1.5">
             <SearchInput

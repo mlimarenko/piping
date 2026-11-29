@@ -51,6 +51,7 @@ pub struct SeedSystemTemplateRecord {
 /// revision per catalog tree and the job definitions of its system entries.
 #[derive(Debug, Clone)]
 pub struct SeedSystemCatalogRecord {
+    pub inventory_owner_user_id: Option<Uuid>,
     /// The catalog source key carried by `ProjectSource::System`.
     pub source_key: String,
     pub project_id: Uuid,
@@ -149,7 +150,8 @@ pub struct CreateScheduleRecord {
     pub template_id: Uuid,
     pub targets: ScheduleTargets,
     pub overrides: ParameterOverrides,
-    pub owner_user_id: Uuid,
+    pub owner_user_id: Option<Uuid>,
+    pub service_principal_id: Option<Uuid>,
     pub name: String,
     pub cron_expression: String,
     pub timezone: String,
@@ -205,6 +207,7 @@ pub struct CreateRunGroupRecord {
     pub scheduled_for: Option<chrono::DateTime<chrono::Utc>>,
     pub trigger_kind: PlaybookRunTriggerKind,
     pub requested_by_user_id: Option<Uuid>,
+    pub requested_by_api_token_id: Option<Uuid>,
     pub service_principal_id: Option<Uuid>,
     pub metadata: Value,
     /// Server-authored C3 secret-use authorization snapshot (env → {secret_id,

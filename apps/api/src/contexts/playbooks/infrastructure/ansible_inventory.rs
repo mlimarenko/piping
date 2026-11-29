@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Render one managed-inventory host line.
 ///
@@ -45,7 +45,8 @@ pub fn build_managed_inventory_line(
     let mut line = String::new();
     line.push_str(&alias);
     push_var(&mut line, "ansible_host", &host);
-    let connection_type = payload_str(proxy_payload, &["connection_type"]).unwrap_or_else(|| "ssh".to_string());
+    let connection_type =
+        payload_str(proxy_payload, &["connection_type"]).unwrap_or_else(|| "ssh".to_string());
     push_var(&mut line, "ansible_connection", &connection_type);
     // Windows over OpenSSH needs the PowerShell shell semantics stated on the
     // record; nothing is inferred from a hostname or platform name.
@@ -202,8 +203,7 @@ mod tests {
         assert!(!line.contains("synthetic-password"));
 
         payload["options"] = json!({"shell": "cmd"});
-        let cmd_line =
-            build_managed_inventory_line("win-ssh", &payload, &BTreeMap::new()).unwrap();
+        let cmd_line = build_managed_inventory_line("win-ssh", &payload, &BTreeMap::new()).unwrap();
         assert!(cmd_line.contains("ansible_shell_type=cmd"));
 
         let mut winrm = ssh_payload(None, Some("synthetic-password"));

@@ -4,6 +4,8 @@ import { Check } from "lucide-react";
 
 import { cn } from "@/shared/lib/utils";
 import { Input } from "@/shared/ui-primitives/input";
+import { CONTROL_BOX } from "@/shared/ui-primitives/controlSize";
+import { Hint } from "@/shared/ui-shared/Hint";
 import {
   isValidHex,
   normalizeHex,
@@ -84,7 +86,8 @@ const ColorField = ({ value, onChange, id, disabled, ariaLabel }: ColorFieldProp
             defaultValue: "Open color picker",
           })}
           className={cn(
-            "size-9 shrink-0 rounded-md border border-input shadow-sm transition-shadow",
+            CONTROL_BOX,
+            "shrink-0 rounded-md border border-input shadow-sm transition-shadow",
             "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
             "disabled:cursor-not-allowed disabled:opacity-50",
             !normalized &&
@@ -129,8 +132,8 @@ const ColorField = ({ value, onChange, id, disabled, ariaLabel }: ColorFieldProp
           const isActive = normalized === p.hex;
           const name = t(p.nameKey, { defaultValue: p.fallback });
           return (
-            <button
-              key={p.hex}
+            <Hint key={p.hex} content={name} disabled={disabled}>
+              <button
               type="button"
               onClick={() => commit(p.hex)}
               disabled={disabled}
@@ -139,7 +142,6 @@ const ColorField = ({ value, onChange, id, disabled, ariaLabel }: ColorFieldProp
                 name,
               })}
               aria-pressed={isActive}
-              title={name}
               className={cn(
                 "flex size-6 items-center justify-center rounded-[5px] border border-border/60 transition-transform",
                 "hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
@@ -148,7 +150,8 @@ const ColorField = ({ value, onChange, id, disabled, ariaLabel }: ColorFieldProp
               style={{ backgroundColor: p.hex }}
             >
               {isActive && <Check className="h-3 w-3 text-white drop-shadow-[0_0_1px_rgba(0,0,0,0.7)]" />}
-            </button>
+              </button>
+            </Hint>
           );
         })}
       </div>

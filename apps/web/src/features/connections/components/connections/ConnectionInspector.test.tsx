@@ -74,12 +74,29 @@ describe("ConnectionInspector", () => {
     const onConnect = vi.fn();
     const host = { id: testUuid("host-1"), name: "host", targetKind: "device" as const, status: "active" as const };
     renderWithClient(<ConnectionInspector host={host} onClose={() => {}} onConnect={onConnect} onPlaybookQuickAction={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: "Jobs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Playbooks" }));
     fireEvent.click(screen.getByRole("button", { name: "Connections" }));
     await advanceDeferredInspectorQueries();
     expect(playbookApiMock.getTargetPlaybookAssignments).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: /SSH root/i }));
     expect(onConnect).toHaveBeenCalledWith(host, "ssh", "ssh-root", undefined);
+  });
+
+  it("launches a ready shared SSH entry without replacing its selector or prompting", async () => {
+    launchOptionsMock.mockResolvedValue({ hostId: "host-1", protocols: [{ protocol: "ssh", render: "buttons", accounts: [
+      { entryId: "config:connconf:ssh:1", kind: "shared", label: "Shared", username: "root", source: {}, isDefault: false, requiresInput: false },
+      { entryId: "user:connconf:ssh:0:personal", kind: "personal", label: "Personal", username: "user", source: {}, isDefault: true, requiresInput: false },
+    ] }] });
+    const onConnect = vi.fn();
+    const onOpenAdHoc = vi.fn();
+    const host = { id: testUuid("host-1"), name: "host", targetKind: "device" as const, status: "active" as const };
+    renderWithClient(<ConnectionInspector host={host} onClose={() => {}} onConnect={onConnect} onOpenAdHoc={onOpenAdHoc} />);
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    await advanceDeferredInspectorQueries();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Other connection options" }), { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByRole("menuitem", { name: /Shared/i }));
+    expect(onConnect).toHaveBeenCalledWith(host, "ssh", "config:connconf:ssh:1", "root");
+    expect(onOpenAdHoc).not.toHaveBeenCalled();
   });
 
   afterEach(() => {
@@ -109,6 +126,15 @@ describe("ConnectionInspector", () => {
     expect(hostMetricsPreviewMock).not.toHaveBeenCalled();
     expect(playbookApiMock.getTargetPlaybookAssignments).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Playbooks" })).not.toBeInTheDocument();
+  });
+
+  it("expands an empty playbooks section and explains the empty state", async () => {
+    renderWithClient(<ConnectionInspector host={{ id: testUuid("host-1"), name: "VM", targetKind: "virtual_machine", status: "active" }} onClose={() => {}} onConnect={() => {}} onPlaybookQuickAction={() => {}} />);
+    const section = screen.getByRole("button", { name: "Playbooks" });
+    fireEvent.click(section);
+    expect(section).toHaveAttribute("aria-expanded", "true");
+    await advanceDeferredInspectorQueries();
+    expect(screen.getByText("No playbooks configured")).toBeInTheDocument();
   });
 
   it("shows eligible playbook buttons in their own expanded section", async () => {
@@ -146,10 +172,10 @@ describe("ConnectionInspector", () => {
     await advanceDeferredInspectorQueries();
 
     await vi.waitFor(() => {
-      expect(screen.getByRole("button", { name: "Jobs" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Playbooks" })).toBeInTheDocument();
     });
 
-    const sectionButton = screen.getByRole("button", { name: "Jobs" });
+    const sectionButton = screen.getByRole("button", { name: "Playbooks" });
     expect(sectionButton).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(sectionButton);
     await advanceDeferredInspectorQueries();

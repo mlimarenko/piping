@@ -8,12 +8,12 @@ mod common;
 use common::{
     TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, build_test_app_state, login_and_get_cookie,
 };
-use piping_backend::contexts::secrets::application::SecretStore;
-use piping_backend::contexts::secrets::application::{
+use piping_inventory_domain::secrets::application::SecretStore;
+use piping_inventory_domain::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
 };
-use piping_backend::contexts::secrets::infrastructure::DbSecretStore;
-use piping_backend::contexts::secrets::infrastructure::SqlxSecretRepository;
+use piping_inventory_domain::secrets::infrastructure::DbSecretStore;
+use piping_inventory_domain::secrets::infrastructure::SqlxSecretRepository;
 use sqlx::Row;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -64,6 +64,20 @@ async fn load_secret_value(
         .get_secret(secret_id)
         .await
         .map_err(|e| format!("secret store get_secret: {e}"))?)
+}
+
+/// Digest of the stored ciphertext, so a rolled-back rotation is visible even
+/// when the plaintext happens to be equal.
+async fn mirror_ciphertext(
+    db: &sqlx::PgPool,
+    secret_id: Uuid,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(sqlx::query_scalar(
+        "SELECT md5(encrypted_value::text) FROM secrets_store WHERE secret_id = $1",
+    )
+    .bind(secret_id)
+    .fetch_one(db)
+    .await?)
 }
 
 #[tokio::test]
@@ -238,5 +252,337 @@ async fn manual_and_generated_password_rotation_writes_through_secret_engine_and
             assert_eq!(remaining, 0, "deleted user's password remains in {table}");
         }
     }
+    Ok(())
+}
+
+/// A self-service change carries the receipt of the credential that just
+/// verified. An administrative reset that commits after that check wins: the
+/// change must be refused, and because the hash, the session revocation and the
+/// secret mirror are one transaction, the mirror must still hold the reset
+/// password.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL + Redis
+async fn self_service_change_after_a_committed_reset_rotates_nothing()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let state = build_test_app_state().await.expect("app state");
+    let db_pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state.clone());
+
+    let admin_cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .expect("admin login");
+
+    let username = format!("user-pass-fenced-{}", common::unique_suffix());
+    let initial_password = "Fenced-Initial-1!";
+    let create_body = serde_json::json!({
+        "username": username,
+        "email": format!("{}@test.local", username),
+        "status": "active",
+        "auth_source": "local",
+        "credential": {
+            "mode": "manual",
+            "password": initial_password
+        }
+    })
+    .to_string();
+    let (status, body) = common::request(
+        &app,
+        "POST",
+        "/api/v1/admin/access-control/users",
+        Some(&create_body),
+        Some(&admin_cookie),
+    )
+    .await
+    .expect("create user");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let user_id: Uuid = json
+        .get("id")
+        .and_then(|value| value.as_str())
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .expect("user id");
+
+    // The user proves the current password...
+    let proof = state
+        .services
+        .auth
+        .verify_local_password_for_user(user_id, initial_password)
+        .await
+        .expect("current password verifies");
+
+    // ...then an administrative reset commits before the change is applied.
+    let reset_password = "Fenced-Reset-2!";
+    state
+        .services
+        .access_control_admin
+        .set_local_password_manual(user_id, reset_password)
+        .await
+        .expect("administrative reset");
+
+    // The mirror as the committed reset left it: one secret, one binding, one
+    // ciphertext. The refused change rotates all three inside its transaction
+    // before the credential write is refused, so all three must roll back.
+    let secret_id_before = load_user_password_secret_id(&db_pool, user_id).await?;
+    let ciphertext_before = mirror_ciphertext(&db_pool, secret_id_before).await?;
+    let secrets_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable")
+        .fetch_one(&db_pool)
+        .await?;
+    assert!(
+        login_and_get_cookie(&app, &username, reset_password)
+            .await
+            .is_some(),
+        "the reset password must sign in"
+    );
+    let live_session: Uuid = sqlx::query_scalar(
+        "SELECT id FROM auth_session WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_one(&db_pool)
+    .await?;
+
+    let attempted = state
+        .services
+        .access_control_admin
+        .change_own_password(user_id, "Attacker-Chosen-3!", &proof)
+        .await;
+    assert!(
+        attempted.is_err(),
+        "a superseded current-password proof must not overwrite the reset"
+    );
+
+    let revoked_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM auth_session WHERE id = $1")
+            .bind(live_session)
+            .fetch_one(&db_pool)
+            .await?;
+    assert!(
+        revoked_at.is_none(),
+        "the refused change must not revoke a session the reset admitted"
+    );
+    assert_eq!(
+        load_user_password_secret_id(&db_pool, user_id).await?,
+        secret_id_before,
+        "the refused change must not re-point the mirror binding"
+    );
+    assert_eq!(
+        mirror_ciphertext(&db_pool, secret_id_before).await?,
+        ciphertext_before,
+        "the refused change must roll back the mirror ciphertext it wrote"
+    );
+    let secrets_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable")
+        .fetch_one(&db_pool)
+        .await?;
+    assert_eq!(
+        secrets_after, secrets_before,
+        "the refused change must not leave an orphan secret"
+    );
+
+    assert!(
+        login_and_get_cookie(&app, &username, reset_password)
+            .await
+            .is_some(),
+        "the reset password must still sign in"
+    );
+    assert!(
+        login_and_get_cookie(&app, &username, initial_password)
+            .await
+            .is_none(),
+        "the replaced password must not come back"
+    );
+    assert!(
+        login_and_get_cookie(&app, &username, "Attacker-Chosen-3!")
+            .await
+            .is_none(),
+        "the refused change must not install its password"
+    );
+
+    let secret_id = load_user_password_secret_id(&db_pool, user_id).await?;
+    assert_eq!(
+        load_secret_value(&db_pool, secret_id).await?,
+        reset_password,
+        "a refused change must not rotate the password secret mirror"
+    );
+
+    let _ = common::request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/access-control/users/{}", user_id),
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    Ok(())
+}
+
+/// The mirror is applied first inside the password-change transaction, so a
+/// refusal from the mirror — here a synthetic usage row whose persisted owner no
+/// longer matches the account — arrives before the hash and the session
+/// revocation are written. The change must fail and leave the hash, the
+/// sessions and the mirror untouched, with no orphan secret.
+#[tokio::test]
+#[ignore] // Requires PostgreSQL + Redis
+async fn a_refused_secret_mirror_write_leaves_hash_sessions_and_mirror_untouched()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let state = build_test_app_state().await.expect("app state");
+    let db_pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state.clone());
+
+    let admin_cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .expect("admin login");
+    let admin_user_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
+            .bind(TEST_ADMIN_USERNAME)
+            .fetch_one(&db_pool)
+            .await?;
+
+    let username = format!("user-pass-rollback-{}", common::unique_suffix());
+    let initial_password = "Rollback-Initial-1!";
+    let attempted_password = "Rollback-Attempted-2!";
+    let create_body = serde_json::json!({
+        "username": username,
+        "email": format!("{}@test.local", username),
+        "status": "active",
+        "auth_source": "local",
+        "credential": {
+            "mode": "manual",
+            "password": initial_password
+        }
+    })
+    .to_string();
+    let (status, body) = common::request(
+        &app,
+        "POST",
+        "/api/v1/admin/access-control/users",
+        Some(&create_body),
+        Some(&admin_cookie),
+    )
+    .await
+    .expect("create user");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    let user_id: Uuid = json
+        .get("id")
+        .and_then(|value| value.as_str())
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .expect("user id");
+
+    let user_cookie = login_and_get_cookie(&app, &username, initial_password).await;
+    assert!(user_cookie.is_some(), "the seeded password must sign in");
+    let session_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM auth_session WHERE user_id = $1 AND revoked_at IS NULL")
+            .bind(user_id)
+            .fetch_one(&db_pool)
+            .await?;
+
+    let secret_id = load_user_password_secret_id(&db_pool, user_id).await?;
+    assert_eq!(
+        load_secret_value(&db_pool, secret_id).await?,
+        initial_password
+    );
+    let secrets_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable")
+        .fetch_one(&db_pool)
+        .await?;
+
+    // Synthetic fixture state: the persisted field usage claims a different
+    // owner, so the mirror write is refused before the credential write runs.
+    sqlx::query(
+        r#"
+        UPDATE secret_usage_binding
+        SET owner_scope_id = $2
+        WHERE consumer_type = 'user_auth_password'
+          AND consumer_id = $1
+          AND field_key = 'local_password'
+        "#,
+    )
+    .bind(user_id)
+    .bind(admin_user_id)
+    .execute(&db_pool)
+    .await?;
+
+    let reset = state
+        .services
+        .access_control_admin
+        .set_local_password_manual(user_id, attempted_password)
+        .await;
+    assert!(
+        reset.is_err(),
+        "a mirror write failure must fail the password change"
+    );
+
+    // Hash, revocation and mirror all stayed as they were.
+    let persisted_secret: Uuid = sqlx::query_scalar(
+        r#"
+        SELECT secret_id
+        FROM secret_usage_binding
+        WHERE consumer_type = 'user_auth_password'
+          AND consumer_id = $1
+          AND field_key = 'local_password'
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&db_pool)
+    .await?;
+    assert_eq!(
+        persisted_secret, secret_id,
+        "the failed change must not re-point the mirror"
+    );
+    assert_eq!(
+        load_secret_value(&db_pool, secret_id).await?,
+        initial_password,
+        "the failed change must not rotate the mirror value"
+    );
+    let secrets_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable")
+        .fetch_one(&db_pool)
+        .await?;
+    assert_eq!(
+        secrets_after, secrets_before,
+        "the failed change must not leave an orphan secret"
+    );
+
+    let revoked_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT revoked_at FROM auth_session WHERE id = $1")
+            .bind(session_id)
+            .fetch_one(&db_pool)
+            .await?;
+    assert!(
+        revoked_at.is_none(),
+        "the failed change must not revoke the account's sessions"
+    );
+
+    assert!(
+        login_and_get_cookie(&app, &username, initial_password)
+            .await
+            .is_some(),
+        "the original password must still work after the rolled-back change"
+    );
+    assert!(
+        login_and_get_cookie(&app, &username, attempted_password)
+            .await
+            .is_none(),
+        "the rolled-back password must never become valid"
+    );
+
+    // Restore the synthetic owner so user deletion retires the mirror normally.
+    sqlx::query(
+        r#"
+        UPDATE secret_usage_binding
+        SET owner_scope_id = $1
+        WHERE consumer_type = 'user_auth_password'
+          AND consumer_id = $1
+          AND field_key = 'local_password'
+        "#,
+    )
+    .bind(user_id)
+    .execute(&db_pool)
+    .await?;
+    let _ = common::request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/access-control/users/{}", user_id),
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
     Ok(())
 }

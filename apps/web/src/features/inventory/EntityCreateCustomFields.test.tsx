@@ -42,6 +42,7 @@ function definition(overrides: Partial<CustomFieldDefinition> = {}): CustomField
     validation_regex: "", validation_schema: null, choice_set_id: null, related_object_type_id: null,
     related_object_filter: null, ui_visible: "if-set", ui_editable: "yes", is_cloneable: true,
     search_weight: 0, filter_logic: "loose", object_types: [PROFILE_ID],
+    applicability: {},
     created_at: "2026-10-27T00:00:00Z", updated_at: "2026-10-27T00:00:00Z", ...overrides,
   };
 }
@@ -84,8 +85,6 @@ describe("custom fields through inventory create hosts", () => {
   it.each<Host>(["page", "modal"])("%s blocks missing required fields and submits canonical UUID-scoped typed input", async host => {
     mocks.listCustomFields.mockResolvedValue(page([
       definition({ field_type: "integer" }),
-      definition({ id: "other", name: "other_scope", label: "Wrong scope", object_types: [ASSIGNMENT_ID] }),
-      definition({ id: "token", name: "token_scope", label: "Token is not a UUID scope", object_types: ["dcim.moduletypeprofile"] }),
     ]));
     renderCreate(host);
     const input = await screen.findByRole("spinbutton", { name: "Approval reference" });
@@ -107,6 +106,20 @@ describe("custom fields through inventory create hosts", () => {
     expect(mocks.createResource).not.toHaveBeenCalled();
     fireEvent.change(input, { target: { value: "CAB-42" } }); submit();
     await waitFor(() => expect(mocks.createResource).toHaveBeenCalledWith("Circuit Group Assignments", expect.objectContaining({ customFields: { approval: "CAB-42" } })));
+  });
+
+  it.each([
+    ["Site Types", "dcim.sitetype"],
+    ["Device Roles", "dcim.devicerole"],
+  ] as const)("edits an integer field on the %s catalog object", async (entity, token) => {
+    mocks.listContentTypes.mockResolvedValue([contentType(PROFILE_ID, token)]);
+    mocks.listCustomFields.mockResolvedValue(page([definition({ field_type: "integer" })]));
+    renderCreate("page", entity);
+    const input = await screen.findByRole("spinbutton", { name: "Approval reference" });
+    fillName();
+    fireEvent.change(input, { target: { value: "12" } });
+    submit();
+    await waitFor(() => expect(mocks.createResource).toHaveBeenCalledWith(entity, expect.objectContaining({ customFields: { approval: 12 } })));
   });
 
   it.each<Host>(["page", "modal"])("%s preserves an untouched required datetime instant across a DST overlap", async host => {
@@ -199,7 +212,7 @@ describe("custom fields through inventory create hosts", () => {
   });
 
   it.each<Host>(["page", "modal"])("%s preserves ordinary creation when no definitions apply", async host => {
-    mocks.listCustomFields.mockResolvedValue(page([definition({ object_types: [ASSIGNMENT_ID] })]));
+    mocks.listCustomFields.mockResolvedValue(page([]));
     renderCreate(host);
     await screen.findByText("No custom fields apply to this entity type.");
     fillName(); submit();
@@ -221,13 +234,13 @@ describe("custom fields through inventory create hosts", () => {
 
   it("loads later definition pages before allowing creation", async () => {
     mocks.listCustomFields.mockImplementation(({ offset }: { offset: number }) => Promise.resolve({
-      items: offset === 0 ? Array.from({ length: 100 }, (_, i) => definition({ id: `other-${i}`, name: `other_${i}`, object_types: [ASSIGNMENT_ID] })) : [definition()],
+      items: offset === 0 ? Array.from({ length: 100 }, (_, i) => definition({ id: `other-${i}`, name: `other_${i}`, required: false, ui_editable: "hidden" })) : [definition()],
       total: 101, limit: 100, offset,
     }));
     renderCreate("page");
     await screen.findByRole("textbox", { name: "Approval reference" }); fillName(); submit();
     await waitFor(() => expect(mocks.notify).toHaveBeenCalled());
-    expect(mocks.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 100 });
+    expect(mocks.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 100, subject: JSON.stringify({ content_type: "dcim.moduletypeprofile" }) });
     expect(mocks.createResource).not.toHaveBeenCalled();
   });
 

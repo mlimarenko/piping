@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui-primitives/button";
 import { Sheet, SheetTrigger, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/shared/ui-primitives/sheet";
@@ -10,7 +10,7 @@ import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import { TARGET_SET_TEMPLATES } from "./targetSetTemplates";
 import type { SelectedHost } from "./hostSelection";
 import type { TargetSetMode } from "./playbookFormModels";
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import { RadioGroup, RadioGroupItem } from "@/shared/ui-primitives/radio-group";
 import TargetSetSelectorBuilder from "./TargetSetSelectorBuilder";
 import HostMultiSelectPicker from "./HostMultiSelectPicker";
@@ -57,6 +57,7 @@ export function TargetSetEditor({
   focusFacet?: SelectorFacet;
 }>) {
   const { t } = useTranslation();
+  const fieldId = useId();
   const [previewOpen, setPreviewOpen] = useState(false);
   return (
     <EntityEditorPage scope="routed"
@@ -84,10 +85,10 @@ export function TargetSetEditor({
       </Sheet>}
       <div className={mode === "dynamic" && preview ? "grid min-w-0 items-start gap-4 md:grid-cols-2" : "min-w-0"}>
       <fieldset disabled={submitting} inert={submitting} className="flex min-w-0 flex-col gap-4">
-        {!editing && onApplyTemplate && <FormField label={t("playbooks.targetOverrides.template")}><SearchableSelect value={templateKey ?? ""} onValueChange={onApplyTemplate} placeholder={t("playbooks.targetOverrides.chooseTemplate")} items={TARGET_SET_TEMPLATES.map(template => ({ id: template.key, label: t(`playbooks.page.targetSetTemplates.${template.key}.title`) }))} /></FormField>}
+        {!editing && onApplyTemplate && <FormField label={t("playbooks.targetOverrides.template")} htmlFor={`${fieldId}-template`}><SearchableSelect id={`${fieldId}-template`} value={templateKey ?? ""} onValueChange={onApplyTemplate} placeholder={t("playbooks.targetOverrides.chooseTemplate")} items={TARGET_SET_TEMPLATES.map(template => ({ id: template.key, label: t(`playbooks.page.targetSetTemplates.${template.key}.title`) }))} /></FormField>}
         {templateKey === "linuxVm" && <p className="text-sm text-muted-foreground">{t("playbooks.targetOverrides.chooseLinuxPlatform")}</p>}
-        <FormField label={t("name")}>
-           <Input value={name} onChange={(event) => { if (!submitting) onNameChange(event.target.value); }} />
+        <FormField label={t("name")} htmlFor={`${fieldId}-name`}>
+           <Input id={`${fieldId}-name`} value={name} onChange={(event) => { if (!submitting) onNameChange(event.target.value); }} />
         </FormField>
         <RadioGroup value={mode} disabled={submitting} onValueChange={(value) => {
           if (!submitting && (value === "dynamic" || value === "static")) onModeChange(value);

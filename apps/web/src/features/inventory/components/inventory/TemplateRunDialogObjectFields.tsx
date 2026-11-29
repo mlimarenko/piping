@@ -4,7 +4,7 @@ import EntityPicker, { type EntityPickerOption } from "@/shared/forms/EntityPick
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import {
   formatTemplateValue,
@@ -64,8 +64,7 @@ export default function TemplateRunDialogObjectFields({ variable, fields, value,
         const entity = field.value_type === "resource_ref" ? TEMPLATE_REFERENCE_ENTITIES[field.validation_rules?.resource as TemplateReferenceResource] : null;
         const state = entity ? optionsByEntity.get(entity) : undefined;
         const retained = fieldValue && !state?.options.some((option) => option.id === fieldValue) ? [{ id: fieldValue, name: fieldValue }] : [];
-        return <div key={field.key} id={`run-field-${key}`} className="grid gap-1.5">
-          <FieldLabel htmlFor={id} required={field.required}>{field.label}</FieldLabel>
+        return <FormField key={field.key} id={`run-field-${key}`} label={field.label} htmlFor={id} required={field.required}>
           {entity ? <>
             <EntityPicker {...accessibility} id={id} label={label} entity={entity} value={fieldValue} onChange={(next) => update(index, field.key, next)} options={[...retained, ...(state?.options ?? [])]} loading={state?.loading} onRequestCreate={onRequestCreate ? (requestedEntity) => onRequestCreate(requestedEntity, index, field.key) : undefined} />
             {state?.error && <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-xs text-status-negative">{t("inventory.templates.run.optionsError")}</p><Button type="button" variant="outline" size="sm" onClick={state.retry}>{t("inventory.templates.run.retry")}</Button></div>}
@@ -74,7 +73,7 @@ export default function TemplateRunDialogObjectFields({ variable, fields, value,
               : <Input {...accessibility} id={id} type={field.validation_rules?.format === "email" ? "email" : ["number", "integer"].includes(field.value_type) ? "number" : "text"} value={fieldValue} onChange={(event) => update(index, field.key, event.target.value)} />}
           {field.description && <p id={`run-help-${key}`} className="text-xs text-muted-foreground">{field.description}</p>}
           {errors[key] && <p id={`run-error-${key}`} role="alert" className="text-xs text-status-negative">{t("inventory.templates.run.rowError", { number: index + 1, message: errors[key] })}</p>}
-        </div>;
+        </FormField>;
       })}
       <Button type="button" variant="outline" size="sm" className="justify-self-start" aria-label={t("inventory.templates.run.removeObjectRow", { label: variable.label, number: index + 1 })} onClick={() => onChange(JSON.stringify(parsed.rows.filter((_, rowIndex) => rowIndex !== index)))}>{t("inventory.templates.run.removeRow")}</Button>
     </fieldset>)}

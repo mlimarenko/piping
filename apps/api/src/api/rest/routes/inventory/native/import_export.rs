@@ -10,18 +10,19 @@ use uuid::Uuid;
 
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_full_backup_restore_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::inventory::application::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::{
     FullBackupArchive, FullBackupExportRequest, FullBackupImportRequest, FullBackupImportSummary,
     full_backup_import_requires_secret_permission,
 };
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 use super::super::{bump_host_config_cache_generation, ensure_access};
 
@@ -105,14 +106,7 @@ pub async fn import_full_backup(
     EnvelopeJson(request): EnvelopeJson<FullBackupImportRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Backup,
-    )
-    .await
-    {
+    if let Err(error) = ensure_full_backup_restore_access(&state, &request_context).await {
         return handle_app_error(error);
     }
     let requires_secret_permission = match full_backup_import_requires_secret_permission(&request) {

@@ -58,6 +58,19 @@ export function isPseudoInventoryRailKey(
 }
 
 /**
+ * Canonical label key of one rail entry. A real entity uses its registered
+ * vocabulary; the three pseudo-workspaces carry the title of the pane they
+ * render. The page renders this key and the GlobalSearch metadata projects it,
+ * so a rail title is declared once instead of as a page-local conditional.
+ */
+export function railEntityLabelKey(key: RailEntity): string {
+  if (isConfigContextsRailKey(key)) return "configContexts.title";
+  if (isIpamWorkspaceRailKey(key)) return "inventory.ipamWorkspace.navLabel";
+  if (isCablingWorkstationRailKey(key)) return "inventory.cablingWorkstation.navLabel";
+  return `inventory.resources.entities.${key}.other`;
+}
+
+/**
  * Category-grouped information architecture for the inventory page.
  *
  * Visible category links select the active group; one searchable picker
@@ -90,6 +103,7 @@ export const DEFAULT_CATEGORY: InventoryCategory = {
     "Locations",
     "Regions",
     "Site Groups",
+    "Site Types",
     "Racks",
     "Rack Roles",
     "Rack Groups",
@@ -235,6 +249,14 @@ export const inventoryCategories: InventoryCategory[] = [
 export const CATEGORIZED_ENTITIES: InventoryEntityKey[] = inventoryCategories
   .flatMap((category) => category.entities)
   .filter((key): key is InventoryEntityKey => !isPseudoInventoryRailKey(key));
+
+/** True when the key is surfaced by a category rail. Read-only component and
+ *  catalogue records are registered entities but are not rail entries. */
+export function isCategorizedInventoryEntity(
+  value: string | null | undefined,
+): value is InventoryEntityKey {
+  return value != null && CATEGORIZED_ENTITIES.includes(value as InventoryEntityKey);
+}
 
 /** The default rail entry to open when switching to a category (its first
  *  entry). May be the config-layers pseudo-entity for the provisioning

@@ -14,6 +14,7 @@ const tableProps = {
   loading: false, error: null, onRetry: vi.fn(), sortState: null,
   onSortChange: vi.fn(), columnFilters: {}, onColumnFilterChange: vi.fn(),
 };
+const scheduleTableProps = { ...tableProps, search: "", onSearchChange: vi.fn() };
 const targetSet: PlaybookTargetSetListItem = {
   id: "targets-1", name: "SSH targets", mode: "dynamic", entity_kind: "connection_target",
   selector: {}, created_at: "2026-06-06T00:00:00Z", updated_at: "2026-06-06T00:00:00Z",
@@ -89,7 +90,7 @@ describe("playbook panel row actions", () => {
   it("keeps schedule activation and edit/delete without legacy run-now", async () => {
     const onToggle = vi.fn();
     const onDelete = vi.fn();
-    render(<AllPermissions><SchedulesPanel {...tableProps} schedules={[schedule]}
+    render(<AllPermissions><SchedulesPanel {...scheduleTableProps} schedules={[schedule]}
       targetSetById={new Map()}
       onEdit={vi.fn()} onDelete={onDelete} onToggle={onToggle} togglingId={null} /></AllPermissions>);
     fireEvent.click(screen.getByRole("switch", { name: /Toggle schedule/i }));

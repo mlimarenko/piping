@@ -44,7 +44,7 @@ function mount(path = "/inventory/dataflows/groups", readOnly = false) {
   </Routes><Probe /></MemoryRouter>;
   render(<QueryClientProvider client={client}>
     {readOnly
-      ? <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>
+      ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test:read", isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>
       : <AllPermissions>{content}</AllPermissions>}
   </QueryClientProvider>);
 }

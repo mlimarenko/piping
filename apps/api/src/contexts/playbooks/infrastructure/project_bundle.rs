@@ -5,7 +5,7 @@ use piping_contracts::playbook_runner::{
 };
 
 use crate::contexts::playbooks::domain::{LaunchSpec, ProjectEntryContent, ProjectRevision};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Refuse revisions other than the one captured in the stored launch.
 ///
@@ -83,6 +83,7 @@ mod tests {
         }])
         .unwrap();
         let launch = LaunchSpec {
+            catalog_capability: None,
             template_id: Uuid::from_u128(3),
             project_id,
             revision_id,

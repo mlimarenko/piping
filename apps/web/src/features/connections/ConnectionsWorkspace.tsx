@@ -1,13 +1,19 @@
 import { lazy, Suspense, useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, type ReactNode } from "react";
-import { Link, useLocation, useSearchParams } from "react-router";
+import { Link, NavigationType, useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router";
+import { promoteInventoryOrdering } from "@/shared/settings/inventoryOrdering";
+import { AUTO_PREFERRED_ORDER } from "@/shared/settings/treeConfig";
+import { normalizeConnectionOrdering } from "./connectionOrdering";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
 import { inventoryResourceNewPath } from "@/features/inventory/resourceLinks";
+import { ConnectionSearchHitDetails } from "@/features/connections/components/connections/ConnectionSearchHitDetails";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
 import {
   CheckSquare,
   Filter,
+  Gauge,
   GitBranch,
   LayoutGrid,
   List,
@@ -24,6 +30,7 @@ import {
   CONNECTION_TARGETS_QUERY_KEY,
   CONNECTION_WORKSPACE_REFRESH_MS,
   listConnectionTargets,
+  listConnectionTargetPage,
   resumeSession,
 } from "@/features/connections/api";
 import type { AdHocCredentialsContext } from "@/features/connections/components/connections/AdHocCredentialsDialog";
@@ -31,14 +38,14 @@ import SessionLaunchDialog from "@/features/connections/components/connections/S
 import { useSessionLaunch } from "@/features/connections/hooks/useSessionLaunch";
 import type { ConnectionTarget, OpenSessionResponse, ViewerSessionStatus } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import { Dialog, DialogContent } from "@/shared/ui-primitives/dialog";
 import SearchInput from "@/shared/ui-shared/SearchInput";
+import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
 import DataTable from "@/shared/ui-shared/DataTable";
 import type { Column, DataTableSortState } from "@/shared/ui-shared/DataTable";
-import {
-  applyLocalColumnFilters,
-} from "@/shared/ui-shared/dataTableLocal";
+import { useTableColumnVisibility } from "@/shared/ui-shared/useTableColumnVisibility";
 import {
   sanitizeDataTableColumnFilters,
   sanitizeDataTableSortState,
@@ -55,14 +62,12 @@ import { useSessionTouchLayout } from "@/features/connections/hooks/useSessionVi
 import { getTauriInvoke, isPipingDesktopShell } from "@/app/desktop/runtime";
 import { notify } from "@/shared/lib/notifications";
 import { sshCloseMessage } from "@/features/connections/sshCloseMessage";
-import InspectorPane from "./components/connections/InspectorPane";
+import InspectorPane from "@/shared/ui-shared/InspectorPane";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { connectionTargetFallbackIcon } from "@/shared/entity-icon-utils";
 import { EntityIcon } from "@/shared/entity-icons";
 import ConnectionsFilters from "@/features/connections/components/connections/ConnectionsFilters";
 import {
-  applyFilters,
-  matchesTargetSearch,
   countActiveFilters,
   deserializeFilterState,
   isSerializableFilterStateEmpty,
@@ -86,12 +91,19 @@ import TreeView from "@/features/connections/components/connections/TreeView";
 import { resolveTreeGroup, treeGroupHostId } from "@/features/connections/components/connections/treeGroups";
 import CardsView from "@/features/connections/components/connections/CardsView";
 import { useHostLabels } from "@/features/observability/useHostLabels";
-import { HostAvailabilityIndicator } from "@/features/observability/HostAvailabilityIndicator";
-import { HostObservabilityCluster } from "@/features/observability/HostObservabilityHoverCard";
+import { useHostMetricSelections } from "@/features/observability/useHostMetricSelections";
+import { hostMonitoringSummary, resolvedSelectedMetrics } from "@/features/observability/hostMonitoringSelection";
+import { HostMonitoringCluster } from "@/features/observability/HostMonitoringCluster";
+import {
+  MonitoringDisplayPolicyContext,
+  useConnectionsMonitoringDisplayPolicy,
+} from "@/features/observability/monitoringDisplayPolicy";
+import { IS_DEMO } from "@/demo/env";
+import { connectionMetricTable, filterAndSortConnectionMetrics } from "./metricTableColumns";
 import QuickAccessButtons from "@/features/connections/components/connections/QuickAccessButtons";
 import { useQuickAccessIntent } from "@/features/connections/components/connections/useQuickAccessIntent";
 import TreeNodeInspector, { type TreeNode } from "@/features/connections/components/connections/TreeNodeInspector";
-import { CONNECTIONS_GROUP_PARAM, CONNECTIONS_HOST_PARAM, parseConnectionsGroupIdentity, serializeConnectionsGroupIdentity } from "@/features/connections/workspaceLinks";
+import { CONNECTIONS_GROUP_PARAM, CONNECTIONS_HOST_PARAM, CONNECTIONS_QUERY_PARAM, CONNECTIONS_VIEW_PARAM, parseConnectionsGroupIdentity, serializeConnectionsGroupIdentity, type ConnectionsGroupIdentity } from "@/features/connections/workspaceLinks";
 import TreeSettingsDialog from "@/features/connections/components/connections/TreeSettingsDialog";
 import {
   getPlaybookRunGroup,
@@ -129,11 +141,9 @@ import {
 } from "@/features/playbooks/playbookTabs";
 import {
   computeAutoOrder,
-  useTreeConfig,
   type TreeGroupKey,
-  type TreeQuickAccessConfig,
-  DEFAULT_TREE_CONFIG,
-} from "@/features/connections/components/connections/treeConfig";
+} from "@/shared/settings/treeConfig";
+import { useTreeConfig } from "@/shared/settings/useTreeConfig";
 import {
   activePanelSessionFromLiveSession,
   clampConnectionsPanelSize,
@@ -147,7 +157,7 @@ import {
 } from "@/features/connections/components/connections/panelState";
 import { replacePaneSession, type SessionPaneLayout } from "@/features/connections/components/connections/sessionPaneLayout";
 import {
-  HostStatusDot,
+  HostListStatus,
   HostStatusValue,
 } from "@/features/connections/components/connections/HostStatus";
 import { TargetBindingWarning } from "@/features/connections/components/connections/TargetBindingWarning";
@@ -156,6 +166,7 @@ import {
   hostValue,
 } from "@/features/connections/components/connections/hostPresentation";
 import { inventoryResourceStatusLabel } from "@/features/inventory/resourceStatus";
+import { browserWindowFeatures } from "@/features/connections/browserWindowGeometry";
 import {
   clampInspectorWidth,
   INSPECTOR_DEFAULT_WIDTH,
@@ -173,6 +184,7 @@ import {
   shouldOpenConnectionInNewTab,
   type ConnectionsOpenInNewTabSettingValue,
 } from "@/shared/settings";
+import { useConnectionWindowDevice } from "@/shared/settings/useConnectionWindowDevice";
 import { isSessionWsConnectable } from "@/features/connections/adapters/ws/urls";
 import {
   isTerminalSessionResumeError,
@@ -197,6 +209,15 @@ type ViewMode = "table" | "cards" | "tree" | "map";
 const CONNECTIONS_WORKSPACE_MIN_MAIN_WIDTH_WITH_PANEL = 240;
 const CONNECTIONS_WORKSPACE_MIN_MAIN_HEIGHT_WITH_PANEL = 180;
 const CONNECTIONS_WORKSPACE_PANEL_GAP_PX = 12;
+const TABLE_METRIC_TARGET_LIMIT = 500;
+// Each scroll step changes the virtualizer's rendered window. Waiting for the
+// window to settle reads host labels/selections once for the final window
+// instead of once per step; the retained label map keeps the rows already seen
+// populated while the window catches up. Continuous scrolling must still
+// deliver: a burst flushes at most this long after its first report.
+const HOST_LABEL_WINDOW_SETTLE_MS = 200;
+const HOST_LABEL_WINDOW_MAX_WAIT_MS = 500;
+const EMPTY_DEMO_ROWS: ConnectionTarget[] = [];
 
 function scheduleDesktopVncPreload(): () => void {
   let cancelled = false;
@@ -286,14 +307,16 @@ const RETIRED_SESSION_TABS_STORAGE_KEY = "piping.connections.workspace.sessionTa
 const PRIVATE_FILTER_PRESETS_KEY = "connections.workspace.filter-presets.private";
 const PUBLIC_FILTER_PRESETS_QUERY_KEY = ["connections", "filter-presets"] as const;
 const OPEN_IN_NEW_TAB_SETTING_KEY = "connections.open_in_new_tab";
-const INSPECTOR_WIDTH_SETTING_KEY = "connections.workspace.inspectorWidth";
+const INSPECTOR_WIDTH_SETTING_KEY = "connections.workspace.inspector_width";
 
 /**
  * A live connection session the workspace is displaying.
  *
- * `websocketUrl` + `token` come straight from the `POST /api/v1/connections/sessions`
- * response and are handed to the in-panel viewer (LiveTerminal for SSH,
+ * `websocketUrl` comes straight from the `POST /api/v1/connections/sessions`
+ * response and is handed to the in-panel viewer (LiveTerminal for SSH,
  * guacamole-common-js adapters for RDP/VNC) so the real relay opens on mount.
+ * The socket authenticates with the session cookie; no proxy credential is
+ * held in the browser.
  */
 export interface LiveSession {
   id: string;
@@ -304,7 +327,6 @@ export interface LiveSession {
   protocol: "ssh" | "rdp" | "vnc" | "cctv";
   status: ViewerSessionStatus;
   websocketUrl: string;
-  token: string;
   /**
    * Remote login the session authenticated as, captured from the selected
    * launch account so a detached tab can show `host · PROTOCOL · user`.
@@ -339,7 +361,6 @@ function liveSessionFromOpenResponse(
     // the WS bridge opens (LiveTerminal onClose updates status on close).
     status: "connecting",
     websocketUrl: proxy.websocketUrl,
-    token: proxy.token,
     hostRole: host?.role,
     hostSite: host?.site,
     hostRegion: host?.region,
@@ -375,7 +396,6 @@ function normalizeSessionTabs(value: unknown): LiveSession[] {
         // sessions start "connecting" and are resumed by the resume effect.
         status: tab.protocol === "cctv" ? "connected" : "connecting",
         websocketUrl: "",
-        token: "",
     }];
   });
 }
@@ -403,9 +423,9 @@ function writePersistedSessionTabs(sessions: LiveSession[]): void {
   );
 }
 
-function reserveDetachedBrowserWindow(): Window | null {
+function reserveDetachedBrowserWindow(width: number, height: number): Window | null {
   if (typeof window === "undefined" || isPipingDesktopShell({ allowStoredHint: true })) return null;
-  const reserved = window.open("about:blank", "_blank");
+  const reserved = window.open("about:blank", "_blank", browserWindowFeatures(width, height, window.screen));
   if (!reserved) return null;
   try {
     reserved.opener = null;
@@ -511,9 +531,14 @@ type WorkspaceLaunchDestination =
 
 const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const { t } = useTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const isMobile = useIsMobile();
   const queryClient = useQueryClient();
-  const { intentStartedAt: tableIntentStartedAt, markIntent: markTableIntent } = useQuickAccessIntent();
+  const monitoringDisplayPolicy = useConnectionsMonitoringDisplayPolicy();
+  const availabilityOnly = monitoringDisplayPolicy.presentation === "availability";
+  const { summaryMetrics } = monitoringDisplayPolicy;
+  const compactMonitoring = availabilityOnly || summaryMetrics !== null;
+  const { intentFor: tableIntentFor, intentExplicit: tableIntentExplicit, rowIntentHandlers: tableRowIntentHandlers } = useQuickAccessIntent();
   const [catalogueRetrying, setCatalogueRetrying] = useState(false);
   useEffect(() => {
     if (!isPipingDesktopShell({ allowStoredHint: true })) return;
@@ -561,22 +586,32 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     [defaultWorkspaceFilters.viewMode, setPersistedWorkspaceRaw],
   );
 
-  const [viewMode, setViewModeState] = useState<ViewMode>(() =>
+  const [savedViewMode, setViewModeState] = useState<ViewMode>(() =>
     persistedWorkspace.viewMode,
   );
+  const viewMode = searchParams.get(CONNECTIONS_VIEW_PARAM) === "tree" ? "tree" : savedViewMode;
   const [filterState, setFilterStateRaw] = useState<FilterState>(() =>
     toFilterState(persistedWorkspace),
   );
-  const [tableSortState, setTableSortState] = useState<DataTableSortState | null>(null);
+  // Apply the saved view before the first request, without overwriting edits
+  // already made in this workspace.
+  const [workspaceInitialized, setWorkspaceInitialized] = useState(false);
+  if (!workspaceInitialized && !persistedLoading) {
+    setWorkspaceInitialized(true);
+    setViewModeState(persistedWorkspace.viewMode);
+    setFilterStateRaw(toFilterState(persistedWorkspace));
+  }
+  const cataloguePreferencesReady = workspaceInitialized && !persistedLoading;
   const [tableColumnFilters, setTableColumnFilters] = useState<Record<string, string[]>>({});
-  const [tablePage, setTablePage] = useState(0);
+  const [metricSort, setMetricSort] = useState<DataTableSortState | null>(null);
+  const [tablePagination, setTablePagination] = useState<{ query: string | null; page: number }>({ query: null, page: 0 });
+  const setTablePage = useCallback((page: number) => setTablePagination({ query: null, page }), []);
   const { value: tablePageSize, setValue: setTablePageSize } = useTablePageSize();
-  const viewModeRef = useRef(viewMode);
+  const viewModeRef = useRef(savedViewMode);
   const filterStateRef = useRef(filterState);
-  const workspaceStateTouchedRef = useRef(false);
   useEffect(() => {
-    viewModeRef.current = viewMode;
-  }, [viewMode]);
+    viewModeRef.current = savedViewMode;
+  }, [savedViewMode]);
   useEffect(() => {
     filterStateRef.current = filterState;
   }, [filterState]);
@@ -610,10 +645,16 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   });
   const publicFilterPresets = publicFilterPresetsQuery.data ?? [];
   const isMobileSession = useSessionTouchLayout();
-  const currentTableColumnKeySet = useMemo(
+  const { can } = usePermissions();
+  const staticTableColumnKeys = useMemo(
     () => new Set<string>(CONNECTION_TARGETS_TABLE_CONFIG.viewColumns),
     [],
   );
+  // The table's own column-visibility owner decides whether the address column
+  // is on screen: when it is, the address match is shown by that cell instead of
+  // a repeated reason line.
+  const { hiddenColumns: hiddenTableColumns } = useTableColumnVisibility(CONNECTION_TARGETS_TABLE_CONFIG.tableId);
+  const tableShowsPrimaryIp = !hiddenTableColumns.has("primaryIp");
 
   const createPublicPresetMutation = useMutation({
     mutationFn: createPublicConnectionFilterPreset,
@@ -631,29 +672,9 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     ? (deletePublicPresetMutation.variables ?? null)
     : null;
 
-  // Sync persisted value into local state once it loads from API.
-  const persistedLoadedRef = useRef(false);
-  useEffect(() => {
-    if (persistedLoadedRef.current || persistedLoading) return;
-    persistedLoadedRef.current = true;
-    if (workspaceStateTouchedRef.current) return;
-    const nextFilterState = toFilterState(persistedWorkspace);
-    viewModeRef.current = persistedWorkspace.viewMode;
-    filterStateRef.current = nextFilterState;
-    setViewModeState(persistedWorkspace.viewMode);
-    setFilterStateRaw(nextFilterState);
-  }, [persistedLoading, persistedWorkspace]);
-
-  const setViewMode = (mode: ViewMode) => {
-    workspaceStateTouchedRef.current = true;
-    viewModeRef.current = mode;
-    setViewModeState(mode);
-    setPersistedWorkspace(toPersistedFilters(mode, filterStateRef.current));
-  };
-
   const setFilterState = (next: FilterState) => {
     setTablePage(0);
-    workspaceStateTouchedRef.current = true;
+    setWorkspaceInitialized(true);
     filterStateRef.current = next;
     setFilterStateRaw(next);
     setPersistedWorkspace(toPersistedFilters(viewModeRef.current, next));
@@ -702,13 +723,13 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     (preset: SavedFilterPreset) => {
       setTablePage(0);
       const next = deserializeFilterState(preset.filters);
-      workspaceStateTouchedRef.current = true;
+      setWorkspaceInitialized(true);
       filterStateRef.current = next;
       setFilterStateRaw(next);
       setPersistedWorkspace(toPersistedFilters(viewModeRef.current, next));
       notify("success", t("connections.filtersPanel.presetApplied"));
     },
-    [setPersistedWorkspace, t],
+    [setPersistedWorkspace, setTablePage, t],
   );
 
   const deleteFilterPreset = useCallback(
@@ -725,63 +746,109 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         await deletePublicPresetMutation.mutateAsync(preset.id);
         notify("success", t("connections.filtersPanel.presetDeleted"));
       } catch (error) {
-        notify("error", t("connections.filtersPanel.presetDeleteFailed"), {
-          description: error instanceof Error ? error.message : "",
-        });
+        notify("error", t("connections.filtersPanel.presetDeleteFailed"));
+        throw error;
       }
     },
     [deletePublicPresetMutation, setPrivateFilterPresetValue, t],
   );
 
-  const [searchQuery, setSearchQuery] = useState("");
+  const searchQuery = searchParams.get(CONNECTIONS_QUERY_PARAM) ?? "";
+  const location = useLocation();
+  const navigate = useNavigate();
+  const navigationType = useNavigationType();
+  const revealNavigationKey = location.key;
+  const [searchInput, setSearchInput] = useState({ navigationKey: revealNavigationKey, value: searchQuery });
+  if (searchInput.navigationKey !== revealNavigationKey) {
+    setSearchInput({ navigationKey: revealNavigationKey, value: searchQuery });
+  }
+  const searchInputValue = searchInput.navigationKey === revealNavigationKey ? searchInput.value : searchQuery;
+  const debouncedSearchInput = useDebouncedValue(searchInputValue);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
-  // Debounced copy of the query: filtering runs over the full host list (up to
-  // thousands of rows), so we recompute on a 200ms pause rather than every
-  // keystroke to keep typing responsive.
-  const [debouncedSearch, setDebouncedSearch] = useState("");
-  const normalizedSearch = debouncedSearch.trim();
+  const normalizedSearch = searchQuery.trim();
+  const searchPending = searchInputValue.trim() !== normalizedSearch;
+  const searchActive = normalizedSearch.length > 0 || searchInputValue.trim().length > 0;
+  const setSearchQuery = useCallback((value: string) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (value) next.set(CONNECTIONS_QUERY_PARAM, value); else next.delete(CONNECTIONS_QUERY_PARAM);
+      return next;
+    }, { replace: true });
+  }, [setSearchParams]);
   useEffect(() => {
-    const id = setTimeout(() => setDebouncedSearch(searchQuery), 200);
-    return () => clearTimeout(id);
-  }, [searchQuery]);
+    if (debouncedSearchInput === searchInputValue && searchInputValue !== searchQuery) {
+      setSearchQuery(searchInputValue);
+    }
+  }, [debouncedSearchInput, searchInputValue, searchQuery, setSearchQuery]);
+  const changeSearchInput = useCallback((value: string) => {
+    setSearchInput({ navigationKey: revealNavigationKey, value });
+    setTablePage(0);
+    if (!value) setSearchQuery("");
+    if (value.trim() !== normalizedSearch) {
+      void queryClient.cancelQueries({ queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "ranked-search"] });
+    }
+  }, [revealNavigationKey, setTablePage, setSearchQuery, normalizedSearch, queryClient]);
   const clearSearch = useCallback(() => {
+    setSearchInput({ navigationKey: revealNavigationKey, value: "" });
     setTablePage(0);
     setSearchQuery("");
-    setDebouncedSearch("");
     window.requestAnimationFrame(() => searchInputRef.current?.focus());
-  }, []);
-  const [selectedHost, setSelectedHost] = useState<ConnectionTarget | null>(null);
-  const [selectedNode, setSelectedNode] = useState<TreeNode | null>(null);
+  }, [revealNavigationKey, setTablePage, setSearchQuery]);
+  const setViewMode = (mode: ViewMode) => {
+    setTablePage(0);
+    if (searchParams.has(CONNECTIONS_VIEW_PARAM)) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete(CONNECTIONS_VIEW_PARAM);
+        if (searchInputValue) next.set(CONNECTIONS_QUERY_PARAM, searchInputValue);
+        else next.delete(CONNECTIONS_QUERY_PARAM);
+        return next;
+      }, { replace: true });
+    }
+    setWorkspaceInitialized(true);
+    viewModeRef.current = mode;
+    setViewModeState(mode);
+    setPersistedWorkspace(toPersistedFilters(mode, filterStateRef.current));
+  };
+  const [selectedIdentity, setSelectedIdentity] = useState<{ host: string } | { group: ConnectionsGroupIdentity } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [searchParams, setSearchParams] = useSearchParams();
-  const revealNavigationKey = useLocation().key;
-  const deepLinkAppliedRef = useRef<string | null>(null);
+  const inspectorOpenRef = useRef(inspectorOpen);
+  useLayoutEffect(() => { inspectorOpenRef.current = inspectorOpen; }, [inspectorOpen]);
+  const dismissalRef = useRef<{ origin: string; pathname: string; search: string; hash: string } | null>(null);
+  const pendingOpenRef = useRef(false);
+  const handledNavigationRef = useRef<string | null>(null);
   const workspaceVisibleRef = useRef(visible);
   const [previousVisibility, setPreviousVisibility] = useState(visible);
   if (previousVisibility !== visible) {
     setPreviousVisibility(visible);
     if (!visible) {
       setInspectorOpen(false);
-      setSelectedNode(null);
-      setSelectedHost(null);
+      setSelectedIdentity(null);
     }
   }
   useLayoutEffect(() => {
     workspaceVisibleRef.current = visible;
-    if (!visible) deepLinkAppliedRef.current = null;
+    if (!visible) {
+      dismissalRef.current = null;
+      pendingOpenRef.current = false;
+      handledNavigationRef.current = null;
+    }
   }, [visible]);
   const dismissInspector = useCallback(() => {
     setInspectorOpen(false);
-    deepLinkAppliedRef.current = null;
     if (!workspaceVisibleRef.current) return;
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.delete(CONNECTIONS_HOST_PARAM);
-      next.delete(CONNECTIONS_GROUP_PARAM);
-      return next;
-    }, { replace: true });
-  }, [setSearchParams]);
+    if (!searchParams.has(CONNECTIONS_HOST_PARAM) && !searchParams.has(CONNECTIONS_GROUP_PARAM)) return;
+    if (dismissalRef.current) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(CONNECTIONS_HOST_PARAM);
+    next.delete(CONNECTIONS_GROUP_PARAM);
+    const search = next.size ? `?${next.toString()}` : "";
+    const { pathname, hash } = location;
+    dismissalRef.current = { origin: location.key, pathname, search, hash };
+    const state: unknown = location.state;
+    void navigate({ pathname, search, hash }, { replace: true, state });
+  }, [location, navigate, searchParams]);
   const selectUrlNode = useCallback((node: TreeNode) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
@@ -801,6 +868,11 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const [sessionFocusRequest, setSessionFocusRequest] = useState(0);
   const inspectorOpenerRef = useRef<{ element: HTMLElement | null; session: boolean }>({ element: null, session: false });
   const inspectorFocusFrameRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!visible) {
+      if (inspectorFocusFrameRef.current !== null) window.cancelAnimationFrame(inspectorFocusFrameRef.current);
+    }
+  }, [visible]);
   useEffect(() => () => {
     if (inspectorFocusFrameRef.current !== null) window.cancelAnimationFrame(inspectorFocusFrameRef.current);
   }, []);
@@ -814,14 +886,20 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     setInspectorOpen(true);
   }, []);
   const inspectHost = useCallback((host: ConnectionTarget, fromSession = false) => {
-    setSelectedHost(host);
-    setSelectedNode({ type: "host", id: host.id, name: host.name, host, hosts: [host] });
+    dismissalRef.current = null;
+    pendingOpenRef.current = false;
+    setSelectedIdentity({ host: host.id });
     selectUrlNode({ type: "host", id: host.id, name: host.name });
     rememberInspectorOpener(fromSession);
   }, [rememberInspectorOpener, selectUrlNode]);
   const inspectNode = useCallback((node: TreeNode) => {
-    setSelectedNode(node);
-    setSelectedHost(node.type === "host" ? node.host ?? null : null);
+    dismissalRef.current = null;
+    pendingOpenRef.current = false;
+    if (node.type === "host") setSelectedIdentity({ host: node.id });
+    else {
+      const anchor = node.hosts?.find((host) => treeGroupHostId(host, node.type as TreeGroupKey)) ?? node.hosts?.[0];
+      if (anchor) setSelectedIdentity({ group: { type: node.type, path: node.id, anchor: anchor.id, entityId: treeGroupHostId(anchor, node.type) ?? null } });
+    }
     selectUrlNode(node);
     rememberInspectorOpener();
   }, [rememberInspectorOpener, selectUrlNode]);
@@ -854,6 +932,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const [pendingHostLaunch, setPendingHostLaunch] = useState<{ host: ConnectionTarget; item: PlaybookTargetAssignment; varsSchema?: JobTemplateVarsSchema } | null>(null);
   const [bulkLaunchJobId, setBulkLaunchJobId] = useState("");
   const [showFilters, setShowFilters] = useState(false);
+  const [tableColumnFilterRequested, setTableColumnFilterRequested] = useState(false);
   const [sessions, setSessions] = useState<LiveSession[]>(() => readPersistedSessionTabs());
   // Playbook run tabs — a SEPARATE array from `sessions[]`, merged
   // only at the render/Alt+N layer. Persisted server-side (separate settings
@@ -911,12 +990,15 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   );
   const panelStateTouchedRef = useRef(false);
   const [treeSettingsOpen, setTreeSettingsOpen] = useState(false);
-  const { config: treeConfigData, setConfig: setTreeConfig, isLoading: treeConfigLoading } = useTreeConfig();
+  const { config: treeConfigData, setConfig: setTreeConfig, resetConfig: resetTreeConfig, isLoading: treeConfigLoading, isConfirmed: treeConfigConfirmed } = useTreeConfig();
   const { value: openInNewTabSetting } = useSetting<ConnectionsOpenInNewTabSettingValue>(
     OPEN_IN_NEW_TAB_SETTING_KEY,
     DEFAULT_CONNECTIONS_OPEN_IN_NEW_TAB_SETTING,
     { normalize: normalizeConnectionsOpenInNewTabSetting },
   );
+  const { value: connectionWindowWidth } = useSetting("connections.window.width", 1280);
+  const { value: connectionWindowHeight } = useSetting("connections.window.height", 800);
+  const { value: connectionWindowDevice, userId: connectionWindowUserId } = useConnectionWindowDevice();
 
   const updatePersistedPanelState = useCallback(
     (patch: Partial<PersistedConnectionsPanelState>) => {
@@ -1069,26 +1151,16 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     ],
   );
 
-  const openDetachedSession = useCallback(
+  const openDetachedWindow = useCallback(
     (
-      session: LiveSession,
+      detachedPath: string,
+      handoff: DetachedHandoff | null,
+      title: string | undefined,
       reservedWindow?: Window | null,
       onFailed?: () => void,
       onOpened?: () => void,
+      groupHandoffs?: DetachedHandoff[],
     ): boolean => {
-      const detachedPath = `/connections/detached/${encodeURIComponent(session.id)}`;
-      const handoff: DetachedHandoff = {
-        sessionId: session.id,
-        hostName: session.hostName,
-        hostId: session.hostId,
-        protocol: session.protocol,
-        websocketUrl: session.websocketUrl,
-        token: session.token,
-        ...(session.username ? { username: session.username } : {}),
-      };
-      writeDetachedHandoff(session.id, handoff);
-      const title = detachedWindowTitle(session);
-
       const desktopInvoke = getTauriInvoke();
       if (isPipingDesktopShell()) {
         closeReservedBrowserWindow(reservedWindow);
@@ -1100,7 +1172,13 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           onFailed?.();
           return false;
         }
-        void desktopInvoke("open_detached_window", { path: detachedPath, handoff, title })
+        if (!connectionWindowUserId) {
+          notify("error", t("connections.detachSession"), { description: t("settingsRegistry.connectionWindowDevice.userUnavailable"), source: "connections" });
+          onFailed?.();
+          return false;
+        }
+        const { layout, monitorId, x, y } = connectionWindowDevice;
+        void desktopInvoke("open_detached_window", { path: detachedPath, handoff, title, size: { width: connectionWindowWidth, height: connectionWindowHeight }, layout, userScope: connectionWindowUserId, monitorId, offset: x !== null || y !== null ? { x: x ?? 0, y: y ?? 0 } : null })
           .then(() => onOpened?.())
           .catch((error) => {
             const description = error instanceof Error ? error.message : String(error);
@@ -1115,7 +1193,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
 
       if (reservedWindow && !reservedWindow.closed) {
         try {
-          reservedWindow.document.title = title;
+          if (title) reservedWindow.document.title = title;
           reservedWindow.location.href = detachedPath;
           onOpened?.();
           return true;
@@ -1124,7 +1202,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         }
       }
 
-      const detachedWindow = window.open(detachedPath, "_blank");
+      const detachedWindow = window.open(detachedPath, "_blank", browserWindowFeatures(connectionWindowWidth, connectionWindowHeight, window.screen));
       if (!detachedWindow && !isPipingDesktopShell()) {
         notify("warning", t("connections.detachSession"), {
           description: t("connections.popupBlocked"),
@@ -1133,11 +1211,28 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         onFailed?.();
         return false;
       }
+      if (detachedWindow && groupHandoffs) {
+        try {
+          detachedWindow.__PIPING_DETACHED_GROUP_HANDOFF__ = groupHandoffs;
+        } catch {
+          // Per-session storage handoffs remain available if injection fails.
+        }
+      }
       onOpened?.();
       return true;
     },
-    [t],
+    [connectionWindowWidth, connectionWindowHeight, connectionWindowDevice, connectionWindowUserId, t],
   );
+
+  const openDetachedSession = useCallback((session: LiveSession, reservedWindow?: Window | null, onFailed?: () => void, onOpened?: () => void): boolean => {
+    const handoff: DetachedHandoff = {
+      sessionId: session.id, hostName: session.hostName, hostId: session.hostId,
+      protocol: session.protocol, websocketUrl: session.websocketUrl,
+      ...(session.username ? { username: session.username } : {}),
+    };
+    writeDetachedHandoff(session.id, handoff);
+    return openDetachedWindow(`/connections/detached/${encodeURIComponent(session.id)}`, handoff, detachedWindowTitle(session), reservedWindow, onFailed, onOpened);
+  }, [openDetachedWindow]);
 
   const selectPanelSession = useCallback(
     (sessionId: string | null) => {
@@ -1252,47 +1347,9 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectPanelSession, selectPlaybookTab, sessions, playbookTabs, showPanel]);
 
-  // Derive granular setters from setConfig to pass to TreeSettingsDialog
-  const treeConfig = {
-    config: treeConfigData,
-    setMode: (mode: "auto" | "custom", seedOrder?: TreeGroupKey[]) => {
-      if (mode === "custom" && seedOrder && seedOrder.length > 0) {
-        setTreeConfig({ ...treeConfigData, mode, order: seedOrder });
-      } else {
-        setTreeConfig({ ...treeConfigData, mode });
-      }
-    },
-    addGroup: (key: TreeGroupKey) => {
-      if (!treeConfigData.order.includes(key)) {
-        setTreeConfig({ ...treeConfigData, order: [...treeConfigData.order, key] });
-      }
-    },
-    removeGroup: (key: TreeGroupKey) => {
-      setTreeConfig({ ...treeConfigData, order: treeConfigData.order.filter((k) => k !== key) });
-    },
-    moveGroup: (key: TreeGroupKey, dir: "up" | "down") => {
-      const idx = treeConfigData.order.indexOf(key);
-      if (idx < 0) return;
-      const to = dir === "up" ? idx - 1 : idx + 1;
-      if (to < 0 || to >= treeConfigData.order.length) return;
-      const next = [...treeConfigData.order];
-      const a = next[idx];
-      const b = next[to];
-      if (a === undefined || b === undefined) return;
-      next[idx] = b;
-      next[to] = a;
-      setTreeConfig({ ...treeConfigData, order: next });
-    },
-    setIncludeUnknown: (v: boolean) => {
-      setTreeConfig({ ...treeConfigData, includeUnknown: v });
-    },
-    setQuickAccess: (quickAccess: TreeQuickAccessConfig) => {
-      setTreeConfig({ ...treeConfigData, quickAccess });
-    },
-    reset: () => {
-      setTreeConfig(DEFAULT_TREE_CONFIG);
-    },
-  };
+  const catalogueTreeConfig = useMemo(() => !treeConfigConfirmed
+    ? { ...treeConfigData, quickAccess: { ...treeConfigData.quickAccess, enabled: false } }
+    : treeConfigData, [treeConfigData, treeConfigConfirmed]);
 
   const panelPreferenceLoadedRef = useRef(false);
   useEffect(() => {
@@ -1310,84 +1367,142 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     setActiveSessionId(next.activeSession?.sessionId ?? null);
   }, [isMobile, panelPreferenceLoading, persistedPanelState]);
 
-  const hostsQuery = useQuery({
-    queryKey: CONNECTION_TARGETS_QUERY_KEY,
-    queryFn: () => listConnectionTargets(),
-    // Silent background refresh: structural sharing + stable tree state mean an
-    // unchanged poll re-renders nothing and a changed row updates in place.
-    refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: true,
-  });
-  // `/api/v1/connections/targets` returns the hydrated connection-target workspace contract;
-  // components must render only fields that are actually present in that row.
-  const hosts: ConnectionTarget[] = useMemo(() => hostsQuery.data?.items ?? [], [hostsQuery.data]);
-  const sanitizedTableSortState = useMemo(
-    () => sanitizeDataTableSortState(tableSortState, currentTableColumnKeySet),
-    [currentTableColumnKeySet, tableSortState],
+  const urlOrdering = searchParams.get("ordering");
+  const explicitOrdering = useMemo(
+    () => urlOrdering === null ? undefined : normalizeConnectionOrdering(urlOrdering),
+    [urlOrdering],
   );
-  const sanitizedTableColumnFilters = useMemo(
-    () => sanitizeDataTableColumnFilters(tableColumnFilters, currentTableColumnKeySet),
-    [currentTableColumnKeySet, tableColumnFilters],
+  const activeGroupOrder = useMemo(
+    () => treeConfigData.mode === "custom" ? treeConfigData.order : AUTO_PREFERRED_ORDER,
+    [treeConfigData],
   );
-  const tableServerSort = sanitizedTableSortState
-    ? connectionTargetsSortParam(sanitizedTableSortState.key)
-    : undefined;
+  const orderingIdentity = JSON.stringify({ ordering: explicitOrdering ?? null, groupOrder: activeGroupOrder });
+  const workspaceFacets = useMemo(() => serializeFilterState(filterState), [filterState]);
+  const catalogueEnabled = visible && cataloguePreferencesReady;
+  const inventoryTableFilters = useMemo(
+    () => sanitizeDataTableColumnFilters(tableColumnFilters, staticTableColumnKeys),
+    [staticTableColumnKeys, tableColumnFilters],
+  );
   const tableServerFilters = useMemo(() => {
     const filters: Record<string, string[]> = {};
-    for (const [columnKey, values] of Object.entries(sanitizedTableColumnFilters)) {
+    for (const [columnKey, values] of Object.entries(inventoryTableFilters)) {
       if (values.length === 0) continue;
       const backendParam = connectionTargetsFilterParam(columnKey);
       if (backendParam) filters[backendParam] = values;
     }
     return filters;
-  }, [sanitizedTableColumnFilters]);
-  const localTableColumnFilters = useMemo(() => {
-    const filters: Record<string, string[]> = {};
-    for (const [columnKey, values] of Object.entries(sanitizedTableColumnFilters)) {
-      if (values.length === 0) continue;
-      if (connectionTargetsFilterParam(columnKey)) continue;
-      filters[columnKey] = values;
-    }
-    return filters;
-  }, [sanitizedTableColumnFilters]);
-  const tableServerQueryEnabled =
-    viewMode === "table" &&
-    (
-      Boolean(tableServerSort) ||
-      Object.keys(tableServerFilters).length > 0 ||
-      normalizedSearch.length > 0
-    );
+  }, [inventoryTableFilters]);
+  const tableServerQueryEnabled = viewMode === "table" && !searchActive;
+  const effectiveSearchFilters = viewMode === "table" ? tableServerFilters : undefined;
+  const tableQueryIdentity = JSON.stringify([orderingIdentity, normalizedSearch, workspaceFacets, effectiveSearchFilters, tablePageSize, IS_DEMO ? [metricSort, tableColumnFilters] : null]);
+  const pageForQuery = tablePagination.query === tableQueryIdentity ? tablePagination.page : 0;
   const tableHostsQuery = useQuery({
     queryKey: [
       ...CONNECTION_TARGETS_QUERY_KEY,
       "table",
       {
         search: normalizedSearch,
-        sort: tableServerSort,
-        order: sanitizedTableSortState?.dir,
+        ordering: orderingIdentity,
         filters: tableServerFilters,
+        facets: workspaceFacets,
+        limit: tablePageSize,
+        offset: pageForQuery * tablePageSize,
       },
     ],
-    queryFn: () =>
-      listConnectionTargets({
+    queryFn: ({ signal }) =>
+      listConnectionTargetPage({
+        limit: tablePageSize,
+        offset: pageForQuery * tablePageSize,
         search: normalizedSearch,
-        sort: tableServerSort,
-        order: sanitizedTableSortState?.dir,
+        ordering: explicitOrdering,
+        groupOrder: activeGroupOrder,
         filters: tableServerFilters,
-      }),
-    enabled: tableServerQueryEnabled,
-    // Same silent background refresh in server-side table mode; placeholderData
-    // keeps the current rows visible across both param changes and refetches.
-    placeholderData: (prev) => prev,
+        facets: workspaceFacets,
+      }, signal),
+    enabled: catalogueEnabled && tableServerQueryEnabled,
+    // Do not display a previous query's rows after ordering or filters change.
     refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });
-  const tableHosts = useMemo(
-    () => (tableServerQueryEnabled ? tableHostsQuery.data?.items ?? [] : hosts),
-    [hosts, tableHostsQuery.data, tableServerQueryEnabled],
+  const searchHostsQuery = useQuery({
+    queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "ranked-search", tableQueryIdentity, pageForQuery],
+    queryFn: ({ signal }) => listConnectionTargetPage({
+      limit: tablePageSize, offset: pageForQuery * tablePageSize, search: normalizedSearch,
+      ordering: explicitOrdering, groupOrder: activeGroupOrder, filters: effectiveSearchFilters, facets: workspaceFacets,
+    }, signal),
+    enabled: catalogueEnabled && !!normalizedSearch && !searchPending,
+    refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const filteredQueryEnabled = viewMode !== "table" && !searchActive && Object.keys(workspaceFacets).length > 0;
+  const filteredHostsQuery = useQuery({
+    queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "filtered", { search: normalizedSearch, ordering: orderingIdentity, facets: workspaceFacets }],
+    queryFn: ({ signal }) => listConnectionTargets({ search: normalizedSearch, ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets }, signal),
+    enabled: catalogueEnabled && filteredQueryEnabled,
+    refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
+    refetchIntervalInBackground: false,
+  });
+  const viewCatalogueQuery = searchActive ? searchHostsQuery : tableServerQueryEnabled ? tableHostsQuery : filteredQueryEnabled ? filteredHostsQuery : null;
+  const viewCatalogueReady = viewCatalogueQuery === null || viewCatalogueQuery.data !== undefined;
+  const activeTableRows = useMemo(
+    () => (searchActive ? searchHostsQuery.data?.items : tableHostsQuery.data?.items) ?? [],
+    [searchActive, searchHostsQuery.data?.items, tableHostsQuery.data?.items],
   );
+  const activeTableHostIds = useMemo(() => new Set<string>(activeTableRows.map((host) => host.id)), [activeTableRows]);
+  const tableMetricsRequested = visible && !compactMonitoring && IS_DEMO && viewMode === "table" && can("READ", "MONITORING");
+  const tableShowsAllTargets = viewMode === "table"
+    && !searchActive
+    && Object.keys(workspaceFacets).length === 0
+    && Object.keys(tableServerFilters).length === 0
+    && tableHostsQuery.isSuccess
+    && !tableHostsQuery.isFetching
+    && (tableHostsQuery.data?.total ?? 0) <= activeTableRows.length;
+  const fullCatalogueNeeded = viewMode !== "table"
+    || showFilters
+    || tableColumnFilterRequested
+    || Object.keys(workspaceFacets).length > 0
+    || Object.keys(tableServerFilters).length > 0
+    || bulkSelectionMode
+    || bulkSelectedHostIds.size > 0
+    || treeSettingsOpen
+    || sessions.length > 0
+    || tableMetricsRequested
+    || (selectedIdentity !== null && ("group" in selectedIdentity || (!activeTableHostIds.has(selectedIdentity.host) && !tableShowsAllTargets)));
+  const hostsQuery = useQuery({
+    queryKey: [...CONNECTION_TARGETS_QUERY_KEY, { ordering: orderingIdentity }],
+    queryFn: ({ signal }) => listConnectionTargets({ ordering: explicitOrdering, groupOrder: activeGroupOrder }, signal),
+    // The full inventory supplies tree/card views, filter options, group
+    // inspectors and cross-page selection. In table mode, defer this heavy
+    // full-catalogue fetch until an actual consumer requests it.
+    enabled: query => catalogueEnabled && fullCatalogueNeeded && (viewCatalogueReady || query.state.data !== undefined),
+    refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+  });
+  const primaryCatalogueQuery = viewCatalogueQuery ?? hostsQuery;
+  const effectiveOrdering = useMemo(
+    () => primaryCatalogueQuery.data?.ordering ?? hostsQuery.data?.ordering ?? explicitOrdering ?? [{ field: "name", direction: "asc" as const }],
+    [primaryCatalogueQuery.data?.ordering, hostsQuery.data?.ordering, explicitOrdering],
+  );
+  const sanitizedTableSortState = useMemo(
+    () => sanitizeDataTableSortState(effectiveOrdering[0] ? { key: effectiveOrdering[0].field, dir: effectiveOrdering[0].direction } : null, staticTableColumnKeys),
+    [staticTableColumnKeys, effectiveOrdering],
+  );
+  const hosts: ConnectionTarget[] = useMemo(() => hostsQuery.data?.items ?? [], [hostsQuery.data]);
+  const demoTableIsFiltered = searchActive || Object.keys(workspaceFacets).length > 0 || Object.keys(tableServerFilters).length > 0;
+  const filteredDemoTableQuery = useQuery({
+    queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "demo-metrics", orderingIdentity, normalizedSearch, workspaceFacets, tableServerFilters],
+    queryFn: ({ signal }) => listConnectionTargets({
+      search: normalizedSearch,
+      ordering: explicitOrdering,
+      groupOrder: activeGroupOrder,
+      facets: workspaceFacets,
+      filters: tableServerFilters,
+    }, signal),
+    enabled: catalogueEnabled && viewCatalogueReady && tableMetricsRequested && demoTableIsFiltered && !searchPending,
+  });
+  const demoTableQuery = demoTableIsFiltered ? filteredDemoTableQuery : hostsQuery;
 
   // Measure the workspace, not a column that changes width when details open.
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -1508,7 +1623,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           hostId: sessionToResume.hostId,
           hostName: sessionToResume.hostName,
           username: sessionToResume.username,
-          host: hosts.find((h) => h.id === sessionToResume.hostId),
+          host: hosts.find((h) => h.id === sessionToResume.hostId) ?? activeTableRows.find((h) => h.id === sessionToResume.hostId),
         });
         sessionResumeAttemptsRef.current.delete(sessionId);
         sessionResumeTimersRef.current.delete(sessionId);
@@ -1533,7 +1648,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         setSessions((prev) =>
           prev.map((session) =>
             session.id === sessionId
-              ? { ...session, status: "idle", websocketUrl: "", token: "" }
+              ? { ...session, status: "idle", websocketUrl: "" }
               : session,
           ),
         );
@@ -1541,7 +1656,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       .finally(() => {
         sessionResumeInflightRef.current.delete(sessionId);
       });
-  }, [hosts, setSessions]);
+  }, [activeTableRows, hosts, setSessions]);
 
   useEffect(() => {
     resumePersistedSessionRef.current = resumePersistedSession;
@@ -1561,7 +1676,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     for (const session of sessions) {
       const needsResume =
         (session.status === "connecting" || session.status === "reconnecting") &&
-        !isSessionWsConnectable(session.websocketUrl, session.token);
+        !isSessionWsConnectable(session.websocketUrl);
       if (needsResume) {
         resumePersistedSession(session);
       }
@@ -1620,105 +1735,210 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       CONNECTIONS_WORKSPACE_MIN_MAIN_WIDTH_WITH_PANEL + CONNECTIONS_WORKSPACE_PANEL_GAP_PX
   ) ? "bottom" : dockPosition;
   // Inspector column width is independent of the docked panel and persisted.
-  const { value: persistedInspectorWidth, setValue: setPersistedInspectorWidth } = useSetting<number>(
+  const { value: inspectorWidth, setValue: setInspectorWidth } = useSetting<number>(
     INSPECTOR_WIDTH_SETTING_KEY,
     INSPECTOR_DEFAULT_WIDTH,
     { debounceMs: 300, normalize: clampInspectorWidth },
   );
-  const [inspectorWidth, setInspectorWidth] = useState<number>(() =>
-    clampInspectorWidth(persistedInspectorWidth),
-  );
   const rememberInspectorWidth = useCallback(
     (width: number) => {
-      const next = clampInspectorWidth(width);
-      setInspectorWidth(next);
-      void setPersistedInspectorWidth(next);
+      void setInspectorWidth(width);
     },
-    [setPersistedInspectorWidth],
+    [setInspectorWidth],
   );
-  // Apply the filter panel selection first, then the free-text search.
-  const filteredByFacets = useMemo(
-    () => applyFilters(hosts, filterState),
-    [hosts, filterState],
+  const filtered = searchActive ? searchHostsQuery.data?.items ?? []
+    : filteredQueryEnabled ? filteredHostsQuery.data?.items ?? [] : hosts;
+  const demoRows = tableMetricsRequested ? demoTableQuery.data?.items ?? EMPTY_DEMO_ROWS : EMPTY_DEMO_ROWS;
+  const tableMetricsLimited = tableMetricsRequested && demoRows.length > TABLE_METRIC_TARGET_LIMIT;
+  const demoLabelIds = useMemo(
+    () => tableMetricsRequested && !tableMetricsLimited ? demoRows.map(row => row.id).sort() : [],
+    [demoRows, tableMetricsLimited, tableMetricsRequested],
   );
-  const filtered = useMemo(() => {
-    const q = normalizedSearch.toLowerCase();
-    if (!q) return filteredByFacets;
-    return filteredByFacets.filter(h => matchesTargetSearch(h, q));
-  }, [filteredByFacets, normalizedSearch]);
-  const tableSearchFiltered = useMemo(() => {
-    const base = tableServerQueryEnabled ? applyFilters(tableHosts, filterState) : filtered;
-    if (tableServerQueryEnabled) return base;
-    const q = normalizedSearch.toLowerCase();
-    if (!q) return base;
-    return base.filter(h => matchesTargetSearch(h, q));
-  }, [normalizedSearch, filterState, filtered, tableHosts, tableServerQueryEnabled]);
-  const tableFiltered = useMemo(
-    () =>
-      applyLocalColumnFilters(tableSearchFiltered, localTableColumnFilters, (host, key) => {
-        switch (key) {
-          case "region":
-            return host.region;
-          case "tenant":
-            return host.tenant;
-          case "platform":
-            return host.platform;
-          case "deviceType":
-            return host.deviceType;
-          default:
-            return undefined;
-        }
-      }),
-    [localTableColumnFilters, tableSearchFiltered],
+  const { byHost: demoLabels, isLoading: hostLabelsLoading } = useHostLabels(demoLabelIds);
+  const hasAllTableLabels = demoLabelIds.every(id => demoLabels.has(id));
+  const metricTable = useMemo(() => connectionMetricTable<ConnectionTarget>(
+    hasAllTableLabels ? demoRows : [],
+    demoLabels,
+    {
+      unnamed: t("observability.metric.unnamed"),
+      missing: t("observability.hostLabel.noValue"),
+      reserved: CONNECTION_TARGETS_TABLE_CONFIG.viewColumns.filter(key => key !== "actions").map(key => t(`connections.columns.${key === "targetKind" ? "type" : key}`)),
+    },
+  ), [demoRows, demoLabels, hasAllTableLabels, t]);
+  const metricTableColumns = metricTable.columns;
+  const effectiveMetricSort = tableMetricsRequested ? metricSort : null;
+  const tableColumnKeys = useMemo(
+    () => new Set([
+      ...staticTableColumnKeys,
+      ...metricTableColumns.map(column => column.key),
+    ]),
+    [metricTableColumns, staticTableColumnKeys],
   );
-  const effectiveTablePage = Math.min(tablePage, Math.max(0, Math.ceil(tableFiltered.length / tablePageSize) - 1));
+  const sanitizedTableColumnFilters = useMemo(
+    () => sanitizeDataTableColumnFilters(tableColumnFilters, tableColumnKeys),
+    [tableColumnFilters, tableColumnKeys],
+  );
+  const demoTableReady = tableMetricsRequested && !tableMetricsLimited && demoTableQuery.isSuccess && hasAllTableLabels;
+  const demoFilteredRows = useMemo(
+    () => filterAndSortConnectionMetrics(demoRows, metricTable.metrics, sanitizedTableColumnFilters, effectiveMetricSort),
+    [demoRows, effectiveMetricSort, metricTable, sanitizedTableColumnFilters],
+  );
+  const tableTotal = demoTableReady ? demoFilteredRows.length : (searchActive ? searchHostsQuery.data?.total : tableHostsQuery.data?.total) ?? 0;
+  const effectiveTablePage = demoTableReady ? Math.min(pageForQuery, Math.max(0, Math.ceil(tableTotal / tablePageSize) - 1)) : pageForQuery;
   const tablePageRows = useMemo(
-    () => tableFiltered.slice(effectiveTablePage * tablePageSize, (effectiveTablePage + 1) * tablePageSize),
-    [tableFiltered, effectiveTablePage, tablePageSize],
+    () => demoTableReady
+      ? demoFilteredRows.slice(effectiveTablePage * tablePageSize, (effectiveTablePage + 1) * tablePageSize)
+      : (searchActive ? searchHostsQuery.data?.items : tableHostsQuery.data?.items) ?? [],
+    [demoTableReady, demoFilteredRows, effectiveTablePage, tablePageSize, searchActive, searchHostsQuery.data?.items, tableHostsQuery.data?.items],
   );
   const [hostLabelWindow, setHostLabelWindow] = useState<{ view: ViewMode; ids: string[] }>({ view: "tree", ids: [] });
   const lastReportedHostLabelWindowRef = useRef(hostLabelWindow);
+  const hostLabelWindowTimerRef = useRef<number | null>(null);
+  // Latest window waiting out the settle delay, the burst's first report time
+  // (monotonic), and a one-shot flag for a real view transition.
+  const hostLabelWindowPendingRef = useRef<{ view: ViewMode; ids: string[] } | null>(null);
+  const hostLabelWindowBurstStartRef = useRef<number | null>(null);
+  const hostLabelWindowForceImmediateRef = useRef(false);
+  const hostLabelWindowViewRef = useRef(viewMode);
+  const flushPendingHostLabelWindow = useCallback(() => {
+    if (hostLabelWindowTimerRef.current !== null) {
+      window.clearTimeout(hostLabelWindowTimerRef.current);
+      hostLabelWindowTimerRef.current = null;
+    }
+    const pending = hostLabelWindowPendingRef.current;
+    hostLabelWindowPendingRef.current = null;
+    hostLabelWindowBurstStartRef.current = null;
+    // The flushed window is the transition's first report; do not leave the
+    // bypass armed for the following scroll window.
+    if (pending) {
+      hostLabelWindowForceImmediateRef.current = false;
+      setHostLabelWindow(pending);
+    }
+  }, []);
+  useEffect(() => () => {
+    if (hostLabelWindowTimerRef.current !== null) window.clearTimeout(hostLabelWindowTimerRef.current);
+    hostLabelWindowPendingRef.current = null;
+  }, []);
+  // A view transition (including returning from Map, which reports no window)
+  // must not treat the first new window as scroll churn. If the new view's
+  // first report already committed (child effect ran first), consume the
+  // transition here instead of arming the bypass for the next scroll window.
+  useEffect(() => {
+    if (hostLabelWindowViewRef.current === viewMode) return;
+    hostLabelWindowViewRef.current = viewMode;
+    if (lastReportedHostLabelWindowRef.current.view === viewMode) {
+      flushPendingHostLabelWindow();
+      return;
+    }
+    hostLabelWindowForceImmediateRef.current = true;
+    flushPendingHostLabelWindow();
+  }, [flushPendingHostLabelWindow, viewMode]);
   const reportHostLabelWindow = useCallback((view: ViewMode, ids: string[]) => {
     const previous = lastReportedHostLabelWindowRef.current;
     if (previous.view === view && previous.ids.length === ids.length && previous.ids.every((id, index) => id === ids[index])) return;
     const next = { view, ids };
     lastReportedHostLabelWindowRef.current = next;
-    setHostLabelWindow(next);
+    if (hostLabelWindowTimerRef.current !== null) {
+      window.clearTimeout(hostLabelWindowTimerRef.current);
+      hostLabelWindowTimerRef.current = null;
+    }
+    const forceImmediate = hostLabelWindowForceImmediateRef.current;
+    hostLabelWindowForceImmediateRef.current = false;
+    // The first window, a view switch and a stale-map return render immediately;
+    // only a sequence of scroll positions waits for the final one.
+    if (forceImmediate || previous.ids.length === 0 || previous.view !== view) {
+      hostLabelWindowPendingRef.current = null;
+      hostLabelWindowBurstStartRef.current = null;
+      setHostLabelWindow(next);
+      return;
+    }
+    const now = performance.now();
+    const burstStart = hostLabelWindowBurstStartRef.current ?? now;
+    hostLabelWindowBurstStartRef.current = burstStart;
+    hostLabelWindowPendingRef.current = next;
+    // Trailing debounce, bounded by the burst deadline so a continuously
+    // scrolling list still refreshes its visible labels.
+    const delay = Math.min(
+      HOST_LABEL_WINDOW_SETTLE_MS,
+      Math.max(0, burstStart + HOST_LABEL_WINDOW_MAX_WAIT_MS - now),
+    );
+    hostLabelWindowTimerRef.current = window.setTimeout(() => {
+      hostLabelWindowTimerRef.current = null;
+      hostLabelWindowBurstStartRef.current = null;
+      const pending = hostLabelWindowPendingRef.current;
+      hostLabelWindowPendingRef.current = null;
+      if (pending) setHostLabelWindow(pending);
+    }, delay);
   }, []);
   const reportTreeHostIds = useCallback((ids: string[]) => reportHostLabelWindow("tree", ids), [reportHostLabelWindow]);
   const reportCardHostIds = useCallback((ids: string[]) => reportHostLabelWindow("cards", ids), [reportHostLabelWindow]);
   const reportTableHosts = useCallback((rows: ConnectionTarget[]) => reportHostLabelWindow("table", rows.map((row) => row.id)), [reportHostLabelWindow]);
   const visibleHostLabelIds = useMemo(
-    () => hostLabelWindow.view === viewMode ? hostLabelWindow.ids : [],
-    [hostLabelWindow, viewMode],
+    () => visible && hostLabelWindow.view === viewMode
+      ? hostLabelWindow.ids
+      : [],
+    [hostLabelWindow, viewMode, visible],
   );
-  const { byHost: hostLabelsByHost } = useHostLabels(visibleHostLabelIds);
   const handleTableColumnFilterChange = useCallback((key: string, values: string[]) => {
     setTablePage(0);
     setTableColumnFilters((current) => updateDataTableColumnFilters(current, key, values));
-  }, []);
+  }, [setTablePage]);
   const handleTableSortChange = useCallback((next: DataTableSortState | null) => {
     setTablePage(0);
-    setTableSortState(next);
-  }, []);
+    if (IS_DEMO && next?.key.startsWith("metric:")) {
+      setMetricSort(next);
+      return;
+    }
+    setMetricSort(null);
+    setSearchParams((current) => {
+      const params = new URLSearchParams(current);
+      const field = next ? connectionTargetsSortParam(next.key) : undefined;
+      params.set("ordering", JSON.stringify(field && next ? promoteInventoryOrdering(effectiveOrdering, field, next.dir) : []));
+      return params;
+    });
+  }, [effectiveOrdering, setSearchParams, setTablePage]);
   const tableFilterOptions = useMemo(
-    () => buildConnectionTargetFilterOptions(hosts, t),
-    [hosts, t],
+    () => buildConnectionTargetFilterOptions(hosts.length > 0 ? hosts : activeTableRows, t),
+    [activeTableRows, hosts, t],
   );
 
   const hostById = useMemo(
     // Keyed by `string` so the bulk-selection `Set<string>` can look hosts up;
-    // a branded `host.id: Uuid` is still a valid string key.
-    () => new Map<string, ConnectionTarget>(hosts.map((host) => [host.id, host])),
-    [hosts],
+    // a branded `host.id: Uuid` is still a valid string key. Include active
+    // table page rows so inspecting a visible host does not require loading
+    // the full 50k catalogue.
+    () => new Map<string, ConnectionTarget>([...activeTableRows, ...hosts].map((host) => [host.id, host])),
+    [activeTableRows, hosts],
   );
-  const effectiveSelectedHost = selectedHost ? (hostById.get(selectedHost.id) ?? selectedHost) : null;
   const effectiveSelectedNode = useMemo(() => {
-    if (!selectedNode || selectedNode.type !== "host") return selectedNode;
-    const freshHost = hostById.get(selectedNode.id);
-    if (!freshHost) return selectedNode;
-    return { ...selectedNode, name: freshHost.name, host: freshHost, hosts: [freshHost] };
-  }, [hostById, selectedNode]);
+    if (!selectedIdentity) return null;
+    if ("host" in selectedIdentity) {
+      const host = hostById.get(selectedIdentity.host);
+      return host ? { type: "host" as const, id: host.id, name: host.name, host, hosts: [host] } : null;
+    }
+    if (treeConfigLoading) return null;
+    const group = selectedIdentity.group;
+    const node = resolveTreeGroup(hosts, treeConfigData, group.type, group.path, group.anchor, group.entityId);
+    const anchor = hostById.get(group.anchor);
+    if (!node && group.type === "site" && group.entityId && anchor?.siteId === group.entityId && treeConfigData.mode === "custom" && !treeConfigData.order.includes("site")) {
+      return { type: "host" as const, id: anchor.id, name: anchor.name, host: anchor, hosts: [anchor] };
+    }
+    return node;
+  }, [hostById, hosts, selectedIdentity, treeConfigData, treeConfigLoading]);
+  const effectiveSelectedHost = effectiveSelectedNode?.type === "host" ? effectiveSelectedNode.host ?? null : null;
+  const inspectedMonitoringHostId = visible && compactMonitoring && inspectorOpen ? effectiveSelectedHost?.id : undefined;
+  const { byHost: hostLabelsByHost } = useHostLabels(visibleHostLabelIds, {
+    retainPrevious: !compactMonitoring,
+    inspectedHostId: inspectedMonitoringHostId,
+  });
+  const { byHost: hostSelectionsByHost, isError: hostSelectionsError } = useHostMetricSelections(visibleHostLabelIds, inspectedMonitoringHostId);
+  const selectedCatalogueResolved = (hostsQuery.isSuccess && !hostsQuery.isFetching)
+    || (selectedIdentity !== null && "host" in selectedIdentity && tableShowsAllTargets);
+  if (visible && selectedIdentity && selectedCatalogueResolved &&
+    ("host" in selectedIdentity || !treeConfigLoading) && !effectiveSelectedNode) {
+    setSelectedIdentity(null);
+    setInspectorOpen(false);
+  }
   const canInspectSession = useCallback((session: LiveSession) => hostById.has(session.hostId), [hostById]);
   const inspectSession = useCallback((session: LiveSession) => {
     const host = hostById.get(session.hostId);
@@ -1730,46 +1950,39 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const deepLinkHost = searchParams.get(CONNECTIONS_HOST_PARAM);
   const deepLinkGroup = searchParams.get(CONNECTIONS_GROUP_PARAM);
   useEffect(() => {
-    if (!visible) return;
-    const identity = deepLinkHost ? `host:${deepLinkHost}` : deepLinkGroup ? `group:${deepLinkGroup}` : null;
-    const group = deepLinkHost ? null : parseConnectionsGroupIdentity(deepLinkGroup);
-    if (!identity || (!deepLinkHost && !group)) {
-      const frame = window.requestAnimationFrame(() => {
-        deepLinkAppliedRef.current = null;
-        setInspectorOpen(false);
-        setSelectedNode(null);
-        setSelectedHost(null);
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
-    let node: TreeNode | null = null;
-    if (deepLinkHost) {
-      const host = hostById.get(deepLinkHost);
-      if (host) node = { type: "host", id: host.id, name: host.name, host, hosts: [host] };
-    } else {
-      if (group) node = resolveTreeGroup(hosts, treeConfigData, group.type, group.path, group.anchor, group.entityId);
-    }
-    if (!node) {
-      if (!selectedNode) return;
-      const frame = window.requestAnimationFrame(() => {
-        deepLinkAppliedRef.current = null;
-        setInspectorOpen(false);
-        setSelectedNode(null);
-        setSelectedHost(null);
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
-    const alreadyApplied = deepLinkAppliedRef.current === identity;
-    if (alreadyApplied && (node.type === "host" || node.id === selectedNode?.id)) return;
-    const resolved = node;
+    if (!visible || handledNavigationRef.current === revealNavigationKey) return;
+    handledNavigationRef.current = revealNavigationKey;
+    const receipt = dismissalRef.current;
+    const dismissed = receipt !== null && navigationType === NavigationType.Replace &&
+      receipt.origin !== location.key && receipt.pathname === location.pathname &&
+      receipt.search === location.search && receipt.hash === location.hash;
+    dismissalRef.current = null;
+    if (dismissed) return;
+    const group = parseConnectionsGroupIdentity(deepLinkGroup);
+    const identity = deepLinkHost ? { host: deepLinkHost } : group ? { group } : null;
+    pendingOpenRef.current = identity !== null && !inspectorOpenRef.current;
     const frame = window.requestAnimationFrame(() => {
-      deepLinkAppliedRef.current = identity;
-      setSelectedNode(resolved);
-      setSelectedHost(resolved.type === "host" ? resolved.host ?? null : null);
-      if (!alreadyApplied) rememberInspectorOpener();
+      setSelectedIdentity(identity);
+      if (!identity) setInspectorOpen(false);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [deepLinkHost, deepLinkGroup, hosts, hostById, rememberInspectorOpener, selectedNode, treeConfigData, visible]);
+  }, [deepLinkHost, deepLinkGroup, location.hash, location.key, location.pathname, location.search, navigationType, revealNavigationKey, visible]);
+  useEffect(() => {
+    if (!visible || !selectedIdentity || (!hostsQuery.isSuccess && !effectiveSelectedNode)) return;
+    if (!effectiveSelectedNode) return;
+    if (pendingOpenRef.current) {
+      const frame = window.requestAnimationFrame(() => {
+        pendingOpenRef.current = false;
+        rememberInspectorOpener();
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+  }, [effectiveSelectedNode, hostsQuery.isSuccess, rememberInspectorOpener, selectedIdentity, visible]);
+
+  const groupReveal = parseConnectionsGroupIdentity(deepLinkGroup);
+  const groupAnchor = groupReveal && groupReveal.type === "site" && groupReveal.entityId && hostById.get(groupReveal.anchor)?.siteId === groupReveal.entityId
+    && effectiveSelectedNode && (effectiveSelectedNode.type === "site" || effectiveSelectedNode.type === "host" && effectiveSelectedNode.id === groupReveal.anchor)
+    ? groupReveal.anchor : null;
 
   const bulkSelectedHosts = useMemo(
     () =>
@@ -1860,16 +2073,35 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       return true;
     });
   };
-  const selectVisibleBulkTargets = useCallback(() => {
-    setBulkSelectionMode(true);
-    setBulkSelectedHostIds((current) => {
-      const next = new Set(current);
-      for (const host of viewMode === "table" ? tableFiltered : filtered) {
-        next.add(host.id);
+  const bulkQueryIdentity = JSON.stringify([viewMode, tableQueryIdentity, searchInputValue.trim()]);
+  const bulkQueryIdentityRef = useRef(bulkQueryIdentity);
+  useLayoutEffect(() => { bulkQueryIdentityRef.current = bulkQueryIdentity; }, [bulkQueryIdentity]);
+  const selectVisibleMutation = useMutation({
+    mutationFn: async () => {
+      if (!normalizedSearch) {
+        const page = await listConnectionTargets({
+          ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets,
+          filters: viewMode === "table" ? tableServerFilters : undefined,
+        });
+        return { page, identity: bulkQueryIdentity };
       }
-      return next;
-    });
-  }, [filtered, tableFiltered, viewMode]);
+      const items: ConnectionTarget[] = [];
+      let total: number;
+      do {
+        const page = await listConnectionTargetPage({ limit: 50000, offset: items.length, search: normalizedSearch, ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets, filters: effectiveSearchFilters });
+        items.push(...page.items);
+        total = page.total;
+        if (page.items.length === 0) break;
+      } while (items.length < total);
+      return { page: { items }, identity: bulkQueryIdentity };
+    },
+    onSuccess: ({ page, identity }) => {
+      if (identity !== bulkQueryIdentityRef.current) return;
+      setBulkSelectionMode(true);
+      setBulkSelectedHostIds(current => new Set([...current, ...page.items.map(host => host.id)]));
+    },
+    onError: () => notify("error", t("unknownError")),
+  });
   const handleBulkLaunchSelectedTargets = () => {
     if (bulkSelectedHosts.length === 0) {
       notify("warning", t("connections.bulkLaunch.noSelection"));
@@ -1891,10 +2123,10 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const sessionLaunch = useSessionLaunch<WorkspaceLaunchDestination>({
     isCurrent: destination => destination.kind === "new" || sessions.some(item => item.id === destination.previous.id),
     prepare: destination => destination.kind === "new" && destination.openInNewTab && (!destination.reservedWindow || destination.reservedWindow.closed)
-      ? { ...destination, reservedWindow: reserveDetachedBrowserWindow() } : destination,
+      ? { ...destination, reservedWindow: reserveDetachedBrowserWindow(connectionWindowWidth, connectionWindowHeight) } : destination,
     discard: destination => { if (destination.kind === "new") closeReservedBrowserWindow(destination.reservedWindow); },
     accept: (response, destination, username) => {
-      const host = destination.kind === "replace" ? hosts.find(item => item.id === destination.previous.hostId) : destination.host;
+      const host = destination.kind === "replace" ? hostById.get(destination.previous.hostId) : destination.host;
       const next = liveSessionFromOpenResponse(response, {
         hostId: response.session.hostId,
         hostName: destination.kind === "replace" ? destination.previous.hostName : destination.host.name,
@@ -1930,7 +2162,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   // Open (or focus) the device-management console as a client-only tab. It
   // serves both a video recorder (CCTV entry) and a Linux host (neutral Accounts
   // entry): the panel drives the device REST plane directly, with no backend
-  // session, websocket, or token, so it never goes through the session
+  // session or websocket, so it never goes through the session
   // create/resume/teardown machinery. The id is stable per host so reopening
   // focuses the existing tab instead of stacking duplicates.
   const openDeviceConsole = useCallback(
@@ -1943,7 +2175,6 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         protocol: "cctv",
         status: "connected",
         websocketUrl: "",
-        token: "",
         hostRole: host.role,
         hostSite: host.site,
         hostRegion: host.region,
@@ -1973,7 +2204,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         });
       }
       const openInNewTab = shouldOpenConnectionInNewTab(openInNewTabSetting, protocol);
-      const reservedWindow = openInNewTab ? reserveDetachedBrowserWindow() : null;
+      const reservedWindow = openInNewTab ? reserveDetachedBrowserWindow(connectionWindowWidth, connectionWindowHeight) : null;
       // Reuse an existing session for the same host+protocol (only when no specific account is chosen).
       if (!entryId) {
         const existing = sessions.find((s) => s.hostId === host.id && s.protocol === protocol);
@@ -2008,6 +2239,8 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       openDeviceConsole,
       openDetachedSession,
       openInNewTabSetting,
+      connectionWindowWidth,
+      connectionWindowHeight,
       sessionLaunch,
       removeLocalSession,
       sessions,
@@ -2016,14 +2249,14 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   );
 
   const setAdHocContext = useCallback((context: AdHocCredentialsContext) => {
-    const host = hosts.find(item => item.id === context.host.id);
+    const host = hostById.get(context.host.id);
     if (!host) return;
     sessionLaunch.openCredentials(context, {
       kind: "new", host,
       openInNewTab: shouldOpenConnectionInNewTab(openInNewTabSetting, context.protocol),
       reservedWindow: null,
     });
-  }, [hosts, openInNewTabSetting, sessionLaunch]);
+  }, [hostById, openInNewTabSetting, sessionLaunch]);
 
   const handleRunStarted = (
     created: PlaybookRunGroupCreated,
@@ -2078,22 +2311,24 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         </Button>
         <QuickAccessButtons
           host={host}
-          config={treeConfigData.quickAccess}
+          config={catalogueTreeConfig.quickAccess}
           onConnect={openSession}
+          onOpenAdHoc={setAdHocContext}
           onPlaybookQuickAction={launchHostJob}
           variant="table"
-          intentStartedAt={tableIntentStartedAt(host.id)}
-          onIntent={() => markTableIntent(host.id)}
+          intent={tableIntentFor(host.id)}
+          intentExplicit={tableIntentExplicit(host.id)}
         />
       </div>
     ),
     [
       inspectHost,
       openSession,
+      setAdHocContext,
       launchHostJob,
-      treeConfigData.quickAccess,
-      tableIntentStartedAt,
-      markTableIntent,
+      catalogueTreeConfig.quickAccess,
+      tableIntentFor,
+      tableIntentExplicit,
       t,
     ],
   );
@@ -2161,7 +2396,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     // attach, so the detached window can only take over once the in-panel WS
     // releases the lock. Drop the local session immediately (viewer unmount
     // closes the socket); the detached window adopts the stored handoff and, if
-    // it briefly loses the attach race, re-resumes for a fresh token.
+    // it briefly loses the attach race, re-resumes for a fresh session.
   }, [openDetachedSession, removeLocalSession, sessions]);
 
   /**
@@ -2180,7 +2415,6 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       hostId: session.hostId,
       protocol: session.protocol,
       websocketUrl: session.websocketUrl,
-      token: session.token,
       ...(session.username ? { username: session.username } : {}),
     }));
     for (const handoff of handoffs) {
@@ -2188,24 +2422,22 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     }
     const ids = sessions.map((s) => encodeURIComponent(s.id)).join(",");
     const detachedPath = `/connections/detached-group?ids=${ids}`;
-    const detachedWindow = window.open(detachedPath, "_blank");
-    if (!detachedWindow) {
-      notify("warning", t("connections.detachSession"), {
-        description: t("connections.popupBlocked"),
-        source: "connections",
-      });
-      return;
-    }
-    try {
-      detachedWindow.__PIPING_DETACHED_GROUP_HANDOFF__ = handoffs;
-    } catch {
-      // Cross-origin shouldn't happen for our own route, but if it does the
-      // group page still recovers from per-session localStorage handoffs.
-    }
-    setSessions([]);
-    rememberActivePanelSession(null);
-    hidePanelOrActivateRemainingPlaybookTab();
-  }, [hidePanelOrActivateRemainingPlaybookTab, rememberActivePanelSession, sessions, setSessions, t]);
+    openDetachedWindow(detachedPath, null, undefined, null, undefined, () => {
+      setSessions([]);
+      rememberActivePanelSession(null);
+      hidePanelOrActivateRemainingPlaybookTab();
+    }, handoffs);
+  }, [hidePanelOrActivateRemainingPlaybookTab, openDetachedWindow, rememberActivePanelSession, sessions, setSessions]);
+
+  const monitoringColumnActive = useMemo(
+    () => !availabilityOnly && !hostSelectionsError && tablePageRows.some((row) => {
+      const selected = resolvedSelectedMetrics(hostSelectionsByHost.get(row.id));
+      return summaryMetrics === null
+        ? selected.length > 0
+        : hostMonitoringSummary(selected, hostLabelsByHost.get(row.id), summaryMetrics).length > 0;
+    }),
+    [availabilityOnly, hostSelectionsByHost, hostSelectionsError, hostLabelsByHost, summaryMetrics, tablePageRows],
+  );
 
   const columnByKey = useMemo<Record<ConnectionTargetsTableColumnKey, Column<ConnectionTarget>>>(
     () => ({
@@ -2223,37 +2455,46 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
                 className="h-6 w-6 rounded-md bg-accent text-primary"
                 iconClassName="h-3.5 w-3.5"
               />
-              <HostStatusDot status={r.status} />
-              <span className="min-w-0">
-                <span className="block max-w-48 truncate font-medium text-foreground" title={r.name}>
-                  {r.name}
-                </span>
+              <HostListStatus
+                status={r.status}
+                selection={hostSelectionsError ? undefined : hostSelectionsByHost.get(r.id)}
+                entry={hostLabelsByHost.get(r.id)}
+              />
+              <div className="min-w-0">
+                <TooltipText className="block max-w-48 font-medium text-foreground">
+                  <MatchHighlight text={r.name} query={normalizedSearch} />
+                </TooltipText>
                 <span className="block max-w-48 truncate text-xs text-muted-foreground">
                   {hostSubtitle([r.platform, r.deviceType])}
                 </span>
-              </span>
+                {r.searchHit && <ConnectionSearchHitDetails host={r} query={normalizedSearch} showsAddress={tableShowsPrimaryIp} />}
+              </div>
               <TargetBindingWarning host={r} />
-              <HostObservabilityCluster entry={hostLabelsByHost.get(r.id)} />
             </div>
           ),
       },
       status: {
         key: "status",
-        label: t("connections.columns.status"),
+        label: t("connections.columns.inventoryStatus"),
         sortable: true,
         filterOptions: tableFilterOptions.status,
         getSortValue: (r) => r.status ?? "",
         render: (r) => (
-          <div className="flex flex-col items-start gap-1">
-            <div className="flex items-center gap-1">
-              <span className="text-xs text-muted-foreground">{t("connections.inventoryStatus")}</span>
-              <HostStatusValue status={r.status} label={inventoryResourceStatusLabel(t, r.status)} />
-            </div>
-            <div className="flex items-center gap-1">
-              <span className="text-xs text-muted-foreground">{t("connections.monitoringStatus")}</span>
-              <HostAvailabilityIndicator entry={hostLabelsByHost.get(r.id)} />
-            </div>
-          </div>
+          <HostStatusValue status={r.status} label={inventoryResourceStatusLabel(t, r.status)} />
+        ),
+      },
+      monitoring: {
+        key: "monitoring",
+        label: t("connections.columns.monitoring"),
+        sortable: false,
+        width: "20rem",
+        className: "align-top",
+        render: (r) => (
+          <HostMonitoringCluster
+            selection={hostSelectionsError ? undefined : hostSelectionsByHost.get(r.id)}
+            entry={hostLabelsByHost.get(r.id)}
+            variant="table"
+          />
         ),
       },
       targetKind: {
@@ -2323,7 +2564,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         sortable: true,
         getSortValue: (r) => r.primaryIp ?? "",
         render: (r) => (
-          <span className="font-mono text-xs text-muted-foreground">{hostValue(r.primaryIp)}</span>
+          <span className="font-mono text-xs text-muted-foreground"><MatchHighlight text={hostValue(r.primaryIp)} query={normalizedSearch} /></span>
         ),
       },
       actions: {
@@ -2333,11 +2574,13 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         render: (r) => renderTableQuickAccess(r),
       },
     }),
-    [renderTableQuickAccess, t, tableFilterOptions, hostLabelsByHost],
+    [normalizedSearch, renderTableQuickAccess, t, tableFilterOptions, hostLabelsByHost, hostSelectionsByHost, hostSelectionsError, tableShowsPrimaryIp],
   );
   const columns = useMemo(
-    () => CONNECTION_TARGETS_TABLE_CONFIG.viewColumns.map((key) => columnByKey[key]),
-    [columnByKey],
+    () => CONNECTION_TARGETS_TABLE_CONFIG.viewColumns
+      .filter((key) => key !== "monitoring" || monitoringColumnActive)
+      .flatMap((key) => key === "status" && demoTableReady ? [columnByKey[key], ...metricTableColumns] : [columnByKey[key]]),
+    [columnByKey, monitoringColumnActive, demoTableReady, metricTableColumns],
   );
 
   const hasOpenTabs = sessions.length > 0 || playbookTabs.length > 0;
@@ -2375,21 +2618,20 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     [playbookTabs],
   );
 
-  const searchActive = normalizedSearch.length > 0;
-  const { can } = usePermissions();
   const canAddTarget = can("READ", "INVENTORY") && can("CREATE", "INVENTORY");
-  const catalogueQueries = tableServerQueryEnabled ? [hostsQuery, tableHostsQuery] : [hostsQuery];
+  const catalogueQueries = [hostsQuery, ...(viewCatalogueQuery ? [viewCatalogueQuery] : [])];
   // A query disabled by the current view keeps its old error state; it must not
   // keep the banner up or swallow the retry click.
   const activeCatalogueQueries = catalogueQueries.filter(query => query.isEnabled);
   const failedCatalogueQueries = activeCatalogueQueries.filter(query => query.isError);
-  const catalogueUnavailable = activeCatalogueQueries.some(query => query.data === undefined);
+  const catalogueUnavailable = !cataloguePreferencesReady || searchPending ||
+    primaryCatalogueQuery.data === undefined;
   const catalogueLoading = catalogueUnavailable && failedCatalogueQueries.length === 0;
   const catalogueError = failedCatalogueQueries.length > 0;
   const catalogueHasConstraints = searchActive || activeFilterCount > 0 ||
     (viewMode === "table" && Object.values(sanitizedTableColumnFilters).some(values => values.length > 0));
   const resetCatalogue = () => {
-    setSearchQuery("");
+    clearSearch();
     setFilterState(deserializeFilterState({}));
     setTableColumnFilters({});
     searchInputRef.current?.focus();
@@ -2440,7 +2682,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       // narrows when a session panel docks beside it, and the view labels must
       // collapse to icons on the container's width, not the viewport's.
     >
-      <div className="flex w-full min-w-0 items-center gap-2">
+      <div className="flex w-full min-w-0 flex-wrap items-center gap-2 @[600px]:flex-nowrap">
         {!persistedLoading && (
           <div role="group" aria-label={t("connections.viewSelection")} className="flex shrink-0 items-center gap-1.5">
             {(["tree", "cards", "table", "map"] as ViewMode[]).filter(mode => mode !== "map" || can("READ", "INVENTORY")).map(mode => {
@@ -2452,11 +2694,20 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             })}
           </div>
         )}
-        <div className="min-w-0 flex-1">
+        {/* On a narrow catalogue the query owns a full-width row and the compact
+            view selector, filters and settings stay together below it; the
+            desktop order and width are unchanged. */}
+        <div className="order-first w-full min-w-0 @[600px]:order-none @[600px]:w-auto @[600px]:flex-1">
           <SearchInput
             ref={searchInputRef}
-            value={searchQuery}
-            onValueChange={(value) => { setTablePage(0); setSearchQuery(value); }}
+            value={searchInputValue}
+            onValueChange={changeSearchInput}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                setSearchQuery(searchInputValue);
+              }
+            }}
             onClear={clearSearch}
             clearLabel={t("connections.clearSearch")}
             placeholder={isMobile ? t("connections.searchShort") : t("connections.searchPlaceholder")}
@@ -2468,11 +2719,10 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground shrink-0" />
         ) : (
           <>
-            <Button variant="ghost" size="sm"
+            <Hint content={t("connections.filters")}><Button variant="ghost" size="sm"
               ref={filtersButtonRef}
               type="button"
               onClick={() => setShowFilters(!showFilters)}
-              title={t("connections.filters")}
               // Without this the accessible name is computed from the content —
               // an icon with no text plus the count badge — so a screen reader
               // announces the button as just "2". The label carries the purpose
@@ -2498,16 +2748,21 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
                   {activeFilterCount > 99 ? "99+" : activeFilterCount}
                 </span>
               )}
-            </Button>
+            </Button></Hint>
             <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size="icon" className="shrink-0" aria-label={t("connections.catalogueActions")} title={t("connections.catalogueActions")}>
+              <Hint content={t("connections.catalogueActions")}><DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="icon" className="shrink-0" aria-label={t("connections.catalogueActions")}>
                   <Settings className="size-4" />
                 </Button>
-              </DropdownMenuTrigger>
+              </DropdownMenuTrigger></Hint>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={toggleBulkSelectionMode}><CheckSquare className="size-4" />{t(bulkSelectionMode ? "connections.bulkLaunch.exitSelection" : "connections.bulkLaunch.enterSelection")}</DropdownMenuItem>
-                {viewMode === "tree" && <DropdownMenuItem onSelect={() => setTreeSettingsOpen(true)} disabled={treeConfigLoading}><Settings className="size-4" />{t("connections.treeSettings.title")}</DropdownMenuItem>}
+                <DropdownMenuItem onSelect={() => setTreeSettingsOpen(true)} disabled={!treeConfigConfirmed}><Settings className="size-4" />{t("connections.treeSettings.title")}</DropdownMenuItem>
+                {can("READ", "MONITORING") && (
+                  <DropdownMenuItem onSelect={() => navigate("/observability?tab=inspector-metrics&view=groups")}>
+                    <Gauge className="size-4" />{t("connections.monitoringSetup")}
+                  </DropdownMenuItem>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </>
@@ -2520,7 +2775,8 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           </span>
           <Button variant="ghost" size="sm"
             type="button"
-            onClick={selectVisibleBulkTargets}
+            onClick={() => selectVisibleMutation.mutate()}
+            disabled={selectVisibleMutation.isPending || searchPending}
             className="h-9 rounded px-3 text-sm font-medium hover:bg-accent hover:text-foreground"
           >
             {t("connections.bulkLaunch.selectVisible")}
@@ -2534,31 +2790,60 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             <PlayCircle className="h-3 w-3" />
             <span>{t("connections.bulkLaunch.launchSelected")}</span>
           </Button>
-          <Button variant="ghost" size="sm"
+          <Hint content={t("connections.bulkLaunch.clearSelection")}><Button variant="ghost" size="sm"
             type="button"
             onClick={clearBulkSelection}
             disabled={bulkSelectedHosts.length === 0}
             aria-label={t("connections.bulkLaunch.clearSelection")}
-            title={t("connections.bulkLaunch.clearSelection")}
             className="inline-flex h-9 w-9 items-center justify-center rounded hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
           >
             <X className="h-3 w-3" />
-          </Button>
+          </Button></Hint>
         </div>
       )}
     </div>
   );
 
+  /** One status line for ranked search: the total from the server and, when the
+      ranked page is shorter than that total, the honest visible range. A pending
+      draft is reported as loading so a previous query's rows are never presented
+      as the result of the new one. */
+  const searchStatusText = searchActive
+    ? searchPending || (searchHostsQuery.isPending && !searchHostsQuery.data)
+      ? t("connections.search.loading")
+      : searchHostsQuery.data
+        ? viewMode === "table"
+          ? null
+          : filtered.length < searchHostsQuery.data.total
+            ? t("connections.search.page", { shown: filtered.length, total: searchHostsQuery.data.total, query: normalizedSearch })
+            : t("connections.hostsMatching", { count: searchHostsQuery.data.total, query: normalizedSearch })
+        : null
+    : null;
+
   /** One frame for every view: the toolbar row and the content inset must not
       differ between tree, cards, table and map. */
   const catalogueFrame = (content: ReactNode) => (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
-      <div className="flex w-full min-w-0 shrink-0 items-center">
-        {renderToolbar()}
+      <div className="flex w-full min-w-0 shrink-0 flex-col gap-1">
+        <div className="flex w-full min-w-0 items-center">
+          {renderToolbar()}
+        </div>
+        {searchStatusText && (
+          <p role="status" aria-live="polite" className="truncate px-1 text-xs text-muted-foreground">
+            {searchStatusText}
+          </p>
+        )}
       </div>
       <div className="flex min-h-0 flex-1 flex-col gap-4">
         {content}
       </div>
+      {searchActive && viewMode !== "table" && !catalogueUnavailable && !catalogueError && searchHostsQuery.data && filtered.length > 0 && (
+        <div className="flex items-center justify-between gap-2 text-sm">
+          <Button variant="outline" size="sm" disabled={pageForQuery === 0} onClick={() => setTablePagination({ query: tableQueryIdentity, page: pageForQuery - 1 })}>{t("inventorySearch.previous")}</Button>
+          <span>{pageForQuery * tablePageSize + 1}–{pageForQuery * tablePageSize + filtered.length} / {tableTotal}</span>
+          <Button variant="outline" size="sm" disabled={(pageForQuery + 1) * tablePageSize >= tableTotal} onClick={() => setTablePagination({ query: tableQueryIdentity, page: pageForQuery + 1 })}>{t("inventorySearch.next")}</Button>
+        </div>
+      )}
     </div>
   );
 
@@ -2570,7 +2855,14 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       return catalogueFrame(<>
         {catalogueFeedback}
         {!can("READ", "INVENTORY") ? <div role="status" className="p-8 text-center text-sm text-muted-foreground">{t("connections.map.permission")}</div> : filtered.length === 0 ? catalogueEmpty :
-          <Suspense fallback={<div role="status" className="p-8 text-sm text-muted-foreground">{t("connections.map.loading")}</div>}><WorkspaceMap targets={filtered} selectedTarget={effectiveSelectedHost} onSelect={inspectHost} renderActions={host => <QuickAccessButtons host={host} config={treeConfigData.quickAccess} onConnect={openSession} onPlaybookQuickAction={launchHostJob} variant="table" />} /></Suspense>}
+          <Suspense fallback={<div role="status" className="p-8 text-sm text-muted-foreground">{t("connections.map.loading")}</div>}>
+            <WorkspaceMap targets={filtered} selectedTarget={effectiveSelectedHost} onSelect={inspectHost}
+              renderActions={(host, intent, intentExplicit) => <>
+                {host.searchHit && <ConnectionSearchHitDetails host={host} query={normalizedSearch} />}
+                <QuickAccessButtons host={host} config={catalogueTreeConfig.quickAccess} intent={intent} intentExplicit={intentExplicit}
+                  onConnect={openSession} onOpenAdHoc={setAdHocContext} onPlaybookQuickAction={launchHostJob} variant="table" />
+              </>} />
+          </Suspense>}
       </>);
     }
     if (viewMode === "table") {
@@ -2579,13 +2871,25 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         <DataTable
           tableId={CONNECTION_TARGETS_TABLE_CONFIG.tableId}
           onRenderedRowsChange={reportTableHosts}
+          toolbar={tableMetricsRequested ? <p role="status" className="text-xs text-muted-foreground">
+            {tableMetricsLimited
+              ? t("connections.tableMetrics.limit", { count: TABLE_METRIC_TARGET_LIMIT })
+              : !hasAllTableLabels
+                ? t(hostLabelsLoading ? "connections.tableMetrics.loading" : "connections.tableMetrics.unavailable")
+                : metricTableColumns.length
+                  ? t("connections.tableMetrics.latest")
+                  : t("connections.tableMetrics.targets")}
+          </p> : undefined}
           columns={columns} data={tablePageRows} getRowKey={r => r.id}
           selectedRow={effectiveSelectedHost} onRowClick={(row) => inspectHost(row)} className="flex-1"
-          onRowIntent={(row) => markTableIntent(row.id)}
-          sortState={sanitizedTableSortState}
+          rowIntentHandlers={(row) => tableRowIntentHandlers(row.id)}
+          sortState={demoTableReady && effectiveMetricSort ? effectiveMetricSort : sanitizedTableSortState}
           onSortChange={handleTableSortChange}
           columnFilters={sanitizedTableColumnFilters}
           onColumnFilterChange={handleTableColumnFilterChange}
+          onColumnFilterOpenChange={(_key, open) => {
+            if (open) setTableColumnFilterRequested(true);
+          }}
           selectable={bulkSelectionMode}
           selectedKeys={bulkSelectedHostIds}
           onSelectionChange={(keys) => {
@@ -2595,7 +2899,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             replaceBulkSelectedHostIds(merged);
           }}
           virtualizeRows={{ threshold: 100, estimateSize: 37, overscan: 16 }}
-          pagination={{ page: effectiveTablePage, pageSize: tablePageSize, total: tableFiltered.length, onPageChange: setTablePage, onPageSizeChange: (size) => { setTablePageSize(size); setTablePage(0); } }}
+          pagination={{ page: effectiveTablePage, pageSize: tablePageSize, total: tableTotal, onPageChange: page => setTablePagination({ query: tableQueryIdentity, page }), onPageSizeChange: (size) => { setTablePageSize(size); setTablePage(0); } }}
           emptyState={catalogueUnavailable || catalogueError ? <></> : catalogueEmpty}
         />
       </>);
@@ -2612,12 +2916,15 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             revealHostId={visible && effectiveSelectedHost?.id === deepLinkHost ? deepLinkHost : null}
             revealNavigationKey={revealNavigationKey}
             onConnect={openSession}
+            onOpenAdHoc={setAdHocContext}
             onPlaybookQuickAction={launchHostJob}
-            quickAccessConfig={treeConfig.config.quickAccess}
+            quickAccessConfig={catalogueTreeConfig.quickAccess}
             bulkSelectionMode={bulkSelectionMode}
             bulkSelectedHostIds={bulkSelectedHostIds}
             onBulkSelectionChange={replaceBulkSelectedHostIds}
             hostLabels={hostLabelsByHost}
+            hostSelections={hostSelectionsError ? undefined : hostSelectionsByHost}
+            query={normalizedSearch}
           />
         )}
       </>);
@@ -2630,19 +2937,22 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           hosts={filtered}
           selectedHost={effectiveSelectedHost}
           onSelectHost={inspectHost}
-          revealHostId={visible && effectiveSelectedHost?.id === deepLinkHost ? deepLinkHost : null}
+          revealHostId={visible ? (effectiveSelectedHost?.id === deepLinkHost ? deepLinkHost : groupAnchor) : null}
           revealNavigationKey={revealNavigationKey}
           revealReady={!treeConfigLoading}
           onConnect={openSession}
+          onOpenAdHoc={setAdHocContext}
           onPlaybookQuickAction={launchHostJob}
           selectedNode={effectiveSelectedNode}
           onSelectNode={inspectNode}
-          config={treeConfig.config}
+          config={catalogueTreeConfig}
           bulkSelectionMode={bulkSelectionMode}
           bulkSelectedHostIds={bulkSelectedHostIds}
           onBulkSelectionChange={replaceBulkSelectedHostIds}
           searchActive={searchActive}
+          query={normalizedSearch}
           hostLabels={hostLabelsByHost}
+          hostSelections={hostSelectionsError ? undefined : hostSelectionsByHost}
         />
       )}
     </>);
@@ -2671,7 +2981,11 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   ]);
 
   const inspectorTarget = viewMode === "tree" ? effectiveSelectedNode : effectiveSelectedHost;
-  const inspector = inspectorOpen && inspectorTarget ? (
+  const inspectorAlerts = inspectedMonitoringHostId && !hostSelectionsError &&
+    resolvedSelectedMetrics(hostSelectionsByHost.get(inspectedMonitoringHostId)).length > 0
+    ? hostLabelsByHost.get(inspectedMonitoringHostId)
+    : undefined;
+  const inspector = visible && inspectorOpen && inspectorTarget ? (
     <InspectorPane
       width={inspectorWidth}
       onResize={rememberInspectorWidth}
@@ -2679,11 +2993,18 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       mobile={isMobile}
       onClose={closeInspector}
       title={inspectorTarget.name}
-      outsideFilter={!!effectiveSelectedHost && !filtered.some(host => host.id === effectiveSelectedHost.id)}
+      outsideFilter={!!effectiveSelectedHost && (viewMode === "table"
+        ? demoTableReady
+          ? !demoFilteredRows.some(host => host.id === effectiveSelectedHost.id)
+          : !tablePageRows.some(host => host.id === effectiveSelectedHost.id)
+            && pageForQuery === 0 && viewCatalogueQuery?.isSuccess === true
+            && !viewCatalogueQuery.isFetching && tableTotal <= tablePageRows.length
+        : !filtered.some(host => host.id === effectiveSelectedHost.id))}
     >
       {viewMode === "tree" && effectiveSelectedNode ? (
         <TreeNodeInspector
           node={effectiveSelectedNode}
+          monitoringEntry={inspectorAlerts}
           onClose={closeInspector}
           onConnect={openSession}
           onPlaybookQuickAction={launchHostJob}
@@ -2693,6 +3014,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       ) : effectiveSelectedHost ? (
         <ConnectionInspector
           host={effectiveSelectedHost}
+          monitoringEntry={inspectorAlerts}
           onClose={closeInspector}
           onConnect={openSession}
           onPlaybookQuickAction={launchHostJob}
@@ -2732,6 +3054,8 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             privatePresets={privateFilterPresets}
             publicPresets={publicFilterPresets}
             presetsLoading={privateFilterPresetsLoading || publicFilterPresetsQuery.isLoading}
+            presetsError={publicFilterPresetsQuery.isError}
+            onRetryPresets={() => { void publicFilterPresetsQuery.refetch(); }}
             onSavePreset={saveFilterPreset}
             onApplyPreset={applyFilterPreset}
             onDeletePreset={deleteFilterPreset}
@@ -2913,23 +3237,22 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         canLaunch={can("EXECUTE", "PLAYBOOK_JOB_TEMPLATE") && can("EXECUTE_NATIVE", "PLAYBOOK_JOB_TEMPLATE")}
       />}
       <TreeSettingsDialog
-        open={treeSettingsOpen}
+        open={treeSettingsOpen && treeConfigConfirmed}
         onOpenChange={setTreeSettingsOpen}
-        config={treeConfig.config}
+        config={treeConfigData}
         autoOrder={computeAutoOrder(hosts as unknown as Record<string, unknown>[])}
-        setMode={treeConfig.setMode}
-        addGroup={treeConfig.addGroup}
-        removeGroup={treeConfig.removeGroup}
-        moveGroup={treeConfig.moveGroup}
-        setIncludeUnknown={treeConfig.setIncludeUnknown}
-        setQuickAccess={treeConfig.setQuickAccess}
-        reset={treeConfig.reset}
+        setConfig={setTreeConfig}
+        resetConfig={resetTreeConfig}
       />
       <SessionLaunchDialog controller={sessionLaunch} />
     </div>
   );
 
-  const workspace = renderWorkspace();
+  const workspace = (
+    <MonitoringDisplayPolicyContext.Provider value={monitoringDisplayPolicy}>
+      {renderWorkspace()}
+    </MonitoringDisplayPolicyContext.Provider>
+  );
   return !hasOpenTabs && viewMode !== "map"
     ? <PageLayout fill className="h-full">{workspace}</PageLayout>
     : workspace;

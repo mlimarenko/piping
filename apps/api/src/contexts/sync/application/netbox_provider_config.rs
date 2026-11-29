@@ -11,9 +11,6 @@ use std::future::Future;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::NetboxConfig;
-use crate::contexts::secrets::domain::ResolvedCredential;
-use crate::contexts::secrets::infrastructure::SecretRepository;
 pub use crate::contexts::sync::domain::absence::{
     ProviderGenerationBinding, SourceCredentialRevision,
 };
@@ -21,7 +18,10 @@ use crate::contexts::sync::domain::{
     Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
 };
 use crate::contexts::sync::infrastructure::ProviderRepository;
-use crate::errors::AppError;
+use piping_inventory_domain::config::NetboxConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::domain::ResolvedCredential;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 
 /// Provider secret lookup by field key.
 ///
@@ -285,9 +285,9 @@ mod tests {
         ProviderGenerationBinding, ResolvedNetboxSource, SourceCredentialRevision,
         resolve_netbox_source,
     };
-    use crate::config::NetboxConfig;
-    use crate::contexts::secrets::domain::ResolvedCredential;
     use crate::contexts::sync::domain::{Provider, ProviderType};
+    use piping_inventory_domain::config::NetboxConfig;
+    use piping_inventory_domain::secrets::domain::ResolvedCredential;
 
     struct FixedCredential(Option<ResolvedCredential>);
 
@@ -297,7 +297,7 @@ mod tests {
             _provider_id: Uuid,
             _field_key: &str,
         ) -> impl std::future::Future<
-            Output = Result<Option<ResolvedCredential>, crate::errors::AppError>,
+            Output = Result<Option<ResolvedCredential>, piping_inventory_domain::errors::AppError>,
         > + Send {
             std::future::ready(Ok(self.0.as_ref().map(|credential| {
                 ResolvedCredential::new(
@@ -310,8 +310,10 @@ mod tests {
     }
 
     fn provider(config: serde_json::Value, is_enabled: bool) -> Provider {
+        let id = Uuid::from_u128(7);
         Provider {
-            id: Uuid::from_u128(7),
+            id,
+            domain_id: id,
             name: "netbox".to_string(),
             provider_type: ProviderType::Netbox,
             config,

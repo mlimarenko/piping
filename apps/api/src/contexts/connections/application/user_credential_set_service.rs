@@ -4,12 +4,12 @@ use chrono::Utc;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::contexts::connection_config::CREDENTIAL_SECRET_FIELDS;
 use crate::contexts::connections::domain::{ConnectionProtocol, UserCredentialSet};
 use crate::contexts::connections::infrastructure::{ConnectionRepository, UserCredentialSetFilter};
-use crate::contexts::shared::list_query::SortSpec;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::SortSpec;
 
-const DISALLOWED_SECRET_KEYS: &[&str] = &["password", "private_key"];
 const DISALLOWED_TOP_LEVEL_CREDENTIAL_KEYS: &[&str] = &["username", "domain"];
 const RDP_OPTION_KEYS: &[&str] = &[
     "width",
@@ -337,7 +337,9 @@ fn take_optional_credential_string(
 fn credential_keys_for_protocol(protocol: &ConnectionProtocol) -> &'static [&'static str] {
     match protocol {
         ConnectionProtocol::Ssh => SSH_CREDENTIAL_KEYS,
-        ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => RDP_CREDENTIAL_KEYS,
+        ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => {
+            RDP_CREDENTIAL_KEYS
+        }
         ConnectionProtocol::Vnc => VNC_CREDENTIAL_KEYS,
         ConnectionProtocol::App | ConnectionProtocol::Cctv => &[],
     }
@@ -348,9 +350,9 @@ fn assert_no_disallowed_secret_keys(value: &Value) -> Result<(), AppError> {
         Value::Object(map) => {
             for (key, child) in map {
                 let normalized_key = key.trim().to_ascii_lowercase();
-                if DISALLOWED_SECRET_KEYS.contains(&normalized_key.as_str()) {
+                if CREDENTIAL_SECRET_FIELDS.contains(&normalized_key.as_str()) {
                     return Err(AppError::Validation(
-                        "Credential set params must not include password/private_key. Use secret fields instead."
+                        "Credential set params must not include password/private_key/passphrase. Use secret fields instead."
                             .to_string(),
                     ));
                 }
@@ -374,7 +376,7 @@ mod tests {
 
     use super::normalize_params;
     use crate::contexts::connections::domain::ConnectionProtocol;
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
 
     fn assert_validation_error_contains<T: std::fmt::Debug>(
         result: Result<T, AppError>,

@@ -177,4 +177,104 @@ describe("CablingWorkstation", () => {
     expect(screen.getByRole("tab", { name: "Trace" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tabpanel", { name: "Trace" })).toBeInTheDocument();
   });
+
+  it("keeps the row, inspector and trace usable when a referenced name is hidden", async () => {
+    const hiddenName = {
+      endpoint: { kind: "power-outlet" as const, id: "outlet-3", label: "pdu-b · outlet 03" },
+      parent: { entity: "Devices", id: "pdu-2", label: null },
+      location: {
+        site: { entity: "Sites", id: "site-1", label: null },
+        rack: { entity: "Racks", id: "rack-2", label: "AMS-R2" },
+        location: null,
+      },
+      link_state: "cabled" as const,
+      trace_state: "complete" as const,
+      cable: { id: "cable-1", label: null, status: null, color: null },
+      related_links: [{ entity: "Devices", id: "pdu-2", label: null }],
+    };
+    apiMocks.listCablingEndpoints.mockResolvedValue({ items: [hiddenName], total: 1, limit: 50, offset: 0 });
+    apiMocks.traceCablingEndpoint.mockResolvedValue({
+      start: hiddenName.endpoint,
+      state: "complete",
+      summary: { hop_count: 1, cable_count: 1, issue_count: 0 },
+      segments: [
+        {
+          index: 0,
+          traversal: "power-chain",
+          from: { kind: "power-port", id: "pp-1", label: "pdu-a · port 1" },
+          to: hiddenName.endpoint,
+          cable: { id: "cable-1", label: null, status: null, color: null },
+        },
+      ],
+      issues: [],
+      related_links: hiddenName.related_links,
+      generated_at: "2026-11-17T00:00:00Z",
+    });
+
+    const view = renderWithClient(<CablingWorkstation />);
+    fireEvent.change(screen.getByPlaceholderText("Search device, endpoint, cable, circuit..."), {
+      target: { value: "pdu" },
+    });
+
+    // The endpoint row stays readable; only the referenced names are hidden.
+    expect(await screen.findAllByText("pdu-b · outlet 03")).not.toHaveLength(0);
+    expect(screen.queryByText("No parent")).not.toBeInTheDocument();
+    expect(screen.queryByText("No location")).not.toBeInTheDocument();
+    // Location slots keep their order and mark only the unreadable site name.
+    expect(screen.getAllByText("Name unavailable / AMS-R2")).not.toHaveLength(0);
+
+    // A present cable with a hidden name is not the same as no cable.
+    const cableField = screen.getByText("Cable").parentElement;
+    if (!cableField) throw new Error("inspector cable field missing");
+    expect(within(cableField).getByText("Name unavailable")).toBeInTheDocument();
+
+    await waitFor(() => expect(apiMocks.traceCablingEndpoint).toHaveBeenCalled());
+    const [segment] = await screen.findAllByRole("listitem");
+    if (!segment) throw new Error("trace segment missing");
+    expect(within(segment).getByText("pdu-a · port 1")).toBeInTheDocument();
+    expect(within(segment).getByText("Name unavailable")).toBeInTheDocument();
+
+    // The related action keeps its structural target and a non-empty name.
+    fireEvent.click(screen.getByRole("button", { name: "Name unavailable" }));
+    expect(view.getLocation()).toBe("/inventory/resources/Devices/pdu-2/edit");
+  });
+
+  it("keeps genuine no-parent and no-location states when the reference is absent", async () => {
+    const absent = {
+      endpoint: { kind: "power-outlet" as const, id: "outlet-4", label: "pdu-c · outlet 04" },
+      parent: null,
+      location: { site: null, rack: null, location: null },
+      link_state: "available" as const,
+      trace_state: "unsupported" as const,
+      cable: null,
+      related_links: [],
+    };
+    apiMocks.listCablingEndpoints.mockResolvedValue({ items: [absent], total: 1, limit: 50, offset: 0 });
+
+    renderWithClient(<CablingWorkstation />);
+    fireEvent.change(screen.getByPlaceholderText("Search device, endpoint, cable, circuit..."), {
+      target: { value: "pdu" },
+    });
+
+    expect(await screen.findAllByText("pdu-c · outlet 04")).not.toHaveLength(0);
+    expect(screen.getByText("No parent")).toBeInTheDocument();
+    expect(screen.getByText("No location")).toBeInTheDocument();
+    expect(screen.queryByText("Name unavailable")).not.toBeInTheDocument();
+    const parentField = screen.getByText("Parent").parentElement;
+    if (!parentField) throw new Error("inspector parent field missing");
+    expect(within(parentField).getByText("—")).toBeInTheDocument();
+    expect(screen.getByText("No related links")).toBeInTheDocument();
+  });
+
+  it("renders readable names without the unavailable fallback", async () => {
+    renderWithClient(<CablingWorkstation />);
+    fireEvent.change(screen.getByPlaceholderText("Search device, endpoint, cable, circuit..."), {
+      target: { value: "pdu" },
+    });
+
+    expect(await screen.findAllByText("pdu-a · outlet 08")).not.toHaveLength(0);
+    expect(screen.getAllByText("pdu-a")).not.toHaveLength(0);
+    expect(screen.getAllByText("Amsterdam Edge / AMS-R1")).not.toHaveLength(0);
+    expect(screen.queryByText("Name unavailable")).not.toBeInTheDocument();
+  });
 });

@@ -4,13 +4,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::DEFAULT_HTTP_TIMEOUT;
-use crate::errors::AppError;
 use crate::integrations::proxy::client::{ProxyClient, ProxySession};
 use crate::integrations::proxy::metrics::{ProxyMetricsResponse, ProxyMetricsSample};
 use crate::integrations::proxy::shared_secret_provider::ProxyCredential;
-use crate::observability::metrics::{self, ExternalTarget};
-use crate::observability::{instrument_span, proxy_call_span};
+use piping_inventory_domain::config::DEFAULT_HTTP_TIMEOUT;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::observability::{instrument_span, proxy_call_span};
 
 #[derive(Debug, Clone)]
 pub struct HttpProxyClient {

@@ -30,16 +30,21 @@ use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::router::build_rest_router;
 use crate::api::rest::routes::cctv::{ensure_target_scoped_access, max_export_window_seconds};
 use crate::api::rest::routes::connections::InternalConnectionSessionCreatePolicy;
+use crate::api::rest::routes::secret_fields::secret_field_surface_scopes;
 use crate::app::AppState;
-use crate::contexts::access_control::application::user_api_token_scope_catalog_pairs;
-use crate::contexts::access_control::domain::{Action, PolicyDecision, ResourceType};
-use crate::contexts::audit::domain::{AuditContext, AuditDecision, AuditEvent, AuditOutcome};
 use crate::contexts::connection_config::LaunchAccount;
 use crate::contexts::connections::domain::{ConnectionProtocol, UserCredentialSet};
 use crate::contexts::device_management::domain::SnapshotRef;
-use crate::contexts::shared::request_context::{ApiTokenScopeResourceOverride, RequestContext};
-use crate::observability::{EventFields, log_error_event};
 use crate::proxy;
+use piping_inventory_domain::access_control::application::user_api_token_scope_catalog_pairs;
+use piping_inventory_domain::access_control::domain::{Action, PolicyDecision, ResourceType};
+use piping_inventory_domain::audit::domain::{
+    AuditContext, AuditDecision, AuditEvent, AuditOutcome,
+};
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::shared::request_context::{
+    ApiTokenScopeResourceOverride, RequestContext,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const MCP_PRIOR_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -59,7 +64,6 @@ const MCP_RESOURCE_INVENTORY_ENTITY_PREFIX: &str = "piping://inventory/entities/
 const MCP_RESOURCE_ACCESS_CONTROL_ENTITIES_URI: &str = "piping://access-control/entities";
 const MCP_RESOURCE_ACCESS_CONTROL_ENTITY_PREFIX: &str = "piping://access-control/entities/";
 const MCP_RESOURCE_CONNECTION_TARGET_PREFIX: &str = "piping://connection_target/";
-const GENERIC_REST_TOOL_NAME: &str = "piping.rest.call_api";
 const SCOPED_REST_LIST_ENDPOINTS_TOOL_NAME: &str = "piping.rest.list_allowed_endpoints";
 const SCOPED_REST_CALL_ENDPOINT_TOOL_NAME: &str = "piping.rest.call_endpoint";
 const INVENTORY_LIST_TOOL_NAME: &str = "piping.inventory.list_resources";
@@ -77,7 +81,6 @@ const ACCESS_CONTROL_UPDATE_TOOL_NAME: &str = "piping.access_control.update_reso
 const ACCESS_CONTROL_DELETE_TOOL_NAME: &str = "piping.access_control.delete_resource";
 const ACCESS_CONTROL_BULK_TOOL_NAME: &str = "piping.access_control.bulk_resources";
 const CREATE_CONNECTION_SESSION_TOOL_NAME: &str = "piping.rest.create_connection_session";
-const CREATE_CONNECTION_SESSION_OPERATION_ID: &str = "create_connection_session";
 const CONNECTION_SESSIONS_PATH: &str = "/api/v1/connections/sessions";
 const HOST_SSH_OPEN_TOOL_NAME: &str = "piping.connection_target.ssh_open";
 const HOST_SSH_EXEC_TOOL_NAME: &str = "piping.connection_target.ssh_exec";
@@ -117,21 +120,33 @@ const MCP_REST_BLOCKED_PREFIXES: &[&str] = &[
     "/api/v1/proxy",
     "/api/v1/auth",
     "/api/v1/webhooks/netbox",
+    // Account credentials have owner-only REST guards, not delegated PAT scopes.
+    // Exposing token issuance here would let a narrow PAT act as its broader user.
+    "/api/v1/user/settings/api-tokens",
+    "/api/v1/user/settings/credentials",
 ];
-/// REST paths the generic `call_api` fallback tool must never expose.
+/// REST paths the MCP endpoint catalog must never expose.
 ///
 /// Every CCTV media path belongs here. Two reasons, and the second is the
 /// dangerous one: a binary body would be JSON-parsed into garbage, and — for
-/// the *streaming* paths — the caller acquires a media-plane slot plus a slice
-/// of the shared budget and holds both while the response accumulates toward
-/// the buffer cap, only to fail at the end. Repeated calls starve the plane for
-/// real viewers while returning nothing. `mcp_rest_catalog_excludes_every_cctv_media_path`
-/// pins this list against the contract so a newly added media route cannot
-/// silently reopen the hole.
+/// the *streaming* paths — a catalog caller acquires a media-plane slot plus a
+/// slice of the shared budget and holds both while the response accumulates
+/// toward the buffer cap, only to fail at the end. Repeated calls starve the
+/// plane for real viewers while returning nothing.
+/// `mcp_rest_catalog_excludes_every_cctv_media_path` pins this list against the
+/// contract so a newly added media route cannot silently reopen the hole.
 const MCP_REST_BLOCKED_EXACT_PATHS: &[&str] = &[
     "/api/v1/monitoring/sd",
-    // Binary JPEG response: the generic `call_api` tool would try to JSON-parse
-    // the image body, so keep the snapshot endpoint off the REST fallback catalog.
+    // Authenticated by a run-bound Sandbox job token, not a user/API-token session.
+    "/api/v1/monitoring/discovery/report",
+    // This handler explicitly rejects every principal except a playbook job token.
+    "/api/v1/inventory/collected-facts",
+    // Object cards use this address to navigate to the existing source page.
+    "/api/v1/sync/conflicts/object-link",
+    // Password changes belong to the authenticated account credential plane.
+    "/api/v1/user/settings/password",
+    // Binary JPEG response: a catalog caller would try to JSON-parse the image
+    // body, so keep the snapshot endpoint off the REST catalog.
     "/api/v1/cctv/{target_id}/snapshot",
     // Binary video response: same reason as snapshot — the exported clip is a
     // binary download, not JSON.
@@ -194,6 +209,7 @@ mod capabilities;
 mod catalog;
 mod contract;
 mod dispatch;
+mod domain_tools;
 mod host_ssh;
 mod host_visual;
 mod protocol;
@@ -213,6 +229,7 @@ use capabilities::*;
 use catalog::mcp_tools;
 use contract::*;
 use dispatch::handle_tool_call;
+use domain_tools::*;
 use host_ssh::*;
 use host_visual::*;
 use protocol::*;
@@ -226,7 +243,7 @@ use scoped_rest::*;
 use tool_model::*;
 use tools::{
     handle_access_control_tool_call, handle_cctv_archive_tool_call, handle_cctv_snapshot_tool_call,
-    handle_generic_rest_call, handle_host_ssh_tool_call, handle_host_vnc_tool_call,
+    handle_domain_tool_call, handle_host_ssh_tool_call, handle_host_vnc_tool_call,
     handle_inventory_tool_call, handle_scoped_rest_endpoint_tool_call,
 };
 use validation::*;
@@ -325,7 +342,7 @@ pub async fn mcp_handler(
                 "serverInfo": {
                     "name": "piping",
                     "title": "Piping MCP",
-                    "version": crate::PRODUCT_VERSION
+                    "version": piping_inventory_domain::PRODUCT_VERSION
                 },
                 "instructions": "Use piping.mcp.capabilities and resources/list first. Exposed tools and resources are token-scoped; interactive session creation requires connect:connection_target plus secret:connection_target for the target."
             }),
@@ -372,15 +389,6 @@ pub async fn mcp_handler(
     }
 }
 
-fn generic_rest_tool_descriptor() -> Value {
-    json!({
-        "name": GENERIC_REST_TOOL_NAME,
-        "title": "Call Piping REST API",
-        "description": "Call any allowed Piping REST endpoint through the existing API router. This tool is only exposed to API tokens with wildcard scopes for the full control-plane catalog; the underlying REST handler still performs RBAC and API-token scope checks.",
-        "inputSchema": generic_rest_call_schema()
-    })
-}
-
 fn has_visible_scoped_rest_endpoints(request_context: &RequestContext) -> bool {
     mcp_rest_endpoints()
         .iter()
@@ -407,85 +415,204 @@ fn scoped_rest_call_endpoint_tool_descriptor(request_context: &RequestContext) -
 
 fn visible_scoped_rest_endpoints(request_context: &RequestContext) -> Vec<McpRestEndpoint> {
     let mut endpoints = mcp_rest_endpoints()
-        .into_iter()
+        .iter()
         .filter(|endpoint| scoped_rest_endpoint_visible(request_context, endpoint))
+        .cloned()
         .collect::<Vec<_>>();
     endpoints.sort_by(|left, right| left.operation_id.cmp(&right.operation_id));
     endpoints.dedup_by(|left, right| left.operation_id == right.operation_id);
     endpoints
 }
 
+/// True when the token holds a read scope for at least one searchable category.
+///
+/// This is reachability only. Portal search has no single owning resource, so the
+/// category → read-resource table becomes "does this token carry an eligible read
+/// scope at all"; every provider still authorizes its own records from the
+/// caller's principal and token scope, so MCP grants nothing here.
+///
+/// It must test scope *presence*, not a row pattern: `allows_api_token_scope`
+/// with no resource id answers "does the pattern cover the whole collection",
+/// which is false for a token pinned to `inventory:<id>`. Such a token is exactly
+/// the one the REST search serves correctly — it reaches the providers, whose row
+/// predicates and collection guards decide the result — so the row-aware check
+/// would hide the operation from a caller that may use it.
+fn search_category_scope_allows(request_context: &RequestContext) -> bool {
+    piping_inventory_domain::search::domain::categories::any_category_scope(|resource_type| {
+        request_context.has_api_token_scope("read", resource_type)
+    })
+}
+
 fn scoped_rest_endpoint_visible(
     request_context: &RequestContext,
     endpoint: &McpRestEndpoint,
 ) -> bool {
+    if endpoint.authority == McpEndpointAuthority::AuthenticatedOwner {
+        return authenticated_owner_endpoint_allowed(request_context, endpoint);
+    }
+    if endpoint.authority == McpEndpointAuthority::DelegatedSearch {
+        // The category providers own the decision; MCP only keeps the operation
+        // listed for a token that can read at least one of them.
+        return search_category_scope_allows(request_context);
+    }
+    if let Some(call) = secret_field_call(endpoint) {
+        // The consumer type is only known once a call arrives, so the operation
+        // is listed when the token holds any scope the surface can require.
+        return secret_field_surface_scopes(call)
+            .into_iter()
+            .any(|(action, resource_type)| {
+                request_context.has_api_token_scope(action, resource_type)
+            });
+    }
+    if is_inventory_list_fields_endpoint(endpoint) {
+        return request_context.allows_api_token_scope("read", "inventory")
+            || request_context.allows_api_token_scope("read", "connection_target");
+    }
+    if endpoint.authority == McpEndpointAuthority::DataflowBulkAction {
+        return request_context.allows_api_token_scope("update", "inventory")
+            || request_context.allows_api_token_scope("delete", "inventory");
+    }
     if endpoint.operation_id == CCTV_CAPABILITIES_OPERATION_ID {
         return CCTV_SCOPE_ACTIONS
             .iter()
             .any(|action| request_context.has_api_token_scope(action, "cctv"));
     }
-    if endpoint.full_control_only {
-        return has_full_control_plane_scope(request_context);
-    }
-    if is_connection_session_create_endpoint(endpoint) {
+    if is_connection_session_interactive_endpoint(endpoint) {
         return has_host_interactive_session_scope(request_context);
     }
+    endpoint_scope_pair_visible(
+        request_context,
+        endpoint,
+        endpoint.action,
+        endpoint.resource_type,
+    ) && endpoint
+        .additional_scope
+        .is_none_or(|(action, resource_type)| {
+            endpoint_scope_pair_visible(request_context, endpoint, action, resource_type)
+        })
+}
+
+fn authenticated_owner_endpoint_allowed(
+    request_context: &RequestContext,
+    endpoint: &McpRestEndpoint,
+) -> bool {
+    endpoint.method == Method::GET
+        && endpoint.action == "read"
+        && endpoint.additional_scope.is_none()
+        && endpoint.rbac_precheck == McpRestRbacPrecheck::RestOwner
+        && request_context.require_authenticated_user_id().is_ok()
+}
+
+fn endpoint_scope_pair_visible(
+    request_context: &RequestContext,
+    endpoint: &McpRestEndpoint,
+    action: &str,
+    resource_type: &str,
+) -> bool {
     if let Some(resource_id) = endpoint.static_resource_id.as_deref() {
         return request_context.allows_api_token_scope_for_resource(
-            endpoint.action,
-            endpoint.resource_type,
+            action,
+            resource_type,
             Some(resource_id),
         );
     }
     match endpoint.resource_id_source {
-        ResourceIdSource::None => {
-            request_context.allows_api_token_scope(endpoint.action, endpoint.resource_type)
-        }
+        ResourceIdSource::None => request_context.allows_api_token_scope(action, resource_type),
         ResourceIdSource::PathParam { .. }
+        | ResourceIdSource::PathParamUuid { .. }
         | ResourceIdSource::QueryParam { .. }
         | ResourceIdSource::BodyPointer { .. } => {
-            request_context.has_api_token_scope(endpoint.action, endpoint.resource_type)
+            request_context.has_api_token_scope(action, resource_type)
         }
     }
 }
 
-fn mcp_rest_endpoint_for_operation_id(operation_id: &str) -> Option<McpRestEndpoint> {
-    mcp_rest_endpoints()
-        .into_iter()
-        .find(|endpoint| endpoint.operation_id == operation_id)
+fn endpoint_token_scope_allows(
+    request_context: &RequestContext,
+    endpoint: &McpRestEndpoint,
+    resource_id: Option<&str>,
+) -> bool {
+    if endpoint.authority == McpEndpointAuthority::AuthenticatedOwner {
+        return authenticated_owner_endpoint_allowed(request_context, endpoint);
+    }
+    if endpoint.authority == McpEndpointAuthority::DelegatedSearch {
+        // The operation is callable when the caller can read at least one
+        // searchable category; the REST route then omits every category the
+        // caller cannot read and never broadens visibility on its behalf.
+        return search_category_scope_allows(request_context);
+    }
+    let primary = if endpoint.operation_id == CCTV_CAPABILITIES_OPERATION_ID {
+        CCTV_SCOPE_ACTIONS.iter().any(|action| {
+            request_context.allows_api_token_scope_for_resource(action, "cctv", resource_id)
+        })
+    } else {
+        request_context.allows_api_token_scope_for_resource(
+            endpoint.action,
+            endpoint.resource_type,
+            resource_id,
+        )
+    };
+    primary
+        && endpoint
+            .additional_scope
+            .is_none_or(|(action, resource_type)| {
+                request_context.allows_api_token_scope_for_resource(
+                    action,
+                    resource_type,
+                    resource_id,
+                )
+            })
 }
 
-fn mcp_rest_endpoints() -> Vec<McpRestEndpoint> {
-    let mut endpoints = Vec::new();
-    endpoints.extend(mcp_tools().into_iter().map(endpoint_from_tool));
-    endpoints.extend(
-        STATIC_MCP_REST_ENDPOINTS
-            .iter()
-            .filter_map(endpoint_from_static),
-    );
-    endpoints.extend(inventory_rest_endpoints());
-    endpoints.extend(access_control_rest_endpoints());
-    let existing_paths = endpoints
+fn mcp_rest_endpoint_for_operation_id(operation_id: &str) -> Option<McpRestEndpoint> {
+    mcp_rest_endpoints()
         .iter()
-        .map(|endpoint| {
-            (
-                endpoint.method.as_str().to_ascii_uppercase(),
-                endpoint.path_template.clone(),
-            )
-        })
-        .collect::<HashSet<_>>();
-    endpoints.extend(
-        OPENAPI_REST_FALLBACK_ENDPOINTS
-            .iter()
-            .filter(|endpoint| {
-                !existing_paths.contains(&(
-                    endpoint.method.as_str().to_ascii_uppercase(),
-                    endpoint.path_template.clone(),
-                ))
-            })
-            .cloned(),
-    );
+        .find(|endpoint| endpoint.operation_id == operation_id)
+        .cloned()
+}
+
+/// The MCP endpoint catalog preserves distinct authorization operations.
+///
+/// The handwritten tools, static table and generated inventory/access-control
+/// routes own explicit permission metadata. OpenAPI supplies argument schemas,
+/// never a permission default for an unregistered route.
+static MCP_REST_ENDPOINTS: Lazy<Vec<McpRestEndpoint>> = Lazy::new(build_mcp_rest_endpoints);
+
+fn mcp_rest_endpoints() -> &'static [McpRestEndpoint] {
+    MCP_REST_ENDPOINTS.as_slice()
+}
+
+fn build_mcp_rest_endpoints() -> Vec<McpRestEndpoint> {
+    let mut endpoints = Vec::new();
+    let mut seen = HashSet::new();
+    for endpoint in mcp_tools()
+        .into_iter()
+        .map(endpoint_from_tool)
+        .chain(
+            STATIC_MCP_REST_ENDPOINTS
+                .iter()
+                .filter_map(endpoint_from_static),
+        )
+        .chain(inventory_rest_endpoints())
+        .chain(access_control_rest_endpoints())
+    {
+        if !openapi_rest_path_is_mcp_exposed(endpoint.method.as_str(), &endpoint.path_template) {
+            continue;
+        }
+        let key = endpoint_catalog_key(&endpoint);
+        if seen.insert(key) {
+            endpoints.push(endpoint);
+        }
+    }
     endpoints
+}
+
+fn endpoint_catalog_key(endpoint: &McpRestEndpoint) -> (String, String, String) {
+    (
+        endpoint.method.as_str().to_ascii_uppercase(),
+        endpoint.path_template.clone(),
+        endpoint.operation_id.clone(),
+    )
 }
 
 fn endpoint_from_tool(tool: McpRestTool) -> McpRestEndpoint {
@@ -504,7 +631,9 @@ fn endpoint_from_tool(tool: McpRestTool) -> McpRestEndpoint {
         resource_type: tool.resource_type,
         resource_id_source: tool.resource_id_source,
         static_resource_id: None,
-        full_control_only: false,
+        authority: McpEndpointAuthority::TokenScope,
+        additional_scope: None,
+        rbac_precheck: McpRestRbacPrecheck::Direct,
         input_schema: Some(input_schema),
     }
 }
@@ -516,9 +645,17 @@ fn is_connection_session_create_tool(tool: &McpRestTool) -> bool {
 }
 
 fn is_connection_session_create_endpoint(endpoint: &McpRestEndpoint) -> bool {
-    endpoint.operation_id == CREATE_CONNECTION_SESSION_OPERATION_ID
-        && endpoint.method == Method::POST
-        && endpoint.path_template == CONNECTION_SESSIONS_PATH
+    endpoint.method == Method::POST && endpoint.path_template == CONNECTION_SESSIONS_PATH
+}
+
+fn is_connection_session_interactive_endpoint(endpoint: &McpRestEndpoint) -> bool {
+    is_connection_session_create_endpoint(endpoint)
+        || (endpoint.method == Method::POST
+            && endpoint.path_template == "/api/v1/connections/sessions/{id}/resume")
+}
+
+fn is_inventory_list_fields_endpoint(endpoint: &McpRestEndpoint) -> bool {
+    endpoint.authority == McpEndpointAuthority::InventoryListFields
 }
 
 fn endpoint_from_static(endpoint: &StaticMcpRestEndpoint) -> Option<McpRestEndpoint> {
@@ -533,67 +670,29 @@ fn endpoint_from_static(endpoint: &StaticMcpRestEndpoint) -> Option<McpRestEndpo
         action: endpoint.action,
         resource_type: endpoint.resource_type,
         resource_id_source: endpoint.resource_id_source,
-        static_resource_id: None,
-        full_control_only: false,
+        static_resource_id: endpoint.static_resource_id.map(ToOwned::to_owned),
+        authority: endpoint.authority,
+        additional_scope: endpoint.additional_scope,
+        rbac_precheck: endpoint.rbac_precheck,
         input_schema: Some(input_schema),
     })
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "the OpenAPI document is parsed once in contract::OPENAPI_DOCUMENT from a compile-time include_str!, so a missing paths object is a programmer error caught the first time this fallback is built, never a runtime condition; the OpenAPI contract tests fail before such a document could ship"
-)]
-fn openapi_rest_fallback_endpoints() -> Vec<McpRestEndpoint> {
-    let paths = OPENAPI_DOCUMENT
-        .get("paths")
-        .and_then(Value::as_object)
-        .expect("the OpenAPI paths object");
-    let mut endpoints = Vec::new();
-    let mut seen_operation_ids = HashSet::new();
-
-    for (path_template, path_spec) in paths {
-        let Some(operations) = path_spec.as_object() else {
-            continue;
-        };
-        for (method_key, operation_spec) in operations {
-            let Ok(method) = method_from_str(method_key) else {
-                continue;
-            };
-            if !openapi_rest_fallback_path_allowed(method.as_str(), path_template.as_str()) {
-                continue;
-            }
-            let operation_id =
-                openapi_rest_fallback_operation_id(method.as_str(), path_template, operation_spec);
-            let operation_id = unique_operation_id(operation_id, &mut seen_operation_ids);
-            let input_schema = endpoint_input_schema(method.as_str(), path_template);
-            endpoints.push(McpRestEndpoint {
-                operation_id,
-                title: openapi_rest_fallback_title(method.as_str(), path_template, operation_spec),
-                description: openapi_rest_fallback_description(
-                    method.as_str(),
-                    path_template,
-                    operation_spec,
-                ),
-                method,
-                path_template: path_template.clone(),
-                action: openapi_rest_fallback_action(method_key),
-                resource_type: "rest",
-                resource_id_source: ResourceIdSource::None,
-                static_resource_id: None,
-                full_control_only: true,
-                input_schema: Some(input_schema),
-            });
-        }
-    }
-
-    endpoints
-}
-
-fn openapi_rest_fallback_path_allowed(method: &str, path_template: &str) -> bool {
+fn openapi_rest_path_is_mcp_exposed(method: &str, path_template: &str) -> bool {
     if !path_template.starts_with("/api/v1/") {
         return false;
     }
     if playbook_callback_path_is_mcp_blocked(method, path_template) {
+        return false;
+    }
+    if service_principal_path_is_mcp_blocked(path_template) {
+        return false;
+    }
+    // The shared dispatcher sends JSON only; advertising a multipart upload
+    // would promise an operation no arguments can actually invoke.
+    if method.eq_ignore_ascii_case("POST")
+        && path_template == "/api/v1/connections/sessions/{id}/files/upload"
+    {
         return false;
     }
     !mcp_rest_path_is_internal_or_protocol(path_template)
@@ -614,7 +713,22 @@ fn playbook_callback_path_is_mcp_blocked(method: &str, path_template: &str) -> b
             | "/api/v1/playbooks/run-groups/{group_id}/events"
             | "/api/v1/playbooks/run-groups/{group_id}/events/batch"
             | "/api/v1/playbooks/run-groups/{group_id}/completion-batch"
+            | "/api/v1/playbooks/run-groups/{group_id}/console/batch"
     )
+}
+
+/// Service principals are machine identities, never a human-PAT subject.
+///
+/// `ResourceType::ServicePrincipal` deliberately grants no action to a
+/// personal token (the `playbooks_service_principal_security` compliance pin
+/// locks that empty set), so the session-only settings plane can never be
+/// invoked by a token. Keep the whole route family outside the catalogue and
+/// dispatch boundary instead of advertising an operation no valid token can
+/// call. The cookie/session REST list, its schema and the server UI capabilities
+/// stay unchanged.
+fn service_principal_path_is_mcp_blocked(path_template: &str) -> bool {
+    path_template == "/api/v1/playbooks/service-principals"
+        || path_template.starts_with("/api/v1/playbooks/service-principals/")
 }
 
 fn mcp_rest_path_is_internal_or_protocol(path: &str) -> bool {
@@ -622,44 +736,6 @@ fn mcp_rest_path_is_internal_or_protocol(path: &str) -> bool {
         || MCP_REST_BLOCKED_PREFIXES
             .iter()
             .any(|blocked| path == *blocked || path.starts_with(&format!("{blocked}/")))
-}
-
-fn openapi_rest_fallback_action(method: &str) -> &'static str {
-    match method.trim().to_ascii_uppercase().as_str() {
-        "GET" => "read",
-        "POST" => "create",
-        "PUT" | "PATCH" => "update",
-        "DELETE" => "delete",
-        _ => "execute",
-    }
-}
-
-fn openapi_rest_fallback_operation_id(
-    method: &str,
-    path_template: &str,
-    operation_spec: &Value,
-) -> String {
-    let raw = operation_spec
-        .get("operationId")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{}_{}", method.to_ascii_lowercase(), path_template));
-    format!("rest.openapi.{}", operation_id_fragment(raw.as_str()))
-}
-
-fn unique_operation_id(operation_id: String, seen: &mut HashSet<String>) -> String {
-    if seen.insert(operation_id.clone()) {
-        return operation_id;
-    }
-    let mut suffix = 2usize;
-    loop {
-        let candidate = format!("{operation_id}_{suffix}");
-        if seen.insert(candidate.clone()) {
-            return candidate;
-        }
-        suffix += 1;
-    }
 }
 
 fn operation_id_fragment(value: &str) -> String {
@@ -680,38 +756,6 @@ fn operation_id_fragment(value: &str) -> String {
     } else {
         fragment
     }
-}
-
-fn openapi_rest_fallback_title(
-    method: &str,
-    path_template: &str,
-    operation_spec: &Value,
-) -> String {
-    operation_spec
-        .get("summary")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{} {}", method.to_ascii_uppercase(), path_template))
-}
-
-fn openapi_rest_fallback_description(
-    method: &str,
-    path_template: &str,
-    operation_spec: &Value,
-) -> String {
-    let description = operation_spec
-        .get("description")
-        .and_then(Value::as_str)
-        .or_else(|| operation_spec.get("summary").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("OpenAPI-backed REST operation.");
-    format!(
-        "{description} Full-control MCP fallback for {} {}.",
-        method.to_ascii_uppercase(),
-        path_template
-    )
 }
 
 fn inventory_rest_endpoints() -> Vec<McpRestEndpoint> {
@@ -751,7 +795,9 @@ fn inventory_rest_endpoints() -> Vec<McpRestEndpoint> {
                         resource_type: "inventory",
                         resource_id_source: ResourceIdSource::None,
                         static_resource_id: Some(inventory_entity_resource_id(route)),
-                        full_control_only: false,
+                        authority: McpEndpointAuthority::TokenScope,
+                        additional_scope: None,
+                        rbac_precheck: McpRestRbacPrecheck::Direct,
                     });
                 }
                 continue;
@@ -791,7 +837,9 @@ fn inventory_rest_endpoints() -> Vec<McpRestEndpoint> {
                 resource_type: "inventory",
                 resource_id_source: ResourceIdSource::None,
                 static_resource_id: Some(inventory_entity_resource_id(route)),
-                full_control_only: false,
+                authority: McpEndpointAuthority::TokenScope,
+                additional_scope: None,
+                rbac_precheck: McpRestRbacPrecheck::Direct,
             });
         }
     }
@@ -846,7 +894,9 @@ fn access_control_rest_endpoints() -> Vec<McpRestEndpoint> {
                 resource_type: route.resource_type,
                 resource_id_source,
                 static_resource_id: None,
-                full_control_only: false,
+                authority: McpEndpointAuthority::TokenScope,
+                additional_scope: None,
+                rbac_precheck: McpRestRbacPrecheck::Direct,
             });
         }
     }
@@ -1443,6 +1493,10 @@ async fn dispatch_rest_request(
     }
 
     let response = build_rest_router()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::rest::request_context::native_inventory_authority,
+        ))
         .with_state(state)
         .oneshot(request)
         .await
@@ -1649,7 +1703,7 @@ async fn record_mcp_tool_audit(
     auth_context: Option<&AuthContext>,
     request_context: &RequestContext,
     audit: McpToolAudit<'_>,
-) -> Result<(), crate::errors::AppError> {
+) -> Result<(), piping_inventory_domain::errors::AppError> {
     let McpToolAudit {
         tool_name,
         action,
@@ -1717,7 +1771,7 @@ fn mcp_audit_context(request_context: &RequestContext, decision: &str) -> AuditC
     let (outcome, authorization) = match decision {
         "success" | "allowed" => (AuditOutcome::Succeeded, Some(AuditDecision::Allowed)),
         "scope_denied" | "resource_denied" | "rest_denied" | "rbac_denied" | "owner_denied"
-        | "denied" => (AuditOutcome::Denied, Some(AuditDecision::Denied)),
+        | "consumer_denied" | "denied" => (AuditOutcome::Denied, Some(AuditDecision::Denied)),
         "dispatch_failed" | "rest_error" | "invalid_arguments" | "unknown_operation"
         | "rest_unknown" => (AuditOutcome::Failed, None),
         _ => (AuditOutcome::Unknown, None),
@@ -1753,8 +1807,10 @@ fn connection_target_id_from_resource_id(resource_id: Option<&str>) -> Option<&s
 fn mcp_tool_group(tool_name: &str) -> &'static str {
     if tool_name == MCP_CAPABILITIES_TOOL_NAME {
         "mcp"
-    } else if tool_name.starts_with("piping.rest.") || tool_name == GENERIC_REST_TOOL_NAME {
+    } else if tool_name.starts_with("piping.rest.") {
         "rest"
+    } else if let Some(domain) = domain_tool_group(tool_name) {
+        domain
     } else if tool_name.starts_with("piping.inventory.") {
         "inventory"
     } else if tool_name.starts_with("piping.access_control.") {
@@ -1871,6 +1927,7 @@ fn rest_decision(status: Option<u16>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::endpoint_catalog_key;
     use super::test_support::*;
     use super::{AuditDecision, AuditOutcome, mcp_audit_context, mcp_audit_target, rest_decision};
 
@@ -1955,6 +2012,68 @@ mod tests {
     }
 
     #[test]
+    fn mcp_rest_catalog_holds_one_entry_per_authorization_operation() {
+        let mut seen = HashSet::new();
+        for endpoint in mcp_rest_endpoints() {
+            assert!(
+                seen.insert(endpoint_catalog_key(endpoint)),
+                "duplicate catalog entry for {} {}",
+                endpoint.method,
+                endpoint.path_template
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_catalog_requires_explicit_authority_and_excludes_machine_callbacks() {
+        let tools = super::visible_tools(&full_context());
+        assert!(!tools.is_empty());
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool.get("name").and_then(serde_json::Value::as_str)
+                    != Some("piping.rest.call_api"))
+        );
+        for endpoint in mcp_rest_endpoints() {
+            assert_ne!(endpoint.resource_type, "rest", "{}", endpoint.operation_id);
+            assert!(
+                !endpoint.operation_id.starts_with("rest.openapi."),
+                "{}",
+                endpoint.operation_id
+            );
+            assert_ne!(
+                endpoint.path_template,
+                "/api/v1/monitoring/discovery/report"
+            );
+            assert_ne!(endpoint.path_template, "/api/v1/inventory/collected-facts");
+            assert_ne!(endpoint.path_template, "/api/v1/user/settings/password");
+            for prefix in [
+                "/api/v1/user/settings/api-tokens",
+                "/api/v1/user/settings/credentials",
+            ] {
+                assert!(!endpoint.path_template.starts_with(prefix));
+            }
+        }
+    }
+
+    #[test]
+    fn inventory_route_aliases_retain_action_specific_permissions() {
+        let update = mcp_rest_endpoint_for_operation_id("inventory.devices.bulk_mutate_update")
+            .expect("update bulk operation");
+        let delete = mcp_rest_endpoint_for_operation_id("inventory.devices.bulk_mutate_delete")
+            .expect("delete bulk operation");
+        assert_eq!(update.path_template, delete.path_template);
+        assert_eq!(update.action, "update");
+        assert_eq!(delete.action, "delete");
+        assert_eq!(
+            update.static_resource_id.as_deref(),
+            Some("inventory_entity:devices")
+        );
+        assert!(mcp_rest_endpoint_for_operation_id("inventory.devices.list").is_some());
+        assert!(mcp_rest_endpoint_for_operation_id("inventory.devices.get").is_some());
+    }
+
+    #[test]
     fn user_api_token_scope_catalog_includes_observe_connection_target() {
         assert!(
             user_api_token_scope_catalog_pairs()
@@ -1976,7 +2095,7 @@ mod tests {
             "api_token".to_string(),
             Some("192.0.2.10".to_string()),
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth::default(),
+            piping_inventory_domain::shared::request_context::RequestAuth::default(),
         );
 
         assert_eq!(

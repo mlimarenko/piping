@@ -20,9 +20,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::inventory_sync::{SourceEntity, SourceRecord};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
-pub const EXPORT_FORMAT_VERSION: u32 = 2;
+pub const EXPORT_FORMAT_VERSION: u32 = 3;
 pub const NETBOX_VERSION: &str = "4.7.1";
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// Independent expectations document for a snapshot attestation.
@@ -529,7 +529,11 @@ impl SourceAuthority {
 #[serde(deny_unknown_fields)]
 pub struct ExportManifest {
     pub format_version: u32,
+    /// Operational transport that produced the capture. It is not the durable
+    /// source identity.
     pub source_provider_id: Uuid,
+    /// Durable source domain used by bindings and live observation.
+    pub source_domain_id: Uuid,
     pub observed_netbox_version: String,
     pub exporter_source_sha: String,
     pub authority: SourceAuthority,
@@ -545,6 +549,7 @@ impl ExportManifest {
         if self.format_version != EXPORT_FORMAT_VERSION
             || self.observed_netbox_version != NETBOX_VERSION
             || self.source_provider_id.is_nil()
+            || self.source_domain_id.is_nil()
             || self.exporter_source_sha.len() != 40
             || !self
                 .exporter_source_sha
@@ -713,6 +718,7 @@ mod tests {
         ExportManifest {
             format_version: EXPORT_FORMAT_VERSION,
             source_provider_id: Uuid::from_u128(1),
+            source_domain_id: Uuid::from_u128(2),
             observed_netbox_version: NETBOX_VERSION.into(),
             exporter_source_sha: "6b53415ba3ebed45b55d08d2c5e15d766f2dd2c1".into(),
             authority: SourceAuthority::live_capture(),

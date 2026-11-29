@@ -25,7 +25,7 @@ CORE_APPS = [
 ]
 
 # The shipped contract is a security policy, not an operator-provided allowlist.
-CONTRACT_SHA256 = "c986ea985b7b7c70833da311a6659e8d9109c60e67ad8a8ea724e8a41e3a4443"
+CONTRACT_SHA256 = "4165c0218a5393a5903c6eea7c02d92241cb94fc2c42586fd8f9066ae7a24042"
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
@@ -211,6 +211,28 @@ def approved_definition_names(plan):
 
 
 def output_field(spec, value):
+    if spec.get("value_shape") == "vlan_id_ranges":
+        if not isinstance(value, list):
+            raise ValueError("invalid VLAN ID ranges")
+        ranges = []
+        for item in value:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                lower, upper = item
+            else:
+                lower = getattr(item, "lower", None)
+                upper = getattr(item, "upper", None)
+                lower_inc = getattr(item, "lower_inc", None)
+                upper_inc = getattr(item, "upper_inc", None)
+                if (getattr(item, "isempty", None) is not False
+                        or type(lower_inc) is not bool or type(upper_inc) is not bool
+                        or type(lower) is not int or type(upper) is not int):
+                    raise ValueError("invalid VLAN ID range")
+                lower += not lower_inc
+                upper -= not upper_inc
+            if type(lower) is not int or type(upper) is not int or not 1 <= lower <= upper <= 4094:
+                raise ValueError("invalid VLAN ID range")
+            ranges.append([lower, upper])
+        value = ranges
     if spec.get("value_shape") == "cable_termination_positions":
         if value is not None and (not isinstance(value, list) or any(
                 type(position) is not int or not 1 <= position <= 1024 for position in value)):
@@ -233,11 +255,15 @@ def output_field(spec, value):
 
 
 def validate_export_array(model, field, spec):
-    if spec.get("value_shape") != "cable_termination_positions":
+    shape = spec.get("value_shape")
+    if shape not in ("cable_termination_positions", "vlan_id_ranges"):
         return
-    if (model._meta.label_lower != "dcim.cabletermination" or field.name != "positions"
+    expected = (("dcim.cabletermination", "positions", "PositiveSmallIntegerField")
+                if shape == "cable_termination_positions"
+                else ("ipam.vlangroup", "vid_ranges", "IntegerRangeField"))
+    if (model._meta.label_lower != expected[0] or field.name != expected[1]
             or field.__class__.__name__ != "ArrayField"
-            or field.base_field.__class__.__name__ != "PositiveSmallIntegerField"):
+            or field.base_field.__class__.__name__ != expected[2]):
         raise ValueError("unsupported exported array field")
 
 

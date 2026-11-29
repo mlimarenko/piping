@@ -291,8 +291,8 @@ pub(super) fn resource_patterns_have_known_intersection(left: &str, right: &str)
     if left == "*" || right == "*" || left == right {
         return true;
     }
-    crate::contexts::access_control::domain::matches_resource_pattern(left, right)
-        || crate::contexts::access_control::domain::matches_resource_pattern(right, left)
+    piping_inventory_domain::access_control::domain::matches_resource_pattern(left, right)
+        || piping_inventory_domain::access_control::domain::matches_resource_pattern(right, left)
 }
 
 pub(super) fn tool_visible(request_context: &RequestContext, tool: &McpRestTool) -> bool {
@@ -304,19 +304,12 @@ pub(super) fn tool_visible(request_context: &RequestContext, tool: &McpRestTool)
             request_context.allows_api_token_scope(tool.action, tool.resource_type)
         }
         ResourceIdSource::PathParam { .. }
+        | ResourceIdSource::PathParamUuid { .. }
         | ResourceIdSource::QueryParam { .. }
         | ResourceIdSource::BodyPointer { .. } => {
             request_context.has_api_token_scope(tool.action, tool.resource_type)
         }
     }
-}
-
-pub(super) fn has_full_control_plane_scope(request_context: &RequestContext) -> bool {
-    user_api_token_scope_catalog_pairs()
-        .iter()
-        .all(|(action, resource_type)| {
-            request_context.allows_api_token_scope(action_key(action), resource_type.as_str())
-        })
 }
 
 #[cfg(test)]

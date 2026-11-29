@@ -134,9 +134,7 @@ export async function initChrome({ onLanguageChange } = {}) {
     }
   };
   wireLanguageSelects(onLanguageChange);
-  wireLogoMenu();
   wireTopbarActions();
-  wireWindowControls();
   wireDragRegions();
   wireResizeHandles();
 }
@@ -165,11 +163,7 @@ function applyLanguage(language) {
     );
   });
 
-  document.querySelectorAll("[data-i18n-title]").forEach((node) => {
-    const value = translations[language]?.[node.dataset.i18nTitle] || translations.en[node.dataset.i18nTitle] || "";
-    node.setAttribute("title", value);
-    node.setAttribute("aria-label", value);
-  });
+  renderControls();
 }
 
 function wireLanguageSelects(onLanguageChange) {
@@ -225,35 +219,26 @@ function toggleBootstrapMenu(trigger) {
   });
 }
 
-function wireLogoMenu() {
-  const trigger = document.querySelector("[data-menu-trigger]");
-  if (!trigger) {
-    return;
-  }
-  trigger.setAttribute("aria-haspopup", "menu");
-  trigger.setAttribute("aria-expanded", "false");
-  trigger.addEventListener("click", (event) => {
-    event.stopPropagation();
-    toggleBootstrapMenu(trigger);
-  });
-}
-
-function wireWindowControls() {
-  document.querySelectorAll("[data-window-action]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      if (!invoke) {
-        return;
-      }
-
-      if (button.dataset.windowAction === "minimize") {
-        await invoke("minimize_window");
-      } else if (button.dataset.windowAction === "toggle-maximize") {
-        await invoke("toggle_maximize_window");
-      } else if (button.dataset.windowAction === "close") {
-        await invoke("close_window");
-      }
+function renderControls() {
+  const controls = [
+    ["menu", "app.menu", "", null],
+    ["minimize", "window.minimize", "-", "minimize_window"],
+    ["toggle-maximize", "window.maximize", "□", "toggle_maximize_window"],
+    ["close", "window.close", "×", "close_window"],
+  ];
+  for (const [id, key, text, command] of controls) {
+    const host = document.querySelector(`[data-desktop-control="${id}"]`);
+    if (!host) continue;
+    const label = t(key);
+    window.PipingDesktopControls.renderDesktopControl(host, {
+      className: id === "menu" ? "logo-menu-trigger" : `window-control${id === "close" ? " window-control-close" : ""}`,
+      label, hint: label, text, menu: id === "menu", logo: "./favicon.svg",
+      onClick: (button) => {
+        if (id === "menu") toggleBootstrapMenu(button);
+        else if (invoke) void invoke(command);
+      },
     });
-  });
+  }
 }
 
 function wireDragRegions() {

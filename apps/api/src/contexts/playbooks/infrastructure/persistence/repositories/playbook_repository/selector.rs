@@ -1,5 +1,5 @@
 use crate::contexts::playbooks::domain::PlaybookRun;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder};
 use std::collections::HashSet;
@@ -177,7 +177,11 @@ pub(super) fn push_connection_protocol_predicate(
 }
 
 pub(super) fn run_event_host(run: &PlaybookRun) -> Option<String> {
-    Some(run.hostname.trim())
+    normalize_run_event_host(&run.hostname)
+}
+
+pub(super) fn normalize_run_event_host(hostname: &str) -> Option<String> {
+    Some(hostname.trim())
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
 }

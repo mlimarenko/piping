@@ -7,8 +7,8 @@ use crate::contexts::licensing::domain::state::LicenseLifecycleState;
 use crate::contexts::licensing::infrastructure::repositories::{
     LicensingRepository, SeatLedgerEvent, SeatLedgerRepository,
 };
-use crate::contexts::shared::domain::reason_codes;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::domain::reason_codes;
 
 use super::{DEFAULT_MAX_SEATS, LicensingService, effective_stored_entitlement};
 

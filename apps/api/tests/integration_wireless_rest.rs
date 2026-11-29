@@ -76,7 +76,7 @@ async fn assert_list_sort_contract(
     app: &axum::Router,
     cookie: Option<&str>,
     path: &str,
-    columns: &[piping_backend::contexts::shared::list_query::ListColumn],
+    columns: &[piping_inventory_domain::shared::list_query::ListColumn],
 ) -> TestResult {
     for column in columns.iter().filter(|column| column.sort_sql.is_some()) {
         for order in ["asc", "desc"] {
@@ -345,7 +345,7 @@ fn wireless_openapi_registers_native_operations() -> TestResult {
 
 #[test]
 fn wireless_list_query_parameters_match_each_kind_registry() -> TestResult {
-    use piping_backend::contexts::inventory::infrastructure::persistence::repositories::wireless::WirelessKind;
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::wireless::WirelessKind;
     use std::collections::BTreeSet;
     use utoipa::OpenApi;
 
@@ -399,7 +399,7 @@ async fn exercise(url: &str) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     let mut redis =
@@ -826,7 +826,7 @@ async fn exercise(url: &str) -> TestResult {
         )
         .await?;
     }
-    use piping_backend::contexts::inventory::infrastructure::persistence::repositories::{
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::{
         dcim::interface_repository, wireless,
     };
     for (path, columns) in [

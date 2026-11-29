@@ -1,11 +1,23 @@
-import { createRef } from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRef, type ReactElement } from "react";
+import { fireEvent, render as renderWithProvider, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
+import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 import RowActions from "./RowActions";
 
+const render = (ui: ReactElement) => renderWithProvider(ui, {
+  wrapper: ({ children }) => <TooltipProvider delayDuration={0}>{children}</TooltipProvider>,
+});
+
 describe("RowActions", () => {
+  it("shows an accessible hint on focus without a browser title", async () => {
+    render(<RowActions label="Actions for router"><DropdownMenuItem>View</DropdownMenuItem></RowActions>);
+    const trigger = screen.getByRole("button", { name: "Actions for router" });
+    expect(trigger.closest("[title]")).toBeNull();
+    fireEvent.focus(trigger);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Actions for router");
+  });
   it("opens by keyboard, skips disabled children, invokes an action and returns focus", async () => {
     const ref = createRef<HTMLButtonElement>();
     const edit = vi.fn();

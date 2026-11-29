@@ -400,8 +400,11 @@ async fn profile_preview_uses_unsaved_target_and_can_clear_saved_target_without_
 #[tokio::test]
 #[ignore]
 async fn monitoring_profile_job_and_target_conflict_is_rejected() {
-    let (app, cookie, _pool) = admin_router_and_cookie().await;
+    let (app, cookie, pool) = admin_router_and_cookie().await;
     let suffix = unique_suffix();
+    let (host_id, _) = seed_device(&pool, &format!("itest-conflict-{suffix}"))
+        .await
+        .expect("seed host");
     let node = exporter_id(&app, &cookie, "node").await;
     let process = exporter_id(&app, &cookie, "process").await;
 
@@ -434,8 +437,36 @@ async fn monitoring_profile_job_and_target_conflict_is_rejected() {
         .expect("second profile id")
         .to_string();
 
-    let apply_body = serde_json::json!({
+    // Multi-host scopes must reject explicit target overrides (PIP-263).
+    let global_explicit = serde_json::json!({
         "scope_type": "global",
+        "target": "duplicate.example",
+    })
+    .to_string();
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("/api/v1/monitoring/profiles/{first_id}/apply"),
+        Some(&global_explicit),
+        Some(&cookie),
+    )
+    .await
+    .expect("apply global explicit target");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "multi-host explicit target must be rejected: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("static target group"),
+        "rejection must guide operator to static target groups: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let apply_body = serde_json::json!({
+        "scope_type": "connection_target",
+        "scope_id": host_id,
         "target": "duplicate.example",
     })
     .to_string();

@@ -223,6 +223,18 @@ describe("TreeNodeInspector", () => {
     expect(screen.getByRole("button", { name: "Info" })).toHaveAttribute("aria-expanded", "false");
   });
 
+  it("shows host field provenance in the details section", () => {
+    inspectorMocks.useEntityDetail.mockReturnValue({ data: {
+      resource: { id: testUuid("host"), name: "Host" },
+      raw: { collected_host_fields: [{ field: "serial", owned: false, source_kind: "playbook_run", source_id: "01900000-0000-7000-8000-000000000001", observed_at: "2026-01-01T00:00:00Z" }] },
+    }, isLoading: false });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id: "host", name: "Host", host: { id: testUuid("host"), name: "Host", targetKind: "device" } }} onClose={() => {}} />);
+    act(() => { vi.advanceTimersByTime(100); });
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Serial — Changed since collection")).toBeInTheDocument();
+    expect(screen.getByText(/Last collection source:/)).toBeInTheDocument();
+  });
+
   it("renders tenant group nodes without crashing", () => {
     renderWithClient(
       <TreeNodeInspector
@@ -614,6 +626,23 @@ describe("TreeNodeInspector", () => {
 
     if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
     else Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  it.each(["device", "virtual_machine"] as const)("keeps %s context out of Details and retains its own section", (targetKind) => {
+    const entityId = testUuid("context-host");
+    inspectorMocks.useEntityDetail.mockReturnValue({
+      data: { resource: { id: entityId, name: "srv-1" }, raw: { id: entityId, extra_note: "visible detail", local_context_data: { context_only: "saved" } } },
+      isLoading: false,
+    });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id: "host-1", name: "srv-1", host: {
+      id: testUuid("host-1"), name: "srv-1", targetKind,
+      ...(targetKind === "device" ? { deviceId: entityId } : { vmId: entityId }),
+    }, hosts: [] }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("visible detail")).toBeInTheDocument();
+    expect(screen.queryByText("Local Context Data")).not.toBeInTheDocument();
+    expect(screen.queryByText(/context_only/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Config context" })).toBeInTheDocument();
   });
 
   it("links host rack detail to the rack inventory record and copies the linked value", () => {

@@ -19,9 +19,9 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::application::{EffectiveUserLayout, LayoutProfile};
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::{EffectiveUserLayout, LayoutProfile};
 
 use super::super::{ensure_access, parse_required_string};
 

@@ -6,6 +6,7 @@ import { Button } from "@/shared/ui-primitives/button";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import type { InventoryEntityKey } from "@/shared/api/types";
 import { CommandPickerContent, CommandPickerInline } from "@/shared/ui-shared/CommandPicker";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 
 export interface EntityPickerOption {
   id: string;
@@ -99,7 +100,7 @@ const EntityPicker = ({
     [open, options],
   );
 
-  const trigger = (
+  const triggerButton = (
     <Button
       id={id}
       aria-invalid={invalid}
@@ -112,11 +113,9 @@ const EntityPicker = ({
       disabled={disabled || loading}
       className="h-9 w-full min-w-0 justify-between px-3 text-left text-sm font-normal"
       onClick={() => setOpen((current) => !current)}
-      title={selected ? keywordsOf(selected).join(" · ") : placeholderText}
     >
-      <span className={cn("min-w-0 truncate", !selected && "text-muted-foreground")}>
-        {selected?.name ?? placeholderText}
-      </span>
+      {selected ? <span className="min-w-0 truncate">{selected.name}</span>
+        : <TooltipText className="text-muted-foreground">{placeholderText}</TooltipText>}
       {loading ? (
         <Loader2 className="ml-2 h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
       ) : (
@@ -124,6 +123,9 @@ const EntityPicker = ({
       )}
     </Button>
   );
+  const trigger = selected && !disabled && !loading
+    ? <Hint content={keywordsOf(selected).join(" · ")}>{triggerButton}</Hint>
+    : triggerButton;
 
   return (
     <div className={cn("grid gap-2", onRequestCreate && !disabled && "grid-cols-[minmax(0,1fr)_2.25rem]")} data-entity-picker-root="">
@@ -157,7 +159,7 @@ const EntityPicker = ({
           </CommandPickerContent>
         </CommandPickerInline>
       </div>
-      {onRequestCreate && entity && !disabled && <Button
+      {onRequestCreate && entity && !disabled && <Hint content={t("inventory.resources.form.createNew")}><Button
         type="button"
         variant="outline"
         size="icon"
@@ -167,11 +169,10 @@ const EntityPicker = ({
           onRequestCreate(entity);
         }}
         disabled={disabled}
-        title={t("inventory.resources.form.createNew")}
         aria-label={`${t("inventory.resources.form.createNew")} ${label}`}
       >
         <Plus className="h-3.5 w-3.5" />
-      </Button>}
+      </Button></Hint>}
     </div>
   );
 };

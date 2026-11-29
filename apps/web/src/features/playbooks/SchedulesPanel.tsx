@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Pencil, Trash2 } from "lucide-react";
 
 import DataTable, { type Column, type DataTableSortState } from "@/shared/ui-shared/DataTable";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import type { TablePaginationProps } from "@/shared/ui-shared/Pagination";
 import { Badge } from "@/shared/ui-primitives/badge";
 import RowActions from "@/shared/ui-shared/RowActions";
@@ -39,6 +40,8 @@ export function SchedulesPanel({
   onToggle,
   onDelete,
   togglingId,
+  search,
+  onSearchChange,
   emptyState,
 }: Readonly<{
   schedules: PlaybookSchedule[];
@@ -55,6 +58,8 @@ export function SchedulesPanel({
   onToggle: (schedule: PlaybookSchedule, enabled: boolean) => void;
   onDelete: (schedule: PlaybookSchedule) => void;
   togglingId: string | null;
+  search: string;
+  onSearchChange: (value: string) => void;
   emptyState?: ReactNode;
 }>) {
   const { t } = useTranslation();
@@ -160,7 +165,7 @@ export function SchedulesPanel({
             <Switch
               checked={schedule.enabled}
               disabled={togglingId === schedule.id}
-              onCheckedChange={(checked) => onToggle(schedule, checked)}
+              onCheckedChange={(checked) => checked ? onEdit(schedule) : onToggle(schedule, false)}
               aria-label={t("playbooks.page.schedules.toggle")}
             />
           )}
@@ -214,6 +219,13 @@ export function SchedulesPanel({
       columnFilters={sanitizedColumnFilters}
       onColumnFilterChange={onColumnFilterChange}
       pagination={pagination}
+      toolbar={
+        <SearchInput
+          value={search}
+          onValueChange={onSearchChange}
+          placeholder={t("playbooks.page.schedules.searchPlaceholder")}
+        />
+      }
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.schedules")} />}
     />
   );

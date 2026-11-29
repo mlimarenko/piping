@@ -1,4 +1,4 @@
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;

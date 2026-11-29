@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@/shared/i18n";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
+import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 
 import DataTable from "./DataTable";
 import RowActions from "./RowActions";
@@ -290,7 +291,7 @@ describe("DataTable row selection and interaction", () => {
     const onRowClick = vi.fn();
     const remove = vi.fn();
     render(
-      <DataTable
+      <TooltipProvider><DataTable
         columns={[
           ...columns,
           { key: "actions", label: "Actions", render: () => (
@@ -302,7 +303,7 @@ describe("DataTable row selection and interaction", () => {
         data={selectRows.slice(0, 1)}
         getRowKey={(row) => row.id}
         onRowClick={onRowClick}
-      />,
+      /></TooltipProvider>,
     );
     const trigger = screen.getByRole("button", { name: "Actions for Alpha" });
     const row = trigger.closest("tr");

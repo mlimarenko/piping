@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@/shared/i18n";
 import i18n from "@/shared/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -66,13 +66,13 @@ function sampleHealth(): ConnectionSessionHealth {
   };
 }
 
-function renderHealthBar() {
+function renderHealthBar(onConnectionLost?: () => void) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <SessionHealthBar sessionId="session-1" viewerStatus="connected" />
+      <SessionHealthBar sessionId="session-1" viewerStatus="connected" onConnectionLost={onConnectionLost} />
     </QueryClientProvider>,
   );
 }
@@ -100,6 +100,62 @@ describe("SessionHealthBar rendering", () => {
     expect(bar).toHaveAccessibleName(/Вы - Piping - grad прокси - хост/);
     expect(bar).toHaveAccessibleName(/Piping - grad прокси: Хорошо/);
     expect(bar).toHaveAccessibleName(/grad прокси - хост: Хорошо/);
+  });
+
+  it("stops polling once the backend reports a terminal session", async () => {
+    mockedGetSessionHealth.mockResolvedValue({
+      ...sampleHealth(),
+      state: "disconnected",
+      reason_code: "session_disconnected",
+    });
+
+    renderHealthBar();
+
+    await waitFor(() => expect(mockedGetSessionHealth).toHaveBeenCalledTimes(1));
+    // About one and a half poll intervals: a live session would have asked again.
+    await new Promise((resolve) => setTimeout(resolve, 1_400));
+    expect(mockedGetSessionHealth).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the lost connection from the single terminal snapshot that stops polling", async () => {
+    const onConnectionLost = vi.fn();
+    mockedGetSessionHealth.mockResolvedValue({
+      ...sampleHealth(),
+      state: "disconnected",
+      reason_code: "session_disconnected",
+    });
+
+    renderHealthBar(onConnectionLost);
+
+    // A confirmed ended session stops polling at once, so the debounce counter
+    // can never reach its threshold; the loss must come from this snapshot.
+    await waitFor(() => expect(onConnectionLost).toHaveBeenCalledTimes(1));
+    expect(mockedGetSessionHealth).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the debounce for an unavailable dependency that is not a terminal session", async () => {
+    const onConnectionLost = vi.fn();
+    mockedGetSessionHealth.mockResolvedValue({
+      ...sampleHealth(),
+      state: "disconnected",
+      reason_code: "proxy_metrics_unavailable",
+    });
+
+    renderHealthBar(onConnectionLost);
+
+    await waitFor(() => expect(mockedGetSessionHealth.mock.calls.length).toBeGreaterThan(1), {
+      timeout: 2_500,
+    });
+    expect(onConnectionLost).not.toHaveBeenCalled();
+  });
+
+  it("keeps polling while the session is still live", async () => {
+    renderHealthBar();
+
+    await waitFor(() => expect(mockedGetSessionHealth).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockedGetSessionHealth.mock.calls.length).toBeGreaterThan(1), {
+      timeout: 3_000,
+    });
   });
 
   it("opens the health details from the compact trigger and dismisses with Escape", async () => {

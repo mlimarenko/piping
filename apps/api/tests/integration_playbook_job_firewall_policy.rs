@@ -13,10 +13,17 @@ mod project_workspace;
 
 use axum::http::StatusCode;
 use piping_backend::app::AppState;
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
-use piping_backend::contexts::playbooks::domain::{InventorySelection, ResolvedTarget};
+use piping_backend::contexts::playbooks::application::CreateArtifactInput;
+use piping_backend::contexts::playbooks::domain::{
+    InventorySelection, JobTokenAudience, ResolvedTarget,
+};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::mutation_context::InventoryMutationContext;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -24,10 +31,466 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const POLICY: &str = "/api/v1/inventory/dataflows/firewall-policy";
 const VM_TYPES: &str = "/api/v1/inventory/virtual-machine-types";
 
+fn response_shape(body: &[u8]) -> String {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(object)) => {
+            format!("json object keys: {:?}", object.keys().collect::<Vec<_>>())
+        }
+        Ok(Value::Array(array)) => format!("json array length: {}", array.len()),
+        Ok(_) => "json scalar".to_string(),
+        Err(_) => format!("non-json body, {} bytes", body.len()),
+    }
+}
+
+async fn wait_for_gate(
+    pool: &PgPool,
+    gate_pid: i32,
+    query_pattern: &str,
+    stage: &str,
+    task: &mut tokio::task::JoinHandle<TestResult<(StatusCode, Vec<u8>)>>,
+) -> TestResult {
+    let wait = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "WITH RECURSIVE blocked(pid) AS (SELECT $1::int UNION SELECT a.pid FROM pg_stat_activity a JOIN blocked b ON b.pid = ANY(pg_blocking_pids(a.pid))) SELECT EXISTS (SELECT 1 FROM pg_stat_activity a JOIN blocked b ON b.pid = a.pid WHERE a.pid <> $1 AND a.query LIKE $2)",
+            )
+            .bind(gate_pid).bind(query_pattern).fetch_one(pool).await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        result = task => {
+            let (status, body) = result??;
+            Err(format!("{stage}: request completed before lock boundary: status {status}, {}", response_shape(&body)).into())
+        }
+        result = tokio::time::timeout(std::time::Duration::from_secs(20), wait) => {
+            match result {
+                Ok(result) => result.map_err(Into::into),
+                Err(_) => {
+                    let locks: Vec<(i32, Option<String>, Option<String>, Vec<i32>)> = sqlx::query_as(
+                        "SELECT pid, wait_event_type, wait_event, pg_blocking_pids(pid) FROM pg_stat_activity WHERE datname = current_database() AND (pid = $1 OR wait_event_type = 'Lock') ORDER BY pid LIMIT 20",
+                    ).bind(gate_pid).fetch_all(pool).await?;
+                    Err(format!("{stage}: lock boundary timed out; (pid, wait type, wait event, blockers): {locks:?}").into())
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis fixtures"]
+async fn collected_facts_and_group_callback_serialize_without_deadlock() -> TestResult {
+    use piping_backend::contexts::playbooks::application::playbook_service::PlaybookRunGroupEventListFilter;
+    use piping_backend::contexts::playbooks::infrastructure::persistence::{
+        PlaybookRepository, SqlxPlaybookRepository,
+    };
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+
+    let harness = isolated_app::harness("pip559_ingest_callback", 6).await?;
+    let pool = &harness.state.db_pool;
+    let (device, _) = common::seed_device(pool, "pip559-ingest-callback").await?;
+    let admin: Uuid = sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
+        .bind(common::TEST_ADMIN_USERNAME)
+        .fetch_one(pool)
+        .await?;
+    let run = seed_run(pool, "pip559", device, Some(admin), None).await?;
+    // seed_run normally uses a distinct source; this test ingests into the device.
+    sqlx::query("UPDATE playbook_run SET source_id = $2, hostname = $3 WHERE id = $1")
+        .bind(run)
+        .bind(device)
+        .bind("  concurrent-host  ")
+        .execute(pool)
+        .await?;
+    let group: Uuid = sqlx::query_scalar("SELECT run_group_id FROM playbook_run WHERE id = $1")
+        .bind(run)
+        .fetch_one(pool)
+        .await?;
+    let ingest_token = job_token(
+        &harness.state,
+        run,
+        &["inventory:create", "inventory:update"],
+    )
+    .await?;
+    let group_token_id = Uuid::now_v7();
+    let secret = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    let group_token = format!("pjt_{group_token_id}_{secret}");
+    sqlx::query("INSERT INTO playbook_run_group_callback_token (id, run_group_id, token_hash, token_prefix, status, expires_at) VALUES ($1, $2, $3, $4, 'active', now() + interval '1 hour')")
+        .bind(group_token_id)
+        .bind(group)
+        .bind(hex::encode(Sha256::digest(group_token.as_bytes())))
+        .bind(format!("pjt_{}", &secret[..8]))
+        .execute(pool)
+        .await?;
+
+    let mut gate = pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE")
+        .bind(group)
+        .execute(&mut *gate)
+        .await?;
+
+    let ingest_body = json!({
+        "run_group_id": group, "run_id": run, "connection_target_id": device,
+        "inventory_kind": "device", "inventory_id": device,
+        "hardware": {"serial": "pip559-serial"}
+    })
+    .to_string();
+    let ingest_app = harness.app.clone();
+    let mut ingest = tokio::spawn(async move {
+        common::request_with_auth(
+            &ingest_app,
+            "POST",
+            "/api/v1/inventory/collected-facts",
+            Some(&ingest_body),
+            None,
+            Some(&ingest_token),
+        )
+        .await
+    });
+
+    // Wait for the real ingest transaction to reach its group lock, not merely
+    // for a task to be scheduled. Its run row must still be freely lockable.
+    wait_for_gate(
+        pool,
+        gate_pid,
+        "SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE",
+        "ingest group lock",
+        &mut ingest,
+    )
+    .await?;
+    let mut probe = pool.begin().await?;
+    sqlx::query("SELECT id FROM playbook_run WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(run)
+        .execute(&mut *probe)
+        .await?;
+    probe.rollback().await?;
+
+    let callback_body = json!({"batch_id": Uuid::now_v7(), "events": [{
+        "run_id": run, "host": "concurrent-host", "event_kind": "stdout",
+        "event_type": "console_line", "message": "concurrent callback", "payload": {}
+    }]})
+    .to_string();
+    let callback_uri = format!("/api/v1/playbooks/run-groups/{group}/events/batch");
+    let callback_app = harness.app.clone();
+    let mut callback = tokio::spawn(async move {
+        common::request_with_auth(
+            &callback_app,
+            "POST",
+            &callback_uri,
+            Some(&callback_body),
+            None,
+            Some(&group_token),
+        )
+        .await
+    });
+    wait_for_gate(
+        pool,
+        gate_pid,
+        "%FROM playbook_run_group_callback_token AS callback_token%",
+        "callback group lock",
+        &mut callback,
+    )
+    .await?;
+    gate.commit().await?;
+
+    let ((ingest_status, ingest_response), (callback_status, callback_response)) =
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (a, b) = tokio::join!(ingest, callback);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((a??, b??))
+        })
+        .await
+        .map_err(|_| "ingest and callback completion timed out")??;
+    assert_eq!(
+        ingest_status,
+        StatusCode::OK,
+        "{}",
+        response_shape(&ingest_response)
+    );
+    assert_eq!(
+        callback_status,
+        StatusCode::CREATED,
+        "{}",
+        response_shape(&callback_response)
+    );
+    let serial: String = sqlx::query_scalar("SELECT serial FROM dcim_device WHERE id = $1")
+        .bind(device)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(serial, "pip559-serial");
+    let repo = SqlxPlaybookRepository::new(pool.clone());
+    let events = repo
+        .list_run_group_events(
+            group,
+            PlaybookRunGroupEventListFilter {
+                host: Some("concurrent-host".to_string()),
+                ..Default::default()
+            },
+            100,
+            0,
+        )
+        .await?
+        .items;
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let receipt = events
+        .iter()
+        .find(|event| event.server_verified_ingest)
+        .expect("verified ingest receipt");
+    assert_eq!(receipt.host.as_deref(), Some("concurrent-host"));
+    assert_eq!(receipt.payload["connection_target_id"], json!(device));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| !event.server_verified_ingest && event.event_type == "console_line")
+            .count(),
+        1
+    );
+    let active: bool = sqlx::query_scalar(
+        "SELECT status = 'active' AND revoked_at IS NULL FROM playbook_job_token WHERE run_id = $1",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await?;
+    assert!(active);
+    let group_authority: bool = sqlx::query_scalar(
+        "SELECT status = 'active' FROM playbook_run_group_callback_token WHERE id = $1",
+    )
+    .bind(group_token_id)
+    .fetch_one(pool)
+    .await?;
+    assert!(group_authority);
+    let sequence: i64 =
+        sqlx::query_scalar("SELECT event_sequence_counter FROM playbook_run_group WHERE id = $1")
+            .bind(group)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(sequence, 2);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
 struct Actor {
     id: Uuid,
     username: String,
     cookie: String,
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis fixtures"]
+async fn timeout_reaper_skips_group_held_ahead_of_ingest() -> TestResult {
+    use piping_backend::contexts::playbooks::infrastructure::persistence::{
+        PlaybookRepository, SqlxPlaybookRepository, TimeoutStuckRunsRecord,
+    };
+    use std::time::Duration;
+
+    let harness = isolated_app::harness("pip559_reaper_ingest", 6).await?;
+    let pool = &harness.state.db_pool;
+    let (device, _) = common::seed_device(pool, "pip559-reaper").await?;
+    let admin: Uuid = sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
+        .bind(common::TEST_ADMIN_USERNAME)
+        .fetch_one(pool)
+        .await?;
+    let run = seed_run(pool, "reaper", device, Some(admin), None).await?;
+    sqlx::query("UPDATE playbook_run SET source_id = $2, started_at = now() - interval '5 minutes', timeout_seconds = 1 WHERE id = $1")
+        .bind(run).bind(device).execute(pool).await?;
+    let group: Uuid = sqlx::query_scalar("SELECT run_group_id FROM playbook_run WHERE id = $1")
+        .bind(run)
+        .fetch_one(pool)
+        .await?;
+    let callback_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO playbook_run_group_callback_token (id, run_group_id, token_hash, token_prefix, status, expires_at) VALUES ($1, $2, $3, 'pjt_fixture1', 'active', now() + interval '1 hour')")
+        .bind(callback_id).bind(group).bind(format!("{0}{0}", callback_id.simple())).execute(pool).await?;
+    let token = job_token(
+        &harness.state,
+        run,
+        &["inventory:create", "inventory:update"],
+    )
+    .await?;
+    let mut gate = pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE")
+        .bind(group)
+        .execute(&mut *gate)
+        .await?;
+    let body = json!({"run_group_id": group, "run_id": run, "connection_target_id": device,
+        "inventory_kind": "device", "inventory_id": device, "hardware": {"serial": "reaper-serial"}}).to_string();
+    let app = harness.app.clone();
+    let mut ingest = tokio::spawn(async move {
+        common::request_with_auth(
+            &app,
+            "POST",
+            "/api/v1/inventory/collected-facts",
+            Some(&body),
+            None,
+            Some(&token),
+        )
+        .await
+    });
+    wait_for_gate(
+        pool,
+        gate_pid,
+        "SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE",
+        "reaper test ingest group lock",
+        &mut ingest,
+    )
+    .await?;
+    let repo = SqlxPlaybookRepository::new(pool.clone());
+    let reap = TimeoutStuckRunsRecord {
+        now: chrono::Utc::now(),
+        limit: 10,
+    };
+    // The reaper must skip the locked group without first taking its run.
+    let skipped = tokio::time::timeout(
+        Duration::from_secs(20),
+        repo.timeout_stuck_runs(reap.clone()),
+    )
+    .await
+    .map_err(|_| "reaper did not skip locked group")??;
+    assert!(skipped.runs.iter().all(|item| item.id != run));
+    gate.commit().await?;
+    let (status, response) = tokio::time::timeout(Duration::from_secs(20), ingest)
+        .await
+        .map_err(|_| "reaper test ingest completion timed out")???;
+    assert_eq!(status, StatusCode::OK, "{}", response_shape(&response));
+    let result = tokio::time::timeout(Duration::from_secs(20), repo.timeout_stuck_runs(reap))
+        .await
+        .map_err(|_| "reaper completion timed out")??;
+    assert!(result.runs.iter().any(|item| item.id == run));
+    let serial: String = sqlx::query_scalar("SELECT serial FROM dcim_device WHERE id = $1")
+        .bind(device)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(serial, "reaper-serial");
+    let events = repo.list_run_events(run, 100, 0).await?.items;
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().any(|event| event.server_verified_ingest));
+    assert!(
+        events
+            .iter()
+            .any(|event| event.event_type == "run_timed_out")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let (run_status, group_status, token_status, revoked): (String, String, String, bool) = sqlx::query_as("SELECT r.status, g.status, t.status, t.revoked_at IS NOT NULL FROM playbook_run r JOIN playbook_run_group g ON g.id = r.run_group_id JOIN playbook_job_token t ON t.run_id = r.id WHERE r.id = $1")
+        .bind(run).fetch_one(pool).await?;
+    assert_eq!(
+        (
+            run_status.as_str(),
+            group_status.as_str(),
+            token_status.as_str(),
+            revoked
+        ),
+        ("timed_out", "timed_out", "revoked", true)
+    );
+    let callback_revoked: bool = sqlx::query_scalar("SELECT status = 'revoked' AND revoked_at IS NOT NULL FROM playbook_run_group_callback_token WHERE id = $1")
+        .bind(callback_id).fetch_one(pool).await?;
+    assert!(callback_revoked);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn collected_facts_conflicting_prefixes_are_rejected_by_http_before_writes() -> TestResult {
+    let harness = isolated_app::harness("pip552_conflicting_cidr", 6).await?;
+    let state = &harness.state;
+    let pool = &state.db_pool;
+    let (host, _) = common::seed_device(pool, "pip552-conflicting-cidr").await?;
+    let admin: Uuid = sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
+        .bind(common::TEST_ADMIN_USERNAME)
+        .fetch_one(pool)
+        .await?;
+    let run = seed_run(pool, "pip552", host, Some(admin), None).await?;
+    let group: Uuid = sqlx::query_scalar("SELECT run_group_id FROM playbook_run WHERE id = $1")
+        .bind(run)
+        .fetch_one(pool)
+        .await?;
+    let token = job_token(state, run, &["inventory:create", "inventory:update"]).await?;
+    let existing = ip(state, admin, "10.0.0.5/24").await?;
+    let initial_count: i64 = sqlx::query_scalar("SELECT count(*) FROM ipam_ipaddress")
+        .fetch_one(pool)
+        .await?;
+    for addresses in [
+        ["10.0.0.5/24", "10.0.0.5/32"],
+        ["10.0.0.5/32", "10.0.0.5/24"],
+    ] {
+        let payload = json!({
+            "run_group_id": group, "run_id": run, "connection_target_id": host,
+            "inventory_kind": "device", "inventory_id": host,
+            "interfaces": [{"name": "eth0", "addresses": addresses}]
+        })
+        .to_string();
+        let (status, body) = common::request_with_auth(
+            &harness.app,
+            "POST",
+            "/api/v1/inventory/collected-facts",
+            Some(&payload),
+            None,
+            Some(&token),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let body: Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["code"], "VALIDATION_ERROR");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Conflicting CIDR prefixes"))
+        );
+    }
+    let interfaces: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM dcim_interface WHERE device_id = $1")
+            .bind(host)
+            .fetch_one(pool)
+            .await?;
+    let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM inventory_collected_field WHERE inventory_kind = 'device' AND inventory_id = $1")
+        .bind(host).fetch_one(pool).await?;
+    let row: (String, Option<Uuid>, String, String) = sqlx::query_as(
+        "SELECT address::text, assigned_object_id, status, description FROM ipam_ipaddress WHERE id = $1",
+    )
+    .bind(existing)
+    .fetch_one(pool)
+    .await?;
+    let address_count: i64 = sqlx::query_scalar("SELECT count(*) FROM ipam_ipaddress")
+        .fetch_one(pool)
+        .await?;
+    let primary: Option<Uuid> =
+        sqlx::query_scalar("SELECT primary_ip4_id FROM dcim_device WHERE id = $1")
+            .bind(host)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!((interfaces, ledger, primary), (0, 0, None));
+    assert_eq!(address_count, initial_count);
+    assert_eq!(
+        row,
+        ("10.0.0.5/24".into(), None, "active".into(), "".into())
+    );
+    isolated_app::shutdown(harness).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -39,6 +502,10 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
     let pool: PgPool = state.db_pool.clone();
     let app = harness.app.clone();
     let admin = harness.cookie.clone();
+    let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
+        .bind(common::TEST_ADMIN_USERNAME)
+        .fetch_one(&pool)
+        .await?;
 
     let prefix = format!("pip211-job-policy-{}", common::unique_suffix());
     let (host, _) = common::seed_device(&pool, &prefix).await?;
@@ -49,21 +516,15 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
             .fetch_one(&pool)
             .await?;
     let vm = Uuid::now_v7();
-    sqlx::query("INSERT INTO virtualization_virtualmachine (id,custom_field_data,name,status,comments,description,interface_count,virtual_disk_count,serial,start_on_boot,site_id,role_id) VALUES ($1,'{}',$2,'active','','',0,0,'','',$3,$4)")
-        .bind(vm)
-        .bind(format!("{prefix}-vm"))
-        .bind(site)
-        .bind(role)
-        .execute(&pool)
-        .await?;
+    seed_virtual_machine(&state, admin_id, vm, &format!("{prefix}-vm"), site, role).await?;
 
     // A real contributing peer: the host and the peer share an address family so
     // the policy snapshot requires both, and a peer the actor cannot see must
     // suppress the whole answer.
-    let host_ip = ip(&pool, "198.51.100.10/24").await?;
-    let peer_ip = ip(&pool, "198.51.100.20/24").await?;
-    assign(&pool, host, &[host_ip]).await?;
-    assign(&pool, peer, &[peer_ip]).await?;
+    let host_ip = ip(&state, admin_id, "198.51.100.10/24").await?;
+    let peer_ip = ip(&state, admin_id, "198.51.100.20/24").await?;
+    assign(&state, admin_id, host, &[host_ip]).await?;
+    assign(&state, admin_id, peer, &[peer_ip]).await?;
     let (status, body) = common::request(
         &app,
         "POST",
@@ -117,13 +578,15 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
     // --- A device/VM id collision is ambiguous, so the token fails closed. --
     // Host UUIDs are unique per table; the token carries no device/VM kind.
     let (collision_host, _) = common::seed_device(&pool, &prefix).await?;
-    sqlx::query("INSERT INTO virtualization_virtualmachine (id,custom_field_data,name,status,comments,description,interface_count,virtual_disk_count,serial,start_on_boot,site_id,role_id) VALUES ($1,'{}',$2,'active','','',0,0,'','',$3,$4)")
-        .bind(collision_host)
-        .bind(format!("{prefix}-collision-vm"))
-        .bind(site)
-        .bind(role)
-        .execute(&pool)
-        .await?;
+    seed_virtual_machine(
+        &state,
+        admin_id,
+        collision_host,
+        &format!("{prefix}-collision-vm"),
+        site,
+        role,
+    )
+    .await?;
     let collision_run =
         seed_run(&pool, "collision", collision_host, Some(allowed.id), None).await?;
     let collision_token = job_token(&state, collision_run, &["inventory:read"]).await?;
@@ -393,14 +856,16 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
         "grants removed after token issuance"
     );
 
-    // Sandbox tokens require a user owner, including for scheduled runs.
+    // An SP token may read only its bound host's policy with current grants.
     let service_principal = Uuid::now_v7();
-    sqlx::query("INSERT INTO playbook_service_principal (id, name, slug) VALUES ($1, $2, $3)")
-        .bind(service_principal)
-        .bind(format!("{prefix}-principal"))
-        .bind(format!("{prefix}-principal"))
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO service_principal (id, name, slug, kind) VALUES ($1, $2, $3, 'playbook')",
+    )
+    .bind(service_principal)
+    .bind(format!("{prefix}-principal"))
+    .bind(format!("{prefix}-principal"))
+    .execute(&pool)
+    .await?;
     sqlx::query("INSERT INTO rbac_policy (name, effect, actions, resource_types, subjects, resources) VALUES ($1, 'allow', $2, $3, $4, '[]')")
         .bind(format!("{prefix}-principal-allow"))
         .bind(json!([Action::Read]))
@@ -409,17 +874,210 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
         .execute(&pool)
         .await?;
     let scheduled_run = seed_run(&pool, "scheduled", host, None, Some(service_principal)).await?;
-    let scheduled_token = job_token(&state, scheduled_run, &["inventory:read"]).await?;
-    let (status, _) = policy(&app, Some(&scheduled_token), "dcim.device", host).await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "service principal has no user owner");
+    let scheduled_group: Uuid = sqlx::query_scalar("UPDATE playbook_run_group SET status='leased', lease_owner=$2, leased_at=now(), lease_expires_at=now()+interval '5 minutes' WHERE id=(SELECT run_group_id FROM playbook_run WHERE id=$1) RETURNING id")
+        .bind(scheduled_run)
+        .bind("scheduled-fixture")
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query("UPDATE playbook_run SET status='leased', lease_owner=$2, lease_expires_at=now()+interval '5 minutes', started_at=NULL WHERE id=$1")
+        .bind(scheduled_run)
+        .bind("scheduled-fixture")
+        .execute(&pool)
+        .await?;
+    let started = state
+        .services
+        .playbooks
+        .start_leased_run_group(scheduled_group, "scheduled-fixture")
+        .await?;
+    let scheduled_token = started
+        .sandbox_run_tokens
+        .get(&scheduled_run)
+        .ok_or("missing sandbox token")?;
+    let (status, body) = policy(&app, Some(scheduled_token), "dcim.device", host).await?;
+    assert_eq!(status, StatusCode::OK, "bound service-principal policy");
+    assert_eq!(body["host"]["object_id"], json!(host));
+    let (status, _) = policy(&app, Some(scheduled_token), "dcim.device", peer).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "unbound host");
+    {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let site_path = format!("/api/v1/inventory/sites/{site}");
+        for (method, uri) in [
+            ("GET", "/api/v1/inventory/sites"),
+            ("PATCH", site_path.as_str()),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {scheduled_token}"))
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {uri}"
+            );
+        }
+    }
+    let (status, body) = common::request(
+        &app,
+        "POST",
+        "/api/v1/inventory/ip_ranges",
+        Some(
+            &json!({
+                "start_address": "198.51.100.100",
+                "end_address": "198.51.100.102",
+                "status": "active"
+            })
+            .to_string(),
+        ),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let range: Value = serde_json::from_slice(&body)?;
+    let (status, _) = common::request(
+        &app,
+        "POST",
+        "/api/v1/inventory/dataflows",
+        Some(&json!({
+            "name": format!("{prefix}-range-flow"),
+            "status": "active",
+            "sources": [{"object_type": "dcim.device", "object_id": host, "address_mode": "all"}],
+            "destinations": [{"object_type": "ipam.iprange", "object_id": range["id"]}],
+        }).to_string()),
+        Some(&admin),
+    ).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        policy(&app, Some(scheduled_token), "dcim.device", host)
+            .await?
+            .0,
+        StatusCode::OK,
+        "the current actor may read the referenced range"
+    );
+    let deny_range = Uuid::now_v7();
+    sqlx::query("INSERT INTO rbac_policy (id,name,effect,actions,resource_types,subjects,resources,constraints) VALUES ($1,$2,'deny',$3,$4,$5,'[]',$6)")
+        .bind(deny_range)
+        .bind(format!("{prefix}-principal-range-deny"))
+        .bind(json!([Action::Read]))
+        .bind(json!([ResourceType::Inventory]))
+        .bind(json!([format!("service_principal:{service_principal}")]))
+        .bind(json!({"attributes": {"object_type": "ipam.iprange"}}))
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        policy(&app, Some(scheduled_token), "dcim.device", host)
+            .await?
+            .0,
+        StatusCode::FORBIDDEN,
+        "a job token must not expand a range its live actor cannot read"
+    );
+    sqlx::query("DELETE FROM rbac_policy WHERE id = $1")
+        .bind(deny_range)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM rbac_policy WHERE name = $1")
+        .bind(format!("{prefix}-principal-allow"))
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        policy(&app, Some(scheduled_token), "dcim.device", host)
+            .await?
+            .0,
+        StatusCode::FORBIDDEN,
+        "a live token does not restore a revoked grant"
+    );
+    let artifact_token = job_token(&state, scheduled_run, &["artifact:create"]).await?;
+    assert!(
+        state
+            .services
+            .playbooks
+            .validate_artifact_job_token(&artifact_token, chrono::Utc::now())
+            .await
+            .is_ok()
+    );
+    assert!(
+        state
+            .services
+            .playbooks
+            .validate_inventory_rest_job_token(&artifact_token, chrono::Utc::now())
+            .await
+            .is_err()
+    );
+    let artifact_input = || CreateArtifactInput {
+        artifact_type: "test_summary".into(),
+        name: "run-summary".into(),
+        content_type: Some("text/plain".into()),
+        content_json: None,
+        content_text: Some("synthetic result".into()),
+    };
+    let playbooks = &state.services.playbooks;
+    let artifact = playbooks
+        .create_artifact_with_job_token(
+            scheduled_run,
+            &artifact_token,
+            artifact_input(),
+            JobTokenAudience::Sandbox,
+            chrono::Utc::now(),
+        )
+        .await?;
+    assert_eq!(artifact.run_id, scheduled_run);
+    let supervisor_token =
+        job_token_with_audience(&state, scheduled_run, "supervisor", &["artifact:create"]).await?;
+    assert!(
+        state
+            .services
+            .playbooks
+            .validate_artifact_job_token(&supervisor_token, chrono::Utc::now())
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE playbook_run SET target_id = $2 WHERE id = $1")
+        .bind(scheduled_run)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+    assert!(
+        state
+            .services
+            .playbooks
+            .validate_artifact_job_token(&artifact_token, chrono::Utc::now())
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE playbook_run SET target_id = $2 WHERE id = $1")
+        .bind(scheduled_run)
+        .bind(host)
+        .execute(&pool)
+        .await?;
     sqlx::query(
-        "UPDATE playbook_service_principal SET status = 'revoked', revoked_at = now() WHERE id = $1",
+        "UPDATE service_principal SET status = 'revoked', revoked_at = now() WHERE id = $1",
     )
     .bind(service_principal)
     .execute(&pool)
     .await?;
-    let (status, _) = policy(&app, Some(&scheduled_token), "dcim.device", host).await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked service principal");
+    assert!(
+        state
+            .services
+            .playbooks
+            .validate_artifact_job_token(&artifact_token, chrono::Utc::now())
+            .await
+            .is_err(),
+        "revoked service principal"
+    );
+    assert!(
+        playbooks
+            .create_artifact_with_job_token(
+                scheduled_run,
+                &artifact_token,
+                artifact_input(),
+                JobTokenAudience::Sandbox,
+                chrono::Utc::now(),
+            )
+            .await
+            .is_err()
+    );
 
     // --- Revoked, expired tokens and finished runs fail authentication. -----
     let revoked_token_run = seed_run(&pool, "revoked-token", host, Some(allowed.id), None).await?;
@@ -524,16 +1182,15 @@ async fn job_token_audience_separates_supervisor_and_sandbox_surfaces() -> TestR
     let owner = seed_actor(&app, &pool, &prefix, "owner", true, true, None).await?;
     let run = seed_run(&pool, "audience", host, Some(owner.id), None).await?;
 
-    let sandbox = job_token_with_audience(&state, run, "sandbox", &["inventory:read", "artifact:create"]).await?;
-    let (status, _) = common::request_with_auth(
-        &app,
-        "GET",
-        VM_TYPES,
-        None,
-        None,
-        Some(&sandbox),
+    let sandbox = job_token_with_audience(
+        &state,
+        run,
+        "sandbox",
+        &["inventory:read", "artifact:create"],
     )
     .await?;
+    let (status, _) =
+        common::request_with_auth(&app, "GET", VM_TYPES, None, None, Some(&sandbox)).await?;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -542,15 +1199,8 @@ async fn job_token_audience_separates_supervisor_and_sandbox_surfaces() -> TestR
 
     let supervisor =
         job_token_with_audience(&state, run, "supervisor", &["inventory:read"]).await?;
-    let (status, _) = common::request_with_auth(
-        &app,
-        "GET",
-        VM_TYPES,
-        None,
-        None,
-        Some(&supervisor),
-    )
-    .await?;
+    let (status, _) =
+        common::request_with_auth(&app, "GET", VM_TYPES, None, None, Some(&supervisor)).await?;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
@@ -693,7 +1343,9 @@ async fn job_token_with_audience(
          )
          SELECT $1, run.id, run.target_kind, run.target_id, run.source_kind, run.source_id,
                 encode(sha256($2::bytea), 'hex'), $3, $4, now(), now() + interval '1 hour',
-                jsonb_build_object('audience', $6, 'owner_user_id', run_group.requested_by_user_id)
+                 jsonb_build_object('audience', $6, 'owner_user_id', run_group.requested_by_user_id,
+                     'service_principal_id', run_group.service_principal_id,
+                     'dispatch_id', run_group.dispatch_id, 'dispatch_attempt', run_group.dispatch_attempt)
          FROM playbook_run AS run
          JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
          WHERE run.id = $5",
@@ -734,21 +1386,14 @@ async fn seed_run(
         source_id: Some(source),
     }]);
     let scheduled_for = service_principal.map(|_| chrono::Utc::now());
-    // A service-principal run group is a real scheduled occurrence, so the
-    // schedule binding constraint holds rather than being bypassed.
     let schedule = match service_principal {
-        Some(_service_principal) => {
+        Some(service_principal) => {
             let schedule = Uuid::now_v7();
-            let delegated_by: Uuid =
-                sqlx::query_scalar("SELECT id FROM identity_user WHERE username = $1")
-                    .bind(common::TEST_ADMIN_USERNAME)
-                    .fetch_one(pool)
-                    .await?;
-            sqlx::query("INSERT INTO playbook_schedule (id, template_id, targets, owner_user_id, name, cron_expression, enabled) VALUES ($1, $2, $3, $4, $5, '0 * * * * *', false)")
+            sqlx::query("INSERT INTO playbook_schedule (id, template_id, targets, service_principal_id, name, cron_expression, enabled) VALUES ($1, $2, $3, $4, $5, '* * * * *', false)")
                 .bind(schedule)
                 .bind(workspace.template.id)
                 .bind(serde_json::to_value(&workspace.template.inventory)?)
-                .bind(delegated_by)
+                .bind(service_principal)
                 .bind(format!("PIP-211 job policy {label} schedule"))
                 .execute(pool)
                 .await?;
@@ -881,28 +1526,71 @@ async fn bump_policy_epoch(state: &AppState) -> TestResult {
     Ok(())
 }
 
-async fn ip(pool: &PgPool, value: &str) -> Result<Uuid, sqlx::Error> {
+async fn inventory_fixture_tx(
+    state: &AppState,
+    actor: Uuid,
+) -> Result<Transaction<'static, Postgres>, AppError> {
+    InventoryMutationContext::native_request(
+        state.services.policy_evaluation.clone(),
+        state.services.user_api_tokens.clone(),
+        RequestContext::new(
+            Some(actor),
+            "session".to_string(),
+            None,
+            Uuid::now_v7().to_string(),
+            RequestAuth::default(),
+        ),
+    )
+    .scope(write_transaction::begin(&state.db_pool))
+    .await
+}
+
+async fn ip(state: &AppState, actor: Uuid, value: &str) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
+    let mut tx = inventory_fixture_tx(state, actor).await?;
     sqlx::query("INSERT INTO ipam_ipaddress (id, custom_field_data, address, status, dns_name, description, comments) VALUES ($1, '{}', $2::inet, 'active', '', '', '')")
         .bind(id)
         .bind(value)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
-async fn assign(pool: &PgPool, host: Uuid, ids: &[Uuid]) -> Result<Uuid, sqlx::Error> {
+async fn assign(state: &AppState, actor: Uuid, host: Uuid, ids: &[Uuid]) -> TestResult<Uuid> {
     let interface = Uuid::now_v7();
+    let mut tx = inventory_fixture_tx(state, actor).await?;
     sqlx::query("INSERT INTO dcim_interface (id, custom_field_data, device_id, name, _name, label, description, type, enabled, mgmt_only, mark_connected) VALUES ($1, '{}', $2, $3, $3, '', '', 'virtual', true, false, false)")
         .bind(interface)
         .bind(host)
         .bind(format!("if-{interface}"))
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("UPDATE ipam_ipaddress SET assigned_object_id = $2, assigned_object_type_id = (SELECT id FROM inventory_content_type WHERE app_label = 'dcim' AND model = 'interface') WHERE id = ANY($1)")
         .bind(ids)
         .bind(interface)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(interface)
+}
+
+async fn seed_virtual_machine(
+    state: &AppState,
+    actor: Uuid,
+    id: Uuid,
+    name: &str,
+    site: Uuid,
+    role: Uuid,
+) -> TestResult {
+    let mut tx = inventory_fixture_tx(state, actor).await?;
+    sqlx::query("INSERT INTO virtualization_virtualmachine (id,custom_field_data,name,status,comments,description,interface_count,virtual_disk_count,serial,start_on_boot,site_id,role_id) VALUES ($1,'{}',$2,'active','','',0,0,'','',$3,$4)")
+        .bind(id)
+        .bind(name)
+        .bind(site)
+        .bind(role)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }

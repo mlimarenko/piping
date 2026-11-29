@@ -2,17 +2,18 @@
 //! Run only against isolated PostgreSQL and Redis fixtures with
 //! `cargo test --test integration_rest playbook_batch_authorization_runtime -- --ignored --test-threads=1`.
 
+use super::common::execution_image_resolver::ExecutionImageResolver;
 use super::common::{
-    TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, build_test_app_state, login_and_get_cookie, request,
-    seed_device, unique_suffix,
+    TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, build_test_app_state, build_test_app_state_with,
+    login_and_get_cookie, request, seed_device, unique_suffix,
 };
 use super::project_workspace::{WorkspaceFixture, seed_workspace};
 use axum::Router;
 use axum::http::StatusCode;
-use piping_backend::contexts::inventory::application::{
+use piping_backend::contexts::playbooks::domain::InventorySelection;
+use piping_inventory_domain::inventory::application::{
     ConnectionTargetAuthorizationFacets, resolve_connection_target_authorization_facets,
 };
-use piping_backend::contexts::playbooks::domain::InventorySelection;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -80,6 +81,20 @@ struct BatchAuthorizationFixtures {
 
 fn boxed(error: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> {
     Box::from(error.to_string())
+}
+
+/// Boot the shared test app with a loopback execution-image resolver bound for
+/// the app's whole lifetime. A launch resolves the execution environment's
+/// configured image through that contract before it persists a run group, so a
+/// suite about launch authorization must not depend on an unreachable default
+/// runner; returning the resolver keeps its listener bound while the app runs.
+async fn test_state_with_image_resolver() -> Result<
+    (piping_backend::app::AppState, ExecutionImageResolver),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let resolver = ExecutionImageResolver::start().await?;
+    let state = build_test_app_state_with(|settings| resolver.configure(settings)).await?;
+    Ok((state, resolver))
 }
 
 async fn insert_tenant(
@@ -422,7 +437,7 @@ async fn launch_fan_out(
 #[ignore = "requires isolated PostgreSQL and Redis fixtures"]
 async fn launch_authorization_decides_each_targets_own_facets()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = build_test_app_state().await.map_err(boxed)?;
+    let (state, resolver) = test_state_with_image_resolver().await?;
     let pool = state.db_pool.clone();
     let app = piping_backend::app::build_router(state);
     let suffix = unique_suffix();
@@ -440,6 +455,19 @@ async fn launch_authorization_decides_each_targets_own_facets()
         "all-allowed fan-out must be authorized: {payload}"
     );
     assert_ordered_fan_out(&fixtures, &payload)?;
+
+    // The accepted launch went through the runner contract: every resolution
+    // named the template's configured execution image, and the answer had to
+    // pass `validate_for` before the run group was persisted.
+    let resolved = resolver.requests();
+    let configured_image = &fixtures.workspace.execution_environment.image;
+    assert!(
+        !resolved.is_empty()
+            && resolved
+                .iter()
+                .all(|request| &request.image == configured_image),
+        "the launch must resolve the template's configured execution image: {resolved:?}"
+    );
 
     let fixture_tenant = fixtures.virtual_machine_tenant_id.to_string();
     let first_site = fixtures.first_site_id.to_string();
@@ -542,7 +570,7 @@ async fn template_run_count(pool: &PgPool, template_id: Uuid) -> Result<i64, sql
 #[ignore = "requires isolated PostgreSQL and Redis fixtures"]
 async fn selected_target_denied_delegation_cannot_launch()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = build_test_app_state().await?;
+    let (state, _resolver) = test_state_with_image_resolver().await?;
     let pool = state.db_pool.clone();
     let app = piping_backend::app::build_router(state);
     let fixtures = seed_batch_authorization_fixtures(&pool, &unique_suffix()).await?;
@@ -577,7 +605,7 @@ async fn selected_target_denied_delegation_cannot_launch()
 #[ignore = "requires isolated PostgreSQL and Redis fixtures"]
 async fn selected_target_protocol_constraint_uses_server_fixed_ssh()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = build_test_app_state().await?;
+    let (state, _resolver) = test_state_with_image_resolver().await?;
     let pool = state.db_pool.clone();
     let app = piping_backend::app::build_router(state);
     let fixtures = seed_batch_authorization_fixtures(&pool, &unique_suffix()).await?;
@@ -645,7 +673,7 @@ async fn cleanup_workspace(
 #[ignore = "requires isolated PostgreSQL and Redis fixtures"]
 async fn selected_targets_are_the_only_targets_authorized_and_persisted()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let state = build_test_app_state().await?;
+    let (state, _resolver) = test_state_with_image_resolver().await?;
     let pool = state.db_pool.clone();
     let app = piping_backend::app::build_router(state);
     let fixtures = seed_batch_authorization_fixtures(&pool, &unique_suffix()).await?;

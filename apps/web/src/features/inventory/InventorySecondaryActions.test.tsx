@@ -1,5 +1,6 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
+import { EditorView } from "@codemirror/view";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import type { ReactNode } from "react";
@@ -26,7 +27,7 @@ vi.mock("./api", async original => ({ ...await original<typeof inventoryApi>(), 
 
 function mount(children: ReactNode, readOnly = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const permissions = { roles: [], isAdmin: false, can: (action: string) => action === "READ", canAny: () => true, hasRole: () => false };
+  const permissions = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action: string) => action === "READ", canAny: () => true, hasRole: () => false };
   const content = <MemoryRouter>{children}</MemoryRouter>;
   return render(<QueryClientProvider client={client}>{readOnly ? <PermissionsContext.Provider value={permissions}>{content}</PermissionsContext.Provider> : <AllPermissions>{content}</AllPermissions>}</QueryClientProvider>);
 }
@@ -102,15 +103,25 @@ describe("Inventory secondary row actions", () => {
     await screen.findByText("Routing");
     fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "New Context" }));
     fireEvent.change(await screen.findByRole("textbox", { name: /Name/ }), { target: { value: "Tagged override" } });
-    const data = screen.getByRole("textbox", { name: "Context Data (JSON)" });
+    const editorHost = await screen.findByLabelText(en.configContexts.contextData);
+    await waitFor(() => expect(editorHost.querySelector(".cm-editor")).not.toBeNull());
+    const view = EditorView.findFromDOM(editorHost.querySelector<HTMLElement>(".cm-editor")!)!;
     const create = screen.getByRole("button", { name: "Create" });
     for (const value of ["[]", "null", "1", '"text"']) {
-      fireEvent.change(data, { target: { value } });
-      expect(create).toBeDisabled();
-      expect(screen.getByText(en.configContexts.invalidJson)).toBeVisible();
+      act(() => {
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
+      });
+      await waitFor(() => expect(create).toBeDisabled());
+      expect(editorHost).toHaveAttribute("aria-invalid", "true");
+      expect(screen.getByText(new RegExp(en.configContexts.invalidJson.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeVisible();
     }
-    fireEvent.change(data, { target: { value: '{"ntp":{"servers":["192.0.2.1"]}}' } });
-    expect(create).toBeEnabled();
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '{"ntp":{"servers":["192.0.2.1"]}}' },
+      });
+    });
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(editorHost).toHaveAttribute("aria-invalid", "false");
   });
 
   it.each([

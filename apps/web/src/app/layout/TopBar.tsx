@@ -1,9 +1,11 @@
 import { PanelLeft } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useTranslation } from "react-i18next";
 import UserMenu from "./UserMenu";
 import { usePageChromeHosts } from "@/shared/ui-shared/pageChromeContext";
 import { IS_DEMO } from "@/demo/env";
+import { GlobalSearch } from "@/features/search/GlobalSearch";
 
 interface TopBarProps {
   onToggleMobileSidebar?: () => void;
@@ -30,7 +32,8 @@ const TopBar = ({ onToggleMobileSidebar, showMobileToggle }: TopBarProps) => {
 
       {/* Right: user */}
       <div className="flex items-center gap-1 shrink-0 ml-auto">
-        {IS_DEMO && <span className="mr-2 hidden rounded-md border border-border bg-muted px-2 py-1 text-xs text-muted-foreground sm:inline" title={t("topBar.demoNotice")}>{t("topBar.localDemo")}</span>}
+        <GlobalSearch />
+        {IS_DEMO && <Hint content={t("topBar.demoNotice")}><span tabIndex={0} className="mr-2 hidden rounded-md border border-border bg-muted px-2 py-1 text-xs text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring sm:inline">{t("topBar.localDemo")}</span></Hint>}
         <UserMenu />
       </div>
     </header>

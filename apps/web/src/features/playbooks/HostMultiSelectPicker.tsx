@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { Check, Loader2, Search, X } from "lucide-react";
 
 import { Input } from "@/shared/ui-primitives/input";
@@ -581,9 +582,9 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
                 key={host.id}
                 className="inline-flex min-h-9 max-w-[12rem] items-center gap-2 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
               >
-                <span className="min-w-0 truncate" title={host.subtitle || host.name}>
-                  {host.name}
-                </span>
+                {host.subtitle
+                  ? <Hint passive content={`${host.name} · ${host.subtitle}`}><span tabIndex={0} className="min-w-0 truncate">{host.name}</span></Hint>
+                  : <TooltipText>{host.name}</TooltipText>}
                 <button
                   type="button"
                   onClick={() => remove(host.id)}

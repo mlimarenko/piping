@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -24,7 +25,7 @@ fn event_type_regex() -> &'static Regex {
         .get_or_init(|| Regex::new(r"^[a-z][a-z0-9.]*$").expect("event type regex is valid"))
 }
 
-use crate::contexts::shared::ssrf::check_ssrf;
+use piping_inventory_domain::shared::ssrf::check_ssrf_and_pin;
 use crate::contexts::sync::application::webhook_conditions::ConditionSet;
 use crate::contexts::sync::application::webhook_event_catalog::{
     WebhookEventCatalogItem, webhook_event_catalog,
@@ -33,8 +34,8 @@ use crate::contexts::sync::infrastructure::persistence::repositories::webhook_su
     CreateWebhookSubscription, SqlxWebhookSubscriptionRepository, UpdateWebhookFired,
     UpdateWebhookSubscription, WebhookSubscription, WebhookSubscriptionListFilter,
 };
-use crate::errors::AppError;
-use crate::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
 
 pub struct TestFireResult {
     pub status: u16,
@@ -48,20 +49,36 @@ pub struct WebhookSubscriptionService {
     repository: SqlxWebhookSubscriptionRepository,
 }
 
-/// Build a reqwest client that does NOT follow redirects, for SSRF-safe outbound
-/// requests (test-fire and real webhook delivery). `timeout_secs` bounds each request.
-pub fn ssrf_safe_client(timeout_secs: u64) -> Result<reqwest::Client, AppError> {
+/// Build the reqwest client for one outbound webhook request (test-fire and
+/// real delivery).
+///
+/// `host` and `addrs` are the exact answers [`check_ssrf_and_pin`] validated.
+/// Pinning them with [`reqwest::ClientBuilder::resolve_to_addrs`] keeps reqwest
+/// from resolving the hostname a second time, which would reopen DNS rebinding.
+///
+/// Redirects are disabled because a redirect target is never re-validated.
+/// Proxy auto-detection is disabled too: an HTTP proxy configured through the
+/// environment would connect to its own host and silently bypass the pin.
+/// `timeout_secs` bounds each request.
+pub fn pinned_ssrf_safe_client(
+    timeout_secs: u64,
+    host: &str,
+    addrs: &[SocketAddr],
+) -> Result<reqwest::Client, AppError> {
     // `build` only fails on TLS backend initialization; surface it as
     // `AppError::Internal` so the caller can report or record the failure
     // instead of panicking inside a request path.
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(timeout_secs))
+        .resolve_to_addrs(host, addrs)
         .build()
         .map_err(|error| AppError::Internal(format!("build SSRF-safe HTTP client: {error}")))
 }
 
-// SSRF guard is provided by `crate::contexts::shared::ssrf::check_ssrf`.
+// SSRF guard is provided by `piping_inventory_domain::shared::ssrf::check_ssrf_and_pin`;
+// every request path must also pin the returned answers on its client.
 
 impl WebhookSubscriptionService {
     pub fn new(repository: SqlxWebhookSubscriptionRepository) -> Self {
@@ -212,13 +229,16 @@ impl WebhookSubscriptionService {
             return Ok(None);
         };
 
-        // SSRF guard: block private/loopback/link-local targets before making any request.
-        check_ssrf(&subscription.target_url).await?;
+        // SSRF guard: resolve once, reject private/loopback/link-local/
+        // special-purpose targets, and pin the validated answers below so the
+        // request cannot be redirected to a different address by a second DNS
+        // lookup.
+        let (pinned_host, pinned_addrs) = check_ssrf_and_pin(&subscription.target_url).await?;
 
         let (timestamp_unix, body_str, body_bytes) = test_fire_payload()?;
 
-        // Use a dedicated no-redirect client for test-fire to prevent SSRF via redirects.
-        let client = ssrf_safe_client(TEST_FIRE_TIMEOUT_SECS)?;
+        // Dedicated client: pinned resolver, no redirects, no proxy.
+        let client = pinned_ssrf_safe_client(TEST_FIRE_TIMEOUT_SECS, &pinned_host, &pinned_addrs)?;
         let request = build_test_fire_request(
             &client,
             &subscription,

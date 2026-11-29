@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Check } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
+import { Hint } from "./Hint";
 
 export interface TogglePillProps {
   active: boolean;
@@ -18,7 +19,7 @@ export interface TogglePillProps {
   activeClassName?: string;
   className?: string;
   disabled?: boolean;
-  /** Native hover tooltip; needed when the label is hidden at narrow widths. */
+  /** Hint when the label is hidden at narrow widths. */
   title?: string;
   /** Accessible name when the visible label may be hidden by responsive CSS. */
   ariaLabel?: string;
@@ -43,12 +44,12 @@ export const TogglePill = ({
   disabled,
   title,
   ariaLabel,
-}: TogglePillProps) => (
+}: TogglePillProps) => {
+  const button = (
   <button
     type="button"
     aria-pressed={active}
     aria-label={ariaLabel}
-    title={title}
     disabled={disabled}
     onClick={onClick}
     className={cn(
@@ -74,7 +75,9 @@ export const TogglePill = ({
     {children}
     {count !== undefined && <span className="tabular-nums opacity-60">{count}</span>}
   </button>
-);
+  );
+  return title ? <Hint content={title} disabled={disabled}>{button}</Hint> : button;
+};
 
 export interface TogglePillOption<TValue extends string> {
   value: TValue;

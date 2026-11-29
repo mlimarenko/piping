@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { Check, ChevronDown, Layers } from "lucide-react";
 
 import SearchInput from "@/shared/ui-shared/SearchInput";
@@ -247,10 +248,8 @@ const EventGroupSection = ({
                   {row.items.map((item) => {
                     const checked = selected.has(item.value);
                     return (
-                      <label
-                        key={item.value}
+                      <Hint key={item.value} content={item.value}><label
                         className="flex min-h-9 cursor-pointer items-center gap-2 text-sm text-foreground"
-                        title={item.value}
                       >
                         <Checkbox
                           className="h-3.5 w-3.5"
@@ -259,7 +258,7 @@ const EventGroupSection = ({
                           aria-label={item.value}
                         />
                         <span className="font-mono">{item.action}</span>
-                      </label>
+                      </label></Hint>
                     );
                   })}
                 </div>

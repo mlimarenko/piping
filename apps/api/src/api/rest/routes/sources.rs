@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::{
     Extension, Json,
     extract::State,
@@ -11,25 +13,30 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
-use crate::config::{
-    DEFAULT_SOURCES_LIST_LIMIT, DEFAULT_SOURCES_LIST_OFFSET, MAX_SOURCES_LIST_LIMIT,
-    MIN_SOURCES_LIST_LIMIT,
-};
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::shared::list_query::SortSpec;
-use crate::contexts::shared::request_context::RequestContext;
 use crate::contexts::sync::domain::{
     Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
     SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET, SourceBootstrapState, SourceBootstrapStateStatus,
 };
 use crate::contexts::sync::infrastructure::{
-    PROVIDER_COLUMNS, ProviderListFilter, SourceBootstrapStateRepository,
+    PROVIDER_COLUMNS, ProviderListFilter, ProviderRepository, SourceBootstrapStateRepository,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::principal::{
+    ServicePrincipalScope, ServicePrincipalStatus,
+};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType, SYNC_DOMAIN_CONDITION_KEY};
+use piping_inventory_domain::access_control::infrastructure::persistence::repositories::service_principal_repository::get_service_principal_identity;
+use piping_inventory_domain::config::{
+    DEFAULT_SOURCES_LIST_LIMIT, DEFAULT_SOURCES_LIST_OFFSET, MAX_SOURCES_LIST_LIMIT,
+    MIN_SOURCES_LIST_LIMIT,
+};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -44,6 +51,8 @@ pub struct SourceListQuery {
     pub provider_type: Option<String>,
     #[serde(default)]
     pub is_enabled: Option<String>,
+    /// Free-text focus over the provider name and type; omitted means no filter.
+    pub search: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -107,6 +116,23 @@ pub struct SourceStatusResponse {
     pub last_successful_outbound_at: Option<String>,
     pub last_error: Option<String>,
     pub external_webhook_id: Option<String>,
+}
+
+/// The attached source identity and its live status. No credentials or config.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct SourceServicePrincipalResponse {
+    pub service_principal_id: Uuid,
+    /// Durable domain; it can differ from the transport UUID.
+    pub domain_id: Uuid,
+    pub status: ServicePrincipalStatus,
+    /// Both exact Update grants allow a change to this non-revoked identity.
+    pub can_update: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSourceServicePrincipalRequest {
+    pub status: ServicePrincipalStatus,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -216,10 +242,11 @@ pub async fn list_providers(
 }
 
 fn source_list_filter(query: &SourceListQuery) -> Result<ProviderListFilter, AppError> {
-    let provider_type =
-        crate::contexts::shared::list_query::parse_csv_strings(query.provider_type.as_deref());
+    let provider_type = piping_inventory_domain::shared::list_query::parse_csv_strings(
+        query.provider_type.as_deref(),
+    );
     let enabled_values =
-        crate::contexts::shared::list_query::parse_csv_strings(query.is_enabled.as_deref());
+        piping_inventory_domain::shared::list_query::parse_csv_strings(query.is_enabled.as_deref());
     let mut is_enabled = Vec::with_capacity(enabled_values.len());
     for value in enabled_values {
         match value.as_str() {
@@ -235,6 +262,7 @@ fn source_list_filter(query: &SourceListQuery) -> Result<ProviderListFilter, App
     Ok(ProviderListFilter {
         provider_type,
         is_enabled,
+        search: query.search.clone(),
     })
 }
 
@@ -267,8 +295,12 @@ pub async fn create_provider(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let provider_id = Uuid::now_v7();
     let source = Provider {
-        id: Uuid::now_v7(),
+        id: provider_id,
+        // A new transport starts its own durable domain, and that domain keeps
+        // the transport UUID until an explicit attachment says otherwise.
+        domain_id: provider_id,
         name: payload.name,
         provider_type,
         config: payload.config,
@@ -337,6 +369,212 @@ pub async fn get_provider(
     }
 }
 
+/// Get the machine identity a sync provider acts as.
+///
+/// Requires Read on `inventory:source:<provider UUID>` and on
+/// `service_principal:<principal UUID>` for that source's attached identity.
+#[utoipa::path(
+    get,
+    path = "/api/v1/providers/{id}/service-principal",
+    tag = "providers",
+    params(
+        ("id" = String, Path, description = "Provider id"),
+    ),
+    responses(
+        (status = 200, description = "The source service principal", body = SourceServicePrincipalResponse),
+        (status = 404, description = "Provider or its service principal not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "4XX", description = "Provider service principal request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "5XX", description = "Provider service principal request failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn get_provider_service_principal(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let result = async {
+        let provider_id = parse_uuid(&provider_id, "provider_id")?;
+        let mut principal =
+            resolve_source_principal(&state, &request_context, provider_id, Action::Read).await?;
+        if principal.status != ServicePrincipalStatus::Revoked {
+            principal.can_update = match async {
+                ensure_source_resource(&state, &request_context, provider_id, Action::Update, None)
+                    .await?;
+                ensure_principal_resource(
+                    &state,
+                    &request_context,
+                    principal.service_principal_id,
+                    Action::Update,
+                )
+                .await
+            }
+            .await
+            {
+                Ok(()) => true,
+                Err(AppError::Forbidden(_) | AppError::Auth(_)) => false,
+                Err(error) => return Err(error),
+            };
+        }
+        Ok::<_, AppError>(principal)
+    }
+    .await;
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// Authorize the actual source transport. A domain attribute, when available,
+/// must come from that persisted source, never from a request or a filter.
+pub(super) async fn ensure_source_resource(
+    state: &AppState,
+    request: &RequestContext,
+    id: Uuid,
+    action: Action,
+    persisted_domain_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let (resource, attributes) = source_policy_target(id, persisted_domain_id);
+    state
+        .services
+        .policy_evaluation
+        .ensure_access_with_attributes(
+            request,
+            action,
+            ResourceType::Inventory,
+            Some(&resource),
+            attributes,
+        )
+        .await
+}
+
+pub(super) fn source_policy_target(
+    id: Uuid,
+    persisted_domain_id: Option<Uuid>,
+) -> (String, Option<HashMap<String, Value>>) {
+    let attributes = persisted_domain_id.map(|domain_id| {
+        HashMap::from([(
+            SYNC_DOMAIN_CONDITION_KEY.to_owned(),
+            Value::String(domain_id.to_string()),
+        )])
+    });
+    (format!("inventory:source:{id}"), attributes)
+}
+
+async fn ensure_principal_resource(
+    state: &AppState,
+    request: &RequestContext,
+    id: Uuid,
+    action: Action,
+) -> Result<(), AppError> {
+    ensure_access_with_resource(
+        state,
+        request,
+        action,
+        ResourceType::ServicePrincipal,
+        Some(&format!("service_principal:{id}")),
+    )
+    .await
+}
+
+async fn resolve_source_principal(
+    state: &AppState,
+    request_context: &RequestContext,
+    provider_id: Uuid,
+    action: Action,
+) -> Result<SourceServicePrincipalResponse, AppError> {
+    request_context.require_authenticated_user_id()?;
+    ensure_source_resource(state, request_context, provider_id, action.clone(), None).await?;
+    let provider = state
+        .services
+        .source_service
+        .get_source(provider_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
+    let domain_id = provider.domain_id;
+    // An administrator still needs identity status when the transport is paused.
+    let principal_id = state
+        .repositories
+        .sync_providers
+        .domain_principal(provider_id, domain_id, None)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Provider has no service principal".into()))?;
+    ensure_principal_resource(state, request_context, principal_id, action).await?;
+    let identity = get_service_principal_identity(&state.db_pool, principal_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Service principal not found".into()))?;
+    if !(ServicePrincipalScope::InventorySource { domain_id }).owns_identity(&identity) {
+        return Err(AppError::Forbidden(
+            "Service principal does not belong to this source domain".into(),
+        ));
+    }
+    let status = if identity.revoked {
+        ServicePrincipalStatus::Revoked
+    } else {
+        identity.status.parse()?
+    };
+    Ok(SourceServicePrincipalResponse {
+        service_principal_id: principal_id,
+        domain_id,
+        status,
+        can_update: false,
+    })
+}
+
+/// Change the attached identity's status. Revocation cannot be undone.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/providers/{id}/service-principal",
+    tag = "providers",
+    params(("id" = String, Path, description = "Provider id")),
+    request_body = UpdateSourceServicePrincipalRequest,
+    responses(
+        (status = 200, description = "The updated source service principal", body = SourceServicePrincipalResponse),
+        (status = "4XX", description = "Provider service principal update was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "5XX", description = "Provider service principal update failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn update_provider_service_principal(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    Path(provider_id): Path<String>,
+    EnvelopeJson(payload): EnvelopeJson<UpdateSourceServicePrincipalRequest>,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let result = async {
+        let provider_id = parse_uuid(&provider_id, "provider_id")?;
+        let mut principal =
+            resolve_source_principal(&state, &request_context, provider_id, Action::Update).await?;
+        if !state
+            .repositories
+            .sync_providers
+            .update_domain_principal_status(
+                provider_id,
+                principal.domain_id,
+                principal.service_principal_id,
+                payload.status,
+            )
+            .await?
+        {
+            return Err(AppError::Conflict(
+                "Source attachment changed or service principal is revoked".into(),
+            ));
+        }
+        principal.status = payload.status;
+        principal.can_update = payload.status != ServicePrincipalStatus::Revoked;
+        Ok::<_, AppError>(principal)
+    }
+    .await;
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
 /// Update a sync provider.
 #[utoipa::path(
     patch,
@@ -365,6 +603,18 @@ pub async fn update_provider(
     if let Err(error) = ensure_access(&state, &request_context, Action::Update).await {
         return handle_app_error(error);
     }
+    // Every update rewrites the merged destination configuration. A caller who
+    // cannot reveal the stored token must not be able to redirect its use.
+    if let Err(error) = crate::api::permission_helpers::ensure_access(
+        &state,
+        &request_context,
+        Action::Secret,
+        ResourceType::SecretVariable,
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let UpdateSourceRequest {
         name,
@@ -385,6 +635,8 @@ pub async fn update_provider(
 
     let updated = Provider {
         id: current.id,
+        // The update path never reassigns the durable domain of a transport.
+        domain_id: current.domain_id,
         name: name.unwrap_or(current.name),
         provider_type: current.provider_type,
         config: match merge_provider_config(current.config, config) {
@@ -868,7 +1120,7 @@ pub async fn get_provider_bootstrap_last_error(
         .into_response()
 }
 
-async fn ensure_access(
+pub(super) async fn ensure_access(
     state: &AppState,
     request_context: &RequestContext,
     action: Action,

@@ -10,20 +10,26 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ClusterType;
-use crate::contexts::inventory::infrastructure::persistence::repositories::virtualization::cluster_type_repository::CLUSTER_TYPE_COLUMNS;
-use crate::contexts::shared::list_query::SortSpec;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::inventory::domain::ClusterType;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::virtualization::cluster_type_repository::{
+    CLUSTER_TYPE_COLUMNS, CLUSTER_TYPE_CONTENT_TYPE,
+};
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, ClusterTypePayload, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
+    bump_host_config_cache_generation, masked_custom_fields, masked_custom_fields_page,
     parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -33,6 +39,22 @@ pub struct ClusterTypeListQuery {
     pub search: Option<String>,
     pub sort: Option<String>,
     pub order: Option<String>,
+}
+
+/// The typed Inventory row scope of one cluster-type read. No applicable read
+/// grant is refused like the native collections; a hidden row reads as missing.
+async fn catalog_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, "virtualization.clustertype", &[])
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
 }
 
 /// List cluster types.
@@ -55,16 +77,10 @@ pub async fn list_cluster_types(
     Query(query): Query<ClusterTypeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match catalog_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let search = query
@@ -84,25 +100,49 @@ pub async fn list_cluster_types(
     let service = state.services.inventory_admin.clone();
     match service
         .list_cluster_types(
-            crate::contexts::inventory::application::InventoryListQuery::new(
+            piping_inventory_domain::inventory::application::InventoryListQuery::new(
                 query.limit,
                 query.offset,
                 search,
             )
             .with_sort(sort),
+            visibility.as_ref(),
         )
         .await
     {
-        Ok((items, total)) => (
-            StatusCode::OK,
-            Json(InventoryListEnvelope {
-                items,
-                total,
-                limit: resolved_limit,
-                offset: resolved_offset,
-            }),
-        )
-            .into_response(),
+        Ok((mut items, total)) => {
+            // One batched canonical masking pass for the whole page: secret
+            // values are never returned raw, and the stored column is untouched.
+            let cf_entities: Vec<(Uuid, serde_json::Value)> = items
+                .iter()
+                .map(|item| {
+                    (
+                        item.id,
+                        item.custom_fields
+                            .clone()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .collect();
+            match masked_custom_fields_page(&state, CLUSTER_TYPE_CONTENT_TYPE, cf_entities).await {
+                Ok(masked) => {
+                    for (item, view) in items.iter_mut().zip(masked) {
+                        item.custom_fields = Some(view);
+                    }
+                }
+                Err(error) => return handle_app_error(error),
+            }
+            (
+                StatusCode::OK,
+                Json(InventoryListEnvelope {
+                    items,
+                    total,
+                    limit: resolved_limit,
+                    offset: resolved_offset,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -130,23 +170,32 @@ pub async fn get_cluster_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match catalog_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let cluster_type_id = match parse_uuid(&id, "cluster_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
-    match service.get_cluster_type(cluster_type_id).await {
-        Ok(Some(cluster_type)) => (StatusCode::OK, Json(cluster_type)).into_response(),
+    match service
+        .get_cluster_type(cluster_type_id, visibility.as_ref())
+        .await
+    {
+        Ok(Some(mut cluster_type)) => {
+            let raw = cluster_type
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, CLUSTER_TYPE_CONTENT_TYPE, cluster_type.id, &raw)
+                .await
+            {
+                Ok(view) => cluster_type.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
+            (StatusCode::OK, Json(cluster_type)).into_response()
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Cluster type not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -172,16 +221,6 @@ pub async fn create_cluster_type(
     EnvelopeJson(payload): EnvelopeJson<ClusterTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -200,10 +239,25 @@ pub async fn create_cluster_type(
         ..Default::default()
     };
     let service = state.services.inventory_admin.clone();
-    match service.create_cluster_type(cluster_type.clone()).await {
-        Ok(()) => {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match service
+        .create_cluster_type(cluster_type.clone(), Vec::new(), &mut access)
+        .await
+    {
+        Ok(mut stored) => {
+            let raw = stored
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, CLUSTER_TYPE_CONTENT_TYPE, stored.id, &raw).await {
+                Ok(view) => stored.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(cluster_type)).into_response()
+            (StatusCode::CREATED, Json(stored)).into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -229,9 +283,6 @@ pub async fn bulk_create_cluster_types(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<ClusterTypePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -267,14 +318,42 @@ pub async fn bulk_create_cluster_types(
             ..Default::default()
         };
 
-        match service.create_cluster_type(cluster_type.clone()).await {
-            Ok(()) => created.push(cluster_type),
+        let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+            &state,
+            &request_context,
+        );
+        match service
+            .create_cluster_type(cluster_type.clone(), Vec::new(), &mut access)
+            .await
+        {
+            Ok(stored) => created.push(stored),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
 
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+        // The same batched canonical mask as the list: one pass, no per-item
+        // masking and no raw persisted value in the response.
+        let cf_entities: Vec<(Uuid, serde_json::Value)> = created
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    item.custom_fields
+                        .clone()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect();
+        match masked_custom_fields_page(&state, CLUSTER_TYPE_CONTENT_TYPE, cf_entities).await {
+            Ok(masked) => {
+                for (item, view) in created.iter_mut().zip(masked) {
+                    item.custom_fields = Some(view);
+                }
+            }
+            Err(error) => return handle_app_error(error),
+        }
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -305,16 +384,6 @@ pub async fn update_cluster_type(
     EnvelopeJson(payload): EnvelopeJson<ClusterTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let cluster_type_id = match parse_uuid(&id, "cluster_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -329,13 +398,6 @@ pub async fn update_cluster_type(
     };
 
     let service = state.services.inventory_admin.clone();
-    match service.get_cluster_type(cluster_type_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Cluster type not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
 
     let cluster_type = ClusterType {
         id: cluster_type_id,
@@ -347,10 +409,25 @@ pub async fn update_cluster_type(
         ..Default::default()
     };
 
-    match service.update_cluster_type(cluster_type.clone()).await {
-        Ok(()) => {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match service
+        .update_cluster_type(cluster_type.clone(), Vec::new(), &mut access)
+        .await
+    {
+        Ok(mut stored) => {
+            let raw = stored
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, CLUSTER_TYPE_CONTENT_TYPE, stored.id, &raw).await {
+                Ok(view) => stored.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(cluster_type)).into_response()
+            (StatusCode::OK, Json(stored)).into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -379,33 +456,25 @@ pub async fn delete_cluster_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let cluster_type_id = match parse_uuid(&id, "cluster_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
-    match service.get_cluster_type(cluster_type_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Cluster type not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match service.delete_cluster_type(cluster_type_id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match service
+        .delete_cluster_type(cluster_type_id, &mut access)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

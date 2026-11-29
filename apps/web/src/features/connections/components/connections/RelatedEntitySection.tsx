@@ -1,10 +1,10 @@
-import { useState } from "react";
 import { Link } from "react-router";
-import { AlertTriangle, Check, Copy, Loader2, Plus } from "lucide-react";
+import { Hint } from "@/shared/ui-shared/Hint";
+import { AlertTriangle, Loader2, Plus } from "lucide-react";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
-import { writeBrowserClipboardText } from "@/shared/lib/clipboard";
+import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import { cn } from "@/shared/lib/utils";
 import InspectorSection from "./InspectorSection";
 
@@ -111,61 +111,25 @@ export const RelatedEntityRow = ({
 export interface CopyableDetailRowProps {
   icon: React.ElementType;
   value: string;
-  copyLabel: string;
-  copiedLabel: string;
   textClassName?: string;
-  onCopyUnavailable?: () => void;
 }
 
 export const CopyableDetailRow = ({
   icon: Icon,
   value,
-  copyLabel,
-  copiedLabel,
   textClassName,
-  onCopyUnavailable,
-}: CopyableDetailRowProps) => {
-  const [copied, setCopied] = useState(false);
-
-  const copyValue = (event: React.MouseEvent<HTMLButtonElement>) => {
-    event.preventDefault();
-    event.stopPropagation();
-    void writeBrowserClipboardText(value).then(
-      () => {
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1200);
-      },
-      () => onCopyUnavailable?.(),
-    );
-  };
-
-  const ButtonIcon = copied ? Check : Copy;
-
-  return (
+}: CopyableDetailRowProps) => (
     <div
-      className="grid grid-cols-[1rem_minmax(0,1fr)_2.25rem] items-start gap-1.5 text-sm leading-5 text-muted-foreground"
+      className="group/inspector-row grid grid-cols-[1rem_minmax(0,1fr)_2.25rem] items-start gap-1.5 text-sm leading-5 text-muted-foreground"
       data-contact-detail-row
     >
       <Icon className="mt-0.5 size-4 text-muted-foreground/80" aria-hidden="true" />
       <span className={cn("min-w-0 cursor-text select-text break-words text-foreground/85", textClassName)}>
         {value}
       </span>
-      <button
-        type="button"
-        className={cn(
-          "inline-flex size-9 items-center justify-center rounded-sm text-muted-foreground transition-colors",
-          "hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          copied && "text-primary",
-        )}
-        aria-label={copied ? copiedLabel : copyLabel}
-        title={copied ? copiedLabel : copyLabel}
-        onClick={copyValue}
-      >
-        <ButtonIcon className="h-3 w-3" aria-hidden="true" />
-      </button>
+      <InspectorCopyButton value={value} />
     </div>
-  );
-};
+);
 
 /* ── Body states ── */
 
@@ -284,17 +248,16 @@ const RelatedEntitySection = <T extends { id: string }>({
     onToggle={onToggle}
     action={
       onAdd ? (
-        <Button
+        <Hint content={addLabel}><Button
           type="button"
           variant="ghost"
           size="icon-sm"
           className="h-9 w-6 text-muted-foreground hover:text-primary"
           onClick={onAdd}
           aria-label={addLabel}
-          title={addLabel}
         >
           <Plus className="h-3.5 w-3.5" />
-        </Button>
+        </Button></Hint>
       ) : undefined
     }
   >

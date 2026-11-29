@@ -27,7 +27,7 @@
   };
 
   const logoSvg = `
-    <svg class="piping-desktop-native-titlebar-logo" width="17" height="17" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+    <svg xmlns="http://www.w3.org/2000/svg" class="piping-desktop-native-titlebar-logo" width="17" height="17" viewBox="0 0 32 32" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="piping-desktop-native-titlebar-logo-gradient" x1="0" y1="32" x2="32" y2="0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#ffc94d" />
@@ -144,7 +144,7 @@
 
     const style = document.createElement("style");
     style.id = STYLE_ID;
-    style.textContent = `
+    style.textContent = `${window.PipingDesktopControls.tooltipCss}
       :root[data-piping-native-titlebar="true"] {
         --piping-desktop-native-titlebar-height: ${HEIGHT}px;
       }
@@ -409,43 +409,19 @@
     bar.id = BAR_ID;
     bar.innerHTML = `
       <div class="piping-desktop-native-titlebar-brand">
-        <button class="piping-desktop-native-titlebar-menu" type="button" aria-haspopup="menu" aria-expanded="false">
-          ${logoSvg}
-        </button>
+        <span data-desktop-control="menu" style="display: contents"></span>
         <div class="piping-desktop-native-titlebar-title" data-window-drag data-tauri-drag-region="deep">
           <span>Piping</span>
         </div>
-        <button class="piping-desktop-native-titlebar-context" type="button"></button>
+        <span data-desktop-control="context" style="display: contents"></span>
       </div>
       <div class="piping-desktop-native-titlebar-drag" data-window-drag data-tauri-drag-region="deep"></div>
       <div class="piping-desktop-native-titlebar-controls">
-        <button class="piping-desktop-native-titlebar-control" type="button" data-window-action="minimize">-</button>
-        <button class="piping-desktop-native-titlebar-control" type="button" data-window-action="toggle-maximize">□</button>
-        <button class="piping-desktop-native-titlebar-control piping-desktop-native-titlebar-control-close" type="button" data-window-action="close">×</button>
+        <span data-desktop-control="minimize" style="display: contents"></span>
+        <span data-desktop-control="toggle-maximize" style="display: contents"></span>
+        <span data-desktop-control="close" style="display: contents"></span>
       </div>
     `;
-
-    const menu = bar.querySelector(".piping-desktop-native-titlebar-menu");
-    bar.querySelector(".piping-desktop-native-titlebar-context")?.addEventListener("click", () => {
-      void invoke("change_service_address")?.catch(() => undefined);
-    });
-    menu?.addEventListener("click", (event) => {
-      event.stopPropagation();
-      toggleMenu(bar);
-    });
-
-    bar.querySelectorAll("[data-window-action]").forEach((button) => {
-      button.addEventListener("click", () => {
-        const action = button.getAttribute("data-window-action");
-        if (action === "minimize") {
-          void invoke("minimize_window")?.catch(() => undefined);
-        } else if (action === "toggle-maximize") {
-          void invoke("toggle_maximize_window")?.catch(() => undefined);
-        } else if (action === "close") {
-          void invoke("close_window")?.catch(() => undefined);
-        }
-      });
-    });
 
     bar.querySelectorAll("[data-window-drag]").forEach((region) => {
       region.addEventListener("mousedown", (event) => {
@@ -502,29 +478,29 @@
   }
 
   function applyLabels(bar) {
-    const menu = bar.querySelector(".piping-desktop-native-titlebar-menu");
-    menu?.setAttribute("aria-label", text("menu"));
-    if (window.__PIPING_DESKTOP_MENU__.isOpen(menu)) menu?.removeAttribute("title");
-    else menu?.setAttribute("title", text("menu"));
-
-    const context = bar.querySelector(".piping-desktop-native-titlebar-context");
-    if (context) {
-      context.textContent = window.location.host;
-      context.title = text("instances");
-      context.setAttribute("aria-label", `${text("instances")}: ${window.location.host}`);
+    const controls = [
+      ["menu", text("menu"), "", null],
+      ["context", text("instances"), window.location.host, "change_service_address"],
+      ["minimize", text("minimize"), "-", "minimize_window"],
+      ["toggle-maximize", text("maximize"), "□", "toggle_maximize_window"],
+      ["close", text("close"), "×", "close_window"],
+    ];
+    for (const [id, hint, content, command] of controls) {
+      const host = bar.querySelector(`[data-desktop-control="${id}"]`);
+      if (!host) continue;
+      const className = id === "menu" ? "piping-desktop-native-titlebar-menu"
+        : id === "context" ? "piping-desktop-native-titlebar-context"
+        : `piping-desktop-native-titlebar-control${id === "close" ? " piping-desktop-native-titlebar-control-close" : ""}`;
+      window.PipingDesktopControls.renderDesktopControl(host, {
+        className, label: id === "context" ? `${hint}: ${content}` : hint,
+        hint, text: content, menu: id === "menu",
+        logo: `data:image/svg+xml,${encodeURIComponent(logoSvg)}`,
+        onClick: () => {
+          if (id === "menu") toggleMenu(bar);
+          else void invoke(command)?.catch(() => undefined);
+        },
+      });
     }
-
-    const actions = {
-      minimize: text("minimize"),
-      "toggle-maximize": text("maximize"),
-      close: text("close"),
-    };
-    bar.querySelectorAll("[data-window-action]").forEach((button) => {
-      const label = actions[button.getAttribute("data-window-action") || ""];
-      if (!label) return;
-      button.setAttribute("aria-label", label);
-      button.setAttribute("title", label);
-    });
   }
 
   function embeddedHost() {
@@ -532,8 +508,23 @@
     return host instanceof HTMLElement ? host : null;
   }
 
+  let disposed = false;
+  const pendingTimers = new Set();
+  let pendingRaf = null;
+
+  function scheduleTimer(fn, delay) {
+    if (disposed) return null;
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      if (disposed) return;
+      fn();
+    }, delay);
+    pendingTimers.add(id);
+    return id;
+  }
+
   function mountTitlebar() {
-    if (!document.documentElement) return;
+    if (disposed || typeof document === "undefined" || !document.documentElement) return;
     markDesktopShell();
     installStyle();
     if (!document.body) return;
@@ -567,7 +558,7 @@
   }
 
   for (const delay of [0, 50, 250, 1000, 2500]) {
-    window.setTimeout(mountTitlebar, delay);
+    scheduleTimer(mountTitlebar, delay);
   }
 
   let mountScheduled = false;
@@ -575,15 +566,17 @@
   let observer = null;
 
   function scheduleMount() {
-    if (mountScheduled) return;
+    if (disposed || mountScheduled) return;
     mountScheduled = true;
-    window.requestAnimationFrame(() => {
+    pendingRaf = window.requestAnimationFrame(() => {
+      pendingRaf = null;
       mountScheduled = false;
       mountTitlebar();
     });
   }
 
   observer = new MutationObserver(() => {
+    if (disposed) return;
     observedMutations += 1;
     if (observedMutations > 40) {
       observer?.disconnect();
@@ -593,16 +586,39 @@
   });
 
   const observe = () => {
+    if (disposed || typeof document === "undefined") return;
     if (!document.documentElement) {
-      window.setTimeout(observe, 50);
+      scheduleTimer(observe, 50);
       return;
     }
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    window.setTimeout(() => observer?.disconnect(), 5000);
+    scheduleTimer(() => observer?.disconnect(), 5000);
   };
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", observe, { once: true });
   } else {
     observe();
   }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const id of pendingTimers) {
+      window.clearTimeout(id);
+    }
+    pendingTimers.clear();
+    if (pendingRaf !== null) {
+      window.cancelAnimationFrame(pendingRaf);
+      pendingRaf = null;
+    }
+    observer?.disconnect();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("DOMContentLoaded", mountTitlebar);
+      document.removeEventListener("DOMContentLoaded", observe);
+    }
+  }
+
+  window.addEventListener("pagehide", dispose, { once: true });
+  window.addEventListener("unload", dispose, { once: true });
+  window.__PIPING_DESKTOP_SERVICE_CHROME_DISPOSE__ = dispose;
 })();

@@ -15,8 +15,10 @@
 export const CONNECTIONS_PATH = "/connections";
 export const CONNECTIONS_HOST_PARAM = "host";
 export const CONNECTIONS_GROUP_PARAM = "group";
+export const CONNECTIONS_QUERY_PARAM = "q";
+export const CONNECTIONS_VIEW_PARAM = "view";
 
-import { ALL_GROUPS, type TreeGroupKey } from "./components/connections/treeConfig";
+import { ALL_GROUPS, type TreeGroupKey } from "@/shared/settings/treeConfig";
 
 export interface ConnectionsGroupIdentity {
   type: TreeGroupKey;

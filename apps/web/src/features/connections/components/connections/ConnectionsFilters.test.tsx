@@ -212,6 +212,65 @@ describe("finding conditions", () => {
 });
 
 describe("saved filter feedback", () => {
+  it("suppresses the aggregate count while the public list is loading or failed", () => {
+    const { unmount } = renderFilters({ privatePresets: [], presetsLoading: true });
+    expect(screen.getByRole("status")).toHaveTextContent("Loading saved filters");
+    expect(screen.getByRole("button", { name: "Saved filters" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Saved filters 0/ })).not.toBeInTheDocument();
+    unmount();
+    renderFilters({ privatePresets: [], presetsError: true });
+    expect(screen.getByRole("button", { name: "Saved filters" })).toBeInTheDocument();
+    expect(screen.queryByText("No saved filters")).not.toBeInTheDocument();
+  });
+
+  it("keeps known saved filters and their search recoverable when the public source fails", async () => {
+    const onRetryPresets = vi.fn();
+    const onChange = vi.fn();
+    const preset = { id: "preset", name: "Active", visibility: "private" as const, filters: { status: ["active"] }, createdAt: "", updatedAt: "" };
+    const base = {
+      hosts: [{ id: testUuid("target"), name: "Host", site: "Frankfurt", targetKind: "device" as const, status: "active" as const }],
+      selected: emptyFilterState(), onClose: vi.fn(), onChange, onApplyPreset: vi.fn(),
+      onSavePreset: vi.fn(), onDeletePreset: vi.fn(), privatePresets: [preset], publicPresets: [],
+    };
+    const view = render(<Dialog open><DialogContent><ConnectionsFilters {...base} /></DialogContent></Dialog>);
+    fireEvent.click(screen.getByRole("button", { name: /Saved filters 1/ }));
+    const search = screen.getByRole("textbox", { name: "Search saved filters" });
+    fireEvent.change(search, { target: { value: "Act" } });
+    fireEvent.click(screen.getByRole("button", { name: /Active.*selected/ }));
+
+    view.rerender(<Dialog open><DialogContent><ConnectionsFilters {...base} presetsError onRetryPresets={onRetryPresets} /></DialogContent></Dialog>);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load saved filters");
+    expect(screen.queryByText("No saved filters")).not.toBeInTheDocument();
+    const failedSearch = screen.getByRole("textbox", { name: "Search saved filters" });
+    expect(failedSearch).toHaveValue("Act");
+    expect(screen.getByRole("button", { name: /Active.*selected/ })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear saved filters search" }));
+    expect(failedSearch).toHaveValue("");
+    fireEvent.change(failedSearch, { target: { value: "Team" } });
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear saved filters search" }));
+    expect(screen.getByRole("button", { name: /Active.*selected/ })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetryPresets).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Site/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Frankfurt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ status: new Set(["active"]), site: new Set(["Frankfurt"]) }));
+  });
+
+  it("explains the disabled save control in text, not only the tooltip", () => {
+    renderFilters();
+    const save = screen.getByRole("button", { name: "Save filter" });
+    expect(save).toBeDisabled();
+    expect(save).toHaveAccessibleDescription("Select at least one filter");
+    const explanation = screen.getByText("Select at least one filter");
+    const hintTrigger = document.querySelector('[aria-disabled="true"][aria-describedby]');
+    expect(hintTrigger).not.toBe(save);
+    expect(hintTrigger).toHaveAttribute("aria-describedby", explanation.id);
+  });
+
   it("shows loading, empty state and private/public cues", () => {
     const preset = { id: "public", name: "Team", visibility: "public" as const, filters: { status: ["active"] }, createdAt: "", updatedAt: "" };
     const { unmount } = renderFilters({ privatePresets: [], presetsLoading: true });

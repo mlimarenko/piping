@@ -8,6 +8,7 @@ import {
   Database,
   Globe,
   Layers,
+  Link2,
   ListChecks,
   Pencil,
   Plus,
@@ -22,6 +23,7 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { PageActions } from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
@@ -61,6 +63,7 @@ import {
   type QuerySourceItem,
 } from "@/features/observability/api";
 import ExporterPresetApplyDialog from "./ExporterPresetApplyDialog";
+import ExternalTargetsScreen from "./ExternalTargetsScreen";
 import SimpleAssignmentDialog, {
   type AssignmentDraft,
 } from "./SimpleAssignmentDialog";
@@ -69,6 +72,7 @@ import { useScopeEntities } from "./useScopeEntities";
 import {
   MONITORING_SCOPE_I18N_KEY,
   MONITORING_SCOPE_LABEL,
+  ipScopeIds,
   type MonitoringScopeType,
 } from "./scope";
 import {
@@ -88,6 +92,7 @@ import {
   observabilityEditHref,
   observabilityNewHref,
   observabilityRecordHref,
+  type InspectorView,
 } from "./observabilityRoutes";
 
 const QUERY_SOURCES = OBSERVABILITY_ENTITY_ROUTES.querySources;
@@ -103,7 +108,7 @@ const EMPTY_ASSIGNMENT: AssignmentDraft = {
   enabled: true,
 };
 
-type InspectorWorkbenchView = "profiles" | "cards" | "groups" | "sources" | "alerts";
+type InspectorWorkbenchView = InspectorView;
 
 type InspectorProfileRow = {
   key: string;
@@ -144,14 +149,13 @@ const InspectorMetricsScreen = () => {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const globalLabel = t("observability.scope.global", { defaultValue: "Global" });
-  const entities = useScopeEntities(globalLabel);
 
   // View-but-not-edit: hide create/edit/delete affordances when the caller
   // lacks the matching MONITORING capability; inspecting/reading stays visible.
   const { can } = usePermissions();
-  const canCreate = can("CREATE", "MONITORING");
-  const canUpdate = can("UPDATE", "MONITORING");
-  const canDelete = can("DELETE", "MONITORING");
+  const canCreate = can("CREATE", "MONITORING", "entry");
+  const canUpdate = can("UPDATE", "MONITORING", "entry");
+  const canDelete = can("DELETE", "MONITORING", "entry");
   const [deleteTarget, setDeleteTarget] = useState<{ label: string; confirm: () => void } | null>(null);
   const rowTriggers = useRef(new Map<string, HTMLButtonElement>());
   const returnFocus = useRef<HTMLButtonElement | null>(null);
@@ -230,6 +234,13 @@ const InspectorMetricsScreen = () => {
   const sets = useMemo(() => setsQuery.data?.items ?? [], [setsQuery.data]);
   const qsAssignments = useMemo(() => qsAssignQuery.data?.items ?? [], [qsAssignQuery.data]);
   const setAssignments = useMemo(() => setAssignQuery.data?.items ?? [], [setAssignQuery.data]);
+  // Only the IP addresses these rows already reference are read, one shared
+  // detail per distinct id; the IP catalogue is never listed here.
+  const ipAddressIds = useMemo(
+    () => ipScopeIds([...qsAssignments, ...setAssignments, ...alertAssignments]),
+    [qsAssignments, setAssignments, alertAssignments],
+  );
+  const entities = useScopeEntities(globalLabel, { ipAddressIds });
   const profileRows = useMemo(() => {
     const rows = new Map<string, InspectorProfileRow>();
 
@@ -412,8 +423,8 @@ const InspectorMetricsScreen = () => {
     );
   };
 
-  const rowActions = (label: string, onEdit: (() => void) | undefined, onDelete: () => void, deleting: boolean) => (canUpdate && onEdit) || canDelete ? (
-    <RowActions label={`${t("actions")}: ${label}`} ref={(node) => { if (node) rowTriggers.current.set(label, node); else rowTriggers.current.delete(label); }}>
+  const rowActions = (id: string, label: string, onEdit: (() => void) | undefined, onDelete: () => void, deleting: boolean) => (canUpdate && onEdit) || canDelete ? (
+    <RowActions label={`${t("actions")}: ${label}`} ref={(node) => { if (node) rowTriggers.current.set(id, node); else rowTriggers.current.delete(id); }}>
       {canUpdate && onEdit && (
         <DropdownMenuItem
           onSelect={onEdit}
@@ -425,7 +436,7 @@ const InspectorMetricsScreen = () => {
       {canDelete && (
         <DropdownMenuItem variant="destructive"
           disabled={deleting}
-          onSelect={() => { returnFocus.current = rowTriggers.current.get(label) ?? null; setDeleteTarget({ label, confirm: onDelete }); }}
+          onSelect={() => { returnFocus.current = rowTriggers.current.get(id) ?? null; setDeleteTarget({ label, confirm: onDelete }); }}
         >
           <Trash2 className="h-3.5 w-3.5" />
           {t("delete")}
@@ -514,7 +525,7 @@ const InspectorMetricsScreen = () => {
                 )}
               </div>
             </div>
-             {rowActions(`${getName(item)} (${item.id})`, () => onEdit(item), () => onDelete(item), deleting)}
+            {rowActions(item.id, getName(item), () => onEdit(item), () => onDelete(item), deleting)}
           </div>
         ))}
       </div>
@@ -598,18 +609,17 @@ const InspectorMetricsScreen = () => {
                 {row.label || row.name}
               </p>
               {showDefaultListBadge && (
-                <Badge
+                <Hint passive content={t("observability.metric.defaultInListHint", {
+                  defaultValue: "This query is not part of any metric set, so the list-view fallback shows it because default_show_in_list is on.",
+                })}><Badge
+                  tabIndex={0}
                   variant="outline"
                   className="rounded-md border-border bg-muted px-1.5 text-xs font-normal text-muted-foreground"
-                  title={t("observability.metric.defaultInListHint", {
-                    defaultValue:
-                      "This query is not part of any metric set, so the list-view fallback shows it because default_show_in_list is on.",
-                  })}
                 >
                   {t("observability.metric.defaultInList", {
                     defaultValue: "List by default",
                   })}
-                </Badge>
+                </Badge></Hint>
               )}
             </div>
             <code className="block truncate text-xs text-muted-foreground">{row.query}</code>
@@ -658,7 +668,8 @@ const InspectorMetricsScreen = () => {
       sortable: false,
       render: (row) =>
         rowActions(
-          `${row.name} (${row.id})`,
+          row.id,
+          row.name,
           () => { void navigate(observabilityEditHref(METRIC_QUERIES.base, row.id)); },
           () => deleteQueryMutation.mutate(row.id),
           deleteQueryMutation.isPending,
@@ -715,7 +726,8 @@ const InspectorMetricsScreen = () => {
       sortable: false,
       render: (row) =>
         rowActions(
-          `${row.name} (${row.id})`,
+          row.id,
+          row.name,
           () => { void navigate(observabilityEditHref(METRIC_SETS.base, row.id)); },
           () => deleteSetMutation.mutate(row.id),
           deleteSetMutation.isPending,
@@ -769,7 +781,8 @@ const InspectorMetricsScreen = () => {
       sortable: false,
       render: (row) =>
         rowActions(
-          `${row.name} (${row.id})`,
+          row.id,
+          row.name,
           () => { void navigate(observabilityEditHref(QUERY_SOURCES.base, row.id)); },
           () => deleteSourceMutation.mutate(row.id),
           deleteSourceMutation.isPending,
@@ -785,7 +798,7 @@ const InspectorMetricsScreen = () => {
       render: (row) => (
         <div className="min-w-[220px] max-w-[520px]">
           <p className="truncate text-sm font-medium text-foreground">{row.name}</p>
-          <p className="truncate text-xs text-muted-foreground">{row.query_url}</p>
+          <p className="truncate text-xs text-muted-foreground">{row.source_type === "zabbix" ? t("observability.alertSource.hostMappingSource") : row.query_url}</p>
         </div>
       ),
     },
@@ -823,7 +836,8 @@ const InspectorMetricsScreen = () => {
       sortable: false,
       render: (row) =>
         rowActions(
-          `${row.name} (${row.id})`,
+          row.id,
+          row.name,
           () => { void navigate(observabilityEditHref(ALERT_SOURCES.base, row.id)); },
           () => deleteAlertSourceMutation.mutate(row.id),
           deleteAlertSourceMutation.isPending,
@@ -881,7 +895,8 @@ const InspectorMetricsScreen = () => {
       sortable: false,
       render: (row) =>
         rowActions(
-          `${row.alert_source_name} (${row.id})`,
+          row.id,
+          row.alert_source_name,
           () => setAlertAssignDialog({ open: true, editing: row }),
           () => deleteAlertAssignMutation.mutate(row.id),
           deleteAlertAssignMutation.isPending,
@@ -1223,6 +1238,13 @@ const InspectorMetricsScreen = () => {
       label: t("observability.workbench.alertsTab", { defaultValue: "Alert sources" }),
       icon: BellRing,
     },
+    {
+      value: "external-targets",
+      label: t("observability.workbench.externalTargetsTab", {
+        defaultValue: "External targets",
+      }),
+      icon: Link2,
+    },
   ] satisfies { value: InspectorWorkbenchView; label: string; icon: LucideIcon }[];
 
   return (
@@ -1232,7 +1254,7 @@ const InspectorMetricsScreen = () => {
         onValueChange={(value) => setWorkbenchView(value as InspectorWorkbenchView)}
         className="flex min-h-0 min-w-0 flex-col gap-3"
       >
-        <SectionTabs items={workbenchTabs} />
+        <SectionTabs items={workbenchTabs} activeValue={workbenchView} />
         <TabsContent value="profiles" className="mt-0 min-h-0 flex-1">
           {renderProfilesView()}
         </TabsContent>
@@ -1248,13 +1270,16 @@ const InspectorMetricsScreen = () => {
         <TabsContent value="alerts" className="mt-0 min-h-0 flex-1">
           {renderAlertsView()}
         </TabsContent>
+        <TabsContent value="external-targets" className="mt-0 min-h-0 flex-1">
+          <ExternalTargetsScreen />
+        </TabsContent>
       </Tabs>
       <ConfirmDeleteDialog
         open={!!deleteTarget}
         onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
         onCloseAutoFocus={(event) => { event.preventDefault(); returnFocus.current?.focus(); }}
         title={t("delete")}
-        description={deleteTarget?.label}
+        description={deleteTarget ? t("observability.entityDeleteConfirm", { name: deleteTarget.label }) : undefined}
         cancelLabel={t("cancel")}
         confirmLabel={t("delete")}
         confirmProps={{ disabled: !canDelete, onClick: () => { if (canDelete) deleteTarget?.confirm(); } }}

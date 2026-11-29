@@ -1,4 +1,4 @@
-import type { TreeGroupKey } from "./treeConfig";
+import type { TreeGroupKey } from "@/shared/settings/treeConfig";
 import { readRetiredLocalJson } from "@/shared/settings";
 
 export const TREE_COLLAPSED_PREFERENCE_KEY = "connections.tree.collapsed";

@@ -1,7 +1,7 @@
 //! Isolated child databases for product tests.
 
 use crate::common::database_url;
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, postgres::PgConnectOptions};
 use uuid::Uuid;
 
 pub(crate) struct ChildDatabase {
@@ -24,6 +24,7 @@ impl ChildDatabase {
                 | "pwa78_migration_"
                 | "pwa80_vlan_"
                 | "pwa81_transfer_"
+                | "site_asn_migration_"
         ) {
             return Err("invalid child database prefix".into());
         }
@@ -42,6 +43,9 @@ impl ChildDatabase {
         expected.set_path(&format!("/{name}"));
         if child != expected {
             return Err("child database provider differs from fixture provider".into());
+        }
+        if value.parse::<PgConnectOptions>()?.get_database() != Some(name) {
+            return Err("child database URL overrides the generated database name".into());
         }
         Ok(())
     }

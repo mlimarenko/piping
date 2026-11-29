@@ -8,7 +8,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::contexts::sync::domain::{SourceBootstrapState, SourceBootstrapStateStatus};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[expect(
     async_fn_in_trait,

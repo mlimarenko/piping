@@ -28,7 +28,7 @@ vi.mock("./QuickStartWizard", () => ({ default: () => null }));
 function Location() { return <output data-testid="location">{useLocation().pathname}</output>; }
 function mount(path: string, writable = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], isAdmin: writable, can: action => action === "READ" || writable, canAny: () => true, hasRole: () => false }}><MemoryRouter initialEntries={[path]}><ObservabilityPage /><Location /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], isAdmin: writable, can: action => action === "READ" || writable, canAny: () => true, hasRole: () => false, userId: null, scopeKey: `test:observability-actions:${writable}` }}><MemoryRouter initialEntries={[path]}><ObservabilityPage /><Location /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
 }
 beforeEach(() => {
   vi.clearAllMocks();

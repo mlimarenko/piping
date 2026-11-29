@@ -20,7 +20,7 @@ function Destination() { const { projectId } = useParams(); return <p>Created pr
 function renderPage(allow = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const content = <MemoryRouter initialEntries={["/playbooks/projects/new"]}><Routes><Route path="/playbooks/projects/new" element={<ProjectEditorPage />} /><Route path="/playbooks/projects/:projectId/files" element={<Destination />} /></Routes></MemoryRouter>;
-  render(<QueryClientProvider client={client}>{allow ? <AllPermissions>{content}</AllPermissions> : <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action, resource) => !(action === "CREATE" && resource === "PLAYBOOK_PROJECT"), canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>}</QueryClientProvider>);
+  render(<QueryClientProvider client={client}>{allow ? <AllPermissions>{content}</AllPermissions> : <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, resource) => !(action === "CREATE" && resource === "PLAYBOOK_PROJECT"), canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>}</QueryClientProvider>);
 }
 
 describe("create project", () => {

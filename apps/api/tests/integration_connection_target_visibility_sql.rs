@@ -1,13 +1,9 @@
 //! DB-backed fidelity test for the connection-target visibility SQL rendering.
 //!
-//! The pure `VisibilityPredicate::matches` is unit-tested against the real policy
-//! engine (`domain::visibility` tests). This test pins the SEPARATE SQL rendering
-//! to that same reference: it renders each compiled predicate into a real query
-//! against a temp table of synthetic rows spanning every facet/NULL combination
-//! and asserts the returned id-set equals `matches` over the same rows. This is
-//! the test that catches three-valued-logic divergences (a negated equality over
-//! a NULL column) and id-pattern SQL-dialect drift (glob → LIKE, `re:` → POSIX
-//! regex) that a string snapshot never would.
+//! SQL results and the compiled predicate are compared with the real policy
+//! evaluator on canonical `connection_target:<id>` identities. Temporary rows
+//! cover nullable facets and exact, glob and regex resource patterns, including
+//! object-scoped denies that must override a global allow.
 //!
 //! Ignored by default like the other DB integration tests (the attribute was
 //! missing until 2026-07-27, so this ran and self-skipped to PASS without a
@@ -16,10 +12,11 @@
 
 mod common;
 
-use piping_backend::contexts::access_control::domain::{
-    Action, Policy, PolicyEffect, ResourceType, RowFacets, compile_connection_target_visibility,
+use piping_inventory_domain::access_control::domain::{
+    Action, Policy, PolicyDecision, PolicyEffect, ResourceType, RowFacets,
+    compile_connection_target_visibility, evaluate_policies_with_metadata,
 };
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::visibility_sql::{
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::visibility_sql::{
     VisibilityColumns, push_visibility_and,
 };
 use serde_json::{Value, json};
@@ -28,6 +25,9 @@ use uuid::Uuid;
 
 const COLUMNS: VisibilityColumns = VisibilityColumns {
     id: "id",
+    // Connection-target predicates never test `object_type`; the temp table has
+    // no such column and this suite drives `compile_connection_target_visibility`.
+    object_type: "NULL::text",
     role_id: "role_id",
     site_id: "site_id",
     // Same scalar-subquery SHAPE as the production read-models (which resolve
@@ -39,6 +39,7 @@ const COLUMNS: VisibilityColumns = VisibilityColumns {
     platform_id: "platform_id",
     cluster_id: "cluster_id",
     status: "status",
+    inventory_attributes: None,
 };
 
 // Fixed ids so policies and rows reference the same values.
@@ -133,6 +134,35 @@ fn context() -> Value {
     json!({"ip": "10.1.2.3", "timestamp": "2026-07-13T12:00:00Z"})
 }
 
+fn engine_allows(policies: &[Policy], row: &Row0) -> bool {
+    let facets = row_facets(row);
+    let mut attributes = serde_json::Map::new();
+    for (key, value) in [
+        ("role_id", facets.role_id),
+        ("site_id", facets.site_id),
+        ("region_id", facets.region_id),
+        ("tenant_id", facets.tenant_id),
+        ("platform_id", facets.platform_id),
+        ("cluster_id", facets.cluster_id),
+        ("status", facets.status),
+    ] {
+        if let Some(value) = value {
+            attributes.insert(key.to_string(), Value::String(value));
+        }
+    }
+    let mut context = context();
+    context["attributes"] = Value::Object(attributes);
+    evaluate_policies_with_metadata(
+        policies,
+        Action::Read,
+        ResourceType::ConnectionTarget,
+        Some(&format!("connection_target:{}", row.id)),
+        &context,
+    )
+    .decision
+        == PolicyDecision::Allow
+}
+
 #[tokio::test]
 #[ignore = "requires database (run with local dev Postgres)"]
 async fn sql_rendering_matches_engine_reference_across_null_and_pattern_cases() {
@@ -174,7 +204,38 @@ async fn sql_rendering_matches_engine_reference_across_null_and_pattern_cases() 
             .expect("insert row");
     }
 
+    let target_one = format!("connection_target:{DEV1}");
+    let wrong_kind = format!("inventory:{DEV1}");
     let policy_sets: Vec<Vec<Policy>> = vec![
+        vec![
+            policy(PolicyEffect::Allow, vec!["*"], None),
+            policy(PolicyEffect::Deny, vec![&target_one], None),
+        ],
+        vec![policy(PolicyEffect::Allow, vec![&target_one], None)],
+        vec![policy(
+            PolicyEffect::Allow,
+            vec!["connection_target:*"],
+            None,
+        )],
+        vec![policy(
+            PolicyEffect::Allow,
+            vec!["connection_target:00000000-0000-7000-8000-0000000000c?"],
+            None,
+        )],
+        vec![policy(
+            PolicyEffect::Allow,
+            vec!["re:connection_target:.*0000000000c[12]"],
+            None,
+        )],
+        vec![policy(PolicyEffect::Allow, vec![&wrong_kind], None)],
+        vec![
+            policy(PolicyEffect::Allow, vec!["*"], None),
+            policy(
+                PolicyEffect::Deny,
+                vec!["connection_target:00000000-0000-7000-8000-0000000000c?"],
+                Some(json!({"attributes": {"site_id": SITE_A}})),
+            ),
+        ],
         // unconstrained allow → Always (renders nothing; all rows)
         vec![policy(PolicyEffect::Allow, vec!["*"], None)],
         // site-scoped allow
@@ -283,7 +344,7 @@ async fn sql_rendering_matches_engine_reference_across_null_and_pattern_cases() 
 
         let mut expected: Vec<String> = rows
             .iter()
-            .filter(|row| predicate.matches(&row_facets(row)))
+            .filter(|row| engine_allows(policies, row))
             .map(|row| row.id.to_string())
             .collect();
         expected.sort();
@@ -304,7 +365,17 @@ async fn sql_rendering_matches_engine_reference_across_null_and_pattern_cases() 
 
         assert_eq!(
             got, expected,
-            "policy set #{index}: SQL rendering diverged from the matches() reference"
+            "policy set #{index}: SQL rendering diverged from the canonical policy engine"
+        );
+        let mut matched: Vec<String> = rows
+            .iter()
+            .filter(|row| predicate.matches(&row_facets(row)))
+            .map(|row| row.id.to_string())
+            .collect();
+        matched.sort();
+        assert_eq!(
+            matched, expected,
+            "policy set #{index}: compiled predicate diverged from the canonical policy engine"
         );
     }
 }

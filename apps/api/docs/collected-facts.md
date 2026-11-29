@@ -30,11 +30,63 @@ not select, create or classify an object.
 The request must be authenticated with a playbook job token: audience
 `sandbox`, active, not revoked, not expired, scoped to the same run, run group,
 connection target, source kind and source id
-(`collected_facts_repository.rs:260-301`). The caller must also hold Create and
+(`collected_facts_repository.rs::ensure_job_token_scope`). A Piping system run reads the group
+from the reserved `PIPING_RUN_GROUP_ID` sandbox environment value: it is the
+dispatch's persisted run-group identity, never a launch parameter, and a launch
+environment or secret reference cannot supply that name. The other run fields
+are the documented host vars. The caller must also hold Create and
 Update on the Inventory resource (`collected_facts.rs:54-60`). The catalog
 grants the collector `inventory:read`, `inventory:create` and
 `inventory:update`. Host-side fact gathering uses the run's connection
 credentials; those credentials grant no additional inventory authority.
+
+### Reversible child presence
+
+Only source-created interfaces and VMdisks of the authenticated host can be
+marked absent. Hosts, sibling hosts and manual/imported children are outside
+this authority. The collector never deletes rows, clears values or links, hides
+rows, or changes `enabled` to represent absence.
+
+The server issues a typed catalog capability only for the canonical read-only
+System collector, its vetted immutable file tree and `project_file` parameter
+schema. Ingest checks the authenticated run's persisted launch and frozen
+revision, declared input values, approved argv, Managed inventory and empty
+runtime env/secret-reference overrides. Current template/project/EE pointers
+cannot certify a past run. Older Fixed revisions remain launchable but do not
+gain the current capability.
+
+Execution contents require a separate root-controlled endorsement. Configure
+`playbook_runtime.approved_inventory_runtime_digests` in the server's protected
+configuration, or set the comma-separated environment variable
+`PIPING_PLAYBOOK_RUNTIME__APPROVED_INVENTORY_RUNTIME_DIGESTS`. Entries must be
+lowercase `sha256:` content digests, not image tags or EE UUIDs. The default is
+empty: collection remains observation-only. Approve only a vetted execution
+environment that cannot substitute the collector or misuse its mounted
+per-host tokens; changing an EE row or `default_execution_environment_id` does
+not approve its runtime. The worker dispatches the immutable image captured in
+the launch, and ingest compares that captured digest with this policy.
+
+An omitted child list is unobserved; an explicit `[]` is an observed empty
+list. `collection.status` remains descriptive. Absence additionally requires an
+eligible launch, explicit observation time, a successful complete traversal,
+enabled applicable writes and an eligible write result inside the same child
+savepoint. Partial/error/skipped scans, invalid or ambiguous records and failed
+writes never prove absence. Valid observations remain writable independently.
+
+`inventory_collected_field` stores `interface.<UUID>.presence` and
+`virtual_disk.<UUID>.presence` under the parent host. Presence ownership is
+established only when an eligible source actually creates the child. The
+`observed_value` retains the last present row, while `absent` is reversible.
+Manual edits, stale observations and foreign, missing or uncertified prior
+provenance are preserved. A different run UUID may continue the same certified
+host's observations; it cannot adopt a different host. Reappearance clears the
+marker only after a valid newer source observation wins. Existing disk-size
+absence remains a separate field observation, not object presence.
+
+Interface and VMdisk list/detail responses expose nullable `collected_presence`
+with its state, source identity and observation time. Null means unknown or
+unowned, not absent. Existing inventory rows show this state independently of
+operational status.
 
 ## Matrix
 
@@ -73,38 +125,62 @@ not written; see the type-specific mapping.
 
 | Entity.field | Source | Identity | Value | Update rule | Missing |
 | --- | --- | --- | --- | --- | --- |
-| `dcim_interface.name` | interface name | `(device_id, name)` unique | text, 64 chars | upsert; `write_interfaces` | empty name or `lo` → skipped |
-| `dcim_interface.label` | interface device name | same | text | overwrite | empty → empty string |
-| `dcim_interface.description` | collector text | same | text | overwrite | empty → empty string |
-| `dcim_interface.enabled` | interface active flag | same | boolean | overwrite | absent → `true` |
-| `dcim_interface.type` | interface type | same | choice | overwrite | absent → `other` |
-| `dcim_interface.mtu` | interface MTU | same | bytes | write when present; `write_interfaces` | absent → keep stored value |
-| `virtualization_vminterface.name` | interface name | `(virtual_machine_id, name)` unique | text, 64 chars | upsert; `write_interfaces` | empty name or `lo` → skipped |
-| `virtualization_vminterface.description` | collector text | same | text | overwrite | empty → empty string |
-| `virtualization_vminterface.enabled` | interface active flag | same | boolean | overwrite | absent → `true` |
-| `virtualization_vminterface.mtu` | interface MTU | same | bytes | overwrite | absent → NULL |
+| `dcim_interface.name` | interface name | name on the host; MAC within the host resolves a rename | text, 64 chars | upsert; a rename of a collector-owned name follows the MAC; `write_interfaces` | empty name or `lo` → skipped |
+| `dcim_interface.label` | interface device name | same | text | set when the field is collector-owned or still default | empty → unchanged |
+| `dcim_interface.description` | collector text | same | text | set when the field is collector-owned or still default | empty → unchanged |
+| `dcim_interface.enabled` | interface active flag | same | boolean | set when the field is collector-owned or still default | absent → unchanged |
+| `dcim_interface.type` | interface type | same | choice | set when the field is collector-owned or still default | absent → unchanged |
+| `dcim_interface.mtu` | interface MTU | same | bytes | set when the field is collector-owned or still default; `write_interfaces` | absent → unchanged |
+| `virtualization_vminterface.name` | interface name | name on the VM; MAC within the host resolves a rename | text, 64 chars | upsert; `write_interfaces` | empty name or `lo` → skipped |
+| `virtualization_vminterface.description` | collector text | same | text | set when the field is collector-owned or still default | empty → unchanged |
+| `virtualization_vminterface.enabled` | interface active flag | same | boolean | set when the field is collector-owned or still default | absent → unchanged |
+| `virtualization_vminterface.mtu` | interface MTU | same | bytes | set when the field is collector-owned or still default | absent → unchanged |
 
-The device write path persists `mtu` and keeps the stored value when the
-observation omits it. The VM interface has no `type` or `label` column and its
-path does not persist them.
+An interface is matched by name inside its own host. When that name is unknown,
+the observed MAC selects the interface the collector already attached that MAC
+to on the same host, so a rename updates the row instead of creating a second
+one. An unchanged name is still an observation: it advances the recorded time
+only while the collector owns the name, so a later out-of-order payload cannot
+rename the interface back. A hand-renamed or imported name is not claimed and
+keeps its value. A global MAC object is claimed only when the observation is
+unambiguous: one row already attached to this interface, or one unassigned row.
+The lookup is read-only: a rejected observation (manual or stale primary MAC)
+attaches nothing. Several rows for one MAC, a row attached to another object or
+host, and two different names for one MAC inside one payload are a conflict in
+both payload orders; nothing is adopted, renamed or created. Fields the collector
+never recorded are written only while they hold the model default, so an
+imported or hand-edited interface is not overwritten. The device write path
+persists `mtu`; the VM interface has no `type` or `label` column and its path
+does not persist them.
 
 ### IP addresses
 
 | Entity.field | Source | Identity | Value | Update rule | Missing |
 | --- | --- | --- | --- | --- | --- |
-| `ipam_ipaddress.address` | every observed interface address, IPv4 and IPv6 in `interfaces[].addresses` | address, `inet` unique | CIDR with prefix | canonicalized and deduplicated per interface at the request boundary, then upserted and attached; status `active`; `write_ip_addresses` | no address for an interface → that address is not written; an invalid address rejects the request |
+| `ipam_ipaddress.address` | every observed IPv4 and IPv6 address in `interfaces[].addresses` | host address within the interface, whatever the prefix | CIDR with prefix | canonicalized and deduplicated at the request boundary, then matched and attached; `write_ip_addresses` | an invalid address or conflicting prefixes for one interface address reject the request |
 | `ipam_ipaddress.description` | collector text | same | text | set only when empty | — |
 | `dcim_device.primary_ip4_id`, `virtualization_virtualmachine.primary_ip4_id` | every IPv4 candidate across the object's interfaces | object id | IP reference | set only when empty and exactly one IPv4 candidate exists for the object | two or more candidates, or an existing primary → unchanged |
 | `primary_ip6_id` | — | — | — | not set by this path | — |
 
-An address already attached to another interface is not reassigned; the request
-reports it as a conflict.
+An address is matched by its host part inside the interface, so the same
+address observed with another prefix reuses the row. The stored prefix follows
+a newer observation while the collector owns it; a manually changed prefix is
+kept. Equality alone does not grant ownership: an observation that matches the
+stored text still passes the recorded-time and owner check, so replaying an
+older value cannot rewind the ledger and matching a manual value cannot claim
+it. A global address object is claimed only when
+the observation is unambiguous: one row attached to this interface, or one
+collector-owned unassigned row with a current observation. Several rows for one address, or a row attached to another
+interface or host, are a conflict and the address is not reassigned. A primary
+IPv4 is set only when exactly one candidate address is available.
+Rejected IP observations do not count as updates. The IP group reports the
+number skipped and its reason, including when other addresses were applied.
 
 ### MAC addresses
 
 | Entity.field | Source | Identity | Value | Update rule | Missing |
 | --- | --- | --- | --- | --- | --- |
-| `dcim_macaddress.mac_address` | interface MAC | MAC address unique | six colon-separated octets | upsert and attach to the interface; `write_mac_addresses` | invalid or empty → skipped |
+| `dcim_macaddress.mac_address` | interface MAC | MAC within the host | six colon-separated octets | upsert and attach to the interface; `write_mac_addresses` | invalid or empty → skipped |
 | `dcim_interface.primary_mac_address_id`, `virtualization_vminterface.primary_mac_address_id` | interface MAC | interface id | MAC reference | set on every successful upsert | — |
 
 ### Virtual disks
@@ -115,6 +191,13 @@ reports it as a conflict.
 | `virtualization_virtualdisk.size` | mount size | same | GB | set from the observation | absent → `0` (column is `NOT NULL`) |
 | `virtualization_virtualdisk.description` | backing device | same | text | overwrite | empty → empty string |
 
+A virtual disk has no reliable hardware identifier in this schema: the row is
+`(virtual_machine_id, name)` and nothing else, and the payload carries only a
+name, a size and a description. A rename therefore produces a new row and
+leaves the old one untouched; it is never inferred from the name, the size or
+the position, because a wrong guess would silently reassign a manual disk. The
+recorded size and description still follow the ownership rule below.
+
 ## Update, ownership and missing semantics
 
 `write_policy` remains the group-level switch. A group flag set to `false` is
@@ -124,9 +207,14 @@ On top of that, every object-level field this path writes records its own
 provenance in `inventory_collected_field`: the run source (`source_kind` is
 `playbook_run` with the run id, or `run_group` for an internal no-token call),
 the observation time and the value the collector last wrote. Before a write, the
-path compares the current stored value with that recorded value:
+path checks the retained source's binding to this host and compares the current
+stored value with that recorded value:
 
-- equal and the new observation is newer → the collector owns the value and
+- no recorded value, or missing/unknown/foreign source evidence → only an
+  independently empty field can be filled. A nonempty value is preserved with
+  `manual_override`, even if it equals the incoming observation; equality does
+  not create ownership;
+- equal, with valid source evidence, and the new observation is newer → the collector owns the value and
   writes it;
 - different → a person edited the field after the last collection. The run
   leaves it unchanged and reports the group as skipped with reason
@@ -134,40 +222,97 @@ path compares the current stored value with that recorded value:
 - the new observation is not newer than the recorded one → the run leaves the
   value unchanged and reports `stale`.
 
-The response reports one outcome per group: `success`, `skipped` (with a
+For host fields, empty means a NULL reference or resource, NULL or empty serial
+text, or a missing/JSON-null/empty-object `ansible` subtree. Numeric zero, positive
+resource values and VM-type defaults are not evidence of collector ownership.
+A nonempty unowned `ansible` subtree is preserved as a whole; other context keys
+are not replaced. Child fields retain their existing field-specific default
+rules. An operator-cleared field that differs from its recorded value remains
+protected, even though its new value is empty.
+
+Historical `playbook_run` evidence requires a retained run and group bound to
+the same inventory host; internal `run_group` evidence requires a retained group
+and matching host run. Credential expiry does not erase valid historical
+ownership, and a later authenticated run can update the same owned field.
+Protecting one field does not prevent safe writes to independent fields or
+groups. The guard does not reconstruct values overwritten by an earlier run.
+
+The request may include `collection`, an object keyed by the existing group
+names. Each value has a `status` (`complete`, `partial`, `skipped`, `error`,
+or `unreported`) and a bounded reason when applicable. Omitted groups are
+`unreported`; this is also the normal state for direct field updates. A
+collection report is descriptive and never authorizes absence reconciliation.
+Valid observed fields can be written even when collection is partial.
+
+The system collector declares `piping_inventory_collect_<group>` independently
+from `piping_inventory_write_<group>` for each group above. Collection defaults
+to enabled. Disabled groups omit their observations and report `skipped` with
+reason `disabled`; their writes are disabled even if the write switch was left
+on. A write switch alone does not suppress collection. Shared setup providers
+run only when at least one dependent group is selected; minimal OS facts are
+still needed to select Linux or Windows. Network identity names can remain as
+context for a selected IP or MAC group. The existing interface write dependency
+still applies to IP and MAC writes.
+
+Linux fact providers request privilege escalation only with the explicit boolean
+`piping_inventory_become: true`, using the connection's existing noninteractive
+credential mechanism. It defaults to false and never applies POSIX become to
+Windows. Failed providers do not abort unrelated groups: observed values remain
+usable and affected groups report `partial` or `error` with bounded
+`provider_unavailable`; a requested group with no usable observation reports
+`partial` with `incomplete_observation`. Provider output is not copied into those
+reasons. No missing observation authorizes absence or erases an inventory value.
+
+The response reports one outcome per group with independent `collection` and
+`write` stages. The write stage is `success`, `skipped` (with a
 reason such as `write_policy_disabled`, `no_data`, `not_applicable`,
-`manual_override` or `stale`) or `error`. A failed group is rolled back to its
+`manual_override`, `stale`, `serial_conflict` or `conflict`) or `error`. A
+successful group can carry `conflict` or `source_conflict` when some fields were
+kept back. A failed group is rolled back to its
 savepoint and reported as `error`; the other groups still commit, so a partial
 result is visible instead of a false success. `observed_at` is the effective
 observation time stored with the accepted fields.
 
-Field-level ownership currently covers the object fields: platform, device
-type, serial, VM resources and the `ansible` context. Interface fields keep the
-normalization below until the stable-identity work (PIP-552) extends ownership
-to them.
+Field-level ownership covers the object fields (platform, device type, serial,
+VM resources, the `ansible` context) and the fields of interfaces, addresses
+and virtual disks this path writes. An interface field is keyed by the row id,
+not its name, so a rename keeps the provenance. A newer observation from a
+different authorized source class (`playbook_run` for an authenticated run
+token, `run_group` for an internal call) is applied but reported as a source
+conflict instead of being applied silently; a distinct run of the same class is
+a repeated observation, not a new source.
 
 - An absent object-level field (platform, device type, serial, resources, extra
-  facts) never clears or deletes an existing value. Interface `label`,
-  `description`, `type` and `enabled` are normalized instead: an absent value
-  becomes an empty string, `other` or `true` as the matrix states, so those
-  four can overwrite a manual value.
+  facts) never clears or deletes an existing value. An absent interface
+  `label`, `description`, `type`, `enabled` or `mtu` is not an empty string,
+  `other`, `true` or `NULL`: the stored value is left unchanged. A field the
+  collector never recorded is written only while it still holds the model
+  default, so an imported or hand-edited value survives.
+- A serial the collector recorded itself that contradicts the observation is
+  not applied: the `serial` group is skipped with reason `serial_conflict` and
+  the request reports a conflict. The authenticated run target is the host
+  binding; the serial is a replaceable hardware attribute, so a hardware change
+  is reported instead of silently accepted. A manually set serial follows the
+  manual-override rule instead.
 - Nothing in this path deletes an object or marks it absent. Skipped rows and
   conflicts are counted in the response (`skipped_count`, `conflict_count`); a
   failed or skipped collection sends no request and proves nothing about
   absence.
-- Missing is distinct from `0`, empty and `null` per the `Missing` column,
-  except where the matrix names a normalization (interface label, description,
-  type, enabled). An absent virtual-disk size is recorded in provenance with
-  `absent = true` and the value currently stored; the column keeps its
-  `NOT NULL` NetBox-mirror contract, a stored `0` from an absent observation is
-  not an observed zero, and a later manual edit is still protected because the
-  recorded value is what ownership is compared against.
+- Missing is distinct from `0`, empty and `null` per the `Missing` column. An
+  absent virtual-disk size is recorded in provenance with `absent = true` and
+  the value currently stored; the column keeps its `NOT NULL` NetBox-mirror
+  contract, a stored `0` from an absent observation is not an observed zero,
+  and a later manual edit is still protected because the recorded value is what
+  ownership is compared against.
 - Repeated identical runs are idempotent for object fields and upsert keys;
-  counters may count the same rows again.
+  counters may count the same rows again. A repeated interface or address
+  observation reuses its row.
 - An older observation does not overwrite a newer one: the recorded
   `observed_at` makes an out-of-order run skip with reason `stale`.
-- Renaming an interface or a virtual disk creates a new row; the old row stays.
-  Stable identity for renames is PIP-552.
+- A renamed interface follows its MAC inside the host and keeps one row; a
+  renamed virtual disk has no reliable identifier and creates a new row while
+  the old row stays. An ambiguous MAC match is reported as a conflict, never
+  merged.
 - Business attributes — site, tenant, role, cluster, status, name, asset tag,
   rack and virtual-machine type — are never inferred from host names or facts.
 
@@ -270,7 +415,7 @@ attributes and are never derived from facts or host names.
 - Intended: an absent virtual-disk size remains distinguishable from an
   observed zero. Current: `virtualization_virtualdisk.size` is `NOT NULL` and
   the ingest inserts `0` when `size_mb` is absent
-  (`collected_facts_repository.rs:993-1025`). PIP-551 owns the absence
+  (`collected_facts_repository.rs::upsert_virtual_disks`). PIP-551 owns the absence
   representation; do not treat the stored `0` as an observed zero.
 - A failed or skipped host sends no request; no absence is recorded.
 
@@ -282,6 +427,18 @@ absence corrections on this same matrix and the same
 collector.
 
 ## Source providers: Linux and Windows
+
+Ingest also enforces the curated `raw_facts` boundary for direct callers. It
+accepts only non-empty string values for `connection_family`, `transport`,
+`shell_type`, `system`, `kernel`, `distribution`, `distribution_version`,
+`architecture`, `hostname`, `fqdn`, `domain`, `bios_version`, `python_version`,
+`os_product_type`, `os_installation_type`, `virtualization_type` and
+`virtualization_role`. Values are trimmed and bounded to 512 characters.
+Unknown keys and non-string values, including nested objects and arrays, are
+discarded before persistence. Environment, credentials and arbitrary provider
+output are not metadata fields. Collector identity, run identifiers and counts
+are generated by ingest rather than accepted from `raw_facts`. Reports contain
+group outcomes and bounded reasons, not the submitted raw facts.
 
 The collector selects the fact provider from the gathered machine fact
 `ansible_facts.os_family`, not from the connection: WinRM, PSRP and Windows

@@ -10,23 +10,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::constants::PLAYBOOK_RUN_MAX_TIMEOUT_SECONDS;
-use crate::errors::AppError;
+use piping_inventory_domain::config::constants::PLAYBOOK_RUN_MAX_TIMEOUT_SECONDS;
+use piping_inventory_domain::errors::AppError;
 
 use super::parameters::VarsSchemaSource;
 use super::workspace::{JobTemplate, LaunchOptions};
+
+mod collector;
+#[cfg(test)]
+pub(crate) use collector::vetted_revision;
+pub use collector::{CatalogCapability, certify_child_scan, has_certified_child_scan};
 
 pub const CATALOG_API_VERSION: &str = "piping.space/playbook-catalog/v1";
 /// The document name that the deterministic project identity is derived from.
 pub const CATALOG_PROJECT_NAME: &str = "https://piping.space/playbook-catalog/v1/project";
 /// Prefix for the deterministic job-template identity of one catalog slug.
 pub const CATALOG_JOB_NAME_PREFIX: &str = "https://piping.space/playbook-catalog/v1/job/";
+pub const INVENTORY_SLUG: &str = "system-auto-update-inventory";
 /// Prefix for the deterministic immutable revision identity of a catalog tree.
 pub const CATALOG_REVISION_NAME_PREFIX: &str = "https://piping.space/playbook-catalog/v1/revision/";
 /// Display name of the single builtin catalog project row.
 pub const CATALOG_PROJECT_DISPLAY_NAME: &str = "Built-in playbooks";
-pub const CATALOG_PROJECT_DESCRIPTION: &str =
-    "Read-only playbook project shipped with the product; edited only by the bundled catalog loader.";
+pub const CATALOG_PROJECT_DESCRIPTION: &str = "Read-only playbook project shipped with the product; edited only by the bundled catalog loader.";
 /// Packaged catalog root inside the backend image. One documented default, no
 /// per-directory fallback.
 pub const CATALOG_DEFAULT_ROOT: &str = "/app/ansible/playbooks";
@@ -60,6 +65,22 @@ pub fn job_id(slug: &str) -> Uuid {
     Uuid::new_v5(
         &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
         format!("{CATALOG_JOB_NAME_PREFIX}{slug}").as_bytes(),
+    )
+}
+
+/// Stable instance target-set identity, distinct from the catalog definition.
+pub fn inventory_target_set_id() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
+        format!("{CATALOG_JOB_NAME_PREFIX}{INVENTORY_SLUG}/target-set").as_bytes(),
+    )
+}
+
+/// Stable instance schedule identity; mutable schedule settings are not identity.
+pub fn inventory_schedule_id() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
+        format!("{CATALOG_JOB_NAME_PREFIX}{INVENTORY_SLUG}/schedule").as_bytes(),
     )
 }
 
@@ -235,15 +256,14 @@ impl CatalogEntry {
 
     /// Canonical Ansible argv, normalized through the approved option matrix.
     pub fn launch_argv(&self) -> Result<Vec<String>, AppError> {
-        let parsed = piping_contracts::ansible_options::parse_ansible_options(
-            &self.launch_options.argv,
-        )
-        .map_err(|error| {
-            AppError::Validation(format!(
-                "catalog entry `{}` launch_options: {error}",
-                self.slug
-            ))
-        })?;
+        let parsed =
+            piping_contracts::ansible_options::parse_ansible_options(&self.launch_options.argv)
+                .map_err(|error| {
+                    AppError::Validation(format!(
+                        "catalog entry `{}` launch_options: {error}",
+                        self.slug
+                    ))
+                })?;
         Ok(parsed.argv())
     }
 
@@ -456,9 +476,7 @@ pub struct LoadedSystemCatalog {
 
 impl LoadedSystemCatalog {
     pub fn template(&self, slug: &str) -> Option<&LoadedSystemTemplate> {
-        self.templates
-            .iter()
-            .find(|template| template.slug == slug)
+        self.templates.iter().find(|template| template.slug == slug)
     }
 }
 
@@ -512,6 +530,91 @@ pub struct BuiltinJobLookup {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn child_scan_capability_binds_system_content_and_parameter_provenance() {
+        use super::super::workspace::{InventorySelection, ProjectSource, RevisionSelection};
+        let revision = vetted_revision();
+        let manifest: CatalogManifest = serde_yml::from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ansible/playbooks/piping-playbooks.yaml"
+        )))
+        .unwrap();
+        let entry = manifest
+            .system_entries()
+            .find(|entry| entry.slug == "system-auto-update-inventory")
+            .unwrap();
+        let definition = entry.template_definition().unwrap();
+        let template = JobTemplate {
+            id: entry.template_id(),
+            enabled: true,
+            name: definition.name,
+            project_id: project_id(),
+            workdir: ".".into(),
+            playbook_paths: definition.playbook_paths,
+            revision: RevisionSelection::Current,
+            inventory: InventorySelection::Managed {
+                target_set_id: Uuid::now_v7(),
+            },
+            vars_schema: definition.vars_schema,
+            options: definition.options,
+            execution_environment_id: Uuid::now_v7(),
+        };
+        let system = ProjectSource::System {
+            key: CATALOG_API_VERSION.into(),
+        };
+        assert!(certify_child_scan(&template, &system, &revision).is_some());
+        for source in [
+            ProjectSource::Editable,
+            ProjectSource::Git {
+                url: "https://example.test/copied.git".into(),
+                reference: "main".into(),
+                auth: super::super::workspace::ProjectAuth::Anonymous,
+            },
+        ] {
+            assert!(
+                certify_child_scan(&template, &source, &revision).is_none(),
+                "copied contents are not the canonical System owner"
+            );
+        }
+        let mut inline = template.clone();
+        inline.vars_schema = VarsSchemaSource::Inline {
+            schema: super::super::parameters::resolve_vars_schema(
+                &template.vars_schema,
+                &revision.entries,
+            )
+            .unwrap()
+            .unwrap()
+            .schema,
+        };
+        assert!(certify_child_scan(&inline, &system, &revision).is_none());
+        let mut old = revision.clone();
+        old.entries.pop();
+        let mut fixed = template.clone();
+        fixed.revision = RevisionSelection::Fixed {
+            revision_id: old.revision_id,
+        };
+        assert!(
+            certify_child_scan(&fixed, &system, &old).is_none(),
+            "older Fixed content has no current capability"
+        );
+        let mut injected = revision.clone();
+        injected
+            .entries
+            .push(super::super::workspace::ProjectEntry {
+                path: "ansible.cfg".into(),
+                content: super::super::workspace::ProjectEntryContent::File {
+                    bytes: b"[defaults]\n".to_vec(),
+                    executable: false,
+                },
+            });
+        assert!(certify_child_scan(&template, &system, &injected).is_none());
+        let mut env = template.clone();
+        env.options
+            .env
+            .insert("ANSIBLE_CONFIG".into(), "/override".into());
+        assert!(certify_child_scan(&env, &system, &revision).is_none());
+    }
 
     fn entry(slug: &str, system: bool) -> CatalogEntry {
         CatalogEntry {
@@ -616,13 +719,13 @@ mod tests {
     #[test]
     fn approved_launch_argv_is_normalized_by_the_canonical_owner() {
         let mut entry = entry("safe", true);
-        entry.launch_options.argv = vec![
-            "-t".to_string(),
-            "verify".to_string(),
-            "--diff".to_string(),
-        ];
+        entry.launch_options.argv =
+            vec!["-t".to_string(), "verify".to_string(), "--diff".to_string()];
         validate_manifest(&manifest(vec![entry.clone()])).expect("approved options");
-        assert_eq!(entry.launch_argv().unwrap(), vec!["--tags=verify", "--diff"]);
+        assert_eq!(
+            entry.launch_argv().unwrap(),
+            vec!["--tags=verify", "--diff"]
+        );
         let definition = entry.template_definition().unwrap();
         assert_eq!(definition.options.argv, vec!["--tags=verify", "--diff"]);
         assert_eq!(definition.options.timeout_seconds, 90);

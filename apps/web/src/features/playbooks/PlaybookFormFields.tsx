@@ -1,10 +1,9 @@
-import { Children, cloneElement, isValidElement, useId, type ReactElement } from "react";
+import { useId } from "react";
 import { Label } from "@/shared/ui-primitives/label";
 import { Switch } from "@/shared/ui-primitives/switch";
 import { cn } from "@/shared/lib/utils";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
-import { FieldHelp } from "./FieldHelp";
 
+/** Read-only label/value pair for a detail sheet. */
 export function DetailField({
   label,
   children,
@@ -29,41 +28,6 @@ export function DetailField({
       >
         {children}
       </div>
-    </div>
-  );
-}
-
-export function FormField({
-  label,
-  children,
-  className,
-  required,
-  help,
-  labelClassName,
-}: Readonly<{
-  label: React.ReactNode;
-  children: React.ReactNode;
-  className?: string;
-  required?: boolean;
-  help?: string;
-  labelClassName?: string;
-}>) {
-  const fieldId = useId();
-  const labelId = `${fieldId}-label`;
-  const fields = Children.toArray(children);
-  const control = fields[0];
-  let controlId = fieldId;
-  if (isValidElement(control)) {
-    const element = control as ReactElement<{ id?: string; "aria-labelledby"?: string }>;
-    controlId = element.props.id ?? fieldId;
-    fields[0] = cloneElement(element, { id: controlId, "aria-labelledby": element.props["aria-labelledby"] ?? labelId });
-  }
-  return (
-    <div className={cn("flex min-w-0 flex-col gap-2", className)}>
-      <FieldLabel id={labelId} htmlFor={controlId} required={required} className={cn("flex items-center gap-1 text-sm font-medium", labelClassName)}>
-        {label}{help && <FieldHelp text={help} />}
-      </FieldLabel>
-      {fields}
     </div>
   );
 }

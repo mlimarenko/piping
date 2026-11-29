@@ -6,20 +6,32 @@ use uuid::Uuid;
 use super::connection_repository::{
     CONNECTION_SESSION_COLUMNS, CONNECTION_TEMPLATE_COLUMNS, ConnectionRepository,
     ConnectionSessionFilter, ConnectionTemplateFilter, PROXY_NODE_ASSIGNMENT_COLUMNS,
-    PROXY_NODE_COLUMNS, ProxyNodeAssignmentFilter, ProxyNodeFilter, USER_CREDENTIAL_SET_COLUMNS,
-    UserCredentialSetFilter,
+    PROXY_NODE_COLUMNS, ProxyNodeAssignmentFilter, ProxyNodeFilter, SessionRuntimeScope,
+    USER_CREDENTIAL_SET_COLUMNS, UserCredentialSetFilter,
 };
 use crate::contexts::connection_config::ConnConfScope;
+use crate::contexts::connections::domain::connection_session::RUNTIME_GENERATION_METADATA_KEY;
 use crate::contexts::connections::domain::{
     ConnectionSession, ConnectionStatus, ConnectionTemplate, NewProxyNodeAssignment, ProxyNode,
-    ProxyNodeAssignment, TargetProxyAssignment, UpdateProxyNodeAssignment, UserCredentialSet,
-    parse_connection_protocol, parse_connection_status, parse_routing_source,
+    ProxyNodeAssignment, RoutingSource, TargetProxyAssignment, UpdateProxyNodeAssignment,
+    UserCredentialSet, parse_connection_protocol, parse_connection_status, parse_routing_source,
 };
-use crate::contexts::shared::list_query::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::search::domain::push_label_rank_order_by;
+use piping_inventory_domain::shared::list_query::{
     ListColumn, SortSpec, WhereState, list_sort_column, push_string_in, push_uuid_in,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+
+fn push_runtime_scope(query: &mut QueryBuilder<Postgres>, scope: SessionRuntimeScope) {
+    if let SessionRuntimeScope::EmbeddedBefore(boot_at) = scope {
+        query
+            .push(" AND proxy_node_id IS NULL AND routing_source = ")
+            .push_bind(RoutingSource::EmbeddedDefault.as_str())
+            .push(" AND started_at <= ")
+            .push_bind(boot_at);
+    }
+}
 
 macro_rules! proxy_assignment_sql {
     ($prefix:literal, $suffix:literal) => {
@@ -34,6 +46,17 @@ macro_rules! proxy_assignment_sql {
 #[derive(Debug, Clone)]
 pub struct SqlxConnectionRepository {
     pool: PgPool,
+}
+
+/// Approved search projection of a proxy node.
+///
+/// `base_url` is a connection URL and is absent by construction, so portal
+/// search cannot match, rank or quote it.
+#[derive(Debug, Clone)]
+pub struct ProxyNodeSearchRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
 }
 
 impl SqlxConnectionRepository {
@@ -318,6 +341,60 @@ impl SqlxConnectionRepository {
             builder.push_bind(format!("%{}%", search));
             builder.push(")");
         }
+    }
+
+    /// Identity projection of proxy nodes for portal search.
+    ///
+    /// `Read ProxyNode` is the only row scope this table has, so the provider's
+    /// gate is the whole authorization; no second visibility predicate exists to
+    /// preserve. The predicate reuses the proxy-node list's approved columns
+    /// (`name`, `slug`) and requires every term to occur in one of them, the
+    /// inventory dataset's all-terms rule.
+    /// Rows are selected in the canonical label-rank order the merge expects.
+    pub async fn search_proxy_nodes(
+        &self,
+        whole_query: &str,
+        terms: &[String],
+        limit: i64,
+    ) -> Result<(Vec<ProxyNodeSearchRecord>, i64), AppError> {
+        if terms.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut count_builder =
+            QueryBuilder::new("SELECT COUNT(*)::bigint AS count FROM connections_proxy_node");
+        push_proxy_node_identity_search(&mut count_builder, terms);
+        let row = count_builder
+            .build()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(format!("Failed to count proxy nodes: {}", e)))?;
+        let total: i64 = row
+            .try_get("count")
+            .map_err(|e| AppError::Database(format!("Failed to read proxy node count: {}", e)))?;
+
+        let mut builder = QueryBuilder::new("SELECT id, name, slug FROM connections_proxy_node");
+        push_proxy_node_identity_search(&mut builder, terms);
+        push_label_rank_order_by(&mut builder, "name", "id", whole_query);
+        builder.push(" LIMIT ");
+        builder.push_bind(limit);
+
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(format!("Failed to search proxy nodes: {}", e)))?;
+        let items = rows
+            .iter()
+            .map(|row| {
+                Ok(ProxyNodeSearchRecord {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    slug: row.try_get("slug")?,
+                })
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        Ok((items, total))
     }
 
     fn push_proxy_node_assignment_filter(
@@ -727,25 +804,43 @@ impl ConnectionRepository for SqlxConnectionRepository {
 
     async fn reconcile_runtime_end(
         &self,
+        scope: SessionRuntimeScope,
         session_id: Uuid,
         proxy_id: Uuid,
         generation: Uuid,
         ended_at: DateTime<Utc>,
-        event: &crate::contexts::audit::domain::AuditEvent,
+        event: &piping_inventory_domain::audit::domain::AuditEvent,
     ) -> Result<bool, AppError> {
         event.parse_audit_context()?;
         let mut transaction = self.pool.begin().await.map_err(|error| {
             AppError::Database(format!("Failed to begin session reconciliation: {error}"))
         })?;
-        let result = sqlx::query(
-            "UPDATE connections_session SET status = 'disconnected'::connection_status, ended_at = $4 WHERE id = $1 AND proxy_id = $2 AND session_metadata->>'_runtime_generation' = $3 AND ended_at IS NULL AND status::text IN ('pending', 'active')"
-        ).bind(session_id).bind(proxy_id).bind(generation.to_string()).bind(ended_at)
-            .execute(&mut *transaction).await
-            .map_err(|error| AppError::Database(format!("Failed to reconcile connection session: {error}")))?;
+        let mut query = QueryBuilder::new(
+            "UPDATE connections_session SET status = 'disconnected', ended_at = ",
+        );
+        query
+            .push_bind(ended_at)
+            .push(" WHERE id = ")
+            .push_bind(session_id)
+            .push(" AND proxy_id = ")
+            .push_bind(proxy_id)
+            .push(" AND session_metadata->>")
+            .push_bind(RUNTIME_GENERATION_METADATA_KEY)
+            .push("::text = ")
+            .push_bind(generation.to_string())
+            .push(" AND ended_at IS NULL AND status IN ('pending', 'active')");
+        push_runtime_scope(&mut query, scope);
+        let result = query
+            .build()
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| {
+                AppError::Database(format!("Failed to reconcile connection session: {error}"))
+            })?;
         if result.rows_affected() == 0 {
             return Ok(false);
         }
-        crate::contexts::audit::infrastructure::persistence::insert_audit_event(
+        piping_inventory_domain::audit::infrastructure::persistence::insert_audit_event(
             &mut *transaction,
             event,
         )
@@ -758,12 +853,29 @@ impl ConnectionRepository for SqlxConnectionRepository {
 
     async fn list_reconcilable_sessions(
         &self,
+        scope: SessionRuntimeScope,
         after: Option<Uuid>,
         limit: u32,
     ) -> Result<Vec<ConnectionSession>, AppError> {
-        let rows = sqlx::query("SELECT id, target_id, user_id, protocol, status::text AS status, proxy_id, proxy_node_id, routing_source, client_ip, last_activity, session_metadata, started_at, ended_at FROM connections_session WHERE ended_at IS NULL AND status::text IN ('pending', 'active') AND proxy_id IS NOT NULL AND session_metadata ? '_runtime_generation' AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2")
-            .bind(after).bind(i64::from(limit.min(1000))).fetch_all(&self.pool).await
-            .map_err(|error| AppError::Database(format!("Failed to scan session runtimes: {error}")))?;
+        let mut query = QueryBuilder::new(
+            "SELECT id, target_id, user_id, protocol, status::text AS status, proxy_id,
+                    proxy_node_id, routing_source, client_ip, last_activity, session_metadata,
+                    started_at, ended_at
+             FROM connections_session
+             WHERE ended_at IS NULL AND status IN ('pending', 'active')
+               AND proxy_id IS NOT NULL AND session_metadata ? ",
+        );
+        query.push_bind(RUNTIME_GENERATION_METADATA_KEY);
+        push_runtime_scope(&mut query, scope);
+        if let Some(after) = after {
+            query.push(" AND id > ").push_bind(after);
+        }
+        query
+            .push(" ORDER BY id LIMIT ")
+            .push_bind(i64::from(limit.min(1000)));
+        let rows = query.build().fetch_all(&self.pool).await.map_err(|error| {
+            AppError::Database(format!("Failed to scan session runtimes: {error}"))
+        })?;
         rows.iter().map(Self::parse_session_row).collect()
     }
 
@@ -1028,20 +1140,21 @@ impl ConnectionRepository for SqlxConnectionRepository {
         {
             return Ok(false);
         }
-        crate::contexts::secrets::infrastructure::persistence::repositories::secret_field_lifecycle::detach_consumer(
+        piping_inventory_domain::secrets::infrastructure::persistence::repositories::secret_field_lifecycle::detach_consumer(
             &mut transaction, "proxy_node:credential", proxy_node_id, "proxy_node", proxy_node_id,
         ).await?;
         // `connections_proxy_assignment.proxy_node_id` is ON DELETE RESTRICT:
         // a node still carrying assignments must answer 409 DELETE_BLOCKED
         // naming them, not a generic FK 400. Sessions reference the node with
         // ON DELETE SET NULL and are deliberately not counted as blockers.
-        let deleted = crate::contexts::shared::delete_guard::delete_record_guarded_in_transaction(
-            &mut transaction,
-            "connections_proxy_node",
-            proxy_node_id,
-            crate::contexts::shared::delete_guard::no_blocker_metadata,
-        )
-        .await?;
+        let deleted =
+            piping_inventory_domain::shared::delete_guard::delete_record_guarded_in_transaction(
+                &mut transaction,
+                "connections_proxy_node",
+                proxy_node_id,
+                piping_inventory_domain::shared::delete_guard::no_blocker_metadata,
+            )
+            .await?;
         transaction.commit().await?;
         Ok(deleted > 0)
     }
@@ -1510,7 +1623,7 @@ impl ConnectionRepository for SqlxConnectionRepository {
                 "Credential set ownership changed during deletion".into(),
             ));
         }
-        crate::contexts::secrets::infrastructure::persistence::repositories::secret_field_lifecycle::detach_consumer(
+        piping_inventory_domain::secrets::infrastructure::persistence::repositories::secret_field_lifecycle::detach_consumer(
             &mut transaction, "user_connection_credential_set", set_id, "user", locked.user_id,
         ).await?;
         sqlx::query(
@@ -1579,12 +1692,35 @@ impl ConnectionRepository for SqlxConnectionRepository {
     }
 
     async fn resolve_host_key_lines(&self, host: &str, port: u16) -> Result<Vec<String>, AppError> {
-        crate::contexts::shared::host_key_pins::resolve_seed_lines(&self.pool, host, port).await
+        piping_inventory_domain::shared::host_key_pins::resolve_seed_lines(&self.pool, host, port)
+            .await
     }
 
     async fn persist_observed_host_key_lines(&self, lines: &[String]) -> Result<(), AppError> {
-        crate::contexts::shared::host_key_pins::upsert_lines(&self.pool, lines).await
+        piping_inventory_domain::shared::host_key_pins::upsert_lines(&self.pool, lines).await
     }
+}
+
+/// Adds the identity predicate of the portal-search proxy-node source.
+///
+/// The columns are the proxy-node list's approved search columns (`name`,
+/// `slug`). Every term must occur in one of them, which is the inventory
+/// dataset's all-terms rule, and the columns of a single term are alternatives,
+/// so a multi-word query narrows instead of widening. `base_url` and every other
+/// connection datum stay outside the predicate.
+fn push_proxy_node_identity_search(builder: &mut QueryBuilder<Postgres>, terms: &[String]) {
+    builder.push(" WHERE (");
+    for (index, term) in terms.iter().enumerate() {
+        if index > 0 {
+            builder.push(" AND ");
+        }
+        builder.push("(name ILIKE ");
+        builder.push_bind(format!("%{term}%"));
+        builder.push(" OR slug ILIKE ");
+        builder.push_bind(format!("%{term}%"));
+        builder.push(")");
+    }
+    builder.push(")");
 }
 
 /// One protocol/state bucket of the live connection session population.

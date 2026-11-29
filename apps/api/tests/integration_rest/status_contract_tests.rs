@@ -94,14 +94,14 @@ enum Expectation {
 ///   the body is read) or the handler-level `require_authenticated_user_id` —
 ///   answers 401. That covers `create_connection_session`,
 ///   `delete_user_credential_set`, `create_ip_address`, `update_ip_address`,
-///   `create_interface`, `update_interface`, `delete_job_template`,
+///   `delete_ip_address`, `create_interface`, `update_interface`, `delete_job_template`,
 ///   `delete_target_set`;
 /// * deny-by-default policy evaluation inside the handler (`ensure_access`,
 ///   `ensure_config_mutation`) answers 403, because a caller with no identity
 ///   reaches the policy check instead of a pre-gate. That covers
-///   `delete_ip_address`, `delete_interface`, `delete_connconf_record`. The
-///   critical-status table names 401 for the first two as well; the 403 here is
-///   what the gate actually answers, recorded in the PIP-130 report.
+///   `delete_interface` and `delete_connconf_record`. The critical-status table
+///   also names 401 for `delete_interface`; its 403 here is what the gate
+///   actually answers, recorded in the PIP-130 report.
 ///
 /// Either way the caller is refused before the write path: what must never
 /// happen is that an anonymous request is served.
@@ -146,7 +146,7 @@ const ANONYMOUS_PROBES: &[(Probe, StatusCode)] = &[
             id: ABSENT_UUID,
             body: None,
         },
-        StatusCode::FORBIDDEN,
+        StatusCode::UNAUTHORIZED,
     ),
     (
         Probe {

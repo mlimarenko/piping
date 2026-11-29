@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
 import {
   Activity,
   AlertTriangle,
@@ -16,17 +17,22 @@ import type {
 } from "@/features/observability/api";
 import {
   metricHasValue,
+  metricFreshness,
+  metricObservationTime,
   metricValueSummary,
   parseMetricNumericValue,
-  rawMetricValue,
   sparklineValueScale,
 } from "@/features/observability/metricHelpers";
 import {
   metricCardStatus,
+  metricGauge,
+  metricNumericThresholds,
   type MetricCardStatus,
 } from "@/features/observability/metricDisplay";
 import { Badge } from "@/shared/ui-primitives/badge";
+import InspectorFieldLabel from "@/shared/ui-shared/InspectorFieldLabel";
 import { cn } from "@/shared/lib/utils";
+import { ObservabilityText } from "./MetricLabel";
 
 interface MetricWidgetCardProps {
   metric: MonitoringMetricDescriptor;
@@ -46,15 +52,62 @@ interface MetricWidgetCardProps {
    */
   variant?: "card" | "row";
   /**
-   * Optional trailing affordance for the `row` variant — for example the
-   * per-host override pencil icon. Rendered only on hover so the inspector
-   * row stays quiet at rest.
+   * Trailing actions for the inspector row.
    */
   rowAction?: ReactNode;
 }
 
 type JsonRecord = Record<string, unknown>;
 type WidgetKind = "stat" | "badge" | "gauge" | "sparkline" | "table" | "log";
+
+// A shared clock lets open panels show expiry without refetching the sample.
+const CLOCK_TICK_MS = 5_000;
+let clock = Date.now();
+let clockTimer: ReturnType<typeof setInterval> | undefined;
+const clockListeners = new Set<() => void>();
+
+function subscribeClock(listener: () => void) {
+  clockListeners.add(listener);
+  // A remount after an idle period must not render the last tick's clock.
+  clock = Date.now();
+  if (!clockTimer) {
+    clockTimer = setInterval(() => {
+      clock = Date.now();
+      clockListeners.forEach((notify) => notify());
+    }, CLOCK_TICK_MS);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (clockListeners.size === 0) {
+      clearInterval(clockTimer);
+      clockTimer = undefined;
+    }
+  };
+}
+
+const clockSnapshot = () => clock;
+
+function MetricSampleMetadata({ latest }: { latest?: LatestMetricItem }) {
+  const { t, i18n } = useTranslation();
+  const now = useSyncExternalStore(subscribeClock, clockSnapshot, clockSnapshot);
+  const freshness = metricFreshness(latest, now);
+  const status = freshness === "stale" || freshness === "noData" ? freshness : null;
+  const observed = metricObservationTime(latest);
+  const observedDate = observed !== null && observed <= now ? new Date(observed) : null;
+  if (!status && !observedDate) return null;
+
+  return (
+    <p className="text-xs leading-snug text-muted-foreground" data-testid="metric-sample-metadata">
+      {status && <span>{t(`observability.metric.freshness.${status}`)}</span>}
+      {status && observedDate && <span aria-hidden> · </span>}
+      {observedDate && (
+        <time dateTime={observedDate.toISOString()}>
+          {observedDate.toLocaleString(i18n.resolvedLanguage)}
+        </time>
+      )}
+    </p>
+  );
+}
 
 export interface MetricSparklinePoint {
   timestamp: number;
@@ -106,13 +159,6 @@ const STATUS_STYLE: Record<
   },
 };
 
-const STATUS_LABEL: Record<MetricCardStatus, string> = {
-  neutral: "",
-  normal: "OK",
-  warning: "Warning",
-  critical: "Critical",
-};
-
 function asRecord(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as JsonRecord)
@@ -150,32 +196,12 @@ function displayValue(metric: MonitoringMetricDescriptor, latest?: LatestMetricI
   return metricValueSummary(latest, metric);
 }
 
-function metricNumericValue(latest?: LatestMetricItem): number | null {
-  return latest ? parseMetricNumericValue(rawMetricValue(latest)) : null;
-}
-
 function widgetKind(metric: MonitoringMetricDescriptor, latest?: LatestMetricItem): WidgetKind {
   const candidate = normalizedToken(metric.widget_type || latest?.widget_type);
   if (["stat", "badge", "gauge", "sparkline", "table", "log"].includes(candidate)) {
     return candidate as WidgetKind;
   }
   return "stat";
-}
-
-function isPercentMetric(metric: MonitoringMetricDescriptor, latest?: LatestMetricItem): boolean {
-  return (
-    normalizedToken(metric.value_type || latest?.value_type) === "percent" ||
-    normalizedToken(metric.unit) === "%"
-  );
-}
-
-function gaugeRange(metric: MonitoringMetricDescriptor, latest?: LatestMetricItem) {
-  const options = displayOptions(metric);
-  const range = asRecord(options?.range);
-  const min = optionNumber(options?.min ?? range?.min) ?? 0;
-  const max = optionNumber(options?.max ?? range?.max) ?? (isPercentMetric(metric, latest) ? 100 : null);
-  if (max === null || max <= min) return null;
-  return { min, max };
 }
 
 function sparklinePointLimit(metric: MonitoringMetricDescriptor): number {
@@ -241,12 +267,9 @@ function MetricStatusIcon({
 
 function StatValue({ value, className }: { value: string; className?: string }) {
   return (
-    <span
-      className={cn("block truncate text-right text-sm font-semibold leading-none tabular-nums", className)}
-      title={value}
-    >
+    <ObservabilityText className={cn("block text-right text-sm font-semibold leading-none tabular-nums", className)}>
       {value}
-    </span>
+    </ObservabilityText>
   );
 }
 
@@ -262,18 +285,10 @@ function GaugeBody({
   status: MetricCardStatus;
 }) {
   const style = STATUS_STYLE[status];
-  const numeric = metricNumericValue(latest);
-  const range = gaugeRange(metric, latest);
-  if (numeric === null || !range) {
-    return <StatValue value={value} className={style.value} />;
-  }
-  const percent = Math.max(0, Math.min(100, ((numeric - range.min) / (range.max - range.min)) * 100));
   return (
     <div className="min-w-[6.5rem] space-y-1 text-right">
       <StatValue value={value} className={style.value} />
-      <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden>
-        <div className={cn("h-full rounded-full transition-all", style.gauge)} style={{ width: `${percent}%` }} />
-      </div>
+      <GaugeTrack metric={metric} latest={latest} status={status} showThresholds />
     </div>
   );
 }
@@ -292,49 +307,10 @@ function SparklineBody({
   sparklineLabel: string;
 }) {
   const style = STATUS_STYLE[status];
-  const points = (series ?? [])
-    .filter((point) => Number.isFinite(point.value))
-    .slice(-sparklinePointLimit(metric));
-  const path = sparklinePath(points);
-
   return (
     <div className="min-w-[7rem] space-y-1 text-right">
       <StatValue value={value} className={style.value} />
-      <svg
-        className={cn("h-6 w-full overflow-visible", style.value)}
-        viewBox="0 0 100 24"
-        preserveAspectRatio="none"
-        role="img"
-        aria-label={sparklineLabel}
-      >
-        <path
-          d="M 0 18 L 100 18"
-          className="stroke-muted-foreground/20"
-          strokeWidth="1.5"
-          vectorEffect="non-scaling-stroke"
-          fill="none"
-        />
-        {path ? (
-          <path
-            data-testid="metric-sparkline-line"
-            d={path}
-            className="fill-none stroke-current"
-            strokeWidth="1.7"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            vectorEffect="non-scaling-stroke"
-          />
-        ) : (
-          <path
-            data-testid="metric-sparkline-line"
-            d="M 0 18 L 100 18"
-            className="fill-none stroke-current opacity-45"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-      </svg>
+      <MetricSparkline metric={metric} series={series} status={status} label={sparklineLabel} className="h-6 w-full" />
     </div>
   );
 }
@@ -346,9 +322,9 @@ function TableBody({ latest, status }: { latest?: LatestMetricItem; status: Metr
     <div className="min-w-[10rem] max-w-[14rem] space-y-1 text-right">
       {rows.map((row, index) => (
         <div key={`${labelSummary(row.labels)}:${index}`} className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 text-xs">
-          <span className="truncate text-muted-foreground" title={labelSummary(row.labels)}>
+          <ObservabilityText className="text-muted-foreground">
             {labelSummary(row.labels)}
-          </span>
+          </ObservabilityText>
           <span className={cn("font-semibold tabular-nums", STATUS_STYLE[status].value)}>{row.value}</span>
         </div>
       ))}
@@ -356,29 +332,32 @@ function TableBody({ latest, status }: { latest?: LatestMetricItem; status: Metr
   );
 }
 
-function InlineSparkline({
+function MetricSparkline({
   series,
   status,
-  sparklineLabel,
+  label,
   metric,
+  className,
 }: {
   series?: MetricSparklinePoint[];
   status: MetricCardStatus;
-  sparklineLabel: string;
+  label: string;
   metric: MonitoringMetricDescriptor;
+  className: string;
 }) {
   const style = STATUS_STYLE[status];
   const points = (series ?? [])
     .filter((point) => Number.isFinite(point.value))
     .slice(-sparklinePointLimit(metric));
   const path = sparklinePath(points);
+  if (!path) return null;
   return (
     <svg
-      className={cn("h-3 w-12 shrink-0 overflow-visible opacity-80", style.value)}
+      className={cn("overflow-visible", style.value, className)}
       viewBox="0 0 100 24"
       preserveAspectRatio="none"
       role="img"
-      aria-label={sparklineLabel}
+      aria-label={label}
     >
       <path
         d="M 0 18 L 100 18"
@@ -387,26 +366,15 @@ function InlineSparkline({
         vectorEffect="non-scaling-stroke"
         fill="none"
       />
-      {path ? (
-        <path
-          data-testid="metric-sparkline-line"
-          d={path}
-          className="fill-none stroke-current"
-          strokeWidth="1.7"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-        />
-      ) : (
-        <path
-          data-testid="metric-sparkline-line"
-          d="M 0 18 L 100 18"
-          className="fill-none stroke-current opacity-45"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          vectorEffect="non-scaling-stroke"
-        />
-      )}
+      <path
+        data-testid="metric-sparkline-line"
+        d={path}
+        className="fill-none stroke-current"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+      />
     </svg>
   );
 }
@@ -465,23 +433,31 @@ function MiniTrendStrip({
   );
 }
 
-function InlineGaugeTrack({
+function GaugeTrack({
   metric,
   latest,
   status,
+  showThresholds = false,
 }: {
   metric: MonitoringMetricDescriptor;
   latest?: LatestMetricItem;
   status: MetricCardStatus;
+  showThresholds?: boolean;
 }) {
   const style = STATUS_STYLE[status];
-  const numeric = metricNumericValue(latest);
-  const range = gaugeRange(metric, latest);
-  if (numeric === null || !range) return null;
-  const percent = Math.max(0, Math.min(100, ((numeric - range.min) / (range.max - range.min)) * 100));
+  const range = metricGauge(metric, latest);
+  if (!range) return null;
+  const position = (value: number) => ((value - range.min) / (range.max - range.min)) * 100;
+  const thresholds = showThresholds ? metricNumericThresholds(metric) : null;
   return (
-    <div className="h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted" aria-hidden>
-      <div className={cn("h-full rounded-full transition-all", style.gauge)} style={{ width: `${percent}%` }} />
+    <div className={cn("relative shrink-0 rounded-full bg-muted", showThresholds ? "h-1.5" : "h-1 w-10")} aria-hidden>
+      <div className={cn("h-full rounded-full", style.gauge)} style={{ width: `${range.fill}%` }} />
+      {thresholds && (["warning", "critical"] as const).map((state) => {
+        const threshold = thresholds[state];
+        if (threshold === null || threshold <= range.min || threshold >= range.max) return null;
+        return <span key={state} className={cn("absolute -inset-y-0.5 w-0.5 -translate-x-1/2 rounded-sm ring-1 ring-card", STATUS_STYLE[state].gauge)}
+          style={{ left: `${position(threshold)}%` }} />;
+      })}
     </div>
   );
 }
@@ -523,6 +499,7 @@ function MetricInspectorRow({
   sparklineLabel: string;
   rowAction?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const effectiveStatus: MetricCardStatus = isError ? "critical" : status;
   const effectiveStyle = STATUS_STYLE[effectiveStatus];
   const showGlyph = effectiveStatus === "warning" || effectiveStatus === "critical";
@@ -533,9 +510,8 @@ function MetricInspectorRow({
 
   return (
     <div
-      className="group relative flex items-center gap-2 py-1 pl-2.5 pr-1 text-xs"
+      className="group/inspector-row relative flex items-center gap-2 py-1 pl-2.5 pr-1 text-xs"
       aria-label={`${title}: ${displayed}`}
-      title={description ?? undefined}
     >
       {/* 2px hairline rail carries the status color; visually quiet, no card border */}
       <span
@@ -545,33 +521,37 @@ function MetricInspectorRow({
         )}
         aria-hidden
       />
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        {showGlyph && (
-          <AlertTriangle
-            aria-hidden
-            className={cn("h-3 w-3 shrink-0", effectiveStyle.icon)}
-          />
-        )}
-        <span className="min-w-0 truncate text-muted-foreground">{title}</span>
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {showGlyph && (
+            <AlertTriangle
+              aria-hidden
+              className={cn("h-3 w-3 shrink-0", effectiveStyle.icon)}
+            />
+          )}
+          <InspectorFieldLabel label={title} help={description} className="text-muted-foreground" />
+          {showGlyph && <span className="sr-only">{t(`observability.summary.states.${effectiveStatus}`)}</span>}
+        </div>
+        {!loading && <MetricSampleMetadata latest={latest} />}
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
         {widget === "sparkline" && !showEmDash && (
-          <InlineSparkline
+          <MetricSparkline
             series={series}
             status={effectiveStatus}
-            sparklineLabel={sparklineLabel}
+            label={sparklineLabel}
             metric={metric}
+            className="h-3 w-12 shrink-0 opacity-80"
           />
         )}
         {widget === "gauge" && !showEmDash && (
-          <InlineGaugeTrack metric={metric} latest={latest} status={effectiveStatus} />
+          <GaugeTrack metric={metric} latest={latest} status={effectiveStatus} />
         )}
         {loading ? (
           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
         ) : (
           <span
-            className="max-w-[10rem] truncate text-right tabular-nums text-foreground"
-            title={displayed}
+            className="max-w-[min(10rem,32cqw)] text-right tabular-nums text-foreground [overflow-wrap:anywhere]"
           >
             {displayed}
           </span>
@@ -597,6 +577,7 @@ const MetricWidgetCard = ({
   variant = "card",
   rowAction,
 }: MetricWidgetCardProps) => {
+  const { t } = useTranslation();
   const hasValue = metricHasValue(latest);
   const rawSummary = latest ? metricValueSummary(latest, metric) : "—";
   const status = stale ? "neutral" : metricCardStatus(metric, latest, rawSummary);
@@ -626,16 +607,13 @@ const MetricWidgetCard = ({
       />
     );
   }
-  // `stale` is an internal cache-miss signal; treating it as a status badge
-  // makes brief between-poll gaps look like an outage. Show a real "Error" /
-  // "No data" pill only when the metric itself lacks a value.
   const chipLabel = isError
-    ? "Error"
+    ? t("observability.metric.readError")
     : !loading && !hasValue
-      ? "No data"
-      : status === "neutral"
-        ? null
-        : STATUS_LABEL[status];
+      ? t("observability.metric.noValue")
+      : status === "warning" || status === "critical"
+        ? t(`observability.summary.states.${status}`)
+        : null;
   const isLog = widget === "log" || metric.value_type === "log" || latest?.value_type === "log";
   // A `series` thread-through draws a compact trend strip beneath the value
   // for stat/badge/gauge widgets (sparkline/table/log already have their own
@@ -652,7 +630,7 @@ const MetricWidgetCard = ({
   return (
     <div
       className={cn(
-        "relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 overflow-hidden rounded-md border px-2.5 py-2 pl-3 transition-colors",
+        "relative grid grid-cols-[minmax(0,1fr)_minmax(0,auto)] items-center gap-x-2 gap-y-1 overflow-hidden rounded-md border px-2.5 py-2 pl-3 transition-colors",
         style.card,
       )}
       aria-label={`${title}: ${value}`}
@@ -665,13 +643,13 @@ const MetricWidgetCard = ({
             widget={widget}
             className={cn("h-3 w-3 shrink-0", isError ? "text-status-negative" : style.icon)}
           />
-          <p className="min-w-0 truncate text-xs font-medium leading-snug text-foreground">
+          <p className="min-w-0 text-xs font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
             {title}
           </p>
           {chipLabel && (
             <Badge
               variant="outline"
-              className={cn("rounded-md px-1.5 text-xs uppercase tracking-wide", style.chip)}
+              className={cn("rounded-md px-1.5 text-xs", style.chip)}
             >
               {chipLabel}
             </Badge>
@@ -682,6 +660,7 @@ const MetricWidgetCard = ({
             {description}
           </p>
         )}
+        {!loading && hasValue && <MetricSampleMetadata latest={latest} />}
       </div>
 
       <div className="min-w-[3.25rem] text-right">
@@ -693,7 +672,6 @@ const MetricWidgetCard = ({
               "block max-w-[12rem] whitespace-pre-wrap break-words text-right text-xs font-medium leading-snug",
               isError ? "text-status-negative" : style.value,
             )}
-            title={value}
           >
             {value}
           </span>
@@ -708,7 +686,7 @@ const MetricWidgetCard = ({
             metric={metric}
             value={value}
             status={isError ? "critical" : status}
-            series={series}
+            series={hasValue && !isError ? series : undefined}
             sparklineLabel={sparklineLabel}
           />
         ) : widget === "table" ? (

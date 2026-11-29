@@ -45,6 +45,63 @@ beforeEach(() => {
   Object.values(apiMocks).forEach((mock) => mock.mockReset());
 });
 
+describe("site type catalog and site assignment", () => {
+  const typeId = "00000000-0000-4000-8000-000000006180";
+  const siteId = "00000000-0000-4000-8000-000000006181";
+  const siteType = { id: typeId, name: "Branch", slug: "branch", description: "", custom_fields: { floor_count: 2 } };
+
+  it("lists site types through the inventory owner and preserves typed fields", async () => {
+    apiMocks.GET.mockResolvedValueOnce({ data: { items: [siteType], total: 1, limit: 25, offset: 0 } });
+    const result = await listResourcesForTable("Site Types", { limit: 25, offset: 0 });
+    expect(result.items[0]).toMatchObject({ id: typeId, name: "Branch", type: "site_type", customFields: { floor_count: 2 } });
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/inventory/site_types", { params: { query: { limit: 25, offset: 0 } } });
+  });
+
+  it("creates fields on a type object independently of a site's type assignment", async () => {
+    apiMocks.POST.mockResolvedValueOnce({ data: siteType });
+    await createResource("Site Types", { name: "Branch", type: "site_type", customFields: { floor_count: 2 } });
+    expect(apiMocks.POST).toHaveBeenCalledWith("/api/v1/inventory/site_types", {
+      body: { name: "Branch", slug: "branch", custom_fields: { floor_count: 2 } },
+    });
+    expect(customFieldEntityKind("Site Types")).toBe("site_types");
+  });
+
+  it("maps the optional relation without inferring a type and clears it explicitly", async () => {
+    apiMocks.GET.mockResolvedValueOnce({ data: { id: siteId, name: "Site 2", site_type_id: typeId, site_type_name: "Branch" } });
+    expect(await getResource("Sites", siteId)).toMatchObject({ siteTypeId: typeId, siteTypeName: "Branch" });
+    apiMocks.GET.mockResolvedValueOnce({ data: { id: siteId, name: "Site 2", site_type_id: null } });
+    expect((await getResource("Sites", siteId)).siteTypeId).toBeUndefined();
+    apiMocks.PUT.mockResolvedValue({ data: { id: siteId, name: "Site 2" } });
+    await updateResource("Sites", siteId, { siteTypeId: null });
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).toEqual({ site_type_id: null });
+    await updateResource("Sites", siteId, { description: "Changed" });
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).toEqual({ description: "Changed" });
+  });
+
+  it("does not send fields when only a type description changes", async () => {
+    apiMocks.PUT.mockResolvedValue({ data: siteType });
+    await updateResource("Site Types", typeId, { description: "Updated" });
+    expect(apiMocks.PUT.mock.lastCall?.[1]).toEqual({ params: { path: { id: typeId } }, body: { description: "Updated" } });
+  });
+
+  it.each([
+    ["Device Roles", "device_roles"],
+    ["Device Types", "device_types"],
+  ] as const)("sends typed fields on %s without interpreting them as applicability", async (entity, route) => {
+    apiMocks.PUT.mockResolvedValue({ data: { id: typeId, name: "Catalog entry", custom_fields: { number: 12 } } });
+    await updateResource(entity, typeId, { customFields: { number: 12 } });
+    expect(apiMocks.PUT.mock.lastCall?.[0]).toBe(`/api/v1/inventory/${route}/{id}`);
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).toEqual({ custom_fields: { number: 12 } });
+  });
+
+  it("preserves a role icon when changing another field without editing the icon", async () => {
+    const customFields = { number: 12, piping_icon: { name: "server" } };
+    apiMocks.PUT.mockResolvedValue({ data: { id: typeId, name: "Role", custom_fields: customFields } });
+    await updateResource("Device Roles", typeId, { customFields });
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).toEqual({ custom_fields: customFields });
+  });
+});
+
 describe("canonical Tag catalog routing", () => {
   const tagId = "00000000-0000-4000-8000-000000009401";
   const tag = { id: tagId, name: "Core", slug: "core", color: "155dfc", description: "Network", weight: 0, object_types: [] as string[] };
@@ -706,7 +763,12 @@ describe("buildInventoryTableParams", () => {
 });
 
 describe("listResourcesForTable", () => {
-  it("sends sort + comma-joined filters to the devices route and returns the full envelope", async () => {
+  it("rejects the other list contract rather than silently dropping ordering", async () => {
+    await expect(listResourcesForTable("Devices", { limit: 25, offset: 0, sort: "name" })).rejects.toThrow("Legacy sort");
+    await expect(listResourcesForTable("Tags", { limit: 25, offset: 0, ordering: [] })).rejects.toThrow("Multi-key ordering");
+  });
+
+  it("sends ordering + comma-joined filters to the devices route and returns the full envelope", async () => {
     apiMocks.GET.mockResolvedValue({
       data: {
         items: [{ id: "dev-1", name: "Cash 1", status: "active" }],
@@ -719,8 +781,7 @@ describe("listResourcesForTable", () => {
     const result = await listResourcesForTable("Devices", {
       limit: 25,
       offset: 0,
-      sort: "device_type",
-      order: "desc",
+      ordering: [{ field: "device_type", direction: "desc" }],
       filters: { status: ["active"], site_id: ["s1", "s2"] },
     });
 
@@ -729,8 +790,7 @@ describe("listResourcesForTable", () => {
         query: {
           limit: 25,
           offset: 0,
-          sort: "device_type",
-          order: "desc",
+          ordering: '[{"field":"device_type","direction":"desc"}]',
           status: "active",
           site_id: "s1,s2",
         },
@@ -780,8 +840,9 @@ describe("listResourcesForTable", () => {
       await listResourcesForTable(entity, {
         limit: 25,
         offset: 0,
-        sort: config.sortKeys[0],
-        order: "asc",
+        ...(["Sites", "Site Types", "Device Roles", "Device Types", "Devices", "Virtual Machines"].includes(entity)
+          ? { ordering: config.sortKeys[0] ? [{ field: config.sortKeys[0], direction: "asc" as const }] : [] }
+          : { sort: config.sortKeys[0], order: "asc" as const }),
         filters,
       });
 
@@ -790,7 +851,9 @@ describe("listResourcesForTable", () => {
           query: {
             limit: 25,
             offset: 0,
-            ...(config.sortKeys[0] ? { sort: config.sortKeys[0], order: "asc" } : {}),
+            ...(["Sites", "Site Types", "Device Roles", "Device Types", "Devices", "Virtual Machines"].includes(entity)
+              ? { ordering: JSON.stringify(config.sortKeys[0] ? [{ field: config.sortKeys[0], direction: "asc" }] : []) }
+              : config.sortKeys[0] ? { sort: config.sortKeys[0], order: "asc" } : {}),
             ...Object.fromEntries(
               Object.entries(filters).map(([param, values]) => [param, values.join(",")]),
             ),
@@ -808,8 +871,7 @@ describe("listResourcesForTable", () => {
     await listResourcesForTable("Devices", {
       limit: 25,
       offset: 0,
-      sort: "device_type",
-      order: "asc",
+      ordering: [{ field: "device_type", direction: "asc" }],
       filters: { status: ["planned", "offline"], site_id: ["s1"] },
     });
 
@@ -818,8 +880,7 @@ describe("listResourcesForTable", () => {
         query: {
           limit: 25,
           offset: 0,
-          sort: "device_type",
-          order: "asc",
+          ordering: '[{"field":"device_type","direction":"asc"}]',
           status: "planned,offline",
           site_id: "s1",
         },
@@ -859,6 +920,29 @@ describe("listResourcesForTable", () => {
 });
 
 describe("listAllResources", () => {
+  it.each([
+    ["Sites", "/api/v1/inventory/sites"],
+    ["Site Types", "/api/v1/inventory/site_types"],
+    ["Device Roles", "/api/v1/inventory/device_roles"],
+    ["Device Types", "/api/v1/inventory/device_types"],
+    ["Devices", "/api/v1/inventory/devices"],
+    ["Virtual Machines", "/api/v1/inventory/virtual_machines"],
+  ] as const)("sends explicit ordering on every %s page", async (entity, path) => {
+    apiMocks.GET.mockResolvedValueOnce({ data: { items: [{ id: "a", name: "A" }], total: 2, limit: 1, offset: 0 } })
+      .mockResolvedValueOnce({ data: { items: [{ id: "b", name: "B" }], total: 2, limit: 1, offset: 1 } });
+    await listAllResources(entity, { ordering: [{ field: "name", direction: "asc" }] });
+    for (const offset of [0, 1]) expect(apiMocks.GET).toHaveBeenCalledWith(path, {
+      params: { query: { limit: 1000, offset, search: undefined, ordering: '[{"field":"name","direction":"asc"}]' } },
+    });
+  });
+
+  it("preserves an explicit empty ordering and rejects unsupported contracts", async () => {
+    apiMocks.GET.mockResolvedValue({ data: { items: [], total: 0, limit: 1000, offset: 0 } });
+    await listAllResources("Devices", { ordering: [] });
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/inventory/devices", { params: { query: { limit: 1000, offset: 0, search: undefined, ordering: "[]" } } });
+    await expect(listAllResources("Devices", { sort: "name" })).rejects.toThrow("Legacy sort");
+    await expect(listAllResources("Tags", { ordering: [] })).rejects.toThrow("Multi-key ordering");
+  });
   it.each(["list", "shared options"])("walks all pages so FK filter options are not truncated to the first page (%s)", async (consumer) => {
     apiMocks.GET
       .mockResolvedValueOnce({
@@ -1134,5 +1218,23 @@ describe("imported tag and service projections", () => {
     expect(apiMocks.POST).not.toHaveBeenCalled();
     expect(apiMocks.PUT).not.toHaveBeenCalled();
     expect(apiMocks.DELETE).not.toHaveBeenCalled();
+  });
+});
+
+describe("VLAN translation rule policy reference", () => {
+  const policyId = "00000000-0000-4000-8000-000000007001";
+
+  it.each([
+    { label: "a readable policy name", wireName: "CAB-A", expected: "CAB-A" },
+    { label: "a hidden policy name", wireName: null, expected: undefined },
+    { label: "an omitted policy name", wireName: undefined, expected: undefined },
+  ])("keeps the structural policy id and maps $label to the optional field", async ({ wireName, expected }) => {
+    apiMocks.GET.mockResolvedValue({
+      data: { id: "rule-1", name: "1 → 4094", policy_id: policyId, policy_name: wireName, local_vid: 1, remote_vid: 4094 },
+    });
+    const rule = await getResource("VLAN Translation Rules", "rule-1");
+    expect(rule.policyId).toBe(policyId);
+    expect(rule.policyName).toBe(expected);
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/inventory/vlan-translation-rules/{id}", { params: { path: { id: "rule-1" } } });
   });
 });

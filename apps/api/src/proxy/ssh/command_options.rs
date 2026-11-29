@@ -65,9 +65,3 @@ pub(super) fn append_ssh_authentication_marker_options(command: &mut Command, ma
         .arg("-o")
         .arg(format!("LocalCommand={authentication_marker_command}"));
 }
-
-pub(super) fn append_identities_only_when_keyed(command: &mut Command, has_private_key: bool) {
-    if has_private_key {
-        command.arg("-o").arg("IdentitiesOnly=yes");
-    }
-}

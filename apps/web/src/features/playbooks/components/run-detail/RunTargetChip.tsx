@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { Hint } from "@/shared/ui-shared/Hint";
 
 import { type PlaybookRun } from "@/features/playbooks/api";
 import { statusPhase } from "@/features/playbooks/runPhase";
@@ -29,8 +30,8 @@ export function RunTargetChip({
   const address = live.target_address ?? "";
   const title = address ? `${name} · ${address}` : name;
   return (
-    <div
-      title={unreported ? `${title} · ${t("playbooks.runStatus.unreported")}` : title}
+    <Hint passive content={unreported ? `${title} · ${t("playbooks.runStatus.unreported")}` : title}><div
+      tabIndex={0}
       className="flex max-w-[12rem] items-center gap-2 rounded-md border border-border bg-card px-2 py-1"
     >
       <PhaseGlyph
@@ -41,6 +42,6 @@ export function RunTargetChip({
         className="h-2.5 w-2.5 shrink-0"
       />
       <span className="min-w-0 truncate text-xs font-medium text-foreground">{name}</span>
-    </div>
+    </div></Hint>
   );
 }

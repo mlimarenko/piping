@@ -83,10 +83,20 @@ function labelKey(prefix: string, value?: string | null) {
   return value ? `${prefix}.${value}` : `${prefix}.unknown`;
 }
 
-function endpointLocation(item?: CablingEndpointItem | null): string {
+/** A reference the read policy hides arrives with `label: null` while its
+ *  entity and id stay populated: the name is unavailable, not the reference. */
+function readableName(label: string | null | undefined, unavailable: string): string {
+  const text = label?.trim();
+  return text ? text : unavailable;
+}
+
+/** Location slots keep their position: a present link with a hidden name reads
+ *  as unavailable instead of disappearing like an absent slot. */
+function endpointLocation(item: CablingEndpointItem | null | undefined, unavailable: string): string {
   if (!item) return "";
-  return [item.location.site?.label, item.location.rack?.label, item.location.location?.label]
-    .filter(Boolean)
+  return [item.location?.site, item.location?.rack, item.location?.location]
+    .filter((link) => Boolean(link))
+    .map((link) => readableName(link?.label, unavailable))
     .join(" / ");
 }
 
@@ -379,6 +389,7 @@ function FinderPane({
   onInspect: (item: CablingEndpointItem) => void;
 }) {
   const { t } = useTranslation();
+  const unavailable = t("inventory.cablingWorkstation.labels.nameUnavailable");
   if (searchTooShort) {
     return <EmptyState icon={Search} title={t("inventory.cablingWorkstation.searchTooShortTitle")} description={t("inventory.cablingWorkstation.searchTooShortDescription")} />;
   }
@@ -417,13 +428,15 @@ function FinderPane({
             <span className="min-w-0">
               <span className="block truncate text-sm font-medium">{item.endpoint.label}</span>
               <span className="block truncate text-xs text-muted-foreground">
-                {item.parent?.label ?? t("inventory.cablingWorkstation.labels.noParent")}
+                {item.parent
+                  ? readableName(item.parent.label, unavailable)
+                  : t("inventory.cablingWorkstation.labels.noParent")}
               </span>
             </span>
             <StatusChip status={stateTone(item.link_state)} label={t(labelKey("inventory.cablingWorkstation.linkState", item.link_state))} />
           </span>
           <span className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="truncate">{endpointLocation(item) || t("inventory.cablingWorkstation.labels.noLocation")}</span>
+            <span className="truncate">{endpointLocation(item, unavailable) || t("inventory.cablingWorkstation.labels.noLocation")}</span>
             <Button type="button" variant="ghost" size="sm" className="h-9 shrink-0 gap-1 px-2 text-sm" onClick={(event) => { event.stopPropagation(); onInspect(item); }}>
               <Eye className="h-3.5 w-3.5" />
               {t("inventory.cablingWorkstation.inspect")}
@@ -500,7 +513,12 @@ function TraceSegment({ segment }: { segment: CablingTraceSegment }) {
         <span className="text-xs font-semibold uppercase text-muted-foreground">
           {segment.index + 1}. {t(labelKey("inventory.cablingWorkstation.traversal", segment.traversal))}
         </span>
-        {segment.cable ? <StatusChip status="info" label={segment.cable.label} /> : null}
+        {segment.cable ? (
+          <StatusChip
+            status="info"
+            label={readableName(segment.cable.label, t("inventory.cablingWorkstation.labels.nameUnavailable"))}
+          />
+        ) : null}
       </div>
       <div className="mt-2 grid gap-2 text-sm sm:grid-cols-[1fr_auto_1fr] sm:items-center">
         <span className="truncate">{segment.from.label}</span>
@@ -525,6 +543,7 @@ function Inspector({
   if (!item) {
     return <EmptyState icon={Eye} title={t("inventory.cablingWorkstation.inspector.emptyTitle")} description={t("inventory.cablingWorkstation.inspector.emptyDescription")} />;
   }
+  const unavailable = t("inventory.cablingWorkstation.labels.nameUnavailable");
   return (
     <div className="space-y-4 p-3">
       <div>
@@ -532,9 +551,9 @@ function Inspector({
         <p className="text-xs text-muted-foreground">{t(labelKey("inventory.cablingWorkstation.endpointKind", item.endpoint.kind))}</p>
       </div>
       <dl className="grid grid-cols-1 gap-2 text-sm">
-        <Field label={t("inventory.cablingWorkstation.inspector.parent")} value={item.parent?.label} />
-        <Field label={t("inventory.cablingWorkstation.inspector.location")} value={endpointLocation(item)} />
-        <Field label={t("inventory.cablingWorkstation.inspector.cable")} value={item.cable?.label} />
+        <Field label={t("inventory.cablingWorkstation.inspector.parent")} value={item.parent ? readableName(item.parent.label, unavailable) : undefined} />
+        <Field label={t("inventory.cablingWorkstation.inspector.location")} value={endpointLocation(item, unavailable)} />
+        <Field label={t("inventory.cablingWorkstation.inspector.cable")} value={item.cable ? readableName(item.cable.label, unavailable) : undefined} />
         <Field label={t("inventory.cablingWorkstation.inspector.traceState")} value={trace ? t(labelKey("inventory.cablingWorkstation.traceState", trace.state)) : item.trace_state ? t(labelKey("inventory.cablingWorkstation.traceState", item.trace_state)) : undefined} />
       </dl>
       <div className="space-y-2">
@@ -545,7 +564,7 @@ function Inspector({
           item.related_links.map((link) => (
             <Button key={`${link.entity}:${link.id}`} type="button" variant="outline" size="sm" className="mr-2 h-9 gap-1.5" onClick={() => onOpen(link.entity, link.id)}>
               <ExternalLink className="h-3.5 w-3.5" />
-              {link.label}
+              {readableName(link.label, unavailable)}
             </Button>
           ))
         )}

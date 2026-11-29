@@ -8,7 +8,7 @@ use super::inventory_export::{
 };
 use super::inventory_sync::{MappingRef, SourceRecord};
 use super::inventory_target_schema::{FieldKind, InventoryEntity};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

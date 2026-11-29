@@ -67,7 +67,6 @@ interface LiveSessionViewerProps {
   sessionId: string;
   protocol: LiveSessionProtocol;
   websocketUrl: string;
-  token: string;
   readOnly?: boolean;
   isActive: boolean;
   focusRequest?: number;
@@ -105,7 +104,6 @@ const LiveSessionViewer = ({
   sessionId,
   protocol,
   websocketUrl,
-  token,
   readOnly = false,
   isActive,
   focusRequest = 0,
@@ -128,7 +126,7 @@ const LiveSessionViewer = ({
   // rechecks the current user/session/target grants server-side and issues a
   // fresh short-lived credential. Nothing here resumes the operator's session
   // or launches a target — the child remounts on its existing URL.
-  const identity = `${protocol}\u0000${sessionId}\u0000${websocketUrl}\u0000${token}\u0000${readOnly ? "observe" : "operator"}`;
+  const identity = `${protocol}\u0000${sessionId}\u0000${websocketUrl}\u0000${readOnly ? "observe" : "operator"}`;
   const [lease, setLease] = useState<ObserverLease>({ identity, count: 0, openedAt: null });
   const renewals = lease.identity === identity ? lease.count : 0;
   const openedAt = lease.identity === identity ? lease.openedAt : null;
@@ -173,7 +171,7 @@ const LiveSessionViewer = ({
   switch (protocol) {
     case "cctv":
       // The CCTV console is a client-only REST panel (no proxied websocket): it
-      // ignores websocketUrl/token and drives `/api/v1/cctv/{targetId}/*`.
+      // ignores websocketUrl and drives `/api/v1/cctv/{targetId}/*`.
       return (
         <Suspense fallback={<ViewerFallback />}>
           {/* Keyed on `sessionId`, matching every other protocol below: if this
@@ -195,7 +193,6 @@ const LiveSessionViewer = ({
           <LiveTerminal
             key={`${sessionId}:${renewals}`}
             websocketUrl={websocketUrl}
-            token={token}
             readOnly={readOnly}
             isActive={isActive}
             focusRequest={focusRequest}
@@ -222,7 +219,6 @@ const LiveSessionViewer = ({
           <LiveRDP
             key={`${sessionId}:${renewals}`}
             websocketUrl={websocketUrl}
-            token={token}
             readOnly={readOnly}
             fallbackCursor={protocol === "vnc"}
             isActive={isActive}

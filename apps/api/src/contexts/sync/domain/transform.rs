@@ -9,13 +9,13 @@
 // are allowed to author a `reverse_transform_json`; normalization operators
 // are tested for idempotence only (see `unit_transform_idempotence`).
 
-use std::collections::BTreeSet;
+use std::{cell::Cell, collections::BTreeSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Output type produced by a DSL operator.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,10 +327,43 @@ pub fn evaluate_expression(
     direction: TransformDirection,
 ) -> Result<Value, AppError> {
     let (op, args) = parse_op_call(expr)?;
+    let sample = EvaluationSample {
+        value: sample,
+        inputs: None,
+    };
     match direction {
-        TransformDirection::Forward => forward(op, &args, sample).map_err(AppError::from),
-        TransformDirection::Reverse => reverse(op, &args, sample).map_err(AppError::from),
+        TransformDirection::Forward => forward(op, &args, &sample).map_err(AppError::from),
+        TransformDirection::Reverse => reverse(op, &args, &sample).map_err(AppError::from),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceInputs {
+    Unread,
+    Observed,
+    Missing,
+}
+
+struct EvaluationSample<'a> {
+    value: &'a Value,
+    inputs: Option<&'a Cell<SourceInputs>>,
+}
+
+/// The transformed value and whether the expression read at least one
+/// source field and found every field it read. Literals are not observations;
+/// an explicit JSON null at a resolved path is an observation.
+pub(crate) fn evaluate_forward_with_observation(
+    expr: &Value,
+    sample: &Value,
+) -> Result<(Value, bool), AppError> {
+    let (op, args) = parse_op_call(expr)?;
+    let inputs = Cell::new(SourceInputs::Unread);
+    let sample = EvaluationSample {
+        value: sample,
+        inputs: Some(&inputs),
+    };
+    let value = forward(op, &args, &sample)?;
+    Ok((value, inputs.get() == SourceInputs::Observed))
 }
 
 fn parse_op_call(expr: &Value) -> Result<(Operator, Vec<Value>), AppError> {
@@ -355,7 +388,11 @@ fn parse_op_call(expr: &Value) -> Result<(Operator, Vec<Value>), AppError> {
 
 // === Forward evaluation =====================================================
 
-fn forward(op: Operator, args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn forward(
+    op: Operator,
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     match op {
         Operator::Identity => op_identity_forward(args, sample),
         Operator::Literal => op_literal_forward(args),
@@ -377,7 +414,11 @@ fn forward(op: Operator, args: &[Value], sample: &Value) -> Result<Value, Operat
 
 // === Reverse evaluation =====================================================
 
-fn reverse(op: Operator, args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn reverse(
+    op: Operator,
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if !op.invertibility_hint() {
         return Err(OperatorError::NonInvertible {
             operator: op.signature().name,
@@ -407,7 +448,10 @@ fn reverse(op: Operator, args: &[Value], sample: &Value) -> Result<Value, Operat
 
 // === Operators ==============================================================
 
-fn op_identity_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_identity_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     let arg = args.first().ok_or_else(|| OperatorError::InvalidArgs {
         operator: "identity",
         detail: "expected 1 argument".to_string(),
@@ -430,7 +474,10 @@ fn op_literal_forward(args: &[Value]) -> Result<Value, OperatorError> {
     Ok(value.clone())
 }
 
-fn op_concat_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_concat_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     // Convention: variadic list of expressions; the last argument is a
     // separator literal ({"sep": "..."}). If no `sep` is provided, parts are
     // joined with the empty string.
@@ -461,7 +508,10 @@ fn extract_sep(args: &[Value]) -> (String, &[Value]) {
     (String::new(), args)
 }
 
-fn op_split_index_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_split_index_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 3 {
         return Err(OperatorError::InvalidArgs {
             operator: "split_index",
@@ -482,17 +532,17 @@ fn op_split_index_forward(args: &[Value], sample: &Value) -> Result<Value, Opera
     Ok(Value::String(part.to_string()))
 }
 
-fn op_trim_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_trim_forward(args: &[Value], sample: &EvaluationSample<'_>) -> Result<Value, OperatorError> {
     let s = require_string(&resolve_first_arg(args, sample, "trim")?, "trim")?;
     Ok(Value::String(s.trim().to_string()))
 }
 
-fn op_lower_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_lower_forward(args: &[Value], sample: &EvaluationSample<'_>) -> Result<Value, OperatorError> {
     let s = require_string(&resolve_first_arg(args, sample, "lower")?, "lower")?;
     Ok(Value::String(s.to_lowercase()))
 }
 
-fn op_upper_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_upper_forward(args: &[Value], sample: &EvaluationSample<'_>) -> Result<Value, OperatorError> {
     let s = require_string(&resolve_first_arg(args, sample, "upper")?, "upper")?;
     Ok(Value::String(s.to_uppercase()))
 }
@@ -583,7 +633,10 @@ fn coerce_value(value: &Value, target: &'static str) -> Result<Value, OperatorEr
     }
 }
 
-fn op_coerce_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_coerce_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 2 {
         return Err(OperatorError::InvalidArgs {
             operator: "coerce",
@@ -595,7 +648,10 @@ fn op_coerce_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorEr
     coerce_value(&value, target)
 }
 
-fn op_coerce_reverse(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_coerce_reverse(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     // For the reverse direction, pull the raw input from the sample and coerce
     // it back into a string representation. The validator guarantees the
     // forward target type is lossless.
@@ -609,7 +665,10 @@ fn op_coerce_reverse(args: &[Value], sample: &Value) -> Result<Value, OperatorEr
     Ok(Value::String(value_to_string(&value)))
 }
 
-fn op_lookup_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_lookup_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 2 {
         return Err(OperatorError::InvalidArgs {
             operator: "lookup",
@@ -633,7 +692,10 @@ fn op_lookup_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorEr
         })
 }
 
-fn op_lookup_reverse(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_lookup_reverse(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 2 {
         return Err(OperatorError::InvalidArgs {
             operator: "lookup",
@@ -668,7 +730,10 @@ fn op_lookup_reverse(args: &[Value], sample: &Value) -> Result<Value, OperatorEr
         })
 }
 
-fn op_template_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_template_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.is_empty() {
         return Err(OperatorError::InvalidArgs {
             operator: "template",
@@ -707,7 +772,10 @@ fn op_template_forward(args: &[Value], sample: &Value) -> Result<Value, Operator
     Ok(Value::String(result))
 }
 
-fn op_dereference_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_dereference_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 2 {
         return Err(OperatorError::InvalidArgs {
             operator: "dereference",
@@ -730,7 +798,10 @@ fn op_dereference_forward(args: &[Value], sample: &Value) -> Result<Value, Opera
     Ok(resolve_field_path(sample, &combined))
 }
 
-fn op_date_format_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_date_format_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 3 {
         return Err(OperatorError::InvalidArgs {
             operator: "date_format",
@@ -753,7 +824,10 @@ fn op_date_format_forward(args: &[Value], sample: &Value) -> Result<Value, Opera
     Ok(Value::String(parsed.format(fmt_out).to_string()))
 }
 
-fn op_date_format_reverse(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_date_format_reverse(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 3 {
         return Err(OperatorError::InvalidArgs {
             operator: "date_format",
@@ -778,7 +852,10 @@ fn op_date_format_reverse(args: &[Value], sample: &Value) -> Result<Value, Opera
     Ok(Value::String(parsed.format(fmt_in).to_string()))
 }
 
-fn op_tags_merge_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_tags_merge_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     if args.len() != 2 {
         return Err(OperatorError::InvalidArgs {
             operator: "tags_merge",
@@ -808,7 +885,10 @@ fn op_tags_merge_forward(args: &[Value], sample: &Value) -> Result<Value, Operat
     Ok(Value::Array(set.into_iter().map(Value::String).collect()))
 }
 
-fn op_mac_normalize_forward(args: &[Value], sample: &Value) -> Result<Value, OperatorError> {
+fn op_mac_normalize_forward(
+    args: &[Value],
+    sample: &EvaluationSample<'_>,
+) -> Result<Value, OperatorError> {
     let s = require_string(
         &resolve_first_arg(args, sample, "mac_normalize")?,
         "mac_normalize",
@@ -839,7 +919,7 @@ fn op_mac_normalize_forward(args: &[Value], sample: &Value) -> Result<Value, Ope
 
 fn op_ipv4_prefix_canonical_forward(
     args: &[Value],
-    sample: &Value,
+    sample: &EvaluationSample<'_>,
 ) -> Result<Value, OperatorError> {
     let s = require_string(
         &resolve_first_arg(args, sample, "ipv4_prefix_canonical")?,
@@ -898,7 +978,7 @@ fn op_ipv4_prefix_canonical_forward(
 
 fn resolve_first_arg(
     args: &[Value],
-    sample: &Value,
+    sample: &EvaluationSample<'_>,
     op: &'static str,
 ) -> Result<Value, OperatorError> {
     let arg = args.first().ok_or_else(|| OperatorError::InvalidArgs {
@@ -911,7 +991,7 @@ fn resolve_first_arg(
 /// Resolve an argument node to a value: `{"field": ...}` walks the sample,
 /// `{"op": ...}` recursively evaluates a nested expression in the forward
 /// direction, otherwise the literal value is returned as-is.
-fn resolve_arg(arg: &Value, sample: &Value) -> Result<Value, OperatorError> {
+fn resolve_arg(arg: &Value, sample: &EvaluationSample<'_>) -> Result<Value, OperatorError> {
     if let Some(map) = arg.as_object() {
         if let Some(path) = map.get("field").and_then(Value::as_str) {
             return Ok(resolve_field_path(sample, path));
@@ -968,16 +1048,89 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
-fn resolve_field_path(sample: &Value, path: &str) -> Value {
-    let mut cursor = sample;
-    for segment in path.split('.') {
-        if segment.is_empty() {
-            continue;
-        }
-        match cursor.get(segment) {
-            Some(next) => cursor = next,
-            None => return Value::Null,
+fn resolve_field_path(sample: &EvaluationSample<'_>, path: &str) -> Value {
+    let value = path
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .try_fold(sample.value, |cursor, segment| cursor.get(segment));
+    if let Some(inputs) = sample.inputs {
+        if value.is_none() || path.trim_matches('.').is_empty() {
+            inputs.set(SourceInputs::Missing);
+        } else if inputs.get() == SourceInputs::Unread {
+            inputs.set(SourceInputs::Observed);
         }
     }
-    cursor.clone()
+    value.cloned().unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransformDirection, evaluate_expression, evaluate_forward_with_observation};
+    use serde_json::json;
+
+    #[test]
+    fn transformed_list_does_not_substitute_for_source_observation() {
+        let expression = json!({
+            "op": "tags_merge",
+            "args": [
+                {"op": "identity", "args": [{"field": "payload.members"}]},
+                {"field": "more_members"}
+            ]
+        });
+        for (sample, value, observed) in [
+            (json!({"more_members": []}), json!([]), false),
+            (
+                json!({"payload": {"members": ["left"]}}),
+                json!(["left"]),
+                false,
+            ),
+            (
+                json!({"payload": null, "more_members": []}),
+                json!([]),
+                false,
+            ),
+            (
+                json!({"payload": {"members": null}, "more_members": []}),
+                json!([]),
+                true,
+            ),
+            (
+                json!({"payload": {"members": []}, "more_members": []}),
+                json!([]),
+                true,
+            ),
+            (
+                json!({"payload": {"members": ["left"]}, "more_members": ["right"]}),
+                json!(["left", "right"]),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                evaluate_expression(&expression, &sample, TransformDirection::Forward).unwrap(),
+                value,
+            );
+            assert_eq!(
+                evaluate_forward_with_observation(&expression, &sample).unwrap(),
+                (value, observed),
+            );
+        }
+    }
+
+    #[test]
+    fn literal_operands_are_data_not_field_reads() {
+        let literal = json!({"field": "members"});
+        let sample = json!({"members": []});
+        let expression = json!({"op": "literal", "args": [literal.clone()]});
+        assert_eq!(
+            evaluate_forward_with_observation(&expression, &sample).unwrap(),
+            (literal, false),
+        );
+        let expression = json!({
+            "op": "tags_merge", "args": [{"field": "members"}, {"literal": ["fixed"]}]
+        });
+        assert_eq!(
+            evaluate_forward_with_observation(&expression, &sample).unwrap(),
+            (json!(["fixed"]), true),
+        );
+    }
 }

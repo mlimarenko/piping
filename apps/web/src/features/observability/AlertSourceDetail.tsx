@@ -9,6 +9,7 @@ import { ArrowLeft, BellRing, Pencil, Trash2 } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import EntityDetail from "@/shared/ui-shared/EntityDetail";
 import { deleteAlertSource, listAlertSources } from "./api";
+import { NamedSecretValue } from "./NamedSecretField";
 import { ALERT_SOURCES_KEY, invalidateInspectorMetricCaches } from "./keys";
 import { useObservabilityEntityDelete } from "./useObservabilityEntityDelete";
 import {
@@ -52,12 +53,14 @@ export default function AlertSourceDetail() {
       fields={[
         { label: t("observability.alertSource.family"), value: item.source_type },
         {
-          label: t("observability.alertSource.url"),
-          value: <span className="break-all font-mono">{item.query_url}</span>,
+          label: t(item.source_type === "zabbix" ? "observability.alertSource.hostMappingSource" : "observability.alertSource.url"),
+          value: item.source_type === "zabbix"
+            ? t("observability.alertSource.hostMappingEndpointHint")
+            : <span className="break-all font-mono">{item.query_url}</span>,
         },
         {
-          label: t("observability.alertSource.credentialRef"),
-          value: item.credential_ref ? <span className="break-all font-mono">{item.credential_ref}</span> : "",
+          label: t("observability.source.credentialRef"),
+          value: <NamedSecretValue credentialRef={item.credential_ref} />,
         },
         { label: t("observability.alertSource.timeout"), value: `${item.timeout_ms} ms` },
       ]}
@@ -67,14 +70,14 @@ export default function AlertSourceDetail() {
           label: t("edit"),
           icon: Pencil,
           href: observabilityEditHref(base, item.id),
-          allowed: can("UPDATE", "MONITORING"),
+          allowed: can("UPDATE", "MONITORING", "entry"),
         },
         {
           key: "delete",
           label: t("delete"),
           icon: Trash2,
           variant: "outline",
-          allowed: can("DELETE", "MONITORING"),
+          allowed: can("DELETE", "MONITORING", "entry"),
           disabled: isDeleting,
           confirm: deleteConfirm(item.name, item.id),
         },

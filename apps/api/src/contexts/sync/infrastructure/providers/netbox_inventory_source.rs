@@ -9,10 +9,15 @@
 //! catalog); the adapter refuses to start when the REST collection an approved
 //! entity is bound to is not present in the provider's discovered registry, so a
 //! resource is never silently dropped. The binding itself is typed: most keys
-//! name their own collection, while `dcim.port-template-mappings` is projected
-//! from the `rear_ports` items embedded in `dcim.front-port-templates`.
+//! name their own collection, `dcim.port-template-mappings` is projected from
+//! the `rear_ports` items embedded in `dcim.front-port-templates`, and a
+//! `data-flows` key is projected through the closed plugin contract. A projected
+//! binding is read from its list pages only; it has no detail read, because a
+//! detail response carries the raw serializers rather than the record emitted
+//! here.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -21,12 +26,14 @@ use uuid::Uuid;
 
 use crate::contexts::sync::domain::inventory_sync::normalize_netbox_id;
 use crate::contexts::sync::domain::{
-    InventorySource, SourceEntity, SourceIdentity, SourcePage, SourceRecord,
+    CapabilityGrant, InventorySource, SourceCatalogue, SourceEntity, SourceIdentity, SourcePage,
+    SourceReadOneRequest, SourceRecord, credential_grant_for,
 };
-use crate::errors::AppError;
 use crate::integrations::netbox::{NetboxPage, NetboxRepository, NetboxResourceRegistry};
+use piping_inventory_domain::errors::AppError;
 
 use super::netbox_dataflow_source::{DataflowCapability, DataflowCollection, project_page};
+use super::netbox_source_catalogue::catalogue_for_inventory_pull;
 use super::netbox_source_projection::{SourceBinding, page_cursor, project_port_template_mappings};
 
 pub struct NetboxInventorySource {
@@ -43,6 +50,8 @@ pub struct NetboxInventorySource {
     /// parent page its direct sibling saw, so each collection page is fetched
     /// once and shared instead of being read twice over the wire.
     pages: Mutex<BTreeMap<(String, usize), Arc<NetboxPage>>>,
+    catalogue: SourceCatalogue,
+    credential: CapabilityGrant,
 }
 
 impl NetboxInventorySource {
@@ -78,6 +87,8 @@ impl NetboxInventorySource {
                 )));
             }
         }
+        let catalogue = catalogue_for_inventory_pull(registry, &approved)?;
+        let credential = credential_grant_for(&catalogue.resources, false);
         Ok(Self {
             repository,
             provider_id,
@@ -86,6 +97,8 @@ impl NetboxInventorySource {
             page_size: page_size.max(1),
             generation_binding: None,
             pages: Mutex::new(BTreeMap::new()),
+            catalogue,
+            credential,
         })
     }
 
@@ -120,6 +133,12 @@ impl NetboxInventorySource {
             }
         }
         self.dataflow = capability;
+        if capability.is_present() {
+            let mut approved = self.approved.clone();
+            approved.extend(self.dataflow_entities());
+            self.catalogue = catalogue_for_inventory_pull(registry, &approved)?;
+            self.credential = credential_grant_for(&self.catalogue.resources, false);
+        }
         Ok(self)
     }
 
@@ -196,6 +215,37 @@ impl InventorySource for NetboxInventorySource {
         entities
     }
 
+    fn catalogue(&self) -> Result<SourceCatalogue, AppError> {
+        Ok(self.catalogue.clone())
+    }
+
+    fn credential_grant(&self) -> CapabilityGrant {
+        self.credential.clone()
+    }
+
+    fn read_one(
+        &self,
+        request: &SourceReadOneRequest,
+    ) -> impl Future<Output = Result<Option<SourceRecord>, AppError>> + Send {
+        async move {
+            let binding = SourceBinding::of(&request.entity);
+            if !binding.supports_read_one() {
+                return Err(AppError::Validation(
+                    "sync.source_read_one:projected_entity".into(),
+                ));
+            }
+            let value = self
+                .repository
+                .get(request.entity.as_str(), request.id.as_str(), None)
+                .await?
+                .into_body();
+            if value.is_null() {
+                return Ok(None);
+            }
+            record_from_value(self.provider_id, &request.entity, value).map(Some)
+        }
+    }
+
     fn source_provider_id(&self) -> Option<Uuid> {
         Some(self.provider_id)
     }
@@ -244,20 +294,17 @@ impl InventorySource for NetboxInventorySource {
         let consumed = page.results.len();
         let next_cursor = page_cursor(offset, consumed, page.count)?;
 
-        let records = if DataflowCollection::of(entity).is_some() {
-            project_page(self.provider_id, entity, &page.results)?
-        } else {
-            match binding {
-                SourceBinding::Collection => {
-                    let mut records = Vec::with_capacity(consumed);
-                    for value in page.results.iter().cloned() {
-                        records.push(record_from_value(self.provider_id, entity, value)?);
-                    }
-                    records
+        let records = match binding {
+            SourceBinding::Dataflow(_) => project_page(self.provider_id, entity, &page.results)?,
+            SourceBinding::Collection => {
+                let mut records = Vec::with_capacity(consumed);
+                for value in page.results.iter().cloned() {
+                    records.push(record_from_value(self.provider_id, entity, value)?);
                 }
-                SourceBinding::FrontPortTemplateRearPorts => {
-                    project_port_template_mappings(self.provider_id, &page.results, entity)?
-                }
+                records
+            }
+            SourceBinding::FrontPortTemplateRearPorts => {
+                project_port_template_mappings(self.provider_id, &page.results, entity)?
             }
         };
 

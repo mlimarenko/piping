@@ -1,8 +1,10 @@
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
-use crate::errors::AppError;
+use crate::contexts::sync::domain::MappingRef;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::search::domain::push_label_rank_order_by;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct PullSchedule {
@@ -10,9 +12,10 @@ pub struct PullSchedule {
     pub provider_id: Uuid,
     pub mapping_logical_id: Uuid,
     pub mapping_version_id: i32,
-    pub principal_method: String,
-    pub principal_user_id: Uuid,
+    pub principal_method: Option<String>,
+    pub principal_user_id: Option<Uuid>,
     pub principal_token_id: Option<Uuid>,
+    pub service_principal_id: Option<Uuid>,
     pub cron_expression: String,
     pub timezone: String,
     pub enabled: bool,
@@ -50,6 +53,18 @@ pub enum OccurrenceResult {
     Skipped,
 }
 
+/// Approved search projection of a pull schedule.
+///
+/// A pull schedule has no name column, so its display identity is the source
+/// provider it pulls from plus the cron expression. No credential, token or
+/// provider error is part of this projection.
+#[derive(Debug, Clone)]
+pub struct PullScheduleSearchRecord {
+    pub id: Uuid,
+    pub provider_name: String,
+    pub cron_expression: String,
+}
+
 impl OccurrenceResult {
     fn as_str(self) -> &'static str {
         match self {
@@ -76,48 +91,44 @@ impl SqlxPullScheduleRepository {
             .await?)
     }
 
-    pub async fn create(&self, schedule: &PullSchedule) -> Result<PullSchedule, AppError> {
-        let mut tx = self.pool.begin().await?;
-        let eligible: Option<Uuid> = sqlx::query_scalar(
-            r#"SELECT p.id FROM sync_provider p JOIN mapping_configurations m
-                ON m.logical_id = $2 AND m.version_id = $3
-               WHERE p.id = $1 AND p.is_enabled AND p.provider_type = 'netbox'
+    pub async fn create(
+        &self,
+        provider_id: Uuid,
+        mapping: MappingRef,
+        principal_id: Uuid,
+        cron: &str,
+        timezone: &str,
+        next_run_at: DateTime<Utc>,
+    ) -> Result<PullSchedule, AppError> {
+        sqlx::query_as::<_, PullSchedule>(
+            r#"INSERT INTO sync_pull_schedule
+                (id, provider_id, mapping_logical_id, mapping_version_id,
+                 service_principal_id, cron_expression, timezone, next_run_at)
+               SELECT $1, p.id, m.logical_id, m.version_id, p.service_principal_id, $6, $7, $8
+               FROM sync_provider p JOIN mapping_configurations m
+                 ON m.logical_id = $3 AND m.version_id = $4
+               WHERE p.id = $2 AND p.service_principal_id = $5
+                 AND p.is_enabled AND p.provider_type = 'netbox'
                  AND p.config->>'sync_mode' = 'pull_only' AND m.source_provider_id = p.id
                  AND m.status = 'active' AND m.target_provider_id IS NULL
-                 AND m.direction = 'pull' AND m.conflict_mode = 'netbox_wins'
-               FOR SHARE OF p, m"#,
+                 AND m.direction = 'pull' AND m.conflict_mode = 'source_wins'
+               FOR SHARE OF p, m RETURNING *"#,
         )
-        .bind(schedule.provider_id)
-        .bind(schedule.mapping_logical_id)
-        .bind(schedule.mapping_version_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if eligible.is_none() {
-            return Err(AppError::Validation(
-                "An enabled pull_only source and active local pull mapping are required".into(),
-            ));
-        }
-        let created = sqlx::query_as::<_, PullSchedule>(
-            r#"INSERT INTO sync_pull_schedule
-                (id, provider_id, mapping_logical_id, mapping_version_id, principal_method,
-                 principal_user_id, principal_token_id, cron_expression, timezone, enabled, next_run_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *"#,
-        )
-        .bind(schedule.id)
-        .bind(schedule.provider_id)
-        .bind(schedule.mapping_logical_id)
-        .bind(schedule.mapping_version_id)
-        .bind(&schedule.principal_method)
-        .bind(schedule.principal_user_id)
-        .bind(schedule.principal_token_id)
-        .bind(&schedule.cron_expression)
-        .bind(&schedule.timezone)
-        .bind(schedule.enabled)
-        .bind(schedule.next_run_at)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(created)
+        .bind(Uuid::now_v7())
+        .bind(provider_id)
+        .bind(mapping.logical_id)
+        .bind(mapping.version_id)
+        .bind(principal_id)
+        .bind(cron)
+        .bind(timezone)
+        .bind(next_run_at)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| {
+            AppError::Validation(
+                "The enabled pull source, its principal, or the active mapping changed".into(),
+            )
+        })
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<PullSchedule>, AppError> {
@@ -147,6 +158,59 @@ impl SqlxPullScheduleRepository {
         .bind(limit.clamp(1, 500))
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Identity projection of one pull schedule for portal search.
+    ///
+    /// The schedule has no name of its own, so its label is the source provider
+    /// name plus the cron expression — the same concatenation is pushed as the
+    /// ranking expression, so the in-memory merge and SQL agree. Neither the
+    /// principal identity nor any provider runtime text is selected.
+    pub async fn search_identity(
+        &self,
+        whole_query: &str,
+        terms: &[String],
+        limit: i64,
+    ) -> Result<(Vec<PullScheduleSearchRecord>, i64), AppError> {
+        if terms.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut count_builder = QueryBuilder::new(
+            "SELECT COUNT(*)::bigint AS total FROM sync_pull_schedule schedule \
+             JOIN sync_provider p ON p.id = schedule.provider_id",
+        );
+        push_identity_search(&mut count_builder, terms);
+        let row = count_builder.build().fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+
+        let mut builder = QueryBuilder::new(
+            "SELECT schedule.id, p.name AS provider_name, schedule.cron_expression \
+             FROM sync_pull_schedule schedule \
+             JOIN sync_provider p ON p.id = schedule.provider_id",
+        );
+        push_identity_search(&mut builder, terms);
+        push_label_rank_order_by(
+            &mut builder,
+            "p.name || ' ' || schedule.cron_expression",
+            "schedule.id",
+            whole_query,
+        );
+        builder.push(" LIMIT ");
+        builder.push_bind(limit);
+
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        let items = rows
+            .iter()
+            .map(|row| {
+                Ok(PullScheduleSearchRecord {
+                    id: row.try_get("id")?,
+                    provider_name: row.try_get("provider_name")?,
+                    cron_expression: row.try_get("cron_expression")?,
+                })
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        Ok((items, total))
     }
 
     /// Advance exactly the observed cursor and insert its unique occurrence in one transaction.
@@ -284,9 +348,10 @@ impl SqlxPullScheduleRepository {
                     SELECT 1 FROM sync_provider p JOIN mapping_configurations m
                       ON m.logical_id = s.mapping_logical_id AND m.version_id = s.mapping_version_id
                     WHERE p.id = s.provider_id AND p.is_enabled AND p.provider_type = 'netbox'
+                      AND (s.service_principal_id IS NULL OR s.service_principal_id = p.service_principal_id)
                       AND p.config->>'sync_mode' = 'pull_only' AND m.source_provider_id = p.id
                       AND m.status = 'active' AND m.target_provider_id IS NULL
-                      AND m.direction = 'pull' AND m.conflict_mode = 'netbox_wins')))"#,
+                      AND m.direction = 'pull' AND m.conflict_mode = 'source_wins')))"#,
         )
         .bind(schedule).bind(when).bind(lease).bind(f64::from(ttl)).bind(recovery)
         .execute(&self.pool).await?.rows_affected() == 1)
@@ -308,9 +373,10 @@ impl SqlxPullScheduleRepository {
                     SELECT 1 FROM sync_provider p JOIN mapping_configurations m
                       ON m.logical_id = s.mapping_logical_id AND m.version_id = s.mapping_version_id
                     WHERE p.id = s.provider_id AND p.is_enabled AND p.provider_type = 'netbox'
+                      AND (s.service_principal_id IS NULL OR s.service_principal_id = p.service_principal_id)
                       AND p.config->>'sync_mode' = 'pull_only' AND m.source_provider_id = p.id
                       AND m.status = 'active' AND m.target_provider_id IS NULL
-                      AND m.direction = 'pull' AND m.conflict_mode = 'netbox_wins')"#,
+                      AND m.direction = 'pull' AND m.conflict_mode = 'source_wins')"#,
         ).bind(schedule).bind(when).bind(lease).bind(job)
          .execute(&self.pool).await?.rows_affected() == 1)
     }
@@ -404,4 +470,21 @@ fn validate_ttl(ttl_seconds: i32) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+/// Approved pull-schedule identity predicate: source provider name only.
+///
+/// The cron expression is part of the display label, but it is not matched:
+/// its numeric tokens would turn any digit into a match, and the schedule has
+/// no other user-facing name to search by.
+fn push_identity_search(builder: &mut QueryBuilder<Postgres>, terms: &[String]) {
+    builder.push(" WHERE (");
+    for (index, term) in terms.iter().enumerate() {
+        if index > 0 {
+            builder.push(" AND ");
+        }
+        builder.push("p.name ILIKE ");
+        builder.push_bind(format!("%{term}%"));
+    }
+    builder.push(")");
 }

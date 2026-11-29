@@ -17,15 +17,15 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::helpers::normalize_string;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::Action;
+use piping_inventory_domain::access_control::domain::Action;
 
-use crate::contexts::monitoring::application::{
+use piping_monitoring::application::{
     redacted_url, validate_monitoring_query_source_url,
 };
 
@@ -38,9 +38,9 @@ pub struct AlertSourceItem {
     pub id: Uuid,
     pub name: String,
     pub source_type: String,
-    /// Endpoint-only URL. Alert sources reject URL userinfo, query parameters,
-    /// and fragments; the value is returned by this API.
-    pub query_url: String,
+    pub query_source_id: Option<Uuid>,
+    /// Endpoint for non-Zabbix sources. Zabbix uses the linked metric source.
+    pub query_url: Option<String>,
     /// Nullable canonical UUID of the named secret bound as this source's
     /// bearer token.
     #[schema(pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
@@ -87,9 +87,12 @@ pub struct AlertSourceRequest {
     pub name: String,
     #[serde(default)]
     pub source_type: Option<String>,
-    /// Endpoint-only URL. URL userinfo, query parameters, and fragments are
-    /// rejected; bind credentials through `credential_ref` instead.
-    pub query_url: String,
+    #[serde(default, deserialize_with = "deserialize_optional_canonical_uuid")]
+    pub query_source_id: Option<Uuid>,
+    /// Required for non-Zabbix sources and forbidden for Zabbix sources.
+    /// URL userinfo, query parameters and fragments are rejected.
+    #[serde(default)]
+    pub query_url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_canonical_uuid")]
     #[schema(pattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")]
     /// Canonical UUID of an existing named secret used as the source bearer
@@ -104,11 +107,17 @@ pub struct AlertSourceRequest {
 }
 
 fn alert_source_item(record: repository::AlertSourceRecord) -> AlertSourceItem {
+    let query_url = if record.source_type == "zabbix" {
+        None
+    } else {
+        record.query_url.as_deref().map(redacted_url)
+    };
     AlertSourceItem {
         id: record.id,
         name: record.name,
         source_type: record.source_type,
-        query_url: redacted_url(&record.query_url),
+        query_source_id: record.query_source_id,
+        query_url,
         credential_ref: record.credential_secret_id,
         timeout_ms: record.timeout_ms,
         options: record.options,
@@ -123,13 +132,38 @@ fn validate_alert_source(
 ) -> Result<repository::AlertSourceInput, AppError> {
     let name = normalize_string(Some(&payload.name))
         .ok_or_else(|| AppError::Validation("name must not be empty".to_string()))?;
-    let query_url = normalize_string(Some(&payload.query_url))
-        .ok_or_else(|| AppError::Validation("query_url must not be empty".to_string()))?;
     let source_type = validate_enum_value(
         "source_type",
         payload.source_type.as_deref().unwrap_or("alertmanager"),
         &MONITORING_ALERT_SOURCE_TYPES,
     )?;
+    let query_url = if source_type == "zabbix" {
+        if payload.query_url.is_some() {
+            return Err(AppError::Validation(
+                "Zabbix alert sources use the linked metric source endpoint".to_string(),
+            ));
+        }
+        None
+    } else {
+        let url = normalize_string(payload.query_url.as_deref())
+            .ok_or_else(|| AppError::Validation("query_url must not be empty".to_string()))?;
+        validate_monitoring_query_source_url(&url)?;
+        Some(url)
+    };
+    if source_type != "zabbix" && payload.query_source_id.is_some() {
+        return Err(AppError::Validation(
+            "query_source_id is only valid for Zabbix alert sources".to_string(),
+        ));
+    }
+    if source_type == "zabbix"
+        && payload.enabled.unwrap_or(true)
+        && payload.query_source_id.is_none()
+    {
+        return Err(AppError::Validation(
+            "Zabbix alert sources require a host mapping query_source_id before enabling"
+                .to_string(),
+        ));
+    }
 
     let timeout_ms = payload.timeout_ms.unwrap_or(3000);
     if timeout_ms < 100 {
@@ -141,11 +175,11 @@ fn validate_alert_source(
     // Create/update source shape check: keep the strict guard (literal
     // private-IP hosts stay rejected; hostnames that resolve privately are
     // permitted and trusted at fetch time via source provenance).
-    validate_monitoring_query_source_url(&query_url)?;
 
     Ok(repository::AlertSourceInput {
         name,
         source_type,
+        query_source_id: payload.query_source_id,
         query_url,
         credential_secret_id: payload.credential_ref,
         timeout_ms,
@@ -231,6 +265,11 @@ pub async fn create_alert_source(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if input.query_source_id.is_some()
+        && let Err(error) = ensure_monitoring_config_read(&state, &request_context).await
+    {
+        return handle_app_error(error);
+    }
     if let Err(error) =
         ensure_alert_source_credential_use(&state, &request_context, input.credential_secret_id)
             .await
@@ -279,6 +318,11 @@ pub async fn update_alert_source(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if input.query_source_id.is_some()
+        && let Err(error) = ensure_monitoring_config_read(&state, &request_context).await
+    {
+        return handle_app_error(error);
+    }
     if let Err(error) =
         ensure_alert_source_credential_use(&state, &request_context, input.credential_secret_id)
             .await
@@ -391,10 +435,13 @@ fn alert_source_assignment_item(
     }
 }
 
-fn validate_alert_source_assignment(
+async fn validate_alert_source_assignment(
+    state: &AppState,
+    request_context: &RequestContext,
     payload: AlertSourceAssignmentRequest,
 ) -> Result<repository::AlertSourceAssignmentInput, AppError> {
     let scope_type = validate_monitoring_scope(&payload.scope_type, payload.scope_id)?;
+    validate_monitoring_scope_target(state, request_context, &scope_type, payload.scope_id).await?;
     Ok(repository::AlertSourceAssignmentInput {
         alert_source_id: payload.alert_source_id,
         scope_type,
@@ -479,7 +526,7 @@ pub async fn create_alert_source_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_alert_source_assignment(payload) {
+    let input = match validate_alert_source_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -524,7 +571,7 @@ pub async fn update_alert_source_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_alert_source_assignment(payload) {
+    let input = match validate_alert_source_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -572,5 +619,33 @@ pub async fn delete_alert_source_assignment(
             "Alert source assignment not found".to_string(),
         )),
         Err(error) => handle_app_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zabbix_alert_source_requires_a_mapping_when_enabled() {
+        let request = |family: &str, enabled: bool, mapping: Option<Uuid>| AlertSourceRequest {
+            name: "alerts".to_string(),
+            source_type: Some(family.to_string()),
+            query_source_id: mapping,
+            query_url: (family != "zabbix")
+                .then(|| "https://monitoring.example/api_jsonrpc.php".to_string()),
+            credential_ref: None,
+            timeout_ms: None,
+            options: None,
+            enabled: Some(enabled),
+        };
+        let source = Uuid::from_u128(1);
+        assert!(validate_alert_source(request("zabbix", true, None)).is_err());
+        assert!(validate_alert_source(request("zabbix", false, None)).is_ok());
+        assert!(validate_alert_source(request("zabbix", true, Some(source))).is_ok());
+        assert!(validate_alert_source(request("alertmanager", true, Some(source))).is_err());
+        let mut independent_endpoint = request("zabbix", true, Some(source));
+        independent_endpoint.query_url = Some("https://other.example/api_jsonrpc.php".to_string());
+        assert!(validate_alert_source(independent_endpoint).is_err());
     }
 }

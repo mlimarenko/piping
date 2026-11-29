@@ -1,5 +1,6 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useTranslation } from "react-i18next";
-import type { ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import {
   ClipboardPaste,
@@ -15,6 +16,7 @@ import {
   PanelBottom,
   PanelRight,
   SquareStack,
+  Network,
 } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
 import {
@@ -27,6 +29,7 @@ import {
 } from "@/shared/ui-primitives/dropdown-menu";
 import { cn } from "@/shared/lib/utils";
 import type { LiveSession } from "@/features/connections/ConnectionsWorkspace";
+import PortForwardDialog from "./PortForwardDialog";
 
 interface SessionToolsMenuProps {
   session: LiveSession;
@@ -129,6 +132,8 @@ const SessionToolsMenu = ({
   paneActions,
 }: SessionToolsMenuProps) => {
   const { t } = useTranslation();
+  const [forwardOpen, setForwardOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const protocol = protocolLabel(session.protocol);
   const connected = session.status === "connected";
   // Unavailable tools stay out of the menu instead of rendering disabled
@@ -148,18 +153,19 @@ const SessionToolsMenu = ({
   const hasPanelSection = !!(onChangeDock || onDetachAllSessions || paneActions);
 
   return (
+    <>
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
+      <Hint content={t("connections.toolsMenu.open")}><DropdownMenuTrigger asChild>
         <Button
+          ref={trigger}
           variant="ghost"
           size="icon-sm"
           className="shrink-0 max-md:size-11 pointer-coarse:size-11"
           aria-label={t("connections.toolsMenu.open")}
-          title={t("connections.toolsMenu.open")}
         >
           <MoreHorizontal className="size-4" aria-hidden="true" />
         </Button>
-      </DropdownMenuTrigger>
+      </DropdownMenuTrigger></Hint>
       <DropdownMenuContent
         align="end"
         sideOffset={6}
@@ -255,6 +261,12 @@ const SessionToolsMenu = ({
             />
           </>
         )}
+        {session.protocol === "ssh" && connected && <>
+          <DropdownMenuSeparator />
+          <MenuAction icon={Network} label={t("connections.portForward.start")}
+            description={t("connections.portForward.menuHint")}
+            onSelect={() => setForwardOpen(true)} />
+        </>}
         {hasPanelSection && (
           <>
             <DropdownMenuSeparator />
@@ -272,6 +284,9 @@ const SessionToolsMenu = ({
         )}
       </DropdownMenuContent>
     </DropdownMenu>
+    {forwardOpen && <PortForwardDialog session={session} open={forwardOpen} onOpenChange={setForwardOpen}
+      onReturnFocus={() => trigger.current?.focus()} />}
+    </>
   );
 };
 

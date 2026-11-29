@@ -2,6 +2,38 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "piping_inventory_collect_platform": {
+      "type": "boolean", "title": "Collect OS platform", "default": true
+    },
+    "piping_inventory_collect_device_type": {
+      "type": "boolean", "title": "Collect hardware model", "default": true
+    },
+    "piping_inventory_collect_serial": {
+      "type": "boolean", "title": "Collect serial / UUID", "default": true
+    },
+    "piping_inventory_collect_resources": {
+      "type": "boolean", "title": "Collect CPU and memory", "default": true
+    },
+    "piping_inventory_collect_interfaces": {
+      "type": "boolean", "title": "Collect interfaces", "default": true
+    },
+    "piping_inventory_collect_ip_addresses": {
+      "type": "boolean", "title": "Collect IP addresses", "default": true
+    },
+    "piping_inventory_collect_mac_addresses": {
+      "type": "boolean", "title": "Collect MAC addresses", "default": true
+    },
+    "piping_inventory_collect_virtual_disks": {
+      "type": "boolean", "title": "Collect VM disks", "default": true
+    },
+    "piping_inventory_collect_ansible_custom_fields": {
+      "type": "boolean", "title": "Collect Ansible metadata", "default": true
+    },
+    "piping_inventory_become": {
+      "type": "boolean", "title": "Request Linux privilege escalation",
+      "description": "Explicitly request become for Linux fact providers using the configured noninteractive connection credentials. Windows providers do not use POSIX become.",
+      "default": false
+    },
     "piping_inventory_write_platform": {
       "type": "boolean",
       "title": "Update OS platform",

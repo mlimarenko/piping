@@ -23,7 +23,7 @@ const session = {id: "session-id", hostId: "target-id", userId: "user-id", hostN
 function renderPage(readOnly = false) {
   const client = new QueryClient({defaultOptions: {queries: {retry: false}, mutations: {retry: false}}});
   render(<MemoryRouter><QueryClientProvider client={client}>{readOnly
-    ? <PermissionsContext.Provider value={{roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false}}><ActiveConnections /></PermissionsContext.Provider>
+    ? <PermissionsContext.Provider value={{roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false, userId: null, scopeKey: "test:read-only"}}><ActiveConnections /></PermissionsContext.Provider>
     : <AllPermissions><ActiveConnections /></AllPermissions>}
   </QueryClientProvider></MemoryRouter>);
 }

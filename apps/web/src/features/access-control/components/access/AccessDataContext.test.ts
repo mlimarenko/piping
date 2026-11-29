@@ -26,7 +26,7 @@ describe("access control UI catalog", () => {
   it("covers the full session-enforced resource vocabulary", () => {
     // service_principal is a session-enforced policy-editor resource type, so it
     // is a valid scope target and MUST appear.
-    expect(resourceTypes).toContain("playbook_service_principal");
+    expect(resourceTypes).toContain("service_principal");
     // Newly-supported administrative resource types are covered too.
     expect(resourceTypes).toEqual(
       expect.arrayContaining([

@@ -8,20 +8,23 @@ import { cn } from "@/shared/lib/utils";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { connectionTargetFallbackIcon } from "@/shared/entity-icon-utils";
 import { EntityIcon } from "@/shared/entity-icons";
+import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
 import { useAppliedUiScale } from "@/shared/hooks/useAppliedUiScale";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { TargetBindingWarning } from "./TargetBindingWarning";
 import { hostSubtitle, hostValue } from "./hostPresentation";
-import { HostStatusValue } from "./HostStatus";
+import { HostListStatus, HostStatusValue } from "./HostStatus";
 import { inventoryResourceStatusLabel } from "@/features/inventory/resourceStatus";
 import QuickAccessButtons from "./QuickAccessButtons";
 import { useQuickAccessIntent } from "./useQuickAccessIntent";
-import type { TreeQuickAccessConfig } from "./treeConfig";
+import type { TreeQuickAccessConfig } from "@/shared/settings/treeConfig";
 import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
-import { HostAvailabilityIndicator } from "@/features/observability/HostAvailabilityIndicator";
-import { HostObservabilityCluster } from "@/features/observability/HostObservabilityHoverCard";
-import type { HostLabelEntry } from "@/features/observability/api";
+import { HostMonitoringCluster } from "@/features/observability/HostMonitoringCluster";
+import { useMonitoringDisplayPolicy } from "@/features/observability/monitoringDisplayPolicy";
+import type { HostLabelEntry, HostMetricSelection } from "@/features/observability/api";
 import type { OpenableProtocol } from "./launchPresentation";
+import type { AdHocCredentialsContext } from "./AdHocCredentialsDialog";
+import { ConnectionSearchHitDetails } from "./ConnectionSearchHitDetails";
 import { useHostReveal } from "../../hooks/useHostReveal";
 
 interface Props {
@@ -38,11 +41,15 @@ interface Props {
     username?: string,
   ) => void;
   onPlaybookQuickAction?: (host: ConnectionTarget, item: PlaybookTargetAssignment) => void;
+  onOpenAdHoc?: (context: AdHocCredentialsContext) => void;
   quickAccessConfig: TreeQuickAccessConfig;
   bulkSelectionMode?: boolean;
   bulkSelectedHostIds?: Set<string>;
   onBulkSelectionChange?: (keys: Set<string>) => void;
   hostLabels?: Map<string, HostLabelEntry>;
+  hostSelections?: Map<string, HostMetricSelection>;
+  /** Active query, used for highlighting in a matching card. */
+  query?: string;
 }
 
 // Grid sizing constants in base pixels. They are multiplied by the active UI
@@ -65,16 +72,20 @@ const CardsView = ({
   revealNavigationKey,
   onSelectHost,
   onConnect,
+  onOpenAdHoc,
   onPlaybookQuickAction,
   quickAccessConfig,
   bulkSelectionMode = false,
   bulkSelectedHostIds = new Set(),
   onBulkSelectionChange,
   hostLabels,
+  hostSelections,
+  query = "",
   onRenderedHostIdsChange,
 }: Props) => {
   const { t } = useTranslation();
-  const { intentStartedAt, markIntent } = useQuickAccessIntent();
+  const { presentation } = useMonitoringDisplayPolicy();
+  const { intentFor, intentExplicit, rowIntentHandlers } = useQuickAccessIntent();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(1);
   const uiScale = useAppliedUiScale();
@@ -164,8 +175,7 @@ const CardsView = ({
                     key={host.id}
                     className="group min-w-0"
                     data-testid={`host-card-${host.id}`}
-                    onPointerEnter={() => markIntent(host.id)}
-                    onFocusCapture={() => markIntent(host.id)}
+                    {...rowIntentHandlers(host.id)}
                   >
                     <SurfaceCard
                       hover
@@ -197,63 +207,69 @@ const CardsView = ({
                         </div>
                       )}
                       <SurfaceCardHeader className="mb-2 border-0 p-0 md:p-0">
-                        <button
-                          type="button"
-                          onClick={() => onSelectHost(host)}
-                          aria-label={t("connections.selectHost", { name: host.name })}
-                          aria-pressed={isSelected}
-                          className={cn(
-                            "w-full text-left cursor-pointer outline-none rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-                            bulkSelectionMode && "pr-8",
-                          )}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <div
-                              className={cn(
-                                "w-7 h-7 rounded-md surface-inset flex items-center justify-center shrink-0 transition-colors",
-                                isSelected && "bg-primary/12",
-                              )}
-                            >
-                              <EntityIcon
-                                fallback={connectionTargetFallbackIcon(host)}
-                                iconName={host.roleIconName}
-                                customDataUrl={host.roleIconDataUrl}
-                                className="h-3.5 w-3.5 text-primary"
-                                iconClassName="h-3.5 w-3.5"
-                              />
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1 min-w-0">
-                                <p className="min-w-0 [overflow-wrap:anywhere] text-sm font-medium text-foreground">{host.name}</p>
-                                <TargetBindingWarning host={host} />
+                        <div className="flex min-w-0 items-start gap-2">
+                          <HostListStatus selection={hostSelections?.get(host.id)} entry={hostLabels?.get(host.id)} className="mt-1.5" />
+                          <button
+                            type="button"
+                            onClick={() => onSelectHost(host)}
+                            aria-label={t("connections.selectHost", { name: host.name })}
+                            aria-pressed={isSelected}
+                            className={cn(
+                              "min-w-0 flex-1 text-left cursor-pointer outline-none rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                              bulkSelectionMode && "pr-8",
+                            )}
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <div
+                                className={cn(
+                                  "w-7 h-7 rounded-md surface-inset flex items-center justify-center shrink-0 transition-colors",
+                                  isSelected && "bg-primary/12",
+                                )}
+                              >
+                                <EntityIcon
+                                  fallback={connectionTargetFallbackIcon(host)}
+                                  iconName={host.roleIconName}
+                                  customDataUrl={host.roleIconDataUrl}
+                                  className="h-3.5 w-3.5 text-primary"
+                                  iconClassName="h-3.5 w-3.5"
+                                />
                               </div>
-                              <p className="text-xs text-muted-foreground">{hostValue(host.role)}</p>
-                              <p className="text-xs text-muted-foreground">
-                                {hostSubtitle([
-                                  host.platform,
-                                  host.deviceType,
-                                  host.targetKind === "device"
-                                    ? t("connections.targetKind.device", "Device")
-                                    : t("connections.targetKind.virtualMachine", "Virtual machine"),
-                                ])}
-                              </p>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <p className="min-w-0 [overflow-wrap:anywhere] text-sm font-medium text-foreground"><MatchHighlight text={host.name} query={query} /></p>
+                                  <TargetBindingWarning host={host} />
+                                </div>
+                                <p className="text-xs text-muted-foreground">{hostValue(host.role)}</p>
+                                <p className="text-xs text-muted-foreground">
+                                  {hostSubtitle([
+                                    host.platform,
+                                    host.deviceType,
+                                    host.targetKind === "device"
+                                      ? t("connections.targetKind.device", "Device")
+                                      : t("connections.targetKind.virtualMachine", "Virtual machine"),
+                                  ])}
+                                </p>
+                              </div>
                             </div>
-                          </div>
-                        </button>
+                          </button>
+                        </div>
                       </SurfaceCardHeader>
                       <SurfaceCardContent className="mb-2 flex flex-1 flex-col gap-1 p-0 text-sm md:p-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-muted-foreground">{t("connections.inventoryStatus")}</span>
-                          <HostStatusValue status={host.status} label={inventoryResourceStatusLabel(t, host.status)} />
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-muted-foreground">{t("connections.monitoringStatus")}</span>
-                          <HostAvailabilityIndicator entry={hostLabels?.get(host.id)} />
-                        </div>
-                        <HostObservabilityCluster entry={hostLabels?.get(host.id)} maxLabels={2} />
+                        {host.searchHit && <ConnectionSearchHitDetails host={host} query={query} showsAddress />}
+                        {presentation === "profile" && (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-muted-foreground">{t("connections.inventoryStatus")}</span>
+                            <HostStatusValue status={host.status} label={inventoryResourceStatusLabel(t, host.status)} />
+                          </div>
+                        )}
+                        <HostMonitoringCluster
+                          selection={hostSelections?.get(host.id)}
+                          entry={hostLabels?.get(host.id)}
+                          variant="card"
+                        />
                         <div className="flex items-center gap-1 text-muted-foreground">
                           <Network className="h-2.5 w-2.5" />
-                          <span className="truncate font-mono text-[0.6875rem]">{hostValue(host.primaryIp)}</span>
+                          <span className="truncate font-mono text-[0.6875rem]"><MatchHighlight text={hostValue(host.primaryIp)} query={query} /></span>
                         </div>
                         <div className="flex min-w-0 items-center gap-1 text-muted-foreground">
                           <MapIcon className="h-2.5 w-2.5 shrink-0" />
@@ -268,10 +284,11 @@ const CardsView = ({
                           host={host}
                           config={quickAccessConfig}
                           onConnect={onConnect}
+                          onOpenAdHoc={onOpenAdHoc}
                           onPlaybookQuickAction={onPlaybookQuickAction}
                           variant="card"
-                          intentStartedAt={intentStartedAt(host.id)}
-                          onIntent={() => markIntent(host.id)}
+                          intent={intentFor(host.id)}
+                          intentExplicit={intentExplicit(host.id)}
                         />
                       </SurfaceCardFooter>
                     </SurfaceCard>

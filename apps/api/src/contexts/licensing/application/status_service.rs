@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::contexts::licensing::application::service::LicensingService;
 use crate::contexts::licensing::domain::state::{LicenseHealthSnapshot, LicenseLifecycleState};
-use crate::contexts::shared::domain::reason_codes;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::domain::reason_codes;
 
 #[derive(Debug, Clone)]
 pub struct LicenseHealthDetails {

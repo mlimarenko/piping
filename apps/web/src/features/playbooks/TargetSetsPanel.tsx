@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { Link } from "react-router";
 import { Copy, Pencil, Trash2 } from "lucide-react";
 import RowActions from "@/shared/ui-shared/RowActions";
@@ -76,12 +77,12 @@ function TargetSetCount({ targetSet }: Readonly<{ targetSet: PlaybookTargetSetLi
   const { t } = useTranslation();
   if (targetSet.resolved_count == null) {
     return (
-      <span
+      <Hint passive content={t("playbooks.page.targetSets.unknownCountHint")}><span
+        tabIndex={0}
         className="text-xs text-muted-foreground"
-        title={t("playbooks.page.targetSets.unknownCountHint")}
       >
         {t("playbooks.page.targetSets.unknownCount")}
-      </span>
+      </span></Hint>
     );
   }
   return <span className="text-sm tabular-nums">{targetSet.resolved_count.toLocaleString()}</span>;

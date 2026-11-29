@@ -1,8 +1,50 @@
 use super::tests::{assessment_config, provider_record};
 use super::*;
+use crate::contexts::sync::domain::{Provider, ProviderType};
+use crate::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use serde_json::json;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn seed_disabled_transport(pool: &PgPool, id: Uuid, name: String) -> TestResult {
+    SqlxProviderRepository::new(pool.clone())
+        .create(Provider {
+            id,
+            domain_id: id,
+            name,
+            provider_type: ProviderType::Netbox,
+            config: json!({}),
+            is_enabled: false,
+        })
+        .await?;
+    Ok(())
+}
+
+/// Direct native calls below prove component binding and rollback, not policy.
+struct NativeFixtureAuthorizer;
+
+impl piping_inventory_domain::inventory::application::InventoryMutationAuthorizer
+    for NativeFixtureAuthorizer
+{
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: piping_inventory_domain::access_control::domain::Action,
+        _id: Uuid,
+        _attributes: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn authorize_connection_target<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: piping_inventory_domain::access_control::domain::Action,
+        _host: piping_inventory_domain::inventory::domain::native::dataflow::DataflowEndpoint,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 fn hardware_snapshot(provider: Uuid, suffix: &str) -> SourceSnapshot {
     use InventoryEntity as E;
@@ -118,7 +160,7 @@ fn mapping_for(snapshot: &SourceSnapshot) -> MappingConfigDocument {
                     })
                     .collect()
             };
-            assessment_config(entity, record.identity.source_provider_id, &names)
+            assessment_config(entity, record.identity.source_domain_id, &names)
         });
     let mut config = configs.next().expect("non-empty fixture");
     for additional in configs {
@@ -517,7 +559,7 @@ async fn apply_snapshot(
     for row in &batch.rows {
         planned.push(plan_row(row, &ids, None, &mut content_types, tx).await?);
     }
-    apply_planned_rows(tx, &planned).await?;
+    apply_planned_rows(tx, &planned, &HashSet::new(), false).await?;
     rebuild_touched_trees(tx, &planned).await?;
     recompute_counts(tx, &planned, &[]).await?;
     Ok(ids)
@@ -556,7 +598,7 @@ impl InventoryCommitAuthorisation for DeviceBayTemplateAccess {
 
     fn ensure_mutation_access(
         &self,
-        _action: crate::contexts::access_control::domain::Action,
+        _action: piping_inventory_domain::access_control::domain::Action,
         id: Uuid,
         attributes: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
@@ -590,6 +632,7 @@ async fn device_bay_template_enabled_commit_pull_preserves_and_rolls_back() -> T
     let target = LocalInventoryCatalog::new(pool.clone());
     let provider = Uuid::now_v7();
     let suffix = Uuid::now_v7();
+    seed_disabled_transport(&pool, provider, format!("bay-template-{suffix}")).await?;
     let mut tx = pool.begin().await?;
     let seed = hardware_snapshot(provider, &format!("bay-template-{suffix}"));
     let ids = apply_snapshot(&target, &mut tx, &seed, &HashMap::new()).await?;
@@ -609,13 +652,11 @@ async fn device_bay_template_enabled_commit_pull_preserves_and_rolls_back() -> T
     };
     let template_ids = apply_snapshot(&target, &mut tx, &template_seed, &ids).await?;
     let template = local_id(&template_ids, InventoryEntity::DeviceBayTemplate);
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,$2,'netbox','{}',false)")
-        .bind(provider).bind(format!("bay-template-{suffix}")).execute(&mut *tx).await?;
     for (entity, id) in [
         (InventoryEntity::DeviceType, device_type),
         (InventoryEntity::DeviceBayTemplate, template),
     ] {
-        sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
+        sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
             .bind(provider).bind(entity.source_key()).bind(entity.target_key()).bind(id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -681,7 +722,10 @@ async fn device_bay_template_enabled_commit_pull_preserves_and_rolls_back() -> T
                     stats: json!({}),
                 },
                 batch,
+                // This fixture exercises row commits, not a live traversal.
+                traversal: None,
                 authorisation: policy.clone(),
+                completion_actor: None,
             })
             .await;
         if fail {
@@ -732,7 +776,7 @@ impl InventoryCommitAuthorisation for InterfaceNameAccess {
     }
     fn ensure_mutation_access(
         &self,
-        _action: crate::contexts::access_control::domain::Action,
+        _action: piping_inventory_domain::access_control::domain::Action,
         _id: Uuid,
         _attributes: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
@@ -770,6 +814,7 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
     let target = LocalInventoryCatalog::new(pool.clone());
     let provider = Uuid::now_v7();
     let suffix = Uuid::now_v7();
+    seed_disabled_transport(&pool, provider, format!("component-writer-{suffix}")).await?;
     let mut tx = pool.begin().await?;
     let seed = hardware_snapshot(Uuid::now_v7(), &format!("component-writer-{suffix}"));
     let ids = apply_snapshot(&target, &mut tx, &seed, &HashMap::new()).await?;
@@ -786,17 +831,15 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
     .await?;
     sqlx::query("INSERT INTO dcim_inventoryitem(id,custom_field_data,device_id,name,label,part_id,serial,discovered,description,status,component_type_id,component_id,lft,rght,tree_id,level) VALUES ($1,'{}',$2,'item','','','',false,'','active',$3,$4,0,0,0,0)")
         .bind(item).bind(device).bind(ct).bind(interface).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,$2,'netbox','{}',false)")
-        .bind(provider).bind(format!("component-writer-{suffix}")).execute(&mut *tx).await?;
     for (entity, id) in [
         (InventoryEntity::Device, device),
         (InventoryEntity::Interface, interface),
         (InventoryEntity::InventoryItem, item),
     ] {
-        sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
+        sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
             .bind(provider).bind(entity.source_key()).bind(entity.target_key()).bind(id).execute(&mut *tx).await?;
     }
-    sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'2',$3,$4)")
+    sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'2',$3,$4)")
         .bind(provider).bind(InventoryEntity::Device.source_key()).bind(InventoryEntity::Device.target_key()).bind(other).execute(&mut *tx).await?;
     let snapshot = SourceSnapshot {
         coverage: None,
@@ -822,8 +865,9 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
         .bind(job_id).bind(provider).bind(config.reference.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
     {
-        use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::inventory_item_repository::{InventoryItemRepository, NewInventoryItem, SqlxInventoryItemRepository, UpdateInventoryItem};
+        use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::inventory_item_repository::{InventoryItemRepository, NewInventoryItem, SqlxInventoryItemRepository, UpdateInventoryItem};
         let repository = SqlxInventoryItemRepository::new(pool.clone());
+        let mut authorizer = NativeFixtureAuthorizer;
         let native = |device_id, name: &str, component_id: Option<Uuid>| NewInventoryItem {
             id: Uuid::now_v7(),
             device_id,
@@ -842,15 +886,18 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
             component_id,
         };
         repository
-            .create(&native(device, "native-positive", Some(interface)))
+            .create(
+                &native(device, "native-positive", Some(interface)),
+                &mut authorizer,
+            )
             .await?;
         let wrong = native(other, "native-negative", Some(interface));
         assert!(matches!(
-            repository.create(&wrong).await,
+            repository.create(&wrong, &mut authorizer).await,
             Err(AppError::Validation(_))
         ));
         let unbound = native(other, "native-update", None);
-        repository.create(&unbound).await?;
+        repository.create(&unbound, &mut authorizer).await?;
         let changes = UpdateInventoryItem {
             parent_id: None,
             role_id: None,
@@ -867,19 +914,27 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
             component_id: Some(interface),
         };
         assert!(matches!(
-            repository.update(unbound.id, &changes).await,
+            repository
+                .update(unbound.id, &changes, &mut authorizer)
+                .await,
             Err(AppError::Validation(_))
         ));
         let persisted = repository
-            .get_by_id(unbound.id)
+            .get_visible_by_id(
+                unbound.id,
+                &piping_inventory_domain::access_control::domain::VisibilityPredicate::Always,
+            )
             .await?
             .ok_or("native update item missing")?;
         assert!(persisted.component_id.is_none());
         let bulk = repository
-            .bulk_create(&[
-                native(device, "native-bulk-positive", Some(interface)),
-                native(other, "native-bulk-negative", Some(interface)),
-            ])
+            .bulk_create(
+                &[
+                    native(device, "native-bulk-positive", Some(interface)),
+                    native(other, "native-bulk-negative", Some(interface)),
+                ],
+                &mut authorizer,
+            )
             .await?;
         assert_eq!(bulk.created.len(), 1);
         assert_eq!(bulk.errors.len(), 1);
@@ -902,7 +957,9 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
                     stats: json!({}),
                 },
                 batch: batch.clone(),
+                traversal: None,
                 authorisation: policy.clone(),
+                completion_actor: None,
             })
             .await;
         assert!(matches!(result, Err(AppError::Forbidden(_))));
@@ -958,7 +1015,9 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
                 stats: json!({}),
             },
             batch: clear_batch,
+            traversal: None,
             authorisation: policy.clone(),
+            completion_actor: None,
         })
         .await?;
     assert!(
@@ -981,7 +1040,7 @@ async fn runtime_component_writer_denial_rolls_back_original_and_proposed() -> T
 impl InventoryCommitAuthorisation for InterfaceReferenceAccess {
     fn ensure_mutation_access(
         &self,
-        _action: crate::contexts::access_control::domain::Action,
+        _action: piping_inventory_domain::access_control::domain::Action,
         _id: Uuid,
         _attributes: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
@@ -1017,10 +1076,11 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
     let target = LocalInventoryCatalog::new(pool.clone());
     let mut tx = pool.begin().await?;
     let suffix = Uuid::now_v7();
+    let domain_id = Uuid::now_v7();
     let first = apply_snapshot(
         &target,
         &mut tx,
-        &hardware_snapshot(Uuid::now_v7(), &format!("component-a-{suffix}")),
+        &hardware_snapshot(domain_id, &format!("component-a-{suffix}")),
         &HashMap::new(),
     )
     .await?;
@@ -1065,7 +1125,14 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
         template_dependency_plan(InventoryEntity::InventoryItem, item),
         template_dependency_plan(InventoryEntity::Interface, interface),
     ];
-    template_validation::authorize_mutations(&mut tx, &together, &HashSet::new(), &allowed).await?;
+    template_validation::authorize_mutations(
+        &mut tx,
+        &together,
+        &HashSet::new(),
+        domain_id,
+        &allowed,
+    )
+    .await?;
     sqlx::query("SAVEPOINT component_move_together")
         .execute(&mut *tx)
         .await?;
@@ -1082,6 +1149,7 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
     template_validation::validate(
         &mut tx,
         &together,
+        domain_id,
         &InterfaceReferenceAccess {
             interface,
             device: other,
@@ -1094,7 +1162,8 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
         .await?;
     let changed = HashSet::from([(InventoryEntity::InventoryItem, item)]);
     assert!(matches!(
-        template_validation::authorize_mutations(&mut tx, &plan, &changed, &denied).await,
+        template_validation::authorize_mutations(&mut tx, &plan, &changed, domain_id, &denied)
+            .await,
         Err(AppError::Forbidden(_))
     ));
     let mut clear = template_dependency_plan(InventoryEntity::InventoryItem, item);
@@ -1109,10 +1178,17 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
             updatable: true,
         });
     }
-    template_validation::authorize_mutations(&mut tx, &[clear.clone()], &changed, &denied).await?;
+    template_validation::authorize_mutations(
+        &mut tx,
+        &[clear.clone()],
+        &changed,
+        domain_id,
+        &denied,
+    )
+    .await?;
     sqlx::query("UPDATE dcim_inventoryitem SET device_id=$2,component_id=NULL,component_type_id=NULL WHERE id=$1")
         .bind(item).bind(other).execute(&mut *tx).await?;
-    template_validation::validate(&mut tx, &[clear], &denied).await?;
+    template_validation::validate(&mut tx, &[clear], domain_id, &denied).await?;
     let cleared: (Uuid, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
         "SELECT device_id,component_id,component_type_id FROM dcim_inventoryitem WHERE id=$1",
     )
@@ -1122,9 +1198,9 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
     assert_eq!(cleared, (other, None, None));
     sqlx::query("UPDATE dcim_inventoryitem SET device_id=$2,component_type_id=$3,component_id=$4 WHERE id=$1")
         .bind(item).bind(device).bind(ct).bind(interface).execute(&mut *tx).await?;
-    template_validation::validate(&mut tx, &plan, &allowed).await?;
+    template_validation::validate(&mut tx, &plan, domain_id, &allowed).await?;
     assert!(matches!(
-        template_validation::validate(&mut tx, &plan, &denied).await,
+        template_validation::validate(&mut tx, &plan, domain_id, &denied).await,
         Err(AppError::Forbidden(_))
     ));
     let wrong_ct: Uuid = sqlx::query_scalar(
@@ -1138,7 +1214,7 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
         .execute(&mut *tx)
         .await?;
     assert!(matches!(
-        template_validation::validate(&mut tx, &plan, &allowed).await,
+        template_validation::validate(&mut tx, &plan, domain_id, &allowed).await,
         Err(AppError::Validation(_))
     ));
     sqlx::query("UPDATE dcim_inventoryitem SET component_type_id=$2 WHERE id=$1")
@@ -1152,7 +1228,7 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
         .execute(&mut *tx)
         .await?;
     assert!(matches!(
-        template_validation::validate(&mut tx, &plan, &allowed).await,
+        template_validation::validate(&mut tx, &plan, domain_id, &allowed).await,
         Err(AppError::Validation(_))
     ));
     sqlx::query("UPDATE dcim_inventoryitem SET device_id=$2 WHERE id=$1")
@@ -1180,11 +1256,11 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
         deny: true,
     };
     assert!(matches!(
-        template_validation::validate(&mut tx, &reverse, &moved_denied).await,
+        template_validation::validate(&mut tx, &reverse, domain_id, &moved_denied).await,
         Err(AppError::Forbidden(_))
     ));
     assert!(matches!(
-        template_validation::validate(&mut tx, &reverse, &moved).await,
+        template_validation::validate(&mut tx, &reverse, domain_id, &moved).await,
         Err(AppError::Validation(_))
     ));
     tx.rollback().await?;
@@ -1194,7 +1270,7 @@ async fn runtime_inventory_component_authorization_and_device_graph() -> TestRes
 impl InventoryCommitAuthorisation for TemplateReferenceAccess {
     fn ensure_mutation_access(
         &self,
-        _action: crate::contexts::access_control::domain::Action,
+        _action: piping_inventory_domain::access_control::domain::Action,
         _id: Uuid,
         _attributes: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
@@ -1302,12 +1378,12 @@ impl InventoryCommitAuthorisation for FrontMutationAccess {
     }
     fn ensure_mutation_access(
         &self,
-        action: crate::contexts::access_control::domain::Action,
+        action: piping_inventory_domain::access_control::domain::Action,
         id: Uuid,
         attributes: Value,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
         let denied = self.0 == Some(id)
-            && action == crate::contexts::access_control::domain::Action::Update
+            && action == piping_inventory_domain::access_control::domain::Action::Update
             && attributes["object_type"] == "dcim.frontporttemplate";
         Box::pin(async move {
             if denied {
@@ -1325,7 +1401,8 @@ async fn positioned_mapping_mutation_requires_old_and_new_front_update() -> Test
     let pool = PgPool::connect(&std::env::var("PIPING_DATABASE__URL")?).await?;
     let target = LocalInventoryCatalog::new(pool.clone());
     let mut tx = pool.begin().await?;
-    let snapshot = hardware_snapshot(Uuid::now_v7(), &format!("mapping-owner-{}", Uuid::now_v7()));
+    let domain_id = Uuid::now_v7();
+    let snapshot = hardware_snapshot(domain_id, &format!("mapping-owner-{}", Uuid::now_v7()));
     let ids = apply_snapshot(&target, &mut tx, &snapshot, &HashMap::new()).await?;
     let device = local_id(&ids, InventoryEntity::DeviceType);
     let front_one = Uuid::now_v7();
@@ -1379,6 +1456,7 @@ async fn positioned_mapping_mutation_requires_old_and_new_front_update() -> Test
             &mut tx,
             &[plan.clone()],
             &changed,
+            domain_id,
             &FrontMutationAccess(Some(front_one))
         )
         .await,
@@ -1399,10 +1477,11 @@ async fn positioned_mapping_mutation_requires_old_and_new_front_update() -> Test
         &mut tx,
         &[plan.clone()],
         &changed,
+        domain_id,
         &FrontMutationAccess(None),
     )
     .await?;
-    apply_planned_rows(&mut tx, &[plan.clone()]).await?;
+    apply_planned_rows(&mut tx, &[plan.clone()], &HashSet::new(), false).await?;
     let state: (Uuid, i16) = sqlx::query_as(
         "SELECT front_port_id,front_port_position FROM dcim_porttemplatemapping WHERE id=$1",
     )
@@ -1417,6 +1496,7 @@ async fn positioned_mapping_mutation_requires_old_and_new_front_update() -> Test
                 &mut tx,
                 &[plan.clone()],
                 &changed,
+                domain_id,
                 &FrontMutationAccess(Some(denied))
             )
             .await,
@@ -1427,10 +1507,11 @@ async fn positioned_mapping_mutation_requires_old_and_new_front_update() -> Test
         &mut tx,
         &[plan.clone()],
         &changed,
+        domain_id,
         &FrontMutationAccess(None),
     )
     .await?;
-    apply_planned_rows(&mut tx, &[plan]).await?;
+    apply_planned_rows(&mut tx, &[plan], &HashSet::new(), false).await?;
     let state: (Uuid, i16) = sqlx::query_as(
         "SELECT front_port_id,front_port_position FROM dcim_porttemplatemapping WHERE id=$1",
     )
@@ -1449,7 +1530,8 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     let target = LocalInventoryCatalog::new(pool.clone());
     let mut tx = pool.begin().await?;
     let suffix = Uuid::now_v7();
-    let one = hardware_snapshot(Uuid::now_v7(), &format!("dependency-a-{suffix}"));
+    let domain = Uuid::now_v7();
+    let one = hardware_snapshot(domain, &format!("dependency-a-{suffix}"));
     let two = hardware_snapshot(Uuid::now_v7(), &format!("dependency-b-{suffix}"));
     let first = apply_snapshot(&target, &mut tx, &one, &HashMap::new()).await?;
     let second = apply_snapshot(&target, &mut tx, &two, &HashMap::new()).await?;
@@ -1488,6 +1570,7 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     template_validation::validate(
         &mut tx,
         &wrong_type,
+        domain,
         &TemplateReferenceAccess { denied: Some(item) },
     )
     .await?;
@@ -1498,13 +1581,18 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     let denied = template_validation::validate(
         &mut tx,
         &changed,
+        domain,
         &TemplateReferenceAccess { denied: Some(item) },
     )
     .await;
     assert!(matches!(denied, Err(AppError::Forbidden(_))));
-    let invalid =
-        template_validation::validate(&mut tx, &changed, &TemplateReferenceAccess { denied: None })
-            .await;
+    let invalid = template_validation::validate(
+        &mut tx,
+        &changed,
+        domain,
+        &TemplateReferenceAccess { denied: None },
+    )
+    .await;
     assert!(matches!(invalid, Err(AppError::Validation(_))));
     sqlx::query("ROLLBACK TO SAVEPOINT cooling_change")
         .execute(&mut *tx)
@@ -1537,13 +1625,18 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     let denied = template_validation::validate(
         &mut tx,
         &changed,
+        domain,
         &TemplateReferenceAccess { denied: Some(bay) },
     )
     .await;
     assert!(matches!(denied, Err(AppError::Forbidden(_))));
-    let invalid =
-        template_validation::validate(&mut tx, &changed, &TemplateReferenceAccess { denied: None })
-            .await;
+    let invalid = template_validation::validate(
+        &mut tx,
+        &changed,
+        domain,
+        &TemplateReferenceAccess { denied: None },
+    )
+    .await;
     assert!(matches!(invalid, Err(AppError::Validation(_))));
     sqlx::query("ROLLBACK TO SAVEPOINT role_change")
         .execute(&mut *tx)
@@ -1562,13 +1655,18 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     let denied = template_validation::validate(
         &mut tx,
         &changed,
+        domain,
         &TemplateReferenceAccess { denied: Some(item) },
     )
     .await;
     assert!(matches!(denied, Err(AppError::Forbidden(_))));
-    let conflict =
-        template_validation::validate(&mut tx, &changed, &TemplateReferenceAccess { denied: None })
-            .await;
+    let conflict = template_validation::validate(
+        &mut tx,
+        &changed,
+        domain,
+        &TemplateReferenceAccess { denied: None },
+    )
+    .await;
     assert!(matches!(conflict, Err(AppError::Conflict(_))));
     sqlx::query("ROLLBACK TO SAVEPOINT duplicate_root")
         .execute(&mut *tx)
@@ -1581,54 +1679,6 @@ async fn retained_template_dependencies_are_authorized_and_revalidated() -> Test
     assert!(!exists);
     tx.rollback().await?;
     Ok(())
-}
-
-#[test]
-fn existing_module_update_query_preserves_unmapped_and_insert_only_columns() {
-    use sqlx::Execute;
-
-    let mut plan = PlannedRow {
-        entity: InventoryEntity::Module,
-        source_entity: InventoryEntity::Module.source_key().into(),
-        external_id: "module-update-query".into(),
-        local_id: Uuid::now_v7(),
-        source_timestamps: SourceTimestamps::default(),
-        columns: vec![
-            PlannedColumn {
-                column: "serial",
-                value: ColumnValue::Scalar(
-                    PgType::Text,
-                    InventoryValue::Text {
-                        value: "updated serial".into(),
-                    },
-                ),
-                updatable: true,
-            },
-            PlannedColumn {
-                column: "comments",
-                value: ColumnValue::Literal("''"),
-                updatable: false,
-            },
-        ],
-        relations: Vec::new(),
-        junctions: Vec::new(),
-        selectors: Vec::new(),
-        reference_targets: HashMap::new(),
-    };
-    let mut query = module_update_query(&plan)
-        .expect("supported planned values")
-        .expect("serial update");
-    assert_eq!(
-        query.build().sql(),
-        "UPDATE dcim_module SET serial = $1 WHERE id = $2"
-    );
-    drop(query);
-    plan.columns[0].updatable = false;
-    assert!(
-        module_update_query(&plan)
-            .expect("insert-only defaults remain valid")
-            .is_none()
-    );
 }
 
 #[test]
@@ -1950,7 +2000,7 @@ async fn internal_cable_relation_persists_ordered_positions_and_explicit_clears(
     lock_hardware_graph(&mut tx).await?;
     let mut source = termination_snapshot();
     for record in &mut source.records {
-        record.identity.source_provider_id = Uuid::from_u128(79);
+        record.identity.source_domain_id = Uuid::from_u128(79);
     }
     let ids = apply_snapshot(&target, &mut tx, &source, &HashMap::new()).await?;
     let endpoint = ids[&("dcim.interfaces".into(), "1".into())];
@@ -2249,7 +2299,7 @@ async fn module_only_snapshot_keeps_explicit_component_ids_without_disabling_nat
         .fetch_one(&mut *tx)
         .await?;
     let child = provider_record(
-        replay.records[0].identity.source_provider_id,
+        replay.records[0].identity.source_domain_id,
         InventoryEntity::ModuleBay,
         "2",
         json!({"name": "explicit-child", "device": 1, "module": 1, "enabled": true, "module_bay_types": [1]}),

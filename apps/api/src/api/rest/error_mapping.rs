@@ -7,23 +7,29 @@ use axum::{
 };
 use serde::Serialize;
 
-use crate::{
-    contexts::shared::domain::reason_codes,
+use piping_inventory_domain::shared::domain::reason_codes;
+use piping_inventory_domain::{
     errors::{AppError, normalize_database_error},
     observability::current_trace_and_span_ids,
 };
+
+mod error_reporting;
 
 tokio::task_local! {
     static REQUEST_TRACE_ID: String;
 }
 
-#[derive(Debug)]
-struct RestErrorMetadata {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
-    reason_code: Option<String>,
-    details: Option<serde_json::Value>,
+/// Client-visible fields of a mapped `AppError`.
+///
+/// Cloneable by design: one failed render can answer several concurrent
+/// requests, and each response still carries its own request `trace_id`.
+#[derive(Debug, Clone)]
+pub(crate) struct RestErrorMetadata {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) reason_code: Option<String>,
+    pub(crate) details: Option<serde_json::Value>,
 }
 
 /// Error envelope returned by all REST error responses.
@@ -81,15 +87,26 @@ pub fn build_error_response_with_details(
 }
 
 pub fn map_app_error_to_http(error: AppError) -> Response {
-    let metadata = rest_error_metadata(error);
+    error_reporting::report_internal(&error);
+    error_response_from_metadata(&rest_error_metadata(error))
+}
+
+/// Build the REST error response from metadata already extracted from an
+/// `AppError`.
+///
+/// `trace_id` is read here, not in [`rest_error_metadata`], so a failure shared
+/// by several requests (single-flight service discovery) still answers each
+/// request with its own trace id.
+pub(crate) fn error_response_from_metadata(metadata: &RestErrorMetadata) -> Response {
     build_error_response_with_details(
         metadata.status,
         metadata.code,
-        metadata.message,
+        metadata.message.clone(),
         metadata
             .reason_code
+            .clone()
             .unwrap_or_else(|| metadata.code.to_string()),
-        metadata.details,
+        metadata.details.clone(),
     )
 }
 
@@ -114,7 +131,7 @@ fn current_http_trace_id() -> Option<String> {
         .or(span_id)
 }
 
-fn rest_error_metadata(error: AppError) -> RestErrorMetadata {
+pub(crate) fn rest_error_metadata(error: AppError) -> RestErrorMetadata {
     let error = normalize_database_error(error);
     match error {
         AppError::LicenseIssuerDenied(reason) => RestErrorMetadata {
@@ -388,10 +405,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{build_error_response, map_app_error_to_http, parse_embedded_reason_code};
-    use crate::{
-        contexts::shared::domain::reason_codes,
-        errors::{AppError, DeleteBlockedDetails, DeleteBlockedExample, DeleteBlockedGroup},
+    use piping_inventory_domain::errors::{
+        AppError, DeleteBlockedDetails, DeleteBlockedExample, DeleteBlockedGroup,
     };
+    use piping_inventory_domain::shared::domain::reason_codes;
 
     #[test]
     fn parses_endpoint_reason_code_from_validation_message() {

@@ -1,6 +1,5 @@
 use super::*;
-use crate::contexts::secrets::application::resolve_secret_visibility;
-use crate::contexts::secrets::infrastructure::crypto::{decrypt_secret, encrypt_secret};
+use piping_inventory_domain::secrets::infrastructure::crypto::{decrypt_secret, encrypt_secret};
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -445,7 +444,7 @@ where
             )
             .await?;
         }
-        self.resolve_jump_references(&mut payload, Some(user_id), &mut attributions)
+        self.resolve_jump_references(&mut payload, Some(user_id), &mut attributions, None)
             .await?;
         let literal_password = take_explicit_client_password(
             &mut payload,
@@ -456,11 +455,20 @@ where
         );
         payload = self
             .resolve_proxy_payload_secrets(
-                target_id,
-                Some(user_id),
                 payload,
-                Some(&materialized.config),
-                Some(&attributions),
+                proxy_payload::ProxySecretResolution {
+                    target_id,
+                    user_id: Some(user_id),
+                    authority_actor_id: Some(user_id),
+                    protocol,
+                    host_config: Some(&materialized.config),
+                    connconf_secret_attributions: Some(&attributions),
+                    caller_overrides: retained_overrides.as_ref(),
+                    owner_credential_set_id: personal_set_id,
+                    access_control,
+                    request_context,
+                    delegation: None,
+                },
             )
             .await?;
         connconf_resolve::validate_resolved_jump_credentials(&payload)?;
@@ -536,9 +544,18 @@ where
         if session.user_id != actor_id || session.status.is_terminal() {
             return Err(unavailable());
         }
-        if !resolve_secret_visibility(access_control, request_context).await? {
-            return Err(AppError::Forbidden("Secret access denied".to_string()));
-        }
+        // Stored-credential authority for THIS session's target, evaluated with
+        // the target's resolved attributes. The global SecretVariable check was
+        // the wrong contract: an actor explicitly granted Secret on the
+        // connection target could not read the session's own client credentials.
+        self.authorize_stored_credentials(
+            session.target_id,
+            &session.protocol,
+            actor_id,
+            access_control,
+            request_context,
+        )
+        .await?;
         let replay = self.session_credentials.read(session)?;
         let (payload, _) = self
             .prepare_session_launch(

@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useState } from "react";
 import { Outlet, useLocation } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -11,7 +11,7 @@ import { PermissionsProvider } from "@/shared/auth/permissions";
 import { AlertCircle, Loader2 } from "lucide-react";
 import { ApiError } from "@/shared/api/client";
 import { Button } from "@/shared/ui-primitives/button";
-import { loadLanguagePreference } from "@/shared/i18n";
+import { useLanguagePreference } from "@/shared/i18n/useLanguagePreference";
 import { useApplyUiScale, useUiScalePreference } from "@/shared/hooks/useUiScalePreference";
 import { useDocumentTitle } from "@/shared/hooks/useDocumentTitle";
 import { ErrorBoundary } from "@/shared/ui-shared/ErrorBoundary";
@@ -21,17 +21,13 @@ import { AssistantProvider, AssistantWindow } from "@/features/assistant";
 import { Sheet, SheetContent, SheetTitle } from "@/shared/ui-primitives/sheet";
 import ConnectionsWorkspaceOutlet from "@/features/connections/ConnectionsWorkspaceOutlet";
 import { PageChromeProvider } from "@/shared/ui-shared/pageChromeContext";
-import PageChrome from "@/shared/ui-shared/PageChrome";
 import PageLayout from "@/shared/ui-shared/PageLayout";
-import PageState from "@/shared/ui-shared/PageState";
+import PageState, { PageRenderError } from "@/shared/ui-shared/PageState";
 import TelemetryConsentBanner from "./TelemetryConsentBanner";
 
-function ShellPageError({ reset }: { reset: () => void }) {
-  const { t } = useTranslation();
-  return <PageLayout>
-    <PageChrome title={t("dataTable.errorTitle")} icon={AlertCircle} />
-    <PageState kind="error" title={t("unknownError")} action={<Button onClick={reset}>{t("retry")}</Button>} />
-  </PageLayout>;
+function LanguagePreferenceSync({ userId }: { userId: string }) {
+  useLanguagePreference(userId);
+  return null;
 }
 
 const AppShell = () => {
@@ -43,10 +39,9 @@ const AppShell = () => {
   // sidebar shows. Routes outside the shell nav fall back to the bare instance
   // name. This (with the detached-session effect) is the sole writer of
   // `document.title`; branding no longer sets it directly.
-  const sectionKey = sectionLabelKeyForPath(location.pathname);
+  const sectionKey = sectionLabelKeyForPath(location.pathname, location.search);
   useDocumentTitle([appName, sectionKey ? t(sectionKey) : null]);
 
-  const langLoadedRef = useRef(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const toggleSidebar = useCallback(() => {
     setSidebarCollapsed((collapsed) => !collapsed);
@@ -62,14 +57,6 @@ const AppShell = () => {
   });
   const uiScalePreference = useUiScalePreference(Boolean(authQuery.data));
   useApplyUiScale(uiScalePreference.value);
-
-  // Load user's language preference from the API once after successful auth.
-  useEffect(() => {
-    if (authQuery.isSuccess && authQuery.data && !langLoadedRef.current) {
-      langLoadedRef.current = true;
-      void loadLanguagePreference();
-    }
-  }, [authQuery.isSuccess, authQuery.data]);
 
   if (authQuery.isPending) {
     return (
@@ -97,6 +84,7 @@ const AppShell = () => {
 
   return (
     <PermissionsProvider user={authQuery.data}>
+      <LanguagePreferenceSync key={authQuery.data.id} userId={authQuery.data.id} />
       <AssistantProvider>
         <PageChromeProvider navigationToken={location.key}>
         <div className="relative h-[var(--app-vh)] w-full overflow-hidden">
@@ -135,7 +123,7 @@ const AppShell = () => {
                   and the route key clears a caught error before the next
                   page registers chrome, without replacing the shell/workspace.
                 */}
-                <ErrorBoundary key={location.pathname} scope="Page" fallback={({ reset }) => <ShellPageError reset={reset} />}>
+                <ErrorBoundary key={location.pathname} scope="Page" boundary="page" fallback={({ reset }) => <PageRenderError reset={reset} />}>
                    <Suspense fallback={<PageLayout><PageState kind="loading" /></PageLayout>}>
                     <Outlet />
                   </Suspense>

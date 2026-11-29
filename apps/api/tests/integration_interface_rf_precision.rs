@@ -3,7 +3,7 @@
 use piping_backend::api::rest::routes::inventory::native::ipam::{
     InterfaceCreatePayload, InterfaceUpdatePayload,
 };
-use piping_backend::contexts::inventory::domain::dcim::interface::{
+use piping_inventory_domain::inventory::domain::dcim::interface::{
     InterfaceNetworking, InterfaceNetworkingPatch, InterfaceRfDecimal, InterfaceRfMeasurement,
 };
 use serde_json::{Number, Value};

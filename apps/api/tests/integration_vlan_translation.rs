@@ -197,7 +197,7 @@ async fn exercise_native(url: &str, pool: PgPool) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     settings.security.allow_weak_dev_secrets = true;
@@ -680,16 +680,12 @@ async fn permissions(
             )
             .await?;
         }
-        for collection in [POLICIES, RULES] {
-            call(
-                app,
-                Some(cookie),
-                "GET",
-                collection,
-                None,
-                StatusCode::FORBIDDEN,
-            )
-            .await?;
+        for (collection, granted_id) in [(POLICIES, policy_id), (RULES, rule_id)] {
+            let page = call(app, Some(cookie), "GET", collection, None, StatusCode::OK).await?;
+            assert_eq!(page["total"], 1);
+            let items = page["items"].as_array().ok_or("scoped collection items")?;
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["id"], granted_id);
         }
         call(
             app,
@@ -776,14 +772,32 @@ async fn token_ceilings(app: &Router, cookie: &str, path: &str, collection: &str
                     StatusCode::FORBIDDEN
                 },
             ),
-            ("GET", collection, None, StatusCode::FORBIDDEN),
+            (
+                "GET",
+                collection,
+                None,
+                if actions.contains(&"read") {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            ),
             ("DELETE", path, None, StatusCode::FORBIDDEN),
         ] {
             let payload = payload.map(|v| v.to_string());
-            let (status, _) =
+            let (status, body) =
                 common::request_with_auth(app, method, uri, payload.as_deref(), None, Some(bearer))
                     .await?;
             assert_eq!(status, expected, "PAT {actions:?}: {method} {uri}");
+            if method == "GET" && uri == collection && actions.contains(&"read") {
+                let page: Value = serde_json::from_slice(&body)?;
+                assert_eq!(page["total"], 1);
+                let items = page["items"]
+                    .as_array()
+                    .ok_or("translation PAT page items")?;
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["id"], id);
+            }
         }
     }
     Ok(())

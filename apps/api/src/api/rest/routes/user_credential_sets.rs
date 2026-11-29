@@ -7,22 +7,22 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAccountSession};
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
+use crate::contexts::connection_config::redact_unbound_credentials;
 use crate::contexts::connections::application::user_credential_set_service::UserCredentialSetQuery;
 use crate::contexts::connections::application::{
     CreateUserCredentialSetInput, UpdateUserCredentialSetInput,
 };
 use crate::contexts::connections::domain::{ConnectionProtocol, parse_connection_protocol};
 use crate::contexts::connections::infrastructure::USER_CREDENTIAL_SET_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ListUserCredentialSetsQuery {
@@ -88,16 +88,17 @@ pub struct UserCredentialSetListResponse {
         (status = 200, description = "User credential sets", body = UserCredentialSetListResponse),
         (status = 400, description = "Invalid protocol", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_user_credential_sets(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Query(query): Query<ListUserCredentialSetsQuery>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let user_id = match request_context.require_authenticated_user_id() {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -158,12 +159,13 @@ pub async fn list_user_credential_sets(
         (status = 201, description = "User credential set created", body = UserCredentialSetResponse),
         (status = 400, description = "Invalid credential set payload", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn create_user_credential_set(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    RequireAuthenticated(auth_context): RequireAuthenticated,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     EnvelopeJson(payload): EnvelopeJson<CreateUserCredentialSetRequest>,
 ) -> impl IntoResponse {
@@ -210,13 +212,14 @@ pub async fn create_user_credential_set(
         (status = 200, description = "User credential set updated", body = UserCredentialSetResponse),
         (status = 400, description = "Invalid credential set payload", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Credential set not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn update_user_credential_set(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    RequireAuthenticated(auth_context): RequireAuthenticated,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Path(set_id): Path<String>,
     EnvelopeJson(payload): EnvelopeJson<UpdateUserCredentialSetRequest>,
@@ -259,7 +262,7 @@ pub async fn update_user_credential_set(
         (status = 204, description = "User credential set deleted"),
         (status = 400, description = "Invalid credential set UUID", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
-        (status = 403, description = "Credential set is owned by another user", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required, or the credential set is owned by another user", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Credential set not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 409, description = "Default credential set cannot be deleted", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Credential set deletion failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
@@ -268,11 +271,11 @@ pub async fn update_user_credential_set(
 pub async fn delete_user_credential_set(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Path(set_id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let user_id = match request_context.require_authenticated_user_id() {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -300,17 +303,18 @@ pub async fn delete_user_credential_set(
         (status = 204, description = "Default credential set updated"),
         (status = 400, description = "Invalid credential set UUID", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Credential set not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn set_default_user_credential_set(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Path(set_id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let user_id = match request_context.require_authenticated_user_id() {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -334,10 +338,42 @@ fn map_set(
         user_id: value.user_id.to_string(),
         protocol: value.protocol.as_str().to_string(),
         name: value.name,
-        params: value.params,
+        params: redact_unbound_credentials(&value.params, &[]),
         is_default: value.is_default,
         created_at: value.created_at.to_rfc3339(),
         updated_at: value.updated_at.to_rfc3339(),
+    }
+}
+
+#[cfg(test)]
+mod credential_projection_tests {
+    use super::map_set;
+    use crate::contexts::connections::domain::{ConnectionProtocol, UserCredentialSet};
+    use chrono::Utc;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn account_credential_metadata_never_echoes_saved_secret_values() {
+        let now = Utc::now();
+        let response = map_set(UserCredentialSet {
+            id: Uuid::now_v7(),
+            user_id: Uuid::now_v7(),
+            protocol: ConnectionProtocol::Ssh,
+            name: "Own account".into(),
+            params: json!({
+                "credentials": {"username": "operator", "password": "projection-canary"},
+                "legacy": [{"private_key": "key-canary", "passphrase": "phrase-canary"}]
+            }),
+            is_default: false,
+            created_at: now,
+            updated_at: now,
+        });
+        assert_eq!(
+            response.params["credentials"],
+            json!({"username": "operator"})
+        );
+        assert_eq!(response.params["legacy"], json!([{}]));
     }
 }
 

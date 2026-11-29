@@ -4,14 +4,14 @@ use piping_backend::api::openapi::ApiDoc;
 use piping_backend::api::rest::routes::playbooks::{
     ListExecutionEnvironmentsResponse, ListJobTemplatesResponse, ListPlaybookRunArtifactsResponse,
     ListPlaybookRunEventsResponse, ListPlaybookRunGroupsResponse, ListPlaybookRunsResponse,
-    ListProjectsResponse,
+    ListProjectsResponse, ListServicePrincipalsResponse,
 };
 use utoipa::OpenApi;
 
 const CANONICAL_PAGE_FIELDS: [&str; 4] = ["items", "total", "limit", "offset"];
 
 /// Playbook collection endpoints and the DTO each one documents as its 200 body.
-const PLAYBOOK_COLLECTIONS: [(&str, &str); 7] = [
+const PLAYBOOK_COLLECTIONS: [(&str, &str); 8] = [
     (
         "/api/v1/playbooks/execution-environments",
         "ListExecutionEnvironmentsResponse",
@@ -20,6 +20,10 @@ const PLAYBOOK_COLLECTIONS: [(&str, &str); 7] = [
     (
         "/api/v1/playbooks/job-templates",
         "ListJobTemplatesResponse",
+    ),
+    (
+        "/api/v1/playbooks/service-principals",
+        "ListServicePrincipalsResponse",
     ),
     (
         "/api/v1/playbooks/run-groups",

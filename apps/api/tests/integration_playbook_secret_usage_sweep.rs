@@ -82,6 +82,7 @@ async fn deleting_templates_retires_only_their_bindings_and_unblocks_shared_secr
             template: first.clone(),
             user_id: None,
         },
+        None,
     )
     .await?
     .ok_or("template missing")?;
@@ -112,6 +113,7 @@ async fn deleting_templates_retires_only_their_bindings_and_unblocks_shared_secr
             template: cleared,
             user_id: None,
         },
+        None,
     )
     .await?
     .ok_or("template missing")?;
@@ -130,6 +132,7 @@ async fn deleting_templates_retires_only_their_bindings_and_unblocks_shared_secr
             template: first.clone(),
             user_id: None,
         },
+        None,
     )
     .await?
     .ok_or("template missing")?;

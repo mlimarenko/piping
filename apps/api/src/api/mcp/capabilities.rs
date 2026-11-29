@@ -33,9 +33,11 @@ pub(super) fn visible_tools(request_context: &RequestContext) -> Vec<Value> {
     }
     tools.extend(host_vnc_tool_descriptors(request_context));
     tools.extend(cctv_media_tool_descriptors(request_context));
-    if has_full_control_plane_scope(request_context) {
-        tools.push(generic_rest_tool_descriptor());
-    }
+    tools.extend(
+        visible_domain_tools(request_context)
+            .into_iter()
+            .map(domain_tool_descriptor),
+    );
     tools
 }
 
@@ -148,6 +150,7 @@ pub(super) fn mcp_capabilities_value_for_args(
         "visual_credentials",
     ]
     .into_iter()
+    .chain(DOMAIN_SPECS.iter().map(|spec| spec.name))
     .map(|group| {
         let count = tools
             .iter()
@@ -184,7 +187,7 @@ pub(super) fn mcp_capabilities_value_for_args(
         },
         "server": {
             "name": "piping",
-            "version": crate::PRODUCT_VERSION
+            "version": piping_inventory_domain::PRODUCT_VERSION
         },
         "limits": {
             "mcp_response_body_bytes": MCP_RESPONSE_BODY_LIMIT_BYTES,

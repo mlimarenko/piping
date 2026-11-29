@@ -167,6 +167,37 @@ class SafetyControls(unittest.TestCase):
             with self.assertRaises(ValueError):
                 exporter.validate_export_array(bad_model, bad_field, spec)
 
+    def test_vlan_ranges_are_exported_as_inclusive_pairs(self):
+        raw = (SCRIPT.parents[1] / "contracts/netbox-4.7.1-source.json").read_bytes()
+        schema = exporter.load_contract(raw)["schema"]
+        model = next(m for m in schema["models"] if m["model"] == "ipam.vlangroup")
+        spec = next(f for f in model["fields"] if f["name"] == "vid_ranges")
+        self.assertEqual(spec["disposition"], "export")
+        def interval(lower, upper, lower_inc=True, upper_inc=False, isempty=False):
+            return SimpleNamespace(lower=lower, upper=upper, lower_inc=lower_inc,
+                                   upper_inc=upper_inc, isempty=isempty)
+        self.assertEqual(exporter.output_field(spec, [interval(100, 151), interval(0, 4095, False), [2, 2]]),
+                         ("vid_ranges", [[100, 150], [1, 4094], [2, 2]]))
+        self.assertEqual(exporter.output_field(spec, []), ("vid_ranges", []))
+        for bad in (None, "100-150", [[0, 1]], [[1, 4095]], [[2, 1]], [[True, 2]],
+                    [[1]], [interval(None, 3)], [interval(1, None)],
+                    [interval(1, 1)], [interval(1, 3, isempty=True)], [object()]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                exporter.output_field(spec, bad)
+
+    def test_vlan_range_array_requires_approved_model_and_base_field(self):
+        base = type("IntegerRangeField", (), {})()
+        field = type("ArrayField", (), {"name": "vid_ranges", "base_field": base})()
+        model = SimpleNamespace(_meta=SimpleNamespace(label_lower="ipam.vlangroup"))
+        spec = {"value_shape": "vlan_id_ranges"}
+        exporter.validate_export_array(model, field, spec)
+        for bad_model, bad_field in (
+            (SimpleNamespace(_meta=SimpleNamespace(label_lower="ipam.vlan")), field),
+            (model, type("ArrayField", (), {"name": "vid_ranges", "base_field": object()})()),
+        ):
+            with self.assertRaises(ValueError):
+                exporter.validate_export_array(bad_model, bad_field, spec)
+
 
 if __name__ == "__main__":
     unittest.main()

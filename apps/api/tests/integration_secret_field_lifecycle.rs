@@ -7,11 +7,11 @@ use std::time::Duration;
 use piping_backend::contexts::connections::infrastructure::ConnectionRepository;
 use piping_backend::contexts::connections::infrastructure::persistence::repositories::sqlx_connection_repository::SqlxConnectionRepository;
 
-use piping_backend::contexts::secrets::application::{
+use piping_inventory_domain::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService, SecretStore,
 };
-use piping_backend::contexts::secrets::domain::{SecretBinding, SecretVariable};
-use piping_backend::contexts::secrets::infrastructure::{
+use piping_inventory_domain::secrets::domain::{SecretBinding, SecretVariable};
+use piping_inventory_domain::secrets::infrastructure::{
     DbSecretStore, SecretRepository, SqlxSecretRepository,
 };
 use sqlx::PgPool;
@@ -132,7 +132,7 @@ async fn managed_shared_borrowed_named_and_protected_retirement_is_transactional
         .await?;
     assert!(matches!(
         repository.delete_named(named.id).await,
-        Err(piping_backend::errors::AppError::Conflict(_))
+        Err(piping_inventory_domain::errors::AppError::Conflict(_))
     ));
     service
         .apply_intent(command(owner, "named", SecretFieldIntent::Clear, None))
@@ -327,7 +327,7 @@ async fn proxy_blocked_delete_and_field_races_preserve_atomic_retirement() -> Te
             .await?;
     assert!(matches!(
         connections.delete_proxy_node(owner).await,
-        Err(piping_backend::errors::AppError::DeleteBlocked(_))
+        Err(piping_inventory_domain::errors::AppError::DeleteBlocked(_))
     ));
     for table in [
         "secrets_variable",

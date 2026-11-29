@@ -60,7 +60,6 @@ describe("DetachedSession session-health polling", () => {
       hostName: "Регистратор 1-1",
       protocol: "cctv",
       websocketUrl: "",
-      token: "",
     });
 
     renderDetached("cctv:target-9");
@@ -79,7 +78,6 @@ describe("DetachedSession session-health polling", () => {
       hostName: "cash-1",
       protocol: "ssh",
       websocketUrl: "/api/v1/ws/ssh/session-ssh",
-      token: "token-ssh",
     });
 
     renderDetached("session-ssh");

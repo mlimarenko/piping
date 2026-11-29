@@ -24,6 +24,7 @@ function renderRedirect(initialEntry: string) {
         />
         <Route path="/auth/login" element={<LocationProbe />} />
         <Route path="/connections" element={<LocationProbe />} />
+        <Route path="/" element={<LocationProbe />} />
       </Routes>
     </MemoryRouter>,
   );

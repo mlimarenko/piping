@@ -5,33 +5,47 @@ use axum::{
     response::IntoResponse,
 };
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::permission_helpers::{ensure_access_with_resource, ensure_inventory_collection_access};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::dcim::module_type_profile::ModuleTypeProfile;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::module_type_profile_repository::MODULE_TYPE_PROFILE_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, search_pattern};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::dcim::module_type_profile::ModuleTypeProfile;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_type_profile_repository::MODULE_TYPE_PROFILE_COLUMNS;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_type_profile_repository::MODULE_TYPE_PROFILE_CONTENT_TYPE;
+use piping_inventory_domain::shared::list_query::{SortSpec, search_pattern};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{InventoryListEnvelope, parse_uuid, masked_custom_fields, masked_custom_fields_page, validate_and_split_custom_fields};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::module_type_profile_repository::ModuleTypeProfileChanges;
-use crate::contexts::inventory::infrastructure::persistence::OwnerRepository;
-use crate::contexts::shared::request_context::RequestContext;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_type_profile_repository::ModuleTypeProfileChanges;
 use uuid::Uuid;
 
-const CONTENT_TYPE: &str = "dcim.moduletypeprofile";
+const CONTENT_TYPE: &str = MODULE_TYPE_PROFILE_CONTENT_TYPE;
+
+/// The typed Inventory row scope of one module type profile read. The class is
+/// coarse, so only the identity and the `dcim.moduletypeprofile` discriminator
+/// are representable.
+fn module_type_profile_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    match policy_context.compile(CONTENT_TYPE, &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleTypeProfileCreatePayload {
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[schema(min_length = 1, max_length = 100)]
     pub name: String,
@@ -49,7 +63,7 @@ pub struct ModuleTypeProfileCreatePayload {
 #[serde(deny_unknown_fields)]
 pub struct ModuleTypeProfilePatchPayload {
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
     #[schema(nullable = false, min_length = 1, max_length = 100)]
@@ -62,12 +76,12 @@ pub struct ModuleTypeProfilePatchPayload {
     pub comments: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub schema: Option<Option<serde_json::Value>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
@@ -93,28 +107,9 @@ fn validate_profile(changes: &ModuleTypeProfileChanges) -> Result<(), AppError> 
         ));
     }
     if let Some(Some(schema)) = &changes.schema {
-        crate::contexts::inventory::domain::dcim::module_type_profile::profile_validator(schema)?;
-    }
-    Ok(())
-}
-
-async fn authorize_owner(
-    state: &AppState,
-    ctx: &RequestContext,
-    id: Option<Uuid>,
-) -> Result<(), AppError> {
-    if let Some(id) = id {
-        ensure_access_with_resource(
-            state,
-            ctx,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-        if state.repositories.owners.get_by_id(id).await?.is_none() {
-            return Err(AppError::Validation("owner_id does not exist".into()));
-        }
+        piping_inventory_domain::inventory::domain::dcim::module_type_profile::profile_validator(
+            schema,
+        )?;
     }
     Ok(())
 }
@@ -158,9 +153,14 @@ pub async fn list_module_type_profiles(
     Query(query): Query<ModuleTypeProfileListQuery>,
 ) -> impl IntoResponse {
     let context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_inventory_collection_access(&state, &context, Action::Read).await {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_type_profile_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let sort = match SortSpec::parse_columns(
         query.sort.as_deref(),
         query.order.as_deref(),
@@ -169,7 +169,7 @@ pub async fn list_module_type_profiles(
         Ok(sort) => sort,
         Err(error) => return handle_app_error(error),
     };
-    let owner_ids = match crate::contexts::shared::list_query::parse_csv_uuids(
+    let owner_ids = match piping_inventory_domain::shared::list_query::parse_csv_uuids(
         query.owner_id.as_deref(),
         "owner_id",
     ) {
@@ -185,6 +185,7 @@ pub async fn list_module_type_profiles(
             query.offset,
             sort,
             &owner_ids,
+            &visibility,
         )
         .await
     {
@@ -234,22 +235,24 @@ pub async fn get_module_type_profile(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let context = build_request_context(&request_id, auth_context, &headers);
+    let read_context = match resolve_inventory_read_context(&state, &context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_type_profile_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "module_type_profile_id") {
         Ok(id) => id,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    match state
+        .repositories
+        .module_type_profiles
+        .get_visible_by_id(id, &visibility)
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.module_type_profiles.get_by_id(id).await {
         Ok(Some(profile)) => match mask_profile(&state, profile).await {
             Ok(item) => Json(item).into_response(),
             Err(error) => handle_app_error(error),
@@ -270,7 +273,6 @@ pub async fn create_module_type_profile(
 ) -> impl IntoResponse {
     let ctx = build_request_context(&rid, Some(auth), &headers);
     let result = async {
-        ensure_inventory_collection_access(&state, &ctx, Action::Create).await?;
         let changes = ModuleTypeProfileChanges {
             name: Some(payload.name.clone()),
             description: Some(payload.description.clone()),
@@ -278,7 +280,6 @@ pub async fn create_module_type_profile(
             ..Default::default()
         };
         validate_profile(&changes)?;
-        authorize_owner(&state, &ctx, payload.owner_id).await?;
         let outcome = validate_and_split_custom_fields(
             &state,
             CONTENT_TYPE,
@@ -311,7 +312,7 @@ pub async fn create_module_type_profile(
         let item = state
             .repositories
             .module_type_profiles
-            .create_with_secret_intents(&item, inputs)
+            .create_with_secret_intents(&item, inputs, &mut MutationAccess::new(&state, &ctx))
             .await?;
         mask_profile(&state, item).await
     }
@@ -335,14 +336,6 @@ pub async fn patch_module_type_profile(
     let ctx = build_request_context(&rid, Some(auth), &headers);
     let result = async {
         let id = parse_uuid(&id, "module_type_profile_id")?;
-        ensure_access_with_resource(
-            &state,
-            &ctx,
-            Action::Update,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
         let mut changes = ModuleTypeProfileChanges {
             name: payload.name,
             description: payload.description,
@@ -353,7 +346,6 @@ pub async fn patch_module_type_profile(
             tags: payload.tags,
         };
         validate_profile(&changes)?;
-        authorize_owner(&state, &ctx, changes.owner_id.flatten()).await?;
         let outcome = validate_and_split_custom_fields(
             &state,
             CONTENT_TYPE,
@@ -374,7 +366,12 @@ pub async fn patch_module_type_profile(
         let item = state
             .repositories
             .module_type_profiles
-            .update_with_secret_intents(id, &changes, inputs)
+            .update_with_secret_intents(
+                id,
+                &changes,
+                inputs,
+                &mut MutationAccess::new(&state, &ctx),
+            )
             .await?
             .ok_or_else(|| AppError::NotFound("Module type profile not found".into()))?;
         mask_profile(&state, item).await
@@ -398,22 +395,15 @@ pub async fn delete_module_type_profile(
     let ctx = build_request_context(&rid, Some(auth), &headers);
     let result = async {
         let id = parse_uuid(&id, "module_type_profile_id")?;
-        ensure_access_with_resource(
-            &state,
-            &ctx,
-            Action::Delete,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-        state.repositories.module_type_profiles.delete(id).await
+        state
+            .repositories
+            .module_type_profiles
+            .delete(id, &mut MutationAccess::new(&state, &ctx))
+            .await
     }
     .await;
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(
-            crate::api::rest::request_context::project_inventory_delete_error(&state, &ctx, error)
-                .await,
-        ),
+        Err(error) => handle_app_error(project_inventory_delete_error(&state, &ctx, error).await),
     }
 }

@@ -20,16 +20,16 @@ use crate::api::rest::{
     request_context::build_request_context,
 };
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::{
     domain::Owner,
     infrastructure::persistence::{
         OWNER_COLUMNS, OwnerChanges, OwnerFilter, OwnerRepository, SortSpec, parse_csv_uuids,
     },
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 pub(in crate::api::rest::routes::inventory) fn present<
     'de,

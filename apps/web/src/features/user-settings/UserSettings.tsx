@@ -4,7 +4,8 @@ import { useTranslation, Trans } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useApiMutation } from "@/shared/api/hooks";
-import PageChrome, { PageActions } from "@/shared/ui-shared/PageChrome";
+import { PageActions } from "@/shared/ui-shared/PageChrome";
+import SettingsShell from "@/features/settings/SettingsShell";
 import PageState from "@/shared/ui-shared/PageState";
 import SurfaceCard, { SurfaceCardHeader, SurfaceCardContent } from "@/shared/ui-shared/SurfaceCard";
 import RowActions from "@/shared/ui-shared/RowActions";
@@ -13,7 +14,6 @@ import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import SettingsCatalog from "@/features/settings/SettingsCatalog";
-import { CONFIG_CONTEXT_FORMAT_SETTING_KEY } from "@/shared/settings/registry";
 import TelemetryConsentSetting from "./TelemetryConsentSetting";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
@@ -46,6 +46,7 @@ import {
   Lock,
   Palette,
   Monitor as MonitorIcon,
+  Database,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
@@ -58,6 +59,7 @@ import {
   listTokenScopes,
   revokeMyToken,
   setDefaultMyCredential,
+  invalidateMyCredentialQueries,
 } from "@/features/user-settings/api";
 import type { ApiToken, CredentialProtocol, PersonalCredential } from "@/shared/api/types";
 import {
@@ -66,25 +68,26 @@ import {
   userCredentialEditHref,
   userSettingsEditorHref,
 } from "./userSettingsRoutes";
+import {
+  ACCOUNT_SETTINGS_SECTIONS,
+  ACCOUNT_SETTINGS_SECTION_PARAM,
+  DEFAULT_ACCOUNT_SETTINGS_SECTION,
+  accountSettingsSectionHref,
+  parseAccountSettingsSection,
+  type AccountSettingsSectionId,
+} from "@/shared/settings/navigation";
 
 const PROTOCOLS: CredentialProtocol[] = ["SSH", "RDP", "VNC"];
 
 
-type UserSettingsSectionId = "profile" | "interface" | "connections" | "credentials" | "tokens";
-
-const USER_SETTINGS_SECTION_IDS: UserSettingsSectionId[] = [
-  "profile",
-  "interface",
-  "connections",
-  "credentials",
-  "tokens",
-];
-
-interface UserSettingsSection {
-  id: UserSettingsSectionId;
-  title: string;
-  Icon: LucideIcon;
-}
+const ACCOUNT_SECTION_ICON: Record<AccountSettingsSectionId, LucideIcon> = {
+  profile: Shield,
+  interface: Palette,
+  connections: MonitorIcon,
+  data: Database,
+  credentials: Key,
+  tokens: KeyRound,
+};
 
 interface PasswordForm {
   currentPassword: string;
@@ -237,9 +240,9 @@ const UserSettings = () => {
   const passwordInputs = useRef<Partial<Record<PasswordField, HTMLInputElement | null>>>({});
   const passwordSubmitting = useRef(false);
   const passwordValidationStarted = useRef(false);
-  const sectionParam = searchParams.get("section");
-  const activeSection: UserSettingsSectionId = USER_SETTINGS_SECTION_IDS.includes(sectionParam as UserSettingsSectionId)
-    ? sectionParam as UserSettingsSectionId : "profile";
+  const sectionParam = searchParams.get(ACCOUNT_SETTINGS_SECTION_PARAM);
+  const activeSection =
+    parseAccountSettingsSection(sectionParam) ?? DEFAULT_ACCOUNT_SETTINGS_SECTION;
 
   // Deep-link: `/user/settings?create=token` (e.g. from the MCP page) routes to
   // the token editor. The ref keeps it to one navigation per mount.
@@ -251,7 +254,7 @@ const UserSettings = () => {
     }
   }, [navigate, searchParams, location]);
 
-  const credInvalidate = () => qc.invalidateQueries({ queryKey: ["user", "credentials"] });
+  const credInvalidate = () => invalidateMyCredentialQueries(qc);
   const tokenInvalidate = () => qc.invalidateQueries({ queryKey: ["user", "tokens"] }); // prefix-matches all token page queries
 
 
@@ -461,36 +464,6 @@ const UserSettings = () => {
       },
     ];
   const currentUser = meQuery.data;
-  const settingsSections = useMemo<UserSettingsSection[]>(
-    () => [
-      {
-        id: "profile",
-        title: t("userSettings.profileSection"),
-        Icon: Shield,
-      },
-      {
-        id: "interface",
-        title: t("userSettings.interfaceSection"),
-        Icon: Palette,
-      },
-      {
-        id: "connections",
-        title: t("userSettings.connectionPreferences"),
-        Icon: MonitorIcon,
-      },
-      {
-        id: "credentials",
-        title: t("userSettings.personalCredentialSets"),
-        Icon: Key,
-      },
-      {
-        id: "tokens",
-        title: t("userSettings.apiTokens"),
-        Icon: KeyRound,
-      },
-    ],
-    [t],
-  );
 
   const handleCredentialsSortChange = (next: DataTableSortState | null) => {
     setCredentialsSortState(next);
@@ -553,23 +526,21 @@ const UserSettings = () => {
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <PageChrome
+    <SettingsShell
         title={t("userSettings.title")}
         description={t("userSettings.description")}
-      />
+    >
 
       <div className="flex min-w-0 flex-col gap-4">
         <SectionLinks
           activeValue={activeSection}
           label={t("userSettings.sections")}
-          items={settingsSections.map(({ id, title, Icon }) => {
-            const params = new URLSearchParams(searchParams);
-            if (id === "profile") params.delete("section");
-            else params.set("section", id);
-            return { value: id, label: title, icon: Icon,
-              to: { pathname: location.pathname, search: params.toString(), hash: location.hash } };
-          })}
+          items={ACCOUNT_SETTINGS_SECTIONS.map(({ id, labelKey }) => ({
+            value: id,
+            label: t(labelKey),
+            icon: ACCOUNT_SECTION_ICON[id],
+            to: accountSettingsSectionHref(id, location),
+          }))}
         />
 
         <div className="flex min-w-0 flex-col gap-4">
@@ -677,7 +648,7 @@ const UserSettings = () => {
             <>
               <SettingsCatalog
                 mode="user"
-                keys={["app.theme", "app.language", "ui.scale", CONFIG_CONTEXT_FORMAT_SETTING_KEY]}
+                category="appearance"
                 showHeader={false}
                 showSectionNav={false}
               />
@@ -689,11 +660,15 @@ const UserSettings = () => {
             <>
               <SettingsCatalog
                 mode="user"
-                keys={["connections.open_in_new_tab"]}
+                category="connections"
                 showHeader={false}
                 showSectionNav={false}
               />
             </>
+          ) : null}
+
+          {activeSection === "data" ? (
+            <SettingsCatalog mode="user" category="data" showHeader={false} showSectionNav={false} />
           ) : null}
 
           {activeSection === "credentials" ? (
@@ -812,7 +787,7 @@ const UserSettings = () => {
           },
         }}
       />
-    </div>
+    </SettingsShell>
   );
 };
 

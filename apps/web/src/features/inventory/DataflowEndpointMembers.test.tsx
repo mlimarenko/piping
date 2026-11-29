@@ -16,7 +16,7 @@ function resolution(overrides: Partial<Resolution> = {}): Resolution {
     endpoint: endpoint("ipam.iprange", "Pool A"),
     ipaddresses: [], members: [],
     ...overrides,
-  } as Resolution;
+  };
 }
 
 const member = {

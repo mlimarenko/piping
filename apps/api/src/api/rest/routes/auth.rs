@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
@@ -12,26 +12,35 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::access_control_helpers::access_control_service;
+use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
+use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Query};
 use crate::api::rest::error_mapping::build_error_response;
+use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::login_throttle::{self, LoginAttemptKeys};
 use crate::app::AppState;
-use crate::config::AuthConfig;
-use crate::contexts::access_control::application::{AuthService, EffectiveOidcConfig};
-use crate::contexts::access_control::domain::{Action, Principal, ResourceType};
-use crate::contexts::audit::application::{
+use piping_inventory_domain::access_control::application::{
+    AuthService, Capability, EffectiveOidcConfig,
+};
+use piping_inventory_domain::access_control::domain::{
+    Action, FederatedIdentityProof, Principal, ResourceType,
+};
+use piping_inventory_domain::audit::application::{
     AuditRecorder, OperationTimelineActionKind, OperationTimelineResult, OperationTimelineService,
     OperationTimelineWriteRequest, build_operation_timeline_event,
 };
-use crate::contexts::shared::domain::reason_codes;
-use crate::errors::AppError;
-use crate::integrations::oidc::{
-    self, OIDC_STATE_COOKIE_NAME, OIDC_STATE_TTL_SECONDS, OidcSessionMetadata, OidcStateData,
-};
-use crate::observability::{
+use piping_inventory_domain::cache::redis::cache as redis_cache;
+use piping_inventory_domain::config::AuthConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{
     EventFields, LogLevel, instrument_span, log_event, metrics, operation_span,
 };
-use crate::storage::cache::redis::cache as redis_cache;
+use piping_inventory_domain::oidc::{
+    self, OIDC_STATE_COOKIE_NAME, OIDC_STATE_TTL_SECONDS, OidcSessionMetadata, OidcStateData,
+};
+use piping_inventory_domain::shared::domain::reason_codes;
+use piping_inventory_domain::shared::request_context::RequestContext;
 use tracing::warn;
 
 const AUTH_COOKIE_PATH: &str = "/";
@@ -93,7 +102,19 @@ pub struct AuthSessionResponse {
     /// Role names the authenticated principal resolves to (direct + group).
     pub roles: Vec<String>,
     /// Type-level capability grid the SPA uses to gate navigation and controls.
+    ///
+    /// Any-object availability: a resource-scoped grant still surfaces here and
+    /// per-row authority remains an API-side check.
     pub capabilities: Vec<CapabilityDto>,
+    /// Exact server entry decisions for non-filtered and single-instance UI
+    /// surfaces (access-control collections, instance settings, audit log,
+    /// backup, webhooks, monitoring, proxy-node list).
+    ///
+    /// Unlike `capabilities`, an entry is present only when the current request
+    /// passes the owning route's guard for that surface. Object-scoped CRUD stays
+    /// on `capabilities`; consumers must fail closed for an entry-only check
+    /// rather than fall back to the any-object grid.
+    pub ui_capabilities: Vec<CapabilityDto>,
 }
 
 /// One allowed `(action, resource_type)` pair in the caller's effective
@@ -103,6 +124,15 @@ pub struct AuthSessionResponse {
 pub struct CapabilityDto {
     pub action: Action,
     pub resource_type: ResourceType,
+}
+
+impl From<Capability> for CapabilityDto {
+    fn from(capability: Capability) -> Self {
+        Self {
+            action: capability.action,
+            resource_type: capability.resource_type,
+        }
+    }
 }
 
 /// Response for session-refresh endpoint. Matches frontend SessionRefreshResponse.
@@ -297,7 +327,10 @@ fn build_state_removal_cookie(state: &AppState) -> Cookie<'static> {
     cookie
 }
 
-fn build_session_removal_cookie(state: &AppState) -> Cookie<'static> {
+/// Cookie that drops the browser's session and mirrors the server-side
+/// revocation, so a client stops presenting a session the server already
+/// rejected.
+pub(crate) fn build_session_removal_cookie(state: &AppState) -> Cookie<'static> {
     let auth_settings = &state.settings.auth;
     let mut cookie_builder = Cookie::build((auth_settings.session_cookie_name.clone(), ""))
         .path(AUTH_COOKIE_PATH)
@@ -319,7 +352,55 @@ fn parse_session_id_from_cookie(jar: &CookieJar, session_cookie_name: &str) -> O
         .and_then(|cookie| Uuid::parse_str(cookie.value()).ok())
 }
 
+/// Counts one credential-verification attempt in its account, client and
+/// global buckets.
+///
+/// Returns the buckets so a verified attempt can release them, or the response
+/// to send instead of verifying a password. Shared with the self-service
+/// password-change endpoint: current-password verification there is the same
+/// guessable operation and must draw on the same bound.
+pub(crate) async fn begin_login_attempt(
+    state: &AppState,
+    headers: &HeaderMap,
+    identifier: &str,
+) -> Result<LoginAttemptKeys, Response> {
+    let address = login_throttle::client_address(headers);
+    let attempt = LoginAttemptKeys::for_request(identifier, address.as_deref());
+    let mut redis = state.redis.clone();
+    match login_throttle::record_attempt(&mut redis, &attempt).await {
+        Ok(()) => Ok(attempt),
+        Err(error) => {
+            // A throttled attempt is counted as a failed sign-in and refused,
+            // including a Redis failure: no credential check runs without a
+            // working limiter.
+            metrics::record_auth_login("local", "failure");
+            Err(handle_app_error(error))
+        }
+    }
+}
+
+/// Gives back the slots a verified attempt took.
+///
+/// A failed release only leaves the counters higher than necessary, which
+/// tightens the bound; it must not turn a correct password into a refusal.
+pub(crate) async fn release_login_attempt(state: &AppState, attempt: &LoginAttemptKeys) {
+    let mut redis = state.redis.clone();
+    if let Err(error) = login_throttle::release_attempt(&mut redis, attempt).await {
+        warn!(
+            error = %error,
+            "failed to release a successful sign-in attempt from the throttle windows"
+        );
+    }
+}
+
 /// Log in with username and password and open a session.
+///
+/// The endpoint is bounded in two independent ways. The route accepts a small
+/// request body only, so an oversized payload is rejected while the JSON body is
+/// buffered — before any password hash or audit write. Every attempt that does
+/// reach the handler is counted by [`login_throttle`] before the password is
+/// verified, so guesses against one account, one client and the whole endpoint
+/// are bounded; an exhausted bucket answers `429` without touching a credential.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login",
@@ -330,6 +411,8 @@ fn parse_session_id_from_cookie(jar: &CookieJar, session_cookie_name: &str) -> O
         (status = 400, description = "Invalid login request", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Invalid credentials", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 403, description = "Login rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 413, description = "Login request body exceeds the accepted size", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 429, description = "Too many sign-in attempts", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 #[expect(
@@ -338,9 +421,15 @@ fn parse_session_id_from_cookie(jar: &CookieJar, session_cookie_name: &str) -> O
 )]
 pub async fn login_handler(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     jar: CookieJar,
+    headers: HeaderMap,
     EnvelopeJson(payload): EnvelopeJson<LoginRequest>,
 ) -> Response {
+    let attempt = match begin_login_attempt(&state, &headers, payload.identifier.trim()).await {
+        Ok(attempt) => attempt,
+        Err(response) => return response,
+    };
     let timeline = OperationTimelineService::new(state.services.audit.clone());
     if !state.settings.auth.local_enabled {
         let error = AppError::Validation(LOCAL_AUTH_DISABLED_ERROR_MESSAGE.to_string());
@@ -386,8 +475,13 @@ pub async fn login_handler(
         .authenticate_local(payload.identifier.trim(), payload.password.trim())
         .await;
 
-    let user = match result {
-        Ok(value) => value,
+    let authenticated = match result {
+        Ok(value) => {
+            // The password matched, so this attempt was not a guess: give the
+            // slots back and keep the windows counting failures only.
+            release_login_attempt(&state, &attempt).await;
+            value
+        }
         Err(error) => {
             metrics::record_auth_login("local", "failure");
             let reason_code = auth_timeline_reason_code(&error);
@@ -409,6 +503,7 @@ pub async fn login_handler(
             return handle_app_error(error);
         }
     };
+    let user = authenticated.user;
 
     if let Err(error) = state
         .services
@@ -437,10 +532,22 @@ pub async fn login_handler(
         return map_license_error_response(error);
     }
 
-    let (roles, capabilities) = match session_authorization(&state, user.id).await {
-        Ok(authorization) => authorization,
-        Err(error) => return handle_app_error(error),
-    };
+    // The login request authenticated this user from credentials; the session
+    // row does not exist yet, so the metadata context is built from the same
+    // request (client IP, correlation id) with the verified principal overlaid.
+    let mut request_context = build_request_context(&request_id, None, &headers);
+    request_context.user_id = Some(user.id);
+    request_context.auth_method = "local".to_string();
+    request_context.api_token_id = None;
+    request_context.api_token_scopes.clear();
+    request_context.api_token_scope_resource_override = None;
+    request_context.playbook_job_binding = None;
+
+    let (roles, capabilities, ui_capabilities) =
+        match session_authorization(&state, &request_context, user.id).await {
+            Ok(authorization) => authorization,
+            Err(error) => return handle_app_error(error),
+        };
 
     let audit_event = build_signin_timeline_event(SigninTimelineEvent {
         organization_id: None,
@@ -451,7 +558,12 @@ pub async fn login_handler(
         auth_method: "local",
     });
     let session = match auth_service
-        .open_session(user.id, audit_event.clone(), payload.remember_device)
+        .open_local_session(
+            user.id,
+            audit_event.clone(),
+            payload.remember_device,
+            authenticated.proof,
+        )
         .await
     {
         Ok(session) => session,
@@ -481,6 +593,7 @@ pub async fn login_handler(
         expires_at: session.expires_at.to_rfc3339(),
         roles,
         capabilities,
+        ui_capabilities,
     };
 
     (jar.add(cookie), Json(response)).into_response()
@@ -722,7 +835,7 @@ pub async fn oidc_callback_handler(
     };
 
     let auth_service = build_auth_service(&state);
-    let user = match auth_service
+    let authenticated = match auth_service
         .authenticate_oidc(
             &claims.subject,
             claims.preferred_username.as_deref(),
@@ -742,6 +855,7 @@ pub async fn oidc_callback_handler(
                 .await;
         }
     };
+    let user = authenticated.user;
     invalidate_oidc_membership_policy_cache(&state, user.id).await;
 
     if let Err(error) = state
@@ -770,6 +884,7 @@ pub async fn oidc_callback_handler(
         &auth_service,
         jar,
         user.id,
+        authenticated.proof,
         claims,
         redirect_to,
         state_data.remember_device,
@@ -787,6 +902,7 @@ async fn open_oidc_session(
     auth_service: &AuthService,
     jar: CookieJar,
     user_id: Uuid,
+    proof: FederatedIdentityProof,
     claims: oidc::OidcClaims,
     redirect_to: Option<String>,
     remember_device: bool,
@@ -803,7 +919,7 @@ async fn open_oidc_session(
         auth_method: "oidc",
     });
     let session = match auth_service
-        .open_session(user_id, audit_event.clone(), remember_device)
+        .open_federated_session(user_id, audit_event.clone(), remember_device, proof)
         .await
     {
         Ok(session) => session,
@@ -1014,20 +1130,24 @@ pub async fn logout_handler(State(state): State<AppState>, jar: CookieJar) -> Re
 /// application service (no SQL in handlers).
 async fn session_authorization(
     state: &AppState,
+    request_context: &RequestContext,
     user_id: Uuid,
-) -> Result<(Vec<String>, Vec<CapabilityDto>), AppError> {
+) -> Result<(Vec<String>, Vec<CapabilityDto>, Vec<CapabilityDto>), AppError> {
     let effective = access_control_service(state)
         .effective_authorization(&Principal::user(user_id))
         .await?;
     let capabilities = effective
         .capabilities
         .into_iter()
-        .map(|capability| CapabilityDto {
-            action: capability.action,
-            resource_type: capability.resource_type,
-        })
+        .map(CapabilityDto::from)
         .collect();
-    Ok((effective.roles, capabilities))
+    let ui_capabilities =
+        crate::api::ui_capabilities::resolve_ui_capabilities(state, request_context)
+            .await?
+            .into_iter()
+            .map(CapabilityDto::from)
+            .collect();
+    Ok((effective.roles, capabilities, ui_capabilities))
 }
 
 /// Get the currently authenticated user.
@@ -1040,7 +1160,13 @@ async fn session_authorization(
         (status = 401, description = "Missing or invalid session", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
-pub async fn me_handler(State(state): State<AppState>, jar: CookieJar) -> Response {
+pub async fn me_handler(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    jar: CookieJar,
+) -> Response {
     let session_cookie_name = state.settings.auth.session_cookie_name.clone();
     let session_id = parse_session_id_from_cookie(&jar, &session_cookie_name);
 
@@ -1052,10 +1178,35 @@ pub async fn me_handler(State(state): State<AppState>, jar: CookieJar) -> Respon
     let auth_service = build_auth_service(&state);
     match auth_service.resolve_session(session_id, Utc::now()).await {
         Ok(Some((user, session))) => {
-            let (roles, capabilities) = match session_authorization(&state, user.id).await {
-                Ok(authorization) => authorization,
-                Err(error) => return handle_app_error(error),
-            };
+            // This response describes the cookie session, so its metadata is
+            // always resolved as that session principal. A co-present bearer
+            // token — same user or not — authenticates a separate credential
+            // and must neither widen nor narrow these entries; bearer-only
+            // callers have no session and are rejected above.
+            let mut request_context = build_request_context(&request_id, auth_context, &headers);
+            if request_context.user_id != Some(user.id)
+                || matches!(
+                    request_context.auth_method.as_str(),
+                    "api_token" | "playbook_job_token"
+                )
+            {
+                // A bearer took precedence in middleware, so no session-derived
+                // method survives; present the cookie-session principal.
+                // Cookie-only OIDC sessions keep their own method.
+                request_context.auth_method = "session".to_string();
+                request_context.oidc_groups.clear();
+            }
+            request_context.user_id = Some(user.id);
+            request_context.api_token_id = None;
+            request_context.api_token_scopes.clear();
+            request_context.api_token_scope_resource_override = None;
+            request_context.playbook_job_binding = None;
+
+            let (roles, capabilities, ui_capabilities) =
+                match session_authorization(&state, &request_context, user.id).await {
+                    Ok(authorization) => authorization,
+                    Err(error) => return handle_app_error(error),
+                };
             let response = AuthSessionResponse {
                 user_id: user.id.to_string(),
                 username: user.username,
@@ -1065,6 +1216,7 @@ pub async fn me_handler(State(state): State<AppState>, jar: CookieJar) -> Respon
                 expires_at: session.expires_at.to_rfc3339(),
                 roles,
                 capabilities,
+                ui_capabilities,
             };
             Json(response).into_response()
         }
@@ -1359,7 +1511,7 @@ where
 
 fn build_signin_timeline_event(
     event: SigninTimelineEvent<'_>,
-) -> crate::contexts::audit::domain::AuditEvent {
+) -> piping_inventory_domain::audit::domain::AuditEvent {
     build_operation_timeline_event(signin_timeline_write_request(event))
 }
 
@@ -1441,7 +1593,7 @@ mod timeline_tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::contexts::audit::domain::AuditEvent;
+    use piping_inventory_domain::audit::domain::AuditEvent;
 
     #[derive(Clone, Default)]
     struct TestRecorder {

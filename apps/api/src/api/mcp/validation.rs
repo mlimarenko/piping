@@ -14,6 +14,26 @@ pub(super) fn visible_tool_input_schema(
         .and_then(|tool| tool.get("inputSchema").cloned())
 }
 
+/// Validate one call's arguments against the schema `visible_tools` advertises
+/// for that name. A domain tool reads its endpoint's schema directly, so the
+/// per-call check never materializes the whole tool list.
+pub(super) fn validate_visible_tool_call(
+    request_context: &RequestContext,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    if let Some(tool) = domain_tool(tool_name) {
+        if !scoped_rest_endpoint_visible(request_context, tool.endpoint) {
+            return Ok(());
+        }
+        return validate_mcp_tool_arguments(domain_tool_input_schema(tool).as_ref(), arguments);
+    }
+    match visible_tool_input_schema(request_context, tool_name) {
+        Some(schema) => validate_mcp_tool_arguments(&schema, arguments),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn validate_mcp_tool_arguments(schema: &Value, arguments: &Value) -> Result<(), String> {
     validate_mcp_value_against_schema(schema, arguments, "$")
 }

@@ -1,0 +1,35 @@
+[package]
+name = "piping-monitoring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+# Dependency set is the union actually referenced by the moved modules; versions
+# and features mirror the backend manifests so the workspace resolves the same
+# graph with no new external crate.
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }
+futures-util = { workspace = true }
+utoipa = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+piping-inventory-domain = { path = "../inventory-domain" }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+url = { workspace = true }
+
+[lints]
+workspace = true

@@ -33,7 +33,7 @@ export function BrandingPreview({ theme, appName, logoDataUrl, base }: BrandingP
         <aside className="flex w-24 shrink-0 flex-col gap-4 border-r border-border bg-sidebar p-2 sm:w-32">
           <div className="flex min-w-0 items-center gap-2 text-sidebar-foreground">
             {logoDataUrl ? <img src={logoDataUrl} alt={t("appearance.logo")} className="size-6 shrink-0 object-contain" /> : <Palette aria-hidden="true" className="size-6 shrink-0 text-primary" />}
-            <span className="min-w-0 break-words text-sm font-semibold" title={appName}>{appName}</span>
+            <span className="min-w-0 break-words text-sm font-semibold">{appName}</span>
           </div>
           <nav aria-label={t("appearance.preview.navigation", { defaultValue: "Sample navigation" })} className="flex flex-col gap-1 text-sm">
             <span className="flex flex-wrap items-center gap-2 rounded-md bg-accent p-2 font-medium text-accent-foreground"><Server aria-hidden="true" className="size-4 shrink-0" />{inventory}</span>

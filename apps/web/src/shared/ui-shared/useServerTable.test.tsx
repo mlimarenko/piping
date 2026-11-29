@@ -1,7 +1,8 @@
 import type { ReactNode } from "react";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useServerTable, type ServerTableListParams } from "./useServerTable";
 import type { Paginated } from "@/shared/api/types";
 
@@ -25,7 +26,11 @@ vi.mock("@/shared/hooks/useTablePageSize", () => ({
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+  return (
+    <QueryClientProvider client={client}>
+      <MemoryRouter>{children}</MemoryRouter>
+    </QueryClientProvider>
+  );
 }
 
 function emptyPage(limit: number, offset: number): Paginated<Item> {
@@ -233,5 +238,111 @@ describe("useServerTable", () => {
     expect(mocks.listFn).toHaveBeenLastCalledWith(
       expect.objectContaining({ search: "store", offset: 0 }),
     );
+  });
+});
+
+function SeedHarness() {
+  const table = useServerTable<Item, ItemParams>({
+    listFn: mocks.listFn,
+    queryKey: ["seeded-items"],
+    sortKeys: ["name"],
+  });
+  const location = useLocation();
+  const navigate = useNavigate();
+  return (
+    <div>
+      <output data-testid="seed-page">{table.page}</output>
+      <output data-testid="seed-search">{table.search}</output>
+      <output data-testid="seed-location">{location.search}</output>
+      <input
+        aria-label="seed search"
+        value={table.search}
+        onChange={(event) => table.setSearch(event.target.value)}
+      />
+      <button type="button" onClick={() => table.setPage(2)}>seed page-2</button>
+      <button
+        type="button"
+        onClick={() => void navigate({ search: "?search=Other+team&tab=directory" })}
+      >
+        seed next
+      </button>
+    </div>
+  );
+}
+
+function renderSeeded(initialEntry: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <SeedHarness />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+describe("useServerTable search seed", () => {
+  beforeEach(() => {
+    mocks.listFn.mockResolvedValue(emptyPage(25, 0));
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("applies the canonical ?search= seed to the list query", async () => {
+    renderSeeded("?search=Ops+Admin&tab=directory");
+
+    await waitFor(() =>
+      expect(mocks.listFn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: "Ops Admin", offset: 0 }),
+      ),
+    );
+    expect(screen.getByLabelText("seed search")).toHaveValue("Ops Admin");
+  });
+
+  it("re-applies a changed seed at page 0 and keeps the other URL parameters", async () => {
+    renderSeeded("?search=Ops+Admin&tab=directory");
+    await waitFor(() => expect(mocks.listFn).toHaveBeenCalled());
+
+    fireEvent.click(screen.getByRole("button", { name: "seed page-2" }));
+    await waitFor(() =>
+      expect(mocks.listFn).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 })),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "seed next" }));
+    await waitFor(() =>
+      expect(mocks.listFn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: "Other team", offset: 0 }),
+      ),
+    );
+    expect(screen.getByTestId("seed-page")).toHaveTextContent("0");
+    // The hook only reads the URL; navigation keeps every other parameter.
+    expect(screen.getByTestId("seed-location")).toHaveTextContent("?search=Other+team&tab=directory");
+  });
+
+  it("keeps typing local and debounced instead of rewriting the address bar", async () => {
+    renderSeeded("?search=Ops+Admin&tab=directory");
+    await waitFor(() =>
+      expect(mocks.listFn).toHaveBeenLastCalledWith(expect.objectContaining({ search: "Ops Admin" })),
+    );
+
+    fireEvent.change(screen.getByLabelText("seed search"), { target: { value: "Platform" } });
+
+    await waitFor(() =>
+      expect(mocks.listFn).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: "Platform", offset: 0 }),
+      ),
+    );
+    expect(screen.getByTestId("seed-location")).toHaveTextContent("?search=Ops+Admin&tab=directory");
+  });
+
+  it("leaves the list unfiltered when the URL carries no search parameter", async () => {
+    renderSeeded("?tab=directory");
+
+    await waitFor(() => expect(mocks.listFn).toHaveBeenCalled());
+    expect(screen.getByLabelText("seed search")).toHaveValue("");
+    expect(mocks.listFn.mock.lastCall?.[0].search).toBeUndefined();
+    expect(screen.getByTestId("seed-location")).toHaveTextContent("?tab=directory");
   });
 });

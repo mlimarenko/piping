@@ -106,6 +106,6 @@ describe("ColorField", () => {
     render(<ColorField value="#155dfc" onChange={() => {}} disabled />);
     expect(screen.getByLabelText("Color")).toBeDisabled();
     expect(screen.getByLabelText("Open color picker")).toBeDisabled();
-    expect(screen.getByLabelText("Use Blue")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Use Blue" })).toBeDisabled();
   });
 });

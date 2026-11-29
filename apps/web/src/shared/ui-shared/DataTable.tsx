@@ -11,6 +11,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui-primitives/
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { TablePagination, type TablePaginationProps } from "./Pagination";
 import { useTableColumnVisibility } from "./useTableColumnVisibility";
+import { Hint, TooltipText } from "./Hint";
 
 const DEFAULT_NON_HIDEABLE_KEYS = ["actions"];
 
@@ -212,14 +213,40 @@ export interface Column<T> {
   filterable?: boolean;
   getSortValue?: (row: T) => unknown;
   filterOptions?: DataTableFilterOption[];
+  /**
+   * Custom filter body for dimensions the static option list cannot express:
+   * async server lookups and inputs without a value list (date ranges). The
+   * shared funnel popover still owns the trigger, badge, header and clear
+   * action; this supplies the body and its active-value count.
+   */
+  filterMenu?: DataTableFilterMenuConfig;
+}
+
+export interface DataTableColumnFilterMenuContext {
+  /** Closes the funnel popover after a commit (e.g. a single-value pick). */
+  close: () => void;
+}
+
+export interface DataTableFilterMenuConfig {
+  /** Active filters behind this column, shown on the funnel badge. */
+  selectedCount: number;
+  /** Clears every filter this column owns. */
+  onClear: () => void;
+  /** Body replacing the static search + option list. */
+  render: (context: DataTableColumnFilterMenuContext) => React.ReactNode;
 }
 
 export interface DataTableFilterOption {
   key?: string;
   value: string;
   label: string;
+  /** Technical context under the label (raw code, hostname); also searched. */
+  secondary?: string;
   count?: number;
 }
+
+type RowIntentHandlers = Pick<React.DOMAttributes<HTMLTableRowElement>,
+  "onPointerEnter" | "onPointerLeave" | "onFocusCapture" | "onBlurCapture">;
 
 type DataTableVirtualization =
   | boolean
@@ -234,7 +261,7 @@ interface DataTableProps<T> {
   data: T[];
   onRowClick?: (row: T, element: HTMLTableRowElement) => void;
   isRowClickable?: (row: T) => boolean;
-  onRowIntent?: (row: T) => void;
+  rowIntentHandlers?: (row: T) => RowIntentHandlers;
   selectedRow?: T | null;
   getRowKey: (row: T) => string;
   toolbar?: React.ReactNode;
@@ -268,6 +295,7 @@ interface DataTableProps<T> {
   onSortChange?: (next: DataTableSortState | null) => void;
   columnFilters?: Record<string, string[]>;
   onColumnFilterChange?: (key: string, values: string[]) => void;
+  onColumnFilterOpenChange?: (key: string, open: boolean) => void;
   /**
    * When provided, the table operates in server-driven pagination mode:
    * - `data` is rendered as-is (current page slice, no client sort)
@@ -302,6 +330,8 @@ interface ColumnFilterMenuProps {
   options: DataTableFilterOption[];
   selectedValues: string[];
   onChange: (key: string, values: string[]) => void;
+  onOpenChange?: (key: string, open: boolean) => void;
+  custom?: DataTableFilterMenuConfig;
 }
 
 function ColumnFilterMenu({
@@ -311,8 +341,11 @@ function ColumnFilterMenu({
   options,
   selectedValues,
   onChange,
+  onOpenChange,
+  custom,
 }: ColumnFilterMenuProps) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const setContentRef = useCallback((node: HTMLDivElement | null) => {
     contentRef.current = node;
@@ -334,18 +367,20 @@ function ColumnFilterMenu({
     () =>
       normalizedQuery
         ? optionsWithSelectedValues.filter((option) =>
-            option.label.toLocaleLowerCase().includes(normalizedQuery),
+            [option.label, option.secondary]
+              .filter((part): part is string => Boolean(part))
+              .some((part) => part.toLocaleLowerCase().includes(normalizedQuery)),
           )
         : optionsWithSelectedValues,
     [normalizedQuery, optionsWithSelectedValues],
   );
-  const selectedCount = selectedValues.length;
+  const selectedCount = custom ? custom.selectedCount : selectedValues.length;
 
   useEffect(() => {
     if (contentRef.current) {
       schedulePopoverViewportClamp(contentRef.current);
     }
-  }, [filteredOptions.length, selectedCount]);
+  }, [filteredOptions.length, selectedCount, open]);
 
   const toggleValue = (value: string) => {
     const next = new Set(selectedValues);
@@ -354,14 +389,25 @@ function ColumnFilterMenu({
     onChange(columnKey, Array.from(next));
   };
 
+  const close = () => setOpen(false);
+
   const clearFilter = () => {
+    if (custom) {
+      custom.onClear();
+      return;
+    }
     onChange(columnKey, []);
     setQuery("");
   };
 
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next);
+    onOpenChange?.(columnKey, next);
+  };
+
   return (
-    <Popover>
-      <PopoverTrigger asChild>
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <Hint content={t("dataTable.filterBy", { col: label, defaultValue: `Filter ${label}` })}><PopoverTrigger asChild>
         <Button
           type="button"
           variant="ghost"
@@ -370,10 +416,6 @@ function ColumnFilterMenu({
           data-column-filter-table-id={tableId}
           data-column-filter-key={columnKey}
           data-column-filter-selected-count={selectedCount}
-          title={t("dataTable.filterBy", {
-            col: label,
-            defaultValue: `Filter ${label}`,
-          })}
           aria-label={t("dataTable.filterBy", {
             col: label,
             defaultValue: `Filter ${label}`,
@@ -391,7 +433,7 @@ function ColumnFilterMenu({
             </span>
           )}
         </Button>
-      </PopoverTrigger>
+      </PopoverTrigger></Hint>
       <PopoverContent
         ref={setContentRef}
         align="end"
@@ -446,16 +488,19 @@ function ColumnFilterMenu({
               </Button>
             )}
           </div>
-            <SearchInput
-              containerClassName="mt-2"
-              value={query}
-              onValueChange={setQuery}
-              placeholder={t("dataTable.searchValues", {
-                defaultValue: "Search values...",
-              })}
-              data-column-filter-search="true"
-            />
+            {!custom && (
+              <SearchInput
+                containerClassName="mt-2"
+                value={query}
+                onValueChange={setQuery}
+                placeholder={t("dataTable.searchValues", {
+                  defaultValue: "Search values...",
+                })}
+                data-column-filter-search="true"
+              />
+            )}
         </div>
+        {custom ? custom.render({ close }) : (
         <div className="max-h-72 overflow-y-auto stable-scrollbar-gutter p-1">
           {filteredOptions.length > 0 ? (
             filteredOptions.map((option) => {
@@ -482,8 +527,13 @@ function ColumnFilterMenu({
                   >
                     {checked && <Check className="h-3 w-3" />}
                   </span>
-                  <span className="min-w-0 flex-1 truncate" title={option.label}>
-                    {option.label}
+                  <span className="min-w-0 flex-1">
+                    <TooltipText className="block">{option.label}</TooltipText>
+                    {option.secondary && (
+                      <span className="block font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                        {option.secondary}
+                      </span>
+                    )}
                   </span>
                   {typeof option.count === "number" && (
                     <span className="shrink-0 rounded-full bg-foreground/10 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
@@ -501,6 +551,7 @@ function ColumnFilterMenu({
             </div>
           )}
         </div>
+        )}
       </PopoverContent>
     </Popover>
   );
@@ -571,7 +622,7 @@ function ColumnSettingsMenu<T>({
 
   return (
     <Popover>
-      <PopoverTrigger asChild>
+      <Hint content={t("dataTable.columnsButton", { defaultValue: "Columns" })}><PopoverTrigger asChild>
         <Button
           type="button"
           variant="ghost"
@@ -582,7 +633,6 @@ function ColumnSettingsMenu<T>({
           onClick={(event) => event.stopPropagation()}
           data-column-settings-trigger={tableId ? "true" : undefined}
           data-column-settings-table-id={tableId}
-          title={t("dataTable.columnsButton", { defaultValue: "Columns" })}
           aria-label={t("dataTable.columnsButton", { defaultValue: "Columns" })}
           className={cn(
             "relative shrink-0 text-muted-foreground hover:text-foreground",
@@ -591,7 +641,7 @@ function ColumnSettingsMenu<T>({
         >
           <Settings2 className="h-4 w-4" />
         </Button>
-      </PopoverTrigger>
+      </PopoverTrigger></Hint>
       <PopoverContent
         ref={setContentRef}
         align="end"
@@ -684,9 +734,9 @@ function ColumnSettingsMenu<T>({
                   >
                     {isVisible && <Check className="h-3 w-3" />}
                   </span>
-                  <span className="min-w-0 flex-1 truncate" title={col.label}>
+                  <TooltipText className="flex-1">
                     {col.label}
-                  </span>
+                  </TooltipText>
                   {(isLocked || hasActiveFilter || hasActiveSort) && (
                     <span className="shrink-0 text-xs uppercase text-muted-foreground">
                       {hasActiveFilter
@@ -884,14 +934,14 @@ function renderColumnFilterMenu<T>(
   tableId: string | undefined,
   selectedFilterValues: string[],
   onColumnFilterChange: ((key: string, values: string[]) => void) | undefined,
+  onColumnFilterOpenChange: ((key: string, open: boolean) => void) | undefined,
 ): React.ReactNode {
+  if (!onColumnFilterChange || col.key === "actions" || !col.label || col.filterable === false) {
+    return null;
+  }
   if (
-    !onColumnFilterChange ||
-    col.key === "actions" ||
-    !col.label ||
-    col.filterable === false ||
-    !col.filterOptions ||
-    (col.filterOptions.length === 0 && selectedFilterValues.length === 0)
+    !col.filterMenu &&
+    (!col.filterOptions || (col.filterOptions.length === 0 && selectedFilterValues.length === 0))
   ) {
     return null;
   }
@@ -900,9 +950,11 @@ function renderColumnFilterMenu<T>(
       tableId={tableId}
       columnKey={col.key}
       label={col.label}
-      options={col.filterOptions}
+      options={col.filterOptions ?? []}
       selectedValues={selectedFilterValues}
       onChange={onColumnFilterChange}
+      onOpenChange={onColumnFilterOpenChange}
+      custom={col.filterMenu}
     />
   );
 }
@@ -921,6 +973,7 @@ interface DataTableHeaderCellProps<T> {
   onSort: (key: string) => void;
   columnFilters?: Record<string, string[]>;
   onColumnFilterChange?: (key: string, values: string[]) => void;
+  onColumnFilterOpenChange?: (key: string, open: boolean) => void;
   columnSettingsMenu: React.ReactNode;
 }
 
@@ -938,6 +991,7 @@ function DataTableHeaderCell<T>({
   onSort,
   columnFilters,
   onColumnFilterChange,
+  onColumnFilterOpenChange,
   columnSettingsMenu,
 }: Readonly<DataTableHeaderCellProps<T>>) {
   const { t } = useTranslation();
@@ -972,10 +1026,9 @@ function DataTableHeaderCell<T>({
         )}
       >
         {isSortable ? (
-          <button
+          <Hint content={t("dataTable.sortBy", { col: col.label, defaultValue: `Sort by ${col.label}` })}><button
             type="button"
             onClick={() => onSort(col.key)}
-            title={t("dataTable.sortBy", { col: col.label, defaultValue: `Sort by ${col.label}` })}
             data-column-sort-trigger="true"
             data-column-sort-table-id={tableId}
             data-column-sort-key={col.key}
@@ -983,13 +1036,13 @@ function DataTableHeaderCell<T>({
           >
             <span className="truncate">{col.label}</span>
             {sortIcon}
-          </button>
+          </button></Hint>
         ) : (
           <span className="inline-flex min-w-0 items-center gap-1">
             <span className="truncate">{col.label}</span>
           </span>
         )}
-        {renderColumnFilterMenu(col, tableId, selectedFilterValues, onColumnFilterChange)}
+        {renderColumnFilterMenu(col, tableId, selectedFilterValues, onColumnFilterChange, onColumnFilterOpenChange)}
         {showSettingsInThisHeader ? (
           <span className="ml-auto flex items-center normal-case tracking-normal">
             {columnSettingsMenu}
@@ -1009,7 +1062,7 @@ interface DataTableRowProps<T> {
   selectedKeys?: Set<string>;
   onRowClick?: (row: T, element: HTMLTableRowElement) => void;
   isRowClickable?: (row: T) => boolean;
-  onRowIntent?: (row: T) => void;
+  rowIntentHandlers?: (row: T) => RowIntentHandlers;
   selectable?: boolean;
   comfortable: boolean;
   onToggleRow: (key: string) => void;
@@ -1024,7 +1077,7 @@ function DataTableRow<T>({
   selectedKeys,
   onRowClick,
   isRowClickable,
-  onRowIntent,
+  rowIntentHandlers,
   selectable,
   comfortable,
   onToggleRow,
@@ -1042,8 +1095,7 @@ function DataTableRow<T>({
         if (!rowCanClick || shouldIgnoreRowActivation(event.target, event.currentTarget)) return;
         onRowClick?.(row, event.currentTarget);
       }}
-      onPointerEnter={() => onRowIntent?.(row)}
-      onFocusCapture={() => onRowIntent?.(row)}
+      {...rowIntentHandlers?.(row)}
       {...(rowCanClick
         ? {
             role: "button",
@@ -1097,7 +1149,7 @@ interface DataTableBodyProps<T> {
   selectedKeys?: Set<string>;
   onRowClick?: (row: T, element: HTMLTableRowElement) => void;
   isRowClickable?: (row: T) => boolean;
-  onRowIntent?: (row: T) => void;
+  rowIntentHandlers?: (row: T) => RowIntentHandlers;
   selectable?: boolean;
   comfortable: boolean;
   onToggleRow: (key: string) => void;
@@ -1121,7 +1173,7 @@ function DataTableBody<T>({
   selectedKeys,
   onRowClick,
   isRowClickable,
-  onRowIntent,
+  rowIntentHandlers,
   selectable,
   comfortable,
   onToggleRow,
@@ -1139,7 +1191,7 @@ function DataTableBody<T>({
       selectedKeys={selectedKeys}
       onRowClick={onRowClick}
       isRowClickable={isRowClickable}
-      onRowIntent={onRowIntent}
+      rowIntentHandlers={rowIntentHandlers}
       selectable={selectable}
       comfortable={comfortable}
       onToggleRow={onToggleRow}
@@ -1220,7 +1272,7 @@ function DataTableBody<T>({
   return <tbody>{sortedData.map((row) => renderRow(row))}</tbody>;
 }
 
-function DataTable<T>({ columns, data, onRowClick, isRowClickable, onRowIntent, selectedRow, getRowKey, toolbar, emptyState, className, selectable, selectedKeys, onSelectionChange, footer, loading, error, onRetry, density = "compact", virtualizeRows = true, onRenderedRowsChange, sortState, onSortChange, columnFilters, onColumnFilterChange, pagination, tableId, nonHideableKeys }: Readonly<DataTableProps<T>>) {
+function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHandlers, selectedRow, getRowKey, toolbar, emptyState, className, selectable, selectedKeys, onSelectionChange, footer, loading, error, onRetry, density = "compact", virtualizeRows = true, onRenderedRowsChange, sortState, onSortChange, columnFilters, onColumnFilterChange, onColumnFilterOpenChange, pagination, tableId, nonHideableKeys }: Readonly<DataTableProps<T>>) {
   assertUniqueColumnKeys(columns, tableId);
 
   const { t } = useTranslation();
@@ -1415,6 +1467,7 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, onRowIntent, 
                   onSort={cycleSort}
                   columnFilters={columnFilters}
                   onColumnFilterChange={onColumnFilterChange}
+                  onColumnFilterOpenChange={onColumnFilterOpenChange}
                   columnSettingsMenu={columnSettingsMenu}
                 />
               ))}
@@ -1438,7 +1491,7 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, onRowIntent, 
             selectedKeys={selectedKeys}
             onRowClick={onRowClick}
             isRowClickable={isRowClickable}
-            onRowIntent={onRowIntent}
+            rowIntentHandlers={rowIntentHandlers}
             selectable={selectable}
             comfortable={comfortable}
             onToggleRow={toggleRow}

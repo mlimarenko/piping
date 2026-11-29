@@ -17,7 +17,7 @@ vi.mock("./useScopeEntities",()=>({useScopeEntities:()=>({optionsByScope:{},reso
 it("refreshes a fresh cached profile after deleting its last assignment and immediately returning",async()=>{
   const now="2026-01-01T00:00:00Z";
   const profile:Api.MonitoringProfile={id:"profile-1",name:"Synthetic profile",slug:"synthetic-profile",enabled:true,items:[],item_count:0,assignment_count:1,created_at:now,updated_at:now};
-  const assignment:Api.ProfileAssignment={id:"assignment-1",profile_id:profile.id,profile_name:profile.name,profile_slug:profile.slug,scope_type:"connection_target",scope_id:"host-1",enabled:true,weight:0,created_at:now,updated_at:now};
+  const assignment:Api.ProfileAssignment={id:"assignment-1",profile_id:profile.id,profile_name:profile.name,profile_slug:profile.slug,scope_type:"connection_target",scope_id:"host-1",enabled:true,weight:0,mode:"include",priority:0,created_at:now,updated_at:now};
   let removed=false;
   api.getProfile.mockImplementation(()=>Promise.resolve({...profile,assignment_count:removed?0:1}));
   api.listAllProfileAssignments.mockImplementation(()=>Promise.resolve(removed?[]:[assignment]));

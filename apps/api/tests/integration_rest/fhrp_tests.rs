@@ -65,7 +65,7 @@ async fn assert_fhrp_sorts(
     app: &Router,
     cookie: &str,
     path: &str,
-    columns: &[piping_backend::contexts::shared::list_query::ListColumn],
+    columns: &[piping_inventory_domain::shared::list_query::ListColumn],
 ) {
     for column in columns.iter().filter(|column| column.sort_sql.is_some()) {
         for order in ["asc", "desc"] {
@@ -116,8 +116,7 @@ async fn assert_fhrp_sorts(
 fn group_payload(name: &str) -> Value {
     json!({
         "group_id": 42, "name": name, "protocol": "vrrp3",
-        "description": "HTTP FHRP fixture", "comments": "round trip",
-        "tags": ["fhrp-http"]
+        "description": "HTTP FHRP fixture", "comments": "round trip"
     })
 }
 
@@ -206,7 +205,18 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
         StatusCode::CREATED,
     )
     .await;
+    let tag = expect_json(
+        &app,
+        Some(&cookie),
+        "POST",
+        "/api/v1/inventory/tags",
+        Some(json!({"name": name, "slug": name, "color": "155dfc"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let tag_id = tag["id"].as_str().expect("tag UUID");
     let mut payload = group_payload(&name);
+    payload["tags"] = json!([tag_id]);
     payload["owner_id"] = owner["id"].clone();
     payload["custom_fields"] = json!({(note_name.clone()): "persisted"});
     payload["id"] = json!(supplied_id);
@@ -225,7 +235,7 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
     assert_ne!(created["created"], "2000-01-01T00:00:00Z");
     assert_persisted_dates(&created);
     assert_eq!(created["group_id"], 42);
-    assert_eq!(created["tags"], json!(["fhrp-http"]));
+    assert_eq!(created["tags"], json!([tag_id]));
     assert_eq!(created["custom_fields"][&note_name], "persisted");
     let path = entity_path(GROUPS, &created);
     assert_fhrp_filter(
@@ -248,7 +258,7 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
         &[],
     )
     .await;
-    assert_fhrp_sorts(&app, &cookie, &format!("{GROUPS}?owner_id={}", owner["id"].as_str().expect("owner UUID")), piping_backend::contexts::inventory::infrastructure::persistence::repositories::ipam::fhrp_group_repository::FHRP_GROUP_COLUMNS).await;
+    assert_fhrp_sorts(&app, &cookie, &format!("{GROUPS}?owner_id={}", owner["id"].as_str().expect("owner UUID")), piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::fhrp_group_repository::FHRP_GROUP_COLUMNS).await;
     for query in ["owner_id=invalid", "protocol=invalid"] {
         expect_json(
             &app,
@@ -267,6 +277,7 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
     );
 
     let mut replacement = group_payload(&format!("{name}-updated"));
+    replacement["tags"] = json!([tag_id]);
     replacement["id"] = json!(Uuid::now_v7());
     replacement["group_id"] = json!(255);
     replacement["protocol"] = json!("hsrp");
@@ -285,6 +296,7 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
     assert_eq!(updated["protocol"], "hsrp");
     assert_eq!(updated["group_id"], 255);
     assert_eq!(updated["description"], "replacement");
+    assert_eq!(updated["tags"], json!([tag_id]));
     assert_persisted_dates(&updated);
     assert_eq!(
         expect_json(&app, Some(&cookie), "GET", &path, None, StatusCode::OK).await,
@@ -293,13 +305,15 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
 
     let mut invalid = group_payload(&format!("{name}-invalid"));
     invalid["protocol"] = json!("unsupported");
+    let mut bulk_payload = group_payload(&format!("{name}-bulk"));
+    bulk_payload["tags"] = json!([tag_id]);
     let bulk = expect_json(
         &app,
         Some(&cookie),
         "POST",
         &format!("{GROUPS}/bulk"),
         Some(json!({
-            "items": [group_payload(&format!("{name}-bulk")), invalid]
+            "items": [bulk_payload, invalid]
         })),
         StatusCode::OK,
     )
@@ -308,6 +322,7 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
     assert_eq!(bulk["errors"].as_array().expect("errors").len(), 1);
     assert_eq!(bulk["errors"][0]["index"], 2);
     let bulk_item = &bulk["created"][0];
+    assert_eq!(bulk_item["tags"], json!([tag_id]));
     assert_persisted_dates(bulk_item);
     assert_eq!(
         expect_json(
@@ -386,6 +401,15 @@ async fn fhrp_groups_crud_bulk_search_and_persisted_metadata() {
         Some(&cookie),
         "DELETE",
         &entity_path("/api/v1/custom-fields", &note_definition),
+        None,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    expect_json(
+        &app,
+        Some(&cookie),
+        "DELETE",
+        &entity_path("/api/v1/inventory/tags", &tag),
         None,
         StatusCode::NO_CONTENT,
     )
@@ -827,7 +851,7 @@ async fn fhrp_assignments_crud_bulk_and_typed_interface_validation() {
         &[],
     )
     .await;
-    assert_fhrp_sorts(&app, &cookie, &group_filter, piping_backend::contexts::inventory::infrastructure::persistence::repositories::ipam::fhrp_group_assignment_repository::FHRP_GROUP_ASSIGNMENT_COLUMNS).await;
+    assert_fhrp_sorts(&app, &cookie, &group_filter, piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::fhrp_group_assignment_repository::FHRP_GROUP_ASSIGNMENT_COLUMNS).await;
     for query in [
         "group_id=invalid",
         "interface_id=invalid",
@@ -1271,11 +1295,11 @@ async fn fhrp_permissions_deny_anonymous_writes_and_unprivileged_user() {
 #[tokio::test]
 #[ignore = "Requires PostgreSQL and Redis; run the focused integration_rest fhrp_tests filter"]
 async fn fhrp_delete_blocks_references_without_retiring_secrets_then_cleans_managed_rows() {
-    use piping_backend::contexts::secrets::application::consumer_type::{
+    use piping_inventory_domain::secrets::application::consumer_type::{
         FHRP_AUTH_KEY_FIELD, INVENTORY_CUSTOM_FIELD_CONSUMER_TYPE,
         INVENTORY_FHRP_GROUP_CONSUMER_TYPE,
     };
-    use piping_backend::contexts::secrets::infrastructure::SecretRepository;
+    use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 
     let state = build_test_app_state().await.expect("app state");
     let pool = state.db_pool.clone();

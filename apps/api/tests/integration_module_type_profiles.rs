@@ -14,6 +14,26 @@ use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const PROFILES: &str = "/api/v1/inventory/module-type-profiles";
 
+/// Admits every repository decision for the direct-writer lock-order proof
+/// below. It is labelled persistence/lock setup, not policy proof: the router
+/// cases own authorization.
+struct PermitAuthorizer;
+
+impl piping_inventory_domain::inventory::application::InventoryMutationAuthorizer
+    for PermitAuthorizer
+{
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: piping_inventory_domain::access_control::domain::Action,
+        _id: Uuid,
+        _attributes: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), piping_inventory_domain::errors::AppError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn module_profiles_preserve_schema_and_page_native_rows() -> TestResult {
@@ -154,7 +174,7 @@ async fn exercise(url: &str) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     settings.security.allow_weak_dev_secrets = true;
@@ -399,6 +419,15 @@ async fn scoped_denials(
     id: &str,
     owner: &Value,
 ) -> TestResult {
+    let unreadable_owner = call(
+        app,
+        Some(cookie),
+        "POST",
+        "/api/v1/inventory/owners",
+        Some(json!({"name":format!("Unreadable profile owner {}", Uuid::now_v7())})),
+        StatusCode::CREATED,
+    )
+    .await?;
     let saved: Value =
         sqlx::query_scalar("SELECT resources FROM rbac_policy WHERE name='test-admin-policy'")
             .fetch_one(pool)
@@ -413,15 +442,11 @@ async fn scoped_denials(
         .await?;
     let result: TestResult = async {
         call(app, Some(cookie), "GET", path, None, StatusCode::OK).await?;
-        call(
-            app,
-            Some(cookie),
-            "GET",
-            PROFILES,
-            None,
-            StatusCode::FORBIDDEN,
-        )
-        .await?;
+        let page = call(app, Some(cookie), "GET", PROFILES, None, StatusCode::OK).await?;
+        assert_eq!(page["total"], 1);
+        let items = page["items"].as_array().ok_or("scoped profile items")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], id);
         call(
             app,
             Some(cookie),
@@ -431,15 +456,27 @@ async fn scoped_denials(
             StatusCode::FORBIDDEN,
         )
         .await?;
-        call(
+        let unchanged = call(
             app,
             Some(cookie),
             "PATCH",
             path,
             Some(json!({"owner_id":owner})),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(unchanged["owner_id"], owner.clone());
+        call(
+            app,
+            Some(cookie),
+            "PATCH",
+            path,
+            Some(json!({"owner_id":unreadable_owner["id"]})),
             StatusCode::FORBIDDEN,
         )
         .await?;
+        let preserved = call(app, Some(cookie), "GET", path, None, StatusCode::OK).await?;
+        assert_eq!(preserved["owner_id"], owner.clone());
         call(
             app,
             Some(cookie),
@@ -567,7 +604,16 @@ async fn token_ceilings(app: &axum::Router, cookie: &str, path: &str) -> TestRes
                     StatusCode::FORBIDDEN
                 },
             ),
-            ("GET", PROFILES.to_string(), None, StatusCode::FORBIDDEN),
+            (
+                "GET",
+                PROFILES.to_string(),
+                None,
+                if can_read {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            ),
             (
                 "POST",
                 PROFILES.to_string(),
@@ -583,7 +629,7 @@ async fn token_ceilings(app: &axum::Router, cookie: &str, path: &str) -> TestRes
             ("DELETE", path.to_string(), None, StatusCode::FORBIDDEN),
         ] {
             let payload = payload.map(|value| value.to_string());
-            let (status, _) = common::request_with_auth(
+            let (status, body) = common::request_with_auth(
                 app,
                 method,
                 &uri,
@@ -593,6 +639,13 @@ async fn token_ceilings(app: &axum::Router, cookie: &str, path: &str) -> TestRes
             )
             .await?;
             assert_eq!(status, expected, "Profile PAT {actions:?}: {method} {uri}");
+            if method == "GET" && uri == PROFILES && can_read {
+                let page: Value = serde_json::from_slice(&body)?;
+                assert_eq!(page["total"], 1);
+                let items = page["items"].as_array().ok_or("profile PAT page items")?;
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["id"], id);
+            }
         }
     }
     Ok(())
@@ -644,12 +697,13 @@ async fn module_type_profile_consumer(
         Some(cookie),
         "PUT",
         &path,
-        Some(json!({"description":"metadata"})),
+        Some(json!({"cooling_method":"liquid"})),
         StatusCode::OK,
     )
     .await?;
     assert_eq!(updated["profile_id"], profile["id"]);
     assert_eq!(updated["attribute_data"], json!({"ports":4}));
+    assert_eq!(updated["cooling_method"], "liquid");
     for invalid in [
         json!({"attribute_data":null}),
         json!({"attribute_data":{"ports":-1}}),
@@ -844,7 +898,7 @@ async fn profile_delete_consumer_lock_order(
     cookie: &str,
     manufacturer: &Value,
 ) -> TestResult {
-    use piping_backend::contexts::inventory::{
+    use piping_inventory_domain::inventory::{
         domain::{ModuleType, dcim::module_type::UpdateModuleType},
         infrastructure::persistence::repositories::dcim::{
             module_type_profile_repository::SqlxModuleTypeProfileRepository,
@@ -884,6 +938,7 @@ async fn profile_delete_consumer_lock_order(
         let repository = SqlxModuleTypeRepository::new(consumer_pool.clone());
         let created_id = Uuid::now_v7();
         jobs.spawn(async move {
+            let mut authorize = PermitAuthorizer;
             if operation == "update" {
                 // Omitted profile_id must resolve from the stored, locked type.
                 let changes = UpdateModuleType {
@@ -891,21 +946,24 @@ async fn profile_delete_consumer_lock_order(
                     ..Default::default()
                 };
                 let updated = repository
-                    .update(module_id, &changes, vec![])
+                    .update(module_id, &changes, vec![], &mut authorize)
                     .await?
                     .ok_or("missing consumer")?;
                 assert_eq!(updated.profile_id, Some(profile_id));
                 assert_eq!(updated.attribute_data, Some(json!({"ports":8})));
             } else {
                 repository
-                    .create(&ModuleType {
-                        id: created_id,
-                        manufacturer_id,
-                        model: "Queued profile consumer".into(),
-                        profile_id: Some(profile_id),
-                        attribute_data: Some(json!({"ports":2})),
-                        ..Default::default()
-                    })
+                    .create(
+                        &ModuleType {
+                            id: created_id,
+                            manufacturer_id,
+                            model: "Queued profile consumer".into(),
+                            profile_id: Some(profile_id),
+                            attribute_data: Some(json!({"ports":2})),
+                            ..Default::default()
+                        },
+                        &mut authorize,
+                    )
                     .await?;
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>("consumer")
@@ -913,12 +971,16 @@ async fn profile_delete_consumer_lock_order(
         wait_for_profile_graph_queue(pool, consumer_pid, gate_pid).await?;
         let repository = SqlxModuleTypeProfileRepository::new(delete_pool.clone());
         jobs.spawn(async move {
+            let mut authorize = PermitAuthorizer;
             let error = repository
-                .delete(profile_id)
+                .delete(profile_id, &mut authorize)
                 .await
                 .expect_err("referenced profile must refuse deletion");
             assert!(
-                matches!(&error, piping_backend::errors::AppError::DeleteBlocked(_)),
+                matches!(
+                    &error,
+                    piping_inventory_domain::errors::AppError::DeleteBlocked(_)
+                ),
                 "{error}"
             );
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>("delete")

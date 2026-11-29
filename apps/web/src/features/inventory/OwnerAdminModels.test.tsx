@@ -6,7 +6,8 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { PermissionsContext, requiresCapability } from "@/shared/auth/permissionsContext";
+import { RequireCapability } from "@/shared/auth/permissions";
 import EntityCreateEditor from "@/shared/forms/EntityCreateEditor";
 import EntityResourceEditorPage from "./EntityResourceEditorPage";
 import InventoryResources from "./InventoryResources";
@@ -22,16 +23,19 @@ import type * as directoryApi from "@/features/access-control/api";
 import IdentitySelection from "@/features/access-control/components/access/IdentitySelection";
 import type * as CustomFieldsApi from "./custom-fields-api";
 import type * as ConfigContextsApi from "./config-contexts-api";
+import type { InventoryListFieldsResponse } from "./list-fields-api";
+import { inventoryOrderingContext } from "./orderingContexts";
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), raw: vi.fn(), children: vi.fn(), definitions: vi.fn(), reveal: vi.fn(), context: vi.fn(), list: vi.fn(), all: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn(), users: vi.fn(), groups: vi.fn() }));
+const mocks = vi.hoisted(() => ({ get: vi.fn(), raw: vi.fn(), children: vi.fn(), definitions: vi.fn(), reveal: vi.fn(), context: vi.fn(), listFields: vi.fn(), list: vi.fn(), all: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn(), users: vi.fn(), groups: vi.fn() }));
 vi.mock("./api", async (original) => ({ ...await original<typeof inventoryApi>(), getResource: mocks.get, getResourceWithRaw: mocks.raw, listChildResourcesByRouteQuery: mocks.children, listResources: mocks.list, listResourcesForTable: mocks.list, listAllResources: mocks.all, createResource: mocks.create, updateResource: mocks.update, deleteResource: mocks.delete }));
+vi.mock("./list-fields-api", () => ({ listInventoryFields: mocks.listFields }));
 vi.mock("./custom-fields-api", async original => ({ ...await original<typeof CustomFieldsApi>(), listCustomFields: mocks.definitions, listChoiceSets: () => Promise.resolve({ items: [] }), revealEntityCustomFields: mocks.reveal }));
 vi.mock("./config-contexts-api", async original => ({ ...await original<typeof ConfigContextsApi>(), getRenderedConfigContext: mocks.context }));
 vi.mock("@/features/access-control/api", async (original) => ({ ...await original<typeof directoryApi>(), listAllUsers: mocks.users, listAllGroups: mocks.groups }));
 
 const owner: Resource = { id: "owner-1", name: "Operations", type: "owner", description: "Infrastructure", groupId: "group-1", users: ["user-1"], userGroups: ["identity-group-1"] };
 const loadOptions = () => [{ id: "group-1", name: "Infrastructure" }];
-const reader = { roles: [], isAdmin: false, can: (action: string) => action === "READ", canAny: () => true, hasRole: () => false };
+const reader = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action: string) => action === "READ", canAny: () => true, hasRole: () => false };
 function mount(children: ReactNode, readOnly = false, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(<QueryClientProvider client={client}>{readOnly ? <PermissionsContext.Provider value={reader}>{children}</PermissionsContext.Provider> : <AllPermissions>{children}</AllPermissions>}</QueryClientProvider>);
 }
@@ -64,6 +68,7 @@ function mountOwnerEditor(
 }
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.listFields.mockReset();
   mocks.users.mockResolvedValue([{ id: "user-1", username: "alice", email: "alice@example.test" }]);
   mocks.groups.mockResolvedValue([{ id: "identity-group-1", name: "Network team" }]);
   mocks.get.mockImplementation((entity: InventoryEntityKey) => entity === "Owners"
@@ -146,8 +151,9 @@ describe("persisted inventory detail", () => {
     expect(screen.getByText("Saved only on server")).toBeInTheDocument();
     expect(screen.getByText("0")).toBeInTheDocument();
     expect(screen.getByText("false")).toBeInTheDocument();
-    expect(screen.getByTitle("11111111-1111-4111-8111-111111111111")).toBeInTheDocument();
-    expect(mocks.raw).toHaveBeenCalledWith("Owners", "owner-1");
+    fireEvent.focus(screen.getByText("11111111…").parentElement!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("11111111-1111-4111-8111-111111111111");
+    expect(mocks.raw).toHaveBeenCalledWith("Owners", "owner-1", expect.any(AbortSignal));
     expect(mocks.list).not.toHaveBeenCalled();
     expect(mocks.all).not.toHaveBeenCalled();
     expect(screen.queryByRole("textbox")).toBeNull();
@@ -224,19 +230,22 @@ describe("persisted inventory detail", () => {
     mocks.raw.mockResolvedValue({ resource: { id: "site-1", name: "Site", type: "site" }, raw: { custom_fields: { flag: false, number: 0, hidden: "hidden value", secret: "untrusted plaintext", unknown: "unknown value", unset: null }, local_context_data: { site_flag: false } } });
     mountDetail("/inventory/resources/Sites/site-1");
     expect(await screen.findByText("Saved flag")).toBeInTheDocument();
-    expect(screen.getByText("false")).toBeInTheDocument();
-    expect(screen.getByText("0")).toBeInTheDocument();
-    expect(screen.getByText("****")).toBeInTheDocument();
+    const customFieldsSection = screen.getByRole("region", { name: "Custom Fields" });
+    expect(within(customFieldsSection).getByText("false")).toBeInTheDocument();
+    const savedZeroRow = within(customFieldsSection).getByText("Saved zero").closest("div");
+    expect(savedZeroRow).not.toBeNull();
+    expect(within(savedZeroRow!).getByText("0")).toBeInTheDocument();
+    expect(within(customFieldsSection).getByText("****")).toBeInTheDocument();
     expect(screen.queryByText(/hidden value|untrusted plaintext|unknown value|Unset field/)).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
     expect(mocks.reveal).not.toHaveBeenCalled();
     expect(screen.getByText(/Site Flag: false/)).toBeInTheDocument();
     mocks.reveal.mockRejectedValue(new ApiError({ status: 403, message: "private reveal detail" }));
-    fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
-    await screen.findByRole("alert");
+    fireEvent.click(within(customFieldsSection).getByRole("button", { name: "Reveal" }));
+    await within(customFieldsSection).findByRole("alert");
     expect(screen.queryByText("private reveal detail")).toBeNull();
-    expect(screen.getByText("****")).toBeInTheDocument();
+    expect(within(customFieldsSection).getByText("****")).toBeInTheDocument();
     expect(mocks.update).not.toHaveBeenCalled();
     mocks.reveal.mockResolvedValue({ secret: "authorized reveal value", hidden: "never display another field" });
     fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
@@ -247,16 +256,16 @@ describe("persisted inventory detail", () => {
     expect(screen.queryByText("authorized reveal value")).toBeNull();
   });
 
-  it("replaces read-only /edit custom/local-context authoring auxiliaries with the saved read body", async () => {
+  it("renders the saved read body instead of /edit authoring auxiliaries", async () => {
+    mocks.context.mockResolvedValue({ rendered: { merged: "inherited configuration" }, sources: [], local_context_data: { saved: true } });
     mocks.raw.mockResolvedValue({ resource: { id: "site-1", name: "Site", type: "site" }, raw: { local_context_data: { saved: true }, custom_fields: { unknown: "must not fall back to raw" } } });
-    mountOwnerEditor("Sites", { id: "site-1", name: "Site", type: "site" }, true);
-    await screen.findByText("Saved: true");
-    await screen.findByRole("heading", { level: 1, name: "Site" });
+    mountDetail("/inventory/resources/Sites/site-1");
+    expect(await screen.findByText("Saved: true")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: "Site" })).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByText("must not fall back to raw")).toBeNull();
-    expect(screen.getByText("Saved: true")).toBeInTheDocument();
     expect(mocks.get).not.toHaveBeenCalled();
     expect(mocks.update).not.toHaveBeenCalled();
   });
@@ -418,19 +427,35 @@ describe("Owner AdminModel native forms", () => {
     expect(screen.queryByText("raw directory failure")).not.toBeInTheDocument();
   });
 
-  it.each(["Owners", "Owner Groups"] as const)("renders %s read-only detail without save or inline creation", async (entity) => {
+  it("denies the inventory edit route to a reader without UPDATE INVENTORY", async () => {
     mocks.get.mockResolvedValue(owner);
-    mountOwnerEditor(entity, owner, true);
-    await screen.findByRole("heading", { level: 1, name: "Operations" });
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    mount(
+      <MemoryRouter initialEntries={["/inventory/resources/Owners/owner-1/edit"]}><Routes>
+        <Route
+          path="/inventory/resources/:entity/:id/edit"
+          element={<RequireCapability check={requiresCapability("UPDATE", "INVENTORY")}><EntityResourceEditorPage /></RequireCapability>}
+        />
+      </Routes></MemoryRouter>,
+      true,
+    );
+    // The editor is unreachable without the write grant, so no authoring
+    // affordance is rendered at all.
+    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Save Changes" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Create new/ })).not.toBeInTheDocument();
-    expect(screen.getByText("Infrastructure")).toBeInTheDocument();
-    if (entity === "Owners") expect(await screen.findByText("alice")).toBeInTheDocument();
-    else expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(mocks.get).not.toHaveBeenCalled();
   });
 
   it.each(CATEGORIZED_ENTITIES)("makes real registry %s View reachable independently of write support", async entity => {
+    const orderingContext = inventoryOrderingContext(entity);
+    mocks.listFields.mockImplementation((context: string): Promise<InventoryListFieldsResponse> => {
+      if (!orderingContext || context !== orderingContext) throw new Error("Unexpected inventory ordering context");
+      return Promise.resolve({
+        context,
+        fields: [{ field: "name", label_key: "name", label: "Name", value_type: "text", category_entity: null, filter_operators: [], sortable: true, filterable: true, searchable: true }],
+        ordering: [{ field: "name", direction: "asc" }],
+      });
+    });
     mocks.list.mockResolvedValue({ items: [{ id: "imported-1", name: "Imported record", type: "tag" }], total: 1, limit: 25, offset: 0 });
     mocks.raw.mockResolvedValue({ resource: { id: "imported-1", name: "Imported record", type: entity }, raw: { id: "imported-1", name: "Imported record" } });
     mount(<MemoryRouter initialEntries={[`/inventory/resources?entity=${encodeURIComponent(entity)}`]}><Routes>
@@ -438,6 +463,7 @@ describe("Owner AdminModel native forms", () => {
       <Route path="/inventory/resources/:entity/:id" element={<InventoryResourceDetailPage />} />
     </Routes></MemoryRouter>, true);
     await screen.findByText("Imported record");
+    if (orderingContext) expect(mocks.listFields).toHaveBeenCalledWith(orderingContext);
     fireEvent.keyDown(screen.getByRole("button", { name: "Actions: Imported record" }), { key: "Enter" });
     const view = await screen.findByRole("menuitem", { name: "View" });
     expect(view).toBeInTheDocument();
@@ -446,7 +472,7 @@ describe("Owner AdminModel native forms", () => {
     expect(inventoryResourceDetailHref(entity, "imported-1")).toBe(`/inventory/resources/${encodeURIComponent(entity)}/imported-1`);
     fireEvent.click(view);
     expect(await screen.findByRole("heading", { level: 1, name: "Imported record" })).toBeInTheDocument();
-    expect(mocks.raw).toHaveBeenCalledWith(entity, "imported-1");
+    expect(mocks.raw).toHaveBeenCalledWith(entity, "imported-1", expect.any(AbortSignal));
   });
 
   it("offers read-only native list/detail with no write affordances", async () => {

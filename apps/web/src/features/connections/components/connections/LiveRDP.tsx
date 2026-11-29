@@ -19,7 +19,6 @@ import {
 
 interface LiveRDPProps {
   websocketUrl: string;
-  token: string;
   readOnly?: boolean;
   /** VNC only: show a local crosshair until the session provides its own cursor. */
   fallbackCursor?: boolean;
@@ -57,7 +56,6 @@ function readContainerSize(container: HTMLElement): { width: number; height: num
  */
 const LiveRDP = ({
   websocketUrl,
-  token,
   readOnly = false,
   fallbackCursor = false,
   isActive,
@@ -155,7 +153,6 @@ const LiveRDP = ({
       const adapter = attachRdpViewer({
         container,
         url: websocketUrl,
-        token,
         readOnly,
         fallbackCursor,
         // In actual-size mode the connection config chooses the remote size;
@@ -226,7 +223,7 @@ const LiveRDP = ({
       if (!readOnly) callbacksRef.current.onFilesystem?.(null);
       if (!readOnly) callbacksRef.current.onClipboardControllerChange?.(null);
     };
-  }, [applyViewport, fallbackCursor, readOnly, requestRemoteSize, token, websocketUrl]);
+  }, [applyViewport, fallbackCursor, readOnly, requestRemoteSize, websocketUrl]);
 
   useEffect(() => {
     if (!isActive) {

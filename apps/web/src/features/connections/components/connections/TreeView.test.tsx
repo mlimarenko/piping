@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import "@/shared/i18n";
 import { afterEach, beforeEach, vi } from "vitest";
 import TreeView from "./TreeView";
-import { DEFAULT_TREE_CONFIG, type TreeConfig } from "./treeConfig";
+import { DEFAULT_TREE_CONFIG, type TreeConfig } from "@/shared/settings/treeConfig";
 import { treeCollapseScope } from "./treeCollapseState";
 import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 import type { ConnectionTarget } from "@/shared/api/types";
@@ -69,6 +69,8 @@ const playbookApiMock = vi.hoisted(() => ({
 
 vi.mock("@/features/connections/hooks", () => ({
   connectionLaunchOptionsQueryKey: (hostId: string) => ["connections", "launch-options", hostId],
+  fetchCurrentConnectionLaunchOptions: async (_client: QueryClient, hostId: string) =>
+    useConnectionLaunchOptionsMock(hostId, { enabled: true }).data,
   useConnectionLaunchOptions: (
     hostId: string,
     options?: { enabled?: boolean; staleTime?: number },
@@ -121,8 +123,45 @@ function renderTree(ui: ReactElement) {
   };
 }
 
+function gapInPixels(gap: string, rootFontSize: number): number {
+  const match = /^(\d+(?:\.\d+)?)(px|rem)$/.exec(gap);
+  if (!match) throw new Error(`Unsupported computed gap: ${gap}`);
+  return Number(match[1]) * (match[2] === "rem" ? rootFontSize : 1);
+}
+
 describe("TreeView", () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it("normalizes computed pixel and root-relative gaps", () => {
+    expect(gapInPixels("8px", 16)).toBe(8);
+    expect(gapInPixels("0.5rem", 16)).toBe(8);
+    expect(() => gapInPixels("normal", 16)).toThrow();
+  });
+
+  it("shows host details on focus without a browser title on the trigger", async () => {
+    const host = { ...hosts[0]!, role: "Recorder", primaryIp: "10.10.5.88" };
+    renderTree(<TreeView hosts={[host]} selectedHost={null} onSelectHost={vi.fn()} onConnect={vi.fn()} config={DEFAULT_TREE_CONFIG} />);
+
+    const trigger = screen.getByText(host.name);
+    expect(trigger.closest("[title]")).toBeNull();
+    fireEvent.focus(trigger);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent(host.name);
+    expect(tooltip).toHaveTextContent("Recorder");
+    expect(tooltip).toHaveTextContent("10.10.5.88");
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
+  });
+
+  it("shows inventory status through the shared hint without a browser title", async () => {
+    const host: ConnectionTarget = { ...hosts[0]!, status: "active" };
+    renderTree(<TreeView hosts={[host]} selectedHost={null} onSelectHost={vi.fn()} onConnect={vi.fn()} config={DEFAULT_TREE_CONFIG} />);
+
+    const status = screen.getByLabelText(/inventory:/i);
+    expect(status).not.toHaveAttribute("title");
+    fireEvent.focus(status);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/inventory:/i);
+  });
 
   it("waits for the tree configuration before revealing through its saved groups", async () => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
@@ -186,15 +225,22 @@ describe("TreeView", () => {
       order: ["region", "site", "tenant", "role", "platform", "deviceType", "cluster"],
     };
     renderTree(
-      <TreeView hosts={[host]} selectedHost={null} onSelectHost={vi.fn()}
-        onConnect={vi.fn()} config={config} bulkSelectionMode={bulkSelectionMode} />,
+      <>
+        <style>{"html { font-size: 16px; }"}</style>
+        <TreeView hosts={[host]} selectedHost={null} onSelectHost={vi.fn()}
+          onConnect={vi.fn()} config={config} bulkSelectionMode={bulkSelectionMode} />
+      </>,
     );
+    const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+    expect(rootFontSize).toBe(16);
     const names = ["Europe", "Berlin", "North tenant", "Router", "Junos", "MX", "Primary cluster", host.name];
-    const indents = names.map((name) => {
+    const indents = names.map((name, index) => {
       const label = screen.getByText(name);
       const row = label.closest<HTMLElement>(".connection-tree-row")!;
-      expect(getComputedStyle(row).columnGap).toBe("0.5rem");
-      expect(getComputedStyle(label.parentElement!).columnGap).toBe("0.5rem");
+      expect(gapInPixels(getComputedStyle(row).columnGap, rootFontSize)).toBe(rootFontSize / 2);
+      if (index < names.length - 1) {
+        expect(gapInPixels(getComputedStyle(label.closest("button")!).columnGap, rootFontSize)).toBe(rootFontSize / 2);
+      }
       return Number.parseFloat(row.style.paddingLeft);
     });
     expect(indents.slice(1).map((indent, index) => indent - indents[index]!))
@@ -355,7 +401,7 @@ describe("TreeView", () => {
         }
         : undefined,
       dataUpdatedAt: options?.enabled === true ? Number.MAX_SAFE_INTEGER : 0,
-      isPending: options?.enabled === true,
+      isPending: options?.enabled !== true,
       isError: false,
     }));
   });
@@ -506,7 +552,55 @@ describe("TreeView", () => {
     expect(onSelectNode).not.toHaveBeenCalled();
   });
 
-  it("expands search results without overwriting saved collapsed branches", async () => {
+  it("keeps unknown search hits under their own ancestor instead of dropping them", async () => {
+    const groupedHosts = [
+      { ...hosts[0]!, name: "known-host", platform: "Linux" },
+      { ...hosts[1]!, name: "unknown-host", platform: undefined },
+    ];
+    const config: TreeConfig = { ...DEFAULT_TREE_CONFIG, mode: "custom", order: ["platform"], includeUnknown: false };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = () => (
+      <QueryClientProvider client={client}><TooltipProvider>
+        <TreeView hosts={groupedHosts} selectedHost={null} onSelectHost={() => {}} onConnect={() => {}} config={config} searchActive />
+      </TooltipProvider></QueryClientProvider>
+    );
+    const { rerender } = render(tree());
+    expect(screen.getByText("known-host")).toBeInTheDocument();
+    expect(screen.getByText("unknown-host")).toBeInTheDocument();
+    // The hit without a platform keeps a visible ancestor instead of vanishing,
+    // so the rendered rows still match the server total.
+    const rows = Array.from(document.querySelectorAll(".connection-tree-row")).map((row) => row.textContent ?? "");
+    expect(rows.some((text) => text.includes("—"))).toBe(true);
+    rerender(<QueryClientProvider client={client}><TooltipProvider>
+      <TreeView hosts={groupedHosts} selectedHost={null} onSelectHost={() => {}} onConnect={() => {}} config={config} />
+    </TooltipProvider></QueryClientProvider>);
+    await waitFor(() => expect(screen.queryByText("unknown-host")).not.toBeInTheDocument());
+    expect(screen.getByText("known-host")).toBeInTheDocument();
+    expect(settingsMock.setValue).not.toHaveBeenCalled();
+    expect(config.includeUnknown).toBe(false);
+  });
+
+  it("keeps every match under its ancestors in server rank order", () => {
+    const ranked = [
+      { ...hosts[0]!, name: "A1-exact", site: "West" },
+      { ...hosts[1]!, name: "B2-exact", site: "East" },
+      { ...hosts[0]!, id: testUuid("host-3"), name: "A3-IP-substring", site: "West" },
+    ];
+    renderTree(<TreeView hosts={ranked} selectedHost={null} onSelectHost={() => {}} onConnect={() => {}}
+      config={{ ...DEFAULT_TREE_CONFIG, mode: "custom", order: ["site"], includeUnknown: false }} searchActive />);
+    const rows = Array.from(document.querySelectorAll(".connection-tree-row")).map((row) => row.textContent ?? "");
+    const order = ["A1-exact", "A3-IP-substring", "B2-exact"].map((name) => rows.findIndex((text) => text.includes(name)));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect(order).toEqual([...order].sort((left, right) => left - right));
+    // West opens first because it holds the best-ranked match; both ancestors are
+    // visible, and the group order is not rewritten alphabetically.
+    expect(rows.findIndex((text) => text.includes("West"))).toBeLessThan(order[0]!);
+    expect(rows.findIndex((text) => text.includes("East"))).toBeLessThan(order[2]!);
+    expect(screen.queryByRole("button", { name: /Collapse (West|East)/ })).not.toBeInTheDocument();
+    expect(settingsMock.setValue).not.toHaveBeenCalled();
+  });
+
+  it("opens ancestors for a request and restores the saved collapse state on clear", async () => {
     const groupedHosts: ConnectionTarget[] = [
       {
         id: testUuid("host-1"),
@@ -562,6 +656,7 @@ describe("TreeView", () => {
 
     rerender(renderSearchTree([groupedHosts[0]!], true));
     expect(screen.getByText("alpha-search-target")).toBeInTheDocument();
+    expect(screen.getByText("Europe")).toBeInTheDocument();
 
     rerender(renderSearchTree(groupedHosts, false));
     await waitFor(() => {
@@ -584,7 +679,22 @@ describe("TreeView", () => {
     expect(screen.queryByText("active")).not.toBeInTheDocument();
   });
 
-  it("enables launch options on host row hover before selection", () => {
+  it("omits the inventory indicator when the target has no inventory status", () => {
+    renderTree(
+      <TreeView
+        hosts={[hosts[0]!, { ...hosts[1]!, status: undefined }]}
+        selectedHost={null}
+        onSelectHost={() => {}}
+        onConnect={() => {}}
+        config={DEFAULT_TREE_CONFIG}
+      />,
+    );
+
+    expect(screen.getAllByRole("img", { name: /Inventory|Инвентар/i })).toHaveLength(1);
+    expect(screen.getByText(hosts[1]!.name)).toBeInTheDocument();
+  });
+
+  it("enables launch options on host row hover before selection", async () => {
     const onSelectHost = vi.fn();
     renderTree(
       <TreeView
@@ -598,11 +708,12 @@ describe("TreeView", () => {
 
     expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!);
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
-  it("enables launch options on host row focus before selection", () => {
+  it("enables launch options on host row focus before selection", async () => {
     const onSelectHost = vi.fn();
     renderTree(
       <TreeView
@@ -616,11 +727,46 @@ describe("TreeView", () => {
 
     expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
     fireEvent.focus(screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!);
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
-  it("enables quick-access launch options only after row action intent", () => {
+  it("does not inherit a settled pointer intent on a quick re-entry", async () => {
+    vi.useFakeTimers();
+    try {
+      const onSelectHost = vi.fn();
+      renderTree(
+        <TreeView
+          hosts={[hosts[0]!]}
+          selectedHost={null}
+          onSelectHost={onSelectHost}
+          onConnect={() => {}}
+          config={DEFAULT_TREE_CONFIG}
+        />,
+      );
+      const row = screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!;
+
+      fireEvent.pointerEnter(row);
+      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+      await act(async () => { vi.advanceTimersByTime(250); await Promise.resolve(); });
+      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+
+      fireEvent.pointerLeave(row);
+      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+
+      // Re-entry is a new intent; it must serve its own 200 ms window even when
+      // the wall clock moves backwards to the previous intent's tick.
+      vi.setSystemTime(new Date(Date.now() - 1000));
+      fireEvent.pointerEnter(row);
+      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+      await act(async () => { vi.advanceTimersByTime(250); await Promise.resolve(); });
+      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enables quick-access launch options only after row action intent", async () => {
     const onSelectHost = vi.fn();
     const onConnect = vi.fn();
     renderTree(
@@ -635,7 +781,9 @@ describe("TreeView", () => {
 
     expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByRole("menuitem", { name: /SSH.*root/i }));
 
@@ -692,14 +840,15 @@ describe("TreeView", () => {
       />,
     );
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
+    expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /RDP as GRAD/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /RDP as Сервер — RDP/i })).not.toBeInTheDocument();
     expect(onConnect).not.toHaveBeenCalled();
   });
 
-  it("uses personal RDP credentials behind the configured server quick action", () => {
+  it("uses personal RDP credentials behind the configured server quick action", async () => {
     const onConnect = vi.fn();
     useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
       data: options?.enabled
@@ -747,20 +896,21 @@ describe("TreeView", () => {
       />,
     );
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
-    fireEvent.click(screen.getByRole("menuitem", { name: /RDP.*Сервер — RDP/i }));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    expect(screen.queryByRole("button", { name: "Other connection options" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
 
     expect(screen.queryByRole("button", { name: /RDP as GRAD/i })).not.toBeInTheDocument();
-    expect(onConnect).toHaveBeenCalledWith(
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(
       hosts[0],
       "rdp",
       "rdp-grad",
       "m.limarenko@grad.net",
-    );
+    ));
   });
 
-  it("uses launch-ready shared RDP credentials in quick access when they exist", () => {
+  it("uses launch-ready shared RDP credentials in quick access when they exist", async () => {
     const onConnect = vi.fn();
     useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
       data: options?.enabled
@@ -809,8 +959,9 @@ describe("TreeView", () => {
       />,
     );
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Other connection options" }), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByRole("menuitem", { name: /RDP.*Сервер — RDP/i }));
 
     expect(screen.queryByRole("button", { name: /RDP as GRAD/i })).not.toBeInTheDocument();
@@ -864,8 +1015,9 @@ describe("TreeView", () => {
       />,
     );
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
     const playbookButton = await screen.findByRole("menuitem", {
       name: "Playbook · Collect inventory",
@@ -885,7 +1037,7 @@ describe("TreeView", () => {
     expect(onConnect).not.toHaveBeenCalled();
   });
 
-  it("still enables quick-access query on intent when cached launch options exist", () => {
+  it("still enables quick-access query on intent when cached launch options exist", async () => {
     const staleOptions = {
       hostId: "host-1",
       protocols: [
@@ -917,12 +1069,12 @@ describe("TreeView", () => {
     );
     client.setQueryData(["connections", "launch-options", "host-1"], staleOptions);
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
   });
 
-  it("does not expose cached app quick-access actions before fresh intent data resolves", () => {
+  it("does not expose cached app quick-access actions before fresh intent data resolves", async () => {
     const cachedOptions = {
       hostId: "host-1",
       protocols: [
@@ -960,17 +1112,17 @@ describe("TreeView", () => {
     );
     client.setQueryData(["connections", "launch-options", "host-1"], cachedOptions);
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", {
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", {
       enabled: true,
-    });
+    }));
     expect(screen.queryByRole("button", { name: /APP as old web/i })).not.toBeInTheDocument();
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
     expect(screen.getByRole("menuitem", { name: /SSH.*root/i })).toBeInTheDocument();
   });
 
-  it("does not treat React Query cached app launch data as fresh after hover", () => {
+  it("does not treat React Query cached app launch data as fresh after hover", async () => {
     const cachedOptions = {
       hostId: "host-1",
       protocols: [
@@ -994,7 +1146,7 @@ describe("TreeView", () => {
     useConnectionLaunchOptionsMock.mockImplementation((_hostId, options) => ({
       data: options?.enabled ? cachedOptions : undefined,
       dataUpdatedAt: Date.now() - 60_000,
-      isPending: options?.enabled === true,
+      isPending: options?.enabled !== true,
       isError: false,
     }));
 
@@ -1014,9 +1166,12 @@ describe("TreeView", () => {
       />,
     );
 
-    fireEvent.pointerEnter(screen.getByTestId("quick-access-host-1"));
+    fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    expect(screen.queryByRole("button", { name: /APP as old web/i })).not.toBeInTheDocument();
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", {
+      enabled: true,
+    }));
+    expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();
   });
 
   it("keeps bulk tree selection separate from selecting the inspector node", () => {

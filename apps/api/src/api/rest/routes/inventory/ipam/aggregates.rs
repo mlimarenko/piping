@@ -1,7 +1,11 @@
 //! Aggregate REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `AggregateRepository` on `AppState`.
+//! `AggregateRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate, the hydrated RIR and tenant names are each gated by
+//! their own class's read scope, and every mutation is decided by the canonical
+//! authorizer inside the repository's write transaction — no coarse Inventory
+//! preflight stands in for a per-object decision.
 
 use axum::{
     Extension, Json,
@@ -12,23 +16,36 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
-use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::aggregate_repository::AggregateListParams;
-use crate::contexts::inventory::infrastructure::persistence::{
-    AGGREGATE_COLUMNS, AggregateListItem, AggregateRecord, AggregateRepository,
-    BulkAggregateResult, NewAggregate, UpdateAggregate,
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
+use crate::app::AppState;
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::aggregate_repository::{
+    AGGREGATE_CONTENT_TYPE, AGGREGATE_RIR_LABEL_CONTENT_TYPE, AGGREGATE_TENANT_LABEL_CONTENT_TYPE,
+    AggregateLabelVisibility, AggregateListParams,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    AGGREGATE_COLUMNS, AggregateListItem, AggregateRecord, AggregateRepository, BulkCreateResult,
+    NewAggregate, UpdateAggregate,
+};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_uuid};
 
 /// Query parameters for aggregate listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -59,8 +76,10 @@ pub struct AggregateUpdatePayload {
     pub prefix: Option<String>,
     pub rir_id: Option<Uuid>,
     /// Pass `null` explicitly to clear the tenant association.
+    #[serde(default, deserialize_with = "super::super::native::owners::present")]
     pub tenant_id: Option<Option<Uuid>>,
     /// Pass `null` explicitly to clear the added date.
+    #[serde(default, deserialize_with = "super::super::native::owners::present")]
     pub date_added: Option<Option<chrono::NaiveDate>>,
     pub description: Option<String>,
     pub comments: Option<String>,
@@ -87,8 +106,8 @@ pub struct AggregateResponse {
     pub tags: Vec<String>,
 }
 
-/// Hydrated aggregate list item — extends `AggregateResponse` with rir/tenant
-/// names for the collection list endpoint.
+/// Hydrated aggregate list item — extends `AggregateResponse` with the RIR and
+/// tenant names for the collection list endpoint.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AggregateListItemResponse {
     pub id: Uuid,
@@ -148,11 +167,86 @@ fn map_aggregate(record: AggregateRecord) -> AggregateResponse {
     }
 }
 
-fn map_bulk_aggregate_result(result: BulkAggregateResult) -> BulkAggregateResponse {
+fn map_bulk_aggregate_result(result: BulkCreateResult<AggregateRecord>) -> BulkAggregateResponse {
     BulkAggregateResponse {
         created: result.created.into_iter().map(map_aggregate).collect(),
         errors: result.errors,
     }
+}
+
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `ipam.aggregate` declares no
+/// attribute keys today; deriving keeps a future typed key from being silently
+/// dropped from the read predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one aggregate read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn aggregate_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(AGGREGATE_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(state, context, AGGREGATE_CONTENT_TYPE, &facets)
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The label scopes of one aggregate collection read. Each label class is
+/// decided on its own through the canonical association helper, so a grant for
+/// an aggregate never renders a RIR or tenant name the caller cannot read.
+#[derive(Default)]
+struct AggregateLabelScopes {
+    rir: Option<VisibilityPredicate>,
+    tenant: Option<VisibilityPredicate>,
+}
+
+impl AggregateLabelScopes {
+    fn borrow(&self) -> AggregateLabelVisibility<'_> {
+        AggregateLabelVisibility {
+            rir: self.rir.as_ref(),
+            tenant: self.tenant.as_ref(),
+        }
+    }
+}
+
+async fn aggregate_label_scopes(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<AggregateLabelScopes, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let rir = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        AGGREGATE_RIR_LABEL_CONTENT_TYPE,
+    )
+    .await?;
+    let tenant = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        AGGREGATE_TENANT_LABEL_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(AggregateLabelScopes {
+        rir: (!rir.is_always()).then_some(rir),
+        tenant: (!tenant.is_always()).then_some(tenant),
+    })
 }
 
 /// List aggregates.
@@ -162,7 +256,7 @@ fn map_bulk_aggregate_result(result: BulkAggregateResult) -> BulkAggregateRespon
     tag = "inventory",
     params(AggregateListQuery),
     responses(
-        (status = 200, description = "Aggregates", body = InventoryListEnvelope<AggregateListItemResponse>),
+        (status = 200, description = "Aggregates; the RIR and tenant names are null unless the caller may read that referenced row", body = InventoryListEnvelope<AggregateListItemResponse>),
         (status = "4XX", description = "Aggregate list request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Aggregate list failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
@@ -175,16 +269,14 @@ pub async fn list_aggregates(
     Query(query): Query<AggregateListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match aggregate_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let labels = match aggregate_label_scopes(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -212,8 +304,12 @@ pub async fn list_aggregates(
             offset: query.offset,
             rir_ids: &rir_ids,
             tenant_ids: &tenant_ids,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
+            visibility: visibility.as_ref(),
+            labels: labels.borrow(),
         })
         .await
     {
@@ -244,7 +340,7 @@ pub async fn list_aggregates(
         ("id" = String, Path, description = "Aggregate id"),
     ),
     responses(
-        (status = 200, description = "Aggregate", body = AggregateResponse),
+        (status = 200, description = "Aggregate; a row outside the caller's predicate is reported as not found", body = AggregateResponse),
         (status = 404, description = "Aggregate not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "4XX", description = "Aggregate get request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Aggregate get failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
@@ -258,24 +354,38 @@ pub async fn get_aggregate(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match aggregate_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.aggregates.get_by_id(id).await {
+    match state
+        .repositories
+        .aggregates
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_aggregate(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Aggregate not found".to_string())),
         Err(error) => handle_app_error(error),
+    }
+}
+
+/// The candidate one payload describes. `prefix` stays the request's spelling:
+/// the `cidr` column and the stored-row read-back decide what the API returns.
+fn build_new_aggregate(payload: AggregateCreatePayload) -> NewAggregate {
+    NewAggregate {
+        id: Uuid::now_v7(),
+        prefix: payload.prefix,
+        rir_id: payload.rir_id,
+        tenant_id: payload.tenant_id,
+        date_added: payload.date_added,
+        description: payload.description,
+        comments: payload.comments,
+        owner_id: None,
     }
 }
 
@@ -299,29 +409,15 @@ pub async fn create_aggregate(
     EnvelopeJson(payload): EnvelopeJson<AggregateCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
+    let mut access = MutationAccess::new(&state, &request_context);
+    let new_aggregate = build_new_aggregate(payload);
+
+    match state
+        .repositories
+        .aggregates
+        .create(&new_aggregate, &mut access)
+        .await
     {
-        return handle_app_error(error);
-    }
-
-    let new_aggregate = NewAggregate {
-        id: Uuid::now_v7(),
-        prefix: payload.prefix,
-        rir_id: payload.rir_id,
-        tenant_id: payload.tenant_id,
-        date_added: payload.date_added,
-        description: payload.description,
-        comments: payload.comments,
-        owner_id: None,
-    };
-
-    match state.repositories.aggregates.create(&new_aggregate).await {
         Ok(record) => (StatusCode::CREATED, Json(map_aggregate(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -352,16 +448,7 @@ pub async fn update_aggregate(
     EnvelopeJson(payload): EnvelopeJson<AggregateUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut access = MutationAccess::new(&state, &request_context);
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -376,7 +463,12 @@ pub async fn update_aggregate(
         comments: payload.comments,
     };
 
-    match state.repositories.aggregates.update(id, &changes).await {
+    match state
+        .repositories
+        .aggregates
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_aggregate(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Aggregate not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -405,23 +497,16 @@ pub async fn delete_aggregate(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut access = MutationAccess::new(&state, &request_context);
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.aggregates.delete(id).await {
+    match state.repositories.aggregates.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -445,33 +530,18 @@ pub async fn bulk_create_aggregates(
     EnvelopeJson(payload): EnvelopeJson<AggregateBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
+
+    // The whole request is deserialized before the item savepoints start: an
+    // empty batch is a request error, not an empty partial result.
+    let items: Vec<NewAggregate> = payload.items.into_iter().map(build_new_aggregate).collect();
+
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .aggregates
+        .bulk_create(&items, &mut access)
+        .await
     {
-        return handle_app_error(error);
-    }
-
-    let items: Vec<NewAggregate> = payload
-        .items
-        .into_iter()
-        .map(|p| NewAggregate {
-            id: Uuid::now_v7(),
-            prefix: p.prefix,
-            rir_id: p.rir_id,
-            tenant_id: p.tenant_id,
-            date_added: p.date_added,
-            description: p.description,
-            comments: p.comments,
-            owner_id: None,
-        })
-        .collect();
-
-    match state.repositories.aggregates.bulk_create(&items).await {
         Ok(result) => (StatusCode::OK, Json(map_bulk_aggregate_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

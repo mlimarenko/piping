@@ -12,9 +12,8 @@ pub use metrics::{
     ProxyLinkMetricsResponse, ProxyMetricsResponse, ProxyMetricsSample, ProxyRuntimePresence,
 };
 pub use shared_secret_provider::{
-    EnvProxySharedSecretProvider, PROXY_NODE_ID_ENV_KEY, PROXY_NODE_SECRET_ENV_KEY,
-    ProxyCredential, ProxySharedSecretProvider, StaticProxySharedSecretProvider,
-    generate_proxy_secret_material,
+    EnvProxySharedSecretProvider, ProxyCredential, ProxySharedSecretProvider,
+    StaticProxySharedSecretProvider, generate_proxy_secret_material,
 };
 pub use ws_token::{
     ProxyWsMode, ProxyWsTokenPayload, create_proxy_observer_ws_token, create_proxy_ws_token,

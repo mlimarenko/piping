@@ -201,7 +201,7 @@ pub(super) async fn host_vnc_capture(
     let bytes = capture.image_bytes.len();
     let inline_image_included = include_image && bytes <= max_inline_bytes;
 
-    let blob = crate::storage::cache::mcp_capture::McpCaptureBlob {
+    let blob = piping_inventory_domain::cache::mcp_capture::McpCaptureBlob {
         capture_id: capture_id.clone(),
         target_id: target_id.to_string(),
         session_id: session_id.to_string(),
@@ -218,14 +218,18 @@ pub(super) async fn host_vnc_capture(
         expires_at: expires_at.to_rfc3339(),
     };
     let mut redis = state.redis.clone();
-    crate::storage::cache::mcp_capture::put(&mut redis, &blob, MCP_VNC_CAPTURE_TTL_SECONDS)
-        .await
-        .map_err(|error| {
-            HostSshToolError::new(
-                "CAPTURE_STORE_FAILED",
-                format!("Failed to persist VNC capture resource: {error}"),
-            )
-        })?;
+    piping_inventory_domain::cache::mcp_capture::put(
+        &mut redis,
+        &blob,
+        MCP_VNC_CAPTURE_TTL_SECONDS,
+    )
+    .await
+    .map_err(|error| {
+        HostSshToolError::new(
+            "CAPTURE_STORE_FAILED",
+            format!("Failed to persist VNC capture resource: {error}"),
+        )
+    })?;
 
     let mut metadata = json!({
         "session_id": session_id.to_string(),
@@ -627,32 +631,43 @@ pub(super) fn parse_uuid_value(value: &str, field: &str) -> Result<Uuid, HostSsh
         HostSshToolError::new("INVALID_ARGUMENTS", format!("Invalid {field}: {error}"))
     })
 }
-pub(super) fn host_visual_app_error(error: crate::errors::AppError) -> HostSshToolError {
+pub(super) fn host_visual_app_error(
+    error: piping_inventory_domain::errors::AppError,
+) -> HostSshToolError {
     // See `host_ssh_app_error`: raw text classifies, `client_safe_message`
     // decides what leaves the process.
     let raw = error.to_string();
     let (code, category, retryable, retry_after_ms) = match &error {
-        crate::errors::AppError::Validation(message)
+        piping_inventory_domain::errors::AppError::Validation(message)
             if message.contains("RDP visual observe-act") =>
         {
             return HostSshToolError::new("UNSUPPORTED_PROTOCOL", message.clone());
         }
-        crate::errors::AppError::Auth(_) => ("AUTHENTICATION_REQUIRED", "auth_failed", false, None),
-        crate::errors::AppError::Forbidden(_) => ("FORBIDDEN", "permission_denied", false, None),
-        crate::errors::AppError::NotFound(_) => ("NOT_FOUND", "not_found", false, None),
-        crate::errors::AppError::Validation(_)
-        | crate::errors::AppError::ValidationJson(_)
-        | crate::errors::AppError::ValidationUuid(_) => {
+        piping_inventory_domain::errors::AppError::Auth(_) => {
+            ("AUTHENTICATION_REQUIRED", "auth_failed", false, None)
+        }
+        piping_inventory_domain::errors::AppError::Forbidden(_) => {
+            ("FORBIDDEN", "permission_denied", false, None)
+        }
+        piping_inventory_domain::errors::AppError::NotFound(_) => {
+            ("NOT_FOUND", "not_found", false, None)
+        }
+        piping_inventory_domain::errors::AppError::Validation(_)
+        | piping_inventory_domain::errors::AppError::ValidationJson(_)
+        | piping_inventory_domain::errors::AppError::ValidationUuid(_) => {
             ("INVALID_ARGUMENTS", "invalid_arguments", false, None)
         }
-        crate::errors::AppError::Conflict(_) => ("CONFLICT", "conflict", false, None),
-        crate::errors::AppError::PayloadTooLarge(_) => {
+        piping_inventory_domain::errors::AppError::Conflict(_) => {
+            ("CONFLICT", "conflict", false, None)
+        }
+        piping_inventory_domain::errors::AppError::PayloadTooLarge(_) => {
             ("PAYLOAD_TOO_LARGE", "payload_too_large", false, None)
         }
-        crate::errors::AppError::TooManyRequests(_) => {
+        piping_inventory_domain::errors::AppError::TooManyRequests(_) => {
             ("TOO_MANY_REQUESTS", "rate_limited", true, Some(1_000))
         }
-        crate::errors::AppError::External(_) | crate::errors::AppError::ExternalSource(_) => {
+        piping_inventory_domain::errors::AppError::External(_)
+        | piping_inventory_domain::errors::AppError::ExternalSource(_) => {
             classify_visual_external_error(raw.as_str())
         }
         _ => ("HOST_VISUAL_FAILED", "visual_failed", false, None),

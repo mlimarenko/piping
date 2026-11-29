@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
+import { CONTROL_HEIGHT } from "@/shared/ui-primitives/controlSize";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import {
   CommandPickerContent,
@@ -22,6 +23,8 @@ export interface MultiSelectProps<TId extends string = string> {
   searchPlaceholder?: string;
   emptyText?: string;
   disabled?: boolean;
+  /** Id of the trigger, for a field label that points at it. */
+  id?: string;
   triggerClassName?: string;
   "aria-label"?: string;
   description?: string;
@@ -42,6 +45,7 @@ function MultiSelect<TId extends string = string>({
   searchPlaceholder,
   emptyText,
   disabled,
+  id,
   triggerClassName,
   description,
   ...rest
@@ -76,11 +80,13 @@ function MultiSelect<TId extends string = string>({
         type="button"
         variant="field"
         role="combobox"
+        id={id}
         aria-expanded={open}
         aria-label={rest["aria-label"]}
         disabled={disabled}
         className={cn(
-          "h-9 w-full min-w-0 justify-between text-sm font-normal",
+          "w-full min-w-0 justify-between text-sm font-normal",
+          CONTROL_HEIGHT,
           value.length === 0 && "text-muted-foreground",
           triggerClassName,
         )}

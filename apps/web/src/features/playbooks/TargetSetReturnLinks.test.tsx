@@ -17,10 +17,12 @@ vi.mock("./api", () => ({
   getJobTemplate: api.getJob, updateJobTemplate: api.updateJob, createJobTemplate: api.createJob,
   getSchedule: api.getSchedule, updatePlaybookSchedule: api.updateSchedule, createPlaybookSchedule: api.createSchedule,
   previewPlaybookTargetSet: vi.fn(),
+  previewTargetSelector: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 50, truncated: false }),
+  getBuiltinInventoryJob: vi.fn().mockResolvedValue({ available: false, template_id: null, slug: "system-auto-update-inventory" }),
 }));
 vi.mock("@/features/connections/api", () => ({ CONNECTION_TARGETS_QUERY_KEY: ["test", "connection-targets"], listConnectionTargets: vi.fn().mockResolvedValue({ items: [] }) }));
 
-const job = { id: "job-1", name: "Saved job", project_id: "project", workdir: ".", playbook_paths: ["site.yml"], revision: { kind: "current" }, inventory: { kind: "managed", target_set_id: "targets" }, execution_environment_id: "environment", options: { argv: [], extra_vars: {}, env: {}, secret_refs: {}, timeout_seconds: 60 } };
+const job = { id: "job-1", enabled: true, name: "Saved job", project_id: "project", workdir: ".", playbook_paths: ["site.yml"], revision: { kind: "current" }, inventory: { kind: "managed", target_set_id: "targets" }, execution_environment_id: "environment", options: { argv: [], extra_vars: {}, env: {}, secret_refs: {}, timeout_seconds: 60 } };
 const schedule = { id: "schedule-1", name: "Nightly", template_id: "job-1", owner_user_id: "delegator", targets: { kind: "dynamic", selector: { target_kind: ["custom"], source_kind: ["device"], custom: true } }, cron_expression: "0 3 * * *", timezone: "UTC", concurrency_policy: "skip_if_running", misfire_policy: "fire_once", enabled: true, metadata: {}, created_at: "", updated_at: "" };
 
 function Destination() {
@@ -81,7 +83,7 @@ describe("target-set return flow from the automation editors", () => {
 
   it("hides the create action without the target-set create permission", async () => {
     api.getJob.mockResolvedValue(job);
-    const readable: PermissionsValue = { roles: [], isAdmin: false, can: (action, resource) => resource !== "PLAYBOOK_TARGET_SET" || action === "READ", canAny: (resource, actions) => actions.some(action => resource !== "PLAYBOOK_TARGET_SET" || action === "READ"), hasRole: () => false };
+    const readable: PermissionsValue = { roles: [], userId: null, scopeKey: "test:target-set-return", isAdmin: false, can: (action, resource) => resource !== "PLAYBOOK_TARGET_SET" || action === "READ", canAny: (resource, actions) => actions.some(action => resource !== "PLAYBOOK_TARGET_SET" || action === "READ"), hasRole: () => false };
     mount("/playbooks/jobs/job-1/edit", <JobTemplateEditorPage />, readable);
     await screen.findByRole("textbox", { name: /^name$/i });
     expect(screen.getByRole("button", { name: "Target sets" })).toBeInTheDocument();

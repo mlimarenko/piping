@@ -33,7 +33,7 @@ const baseFlow = (overrides: Record<string, unknown> = {}) => ({
 
 function mount(path = "/inventory/dataflows/flow-1/edit", writable = true) {
   return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ" || writable, canAny: () => writable, hasRole: () => false }}>
+    <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: `test:writable:${String(writable)}`, isAdmin: false, can: action => action === "READ" || writable, canAny: () => writable, hasRole: () => false }}>
       <MemoryRouter initialEntries={[path]}><Routes>
         <Route path="/inventory/dataflows/:id/edit" element={<DataflowEditorPage />} />
         <Route path="/inventory/dataflows/new" element={<DataflowEditorPage />} />
@@ -65,11 +65,11 @@ function expectShell() {
 describe("DataflowEditorPage state ownership", () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    api.listAllResources.mockImplementation(async (entity: string) => entity === "Devices" ? [
+    api.listAllResources.mockImplementation((entity: string) => Promise.resolve(entity === "Devices" ? [
       { id: "dev-1", name: "Web host", type: "device" },
       { id: "dev-2", name: "Database host", type: "device" },
       { id: "dev-3", name: "Edge host", type: "device" },
-    ] : []);
+    ] : []));
     api.resolveDataflowEndpoint.mockResolvedValue({
       addresses: [], default_ipaddresses: [], diagnostics: [], ipaddresses: [], members: [],
       endpoint: { object_type: "dcim.device", object_id: "dev-1", address_mode: "default", ipaddresses: [] },

@@ -1,6 +1,9 @@
+import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Loader2, Square } from "lucide-react";
+import { cn } from "@/shared/lib/utils";
 
 import { cancelPlaybookRun, type PlaybookRun } from "@/features/playbooks/api";
 import {
@@ -18,6 +21,7 @@ import { useLiveRun } from "./useLiveRun";
 
 export function RunRow({
   run,
+  selected = false,
   panelActive,
   pollPerRun,
   groupId,
@@ -25,6 +29,8 @@ export function RunRow({
   onStopped,
 }: {
   run: PlaybookRun;
+  /** Selected by the canonical `?run=` row-selection parameter. */
+  selected?: boolean;
   panelActive: boolean;
   pollPerRun: boolean;
   /** Group id to invalidate when per-host stop succeeds. */
@@ -37,6 +43,10 @@ export function RunRow({
   const queryClient = useQueryClient();
   const { can } = usePermissions();
   const live = useLiveRun(run, panelActive, pollPerRun);
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) rowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [selected]);
   const phase = statusPhase(live.status);
   const failed = live.status === "failed" || live.status === "timed_out";
   const canceled = live.status === "canceled";
@@ -66,7 +76,7 @@ export function RunRow({
   const showStoppingBadge = stopping || cancelMutation.isPending;
 
   return (
-    <div className="group flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-accent">
+    <div ref={rowRef} data-selected={selected || undefined} className={cn("group flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-accent", selected && "bg-accent ring-1 ring-ring/40")}>
       {/* Status display area — per-host state comes from run rows, not output parsing */}
       <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
         <PhaseGlyph
@@ -77,12 +87,9 @@ export function RunRow({
           className="h-3 w-3 shrink-0"
         />
         <span className="min-w-0 flex-1">
-          <span
-            className="block truncate text-sm font-medium text-foreground"
-            title={live.error_message ?? undefined}
-          >
+          <TooltipText className="block text-sm font-medium text-foreground">
             {live.target_name ?? live.hostname}
-          </span>
+          </TooltipText>
           <span className="block truncate text-xs text-muted-foreground">
             {live.target_address ?? "—"}
           </span>
@@ -92,12 +99,9 @@ export function RunRow({
             </span>
           ) : null}
           {live.error_message ? (
-            <span
-              className="block truncate text-xs text-status-negative/80"
-              title={live.error_message}
-            >
+            <TooltipText className="block text-xs text-status-negative/80">
               {live.error_message}
-            </span>
+            </TooltipText>
           ) : null}
         </span>
       </div>

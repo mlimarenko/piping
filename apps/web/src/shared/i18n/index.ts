@@ -2,17 +2,11 @@ import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 import LanguageDetector from "i18next-browser-languagedetector";
 import {
-  fetchEffectiveSetting,
   normalizeLanguageSetting,
   readCachedSettingValue,
-  readRetiredLocalValue,
-  retireLocalKey,
-  upsertUserSetting,
-  writeCachedSettingValue,
 } from "@/shared/settings";
 
 const PREF_KEY = "app.language";
-const LS_KEY = "i18nextLng";
 
 export const SUPPORTED_LANGUAGES = ["en", "ru"] as const;
 export type SupportedLanguage = (typeof SUPPORTED_LANGUAGES)[number];
@@ -86,6 +80,7 @@ const initPromise = i18n
   .then(async () => {
     await ensureLanguageBundle(activeLanguage());
     document.documentElement.lang = activeLanguage();
+    document.documentElement.dir = "ltr";
   });
 
 /**
@@ -101,12 +96,23 @@ export function initI18n(): Promise<void> {
  * must use this rather than `i18n.changeLanguage`, which would activate a
  * language that has no resources behind it.
  */
+let languageChangeSequence = 0;
+
+export function cancelPendingLanguageChange(): void {
+  languageChangeSequence += 1;
+}
+
 export async function changeAppLanguage(language: SupportedLanguage): Promise<void> {
+  const sequence = ++languageChangeSequence;
   await ensureLanguageBundle(language);
+  if (sequence !== languageChangeSequence) return;
   if (i18n.resolvedLanguage !== language) {
     await i18n.changeLanguage(language);
   }
-  document.documentElement.lang = language;
+  if (sequence === languageChangeSequence) {
+    document.documentElement.lang = language;
+    document.documentElement.dir = "ltr";
+  }
 }
 
 /**
@@ -125,40 +131,5 @@ export function preloadFallbackLanguage(): void {
     }
   }
 }
-
-/**
- * Load the user's language preference from the API and apply it.
- * Call this once after successful authentication (e.g. from AppShell).
- * Falls back gracefully to the localStorage/browser-detected language
- * if the API is unreachable or returns no preference.
- */
-export async function loadLanguagePreference(): Promise<void> {
-  try {
-    const setting = await fetchEffectiveSetting(PREF_KEY);
-    const pref = normalizeLanguageSetting(setting.value);
-    if (setting.source !== "unset") {
-      writeCachedSettingValue(PREF_KEY, pref);
-      retireLocalKey(LS_KEY);
-      await changeAppLanguage(pref.lng);
-      return;
-    }
-    await migrateLanguageIfNeeded();
-  } catch {
-    // Keep current language (browser-detected / cached) if the API is unreachable.
-  }
-}
-
-async function migrateLanguageIfNeeded(): Promise<void> {
-  try {
-    const cached = readRetiredLocalValue(LS_KEY, normalizeLanguageSetting);
-    if (!cached) return;
-    await upsertUserSetting(PREF_KEY, cached);
-    writeCachedSettingValue(PREF_KEY, cached);
-    retireLocalKey(LS_KEY);
-  } catch {
-    /* ignore migration errors */
-  }
-}
-
 
 export default i18n;

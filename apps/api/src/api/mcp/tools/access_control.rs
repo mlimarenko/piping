@@ -177,7 +177,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![
                     ApiTokenScopeContext {

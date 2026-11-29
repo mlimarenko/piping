@@ -22,7 +22,7 @@ use piping_backend::contexts::playbooks::infrastructure::persistence::repositori
 };
 use piping_backend::contexts::playbooks::domain::{InventorySelection, PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, ScheduleTargets};
 use piping_backend::contexts::playbooks::infrastructure::persistence::CreateScheduleRecord;
-use piping_backend::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -129,7 +129,7 @@ async fn template_delete_blocked_by_schedule_and_absent_is_false()
     let user_id = Uuid::now_v7();
     sqlx::query("INSERT INTO identity_user (id, username, email, status, auth_source) VALUES ($1, $2, $3, 'active', 'local')")
         .bind(user_id).bind(format!("schedule-blocker-{suffix}")).bind(format!("schedule-blocker-{suffix}@test.local")).execute(&pool).await?;
-        let schedule = repository
+    let schedule = repository
         .create_schedule(CreateScheduleRecord {
             overrides: Default::default(),
             template_id: workspace.template.id,
@@ -137,7 +137,8 @@ async fn template_delete_blocked_by_schedule_and_absent_is_false()
                 targets: vec![],
                 target_set_id: None,
             },
-            owner_user_id: user_id,
+            owner_user_id: Some(user_id),
+            service_principal_id: None,
             name: format!("schedule-blocker-{suffix}"),
             cron_expression: "0 0 * * *".into(),
             timezone: "UTC".into(),
@@ -282,11 +283,11 @@ async fn choice_set_delete_blocked_by_custom_field_reports_blockers()
     .execute(&pool)
     .await?;
 
-    let error = piping_backend::contexts::shared::delete_guard::delete_record_guarded(
+    let error = piping_inventory_domain::shared::delete_guard::delete_record_guarded(
         &pool,
         "custom_field_choice_set",
         choice_set_id,
-        piping_backend::contexts::shared::delete_guard::no_blocker_metadata,
+        piping_inventory_domain::shared::delete_guard::no_blocker_metadata,
     )
     .await
     .expect_err("delete of a referenced choice set must fail");
@@ -388,15 +389,36 @@ async fn proxy_node_delete_blocked_by_assignment_and_absent_node_is_false()
 #[ignore = "requires database (set PIPING_DATABASE__URL explicitly)"]
 async fn rack_delete_of_absent_row_is_not_found()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use piping_backend::contexts::inventory::infrastructure::persistence::repositories::dcim::rack_repository::{
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::rack_repository::{
         RackRepository, SqlxRackRepository,
     };
+    use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+
+    struct RejectAuthorization;
+
+    impl InventoryMutationAuthorizer for RejectAuthorization {
+        fn authorize<'a>(
+            &'a mut self,
+            _connection: &'a mut sqlx::PgConnection,
+            _action: piping_inventory_domain::access_control::domain::Action,
+            _id: Uuid,
+            _attributes: serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(AppError::Internal(
+                    "absent rack must be detected before authorization".into(),
+                ))
+            })
+        }
+    }
+
     let pool = migrated_pool().await?;
     let repository = SqlxRackRepository::new(pool);
     // The rack DELETE contract advertises 404: deleting a row that does not
     // exist must be NotFound, not a silent 204-material Ok.
     let error = repository
-        .delete(Uuid::now_v7())
+        .delete(Uuid::now_v7(), &mut RejectAuthorization)
         .await
         .expect_err("deleting an absent rack must fail");
     assert!(

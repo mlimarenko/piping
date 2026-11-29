@@ -34,6 +34,14 @@ credential from following a replacement connection.
 A session without a trusted runtime-generation pin remains unconfirmed; it is
 not silently rebound to another runtime or assigned an invented end time.
 
+The embedded proxy requires one backend process per database, with no overlap
+when replacing that process. Its replacement retires earlier pinned sessions
+routed to the embedded proxy. It records the start of the replacement as the
+observed end time and writes a system `connection.session.disconnected` event
+with reason `embedded_proxy_restarted` in the same transaction. `last_activity`
+does not change. Restarting the backend does not retire sessions owned by an
+external proxy or rows without a trusted runtime pin.
+
 ## Authorization
 
 Observation requires both `OBSERVE` on the concrete `CONNECTION_SESSION` and

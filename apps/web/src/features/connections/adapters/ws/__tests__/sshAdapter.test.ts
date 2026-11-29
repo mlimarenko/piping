@@ -169,7 +169,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("observation never sends terminal input or resize and never reconnects", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "ws://localhost/api/v1/ws/observe/session-1", token: "", readOnly: true });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "ws://localhost/api/v1/ws/observe/session-1", readOnly: true });
     const socket = latestSocket();
     socket.fireOpen();
     socket.fireMessage('__piping_ws__:{"type":"observer_resize","cols":120,"rows":42}');
@@ -184,7 +184,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     vi.advanceTimersByTime(1000);
     expect(socket.sent).toEqual([]);
     expect(fit).not.toHaveBeenCalled();
-    expect(socket.url).not.toContain("token=");
+    expect(socket.url).not.toContain("token");
     socket.fireClose();
     vi.advanceTimersByTime(5000);
     expect(MockWebSocket.instances).toHaveLength(1);
@@ -192,7 +192,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("does not apply observer dimensions to an operator terminal", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "ws://localhost/api/v1/ws/ssh/session-1", token: "operator" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "ws://localhost/api/v1/ws/ssh/session-1" });
     latestSocket().fireOpen();
     latestSocket().fireMessage('__piping_ws__:{"type":"observer_resize","cols":120,"rows":42}');
     expect(termInstances[0]!.resize).not.toHaveBeenCalled();
@@ -205,7 +205,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     Object.defineProperty(document, "fonts", { configurable: true, value: { load } });
     const container = makeContainer();
     container.style.setProperty("--font-family-mono", '"Medeo Mono", monospace');
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     const terminal = termInstances[0]!;
     expect(load).toHaveBeenCalledWith('13px "Medeo Mono", monospace');
     expect(terminal.options.fontFamily).toBeUndefined();
@@ -224,7 +224,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     Object.defineProperty(document, "fonts", { configurable: true, value: { load: vi.fn().mockResolvedValue([]) } });
     const container = makeContainer();
     container.style.setProperty("--font-family-mono", '"Medeo Mono", monospace');
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     await Promise.resolve();
     expect(termInstances[0]!.options.fontFamily).toBe('"Medeo Mono", monospace');
     adapter.dispose();
@@ -234,7 +234,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     Object.defineProperty(document, "fonts", { configurable: true, value: { load: vi.fn().mockRejectedValue(new Error("font unavailable")) } });
     const container = makeContainer();
     container.style.setProperty("--font-family-mono", '"Medeo Mono", monospace');
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     await Promise.resolve();
     await Promise.resolve();
     latestSocket().fireOpen();
@@ -249,7 +249,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     Object.defineProperty(document, "fonts", { configurable: true, value: { load: () => new Promise<FontFace[]>((resolve) => { resolveFont = resolve; }) } });
     const container = makeContainer();
     container.style.setProperty("--font-family-mono", '"Medeo Mono", monospace');
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     adapter.dispose();
     const fitsAfterDispose = fit.mock.calls.length;
     resolveFont([]);
@@ -262,7 +262,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     const container = makeContainer();
     const wheel = vi.fn();
     container.addEventListener("wheel", wheel);
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     latestSocket().fireOpen();
     const point = (y: number) => ({ identifier: 1, clientX: 80, clientY: y });
     container.dispatchEvent(new TouchEvent("touchstart", { touches: [point(200) as Touch], bubbles: true }));
@@ -276,7 +276,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("configures the native IME input without shell autocorrection or iOS focus zoom", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc" });
     expect(termInstances[0]?.textarea).toMatchObject({ inputMode: "text", autocapitalize: "none", autocomplete: "off", spellcheck: false });
     expect(termInstances[0]?.textarea.getAttribute("autocorrect")).toBe("off");
     expect(termInstances[0]?.textarea.style.fontSize).toBe("16px");
@@ -284,7 +284,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("sends touch keys only while live and respects application cursor mode without forcing keyboard focus", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc" });
     expect(adapter.sendKey("enter")).toBe(false);
     latestSocket().fireOpen();
     adapter.sendKey("enter"); adapter.sendKey("tab"); adapter.sendKey("escape"); adapter.sendKey("interrupt");
@@ -301,7 +301,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("gates virtual chords while preserving native data and binary input", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc" });
     const socket = latestSocket();
     const term = termInstances[0]!;
     expect(adapter.sendKey("f1")).toBe(false);
@@ -331,7 +331,7 @@ describe("attachSshTerminal reconnect state machine", () => {
     };
     try {
     const container = makeContainer();
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     const socket = latestSocket();
     socket.fireOpen();
     expect(observe).toHaveBeenCalledWith(container);
@@ -354,7 +354,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
     });
 
@@ -391,7 +390,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
     });
     const term = termInstances[0]!;
 
@@ -416,7 +414,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
     });
     const term = termInstances[0]!;
@@ -441,7 +438,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onClose,
     });
 
@@ -471,7 +467,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
       onClose,
     });
@@ -492,7 +487,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
       onClose,
     });
@@ -514,7 +508,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
       onClose,
     });
@@ -536,7 +529,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onOpen,
     });
     const term = termInstances[0]!;
@@ -560,7 +552,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onOpen,
     });
 
@@ -576,7 +567,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
     });
     const term = termInstances[0]!;
 
@@ -602,7 +592,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onStatus: (s) => statuses.push(s),
       onClose,
     });
@@ -626,7 +615,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onClose,
     });
 
@@ -646,7 +634,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
       onClose,
     });
     const term = termInstances[0]!;
@@ -668,7 +655,6 @@ describe("attachSshTerminal reconnect state machine", () => {
     const adapter = attachSshTerminal({
       container: makeContainer(),
       url: "wss://host/api/v1/ws/ssh/abc",
-      token: "tok",
     });
     const term = termInstances[0]!;
 
@@ -688,7 +674,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("blurs the hidden terminal input without disposing the session", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc" });
     latestSocket().fireOpen();
     const term = termInstances[0]!;
 
@@ -702,7 +688,7 @@ describe("attachSshTerminal reconnect state machine", () => {
   });
 
   it("clamps setFontSize to the bounded range and re-fits the PTY", () => {
-    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container: makeContainer(), url: "wss://host/api/v1/ws/ssh/abc" });
     latestSocket().fireOpen();
     const term = termInstances[0]!;
     // setFontSize must not disconnect to change metrics.
@@ -723,7 +709,7 @@ describe("attachSshTerminal reconnect state machine", () => {
 
   it("gates soft-keyboard focus: a tap does not summon the keyboard while disabled", () => {
     const container = makeContainer();
-    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc", token: "tok" });
+    const adapter = attachSshTerminal({ container, url: "wss://host/api/v1/ws/ssh/abc" });
     latestSocket().fireOpen();
     const term = termInstances[0]!;
 

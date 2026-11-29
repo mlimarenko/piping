@@ -12,6 +12,7 @@ import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Switch } from "@/shared/ui-primitives/switch";
 import { Button } from "@/shared/ui-primitives/button";
 import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import RemovableChip from "@/shared/ui-shared/RemovableChip";
@@ -33,6 +34,7 @@ import {
   type ChoiceSet,
   type CustomFieldDefinition,
   type CustomFieldEntityKind,
+  type CustomFieldSubject,
 } from "@/features/inventory/custom-fields-api";
 
 const ENTITY_BY_CONTENT_TYPE_TOKEN = new Map<string, InventoryEntityKey>(
@@ -125,8 +127,8 @@ interface EntityCustomFieldsSectionProps {
   entityId?: string;
   /** The entity's masked `custom_fields` map from its GET response. */
   customFields: Record<string, unknown> | undefined;
-  /** Creation resolves scope from the canonical content-type catalogue, not GET keys. */
-  creationScopeToken?: string;
+  subject: CustomFieldSubject;
+  creating?: boolean;
   draftState?: EntityCustomFieldDraft;
   onDraftChange?: (update: (previous: EntityCustomFieldDraft) => EntityCustomFieldDraft) => void;
   /** Imperative handle the host dialog calls on save. */
@@ -142,35 +144,32 @@ const EntityCustomFieldsSection = ({
   entityKind,
   entityId,
   customFields,
-  creationScopeToken,
+  subject,
+  creating = false,
   draftState,
   onDraftChange,
   onRegister,
 }: EntityCustomFieldsSectionProps) => {
   const { t } = useTranslation();
 
-  const creating = creationScopeToken !== undefined;
   const errorsId = useId();
-  const scopeQuery = useQuery({ queryKey: ["inventory-content-types"], queryFn: listContentTypes, enabled: creating && creationScopeToken !== "" });
-  const scope = scopeQuery.data?.find(type => type.token === creationScopeToken);
+  const scopeToken = subject.content_type;
+  const subjectJson = JSON.stringify(subject);
+  const scopeQuery = useQuery({ queryKey: ["inventory-content-types"], queryFn: listContentTypes, enabled: scopeToken !== "" });
+  const scope = scopeQuery.data?.find(type => type.token === scopeToken);
   const scopeSupported = !!scope?.supported_for_custom_fields && scope.capabilities?.custom_fields !== false;
-  const loadDefinitions = !creating || scopeSupported;
+  const loadDefinitions = scopeSupported;
   const defsQuery = useQuery({
-    queryKey: ["custom-fields", "editor-definitions"],
-    queryFn: () => collectAllPages((limit, offset) => listCustomFields({ limit, offset }), 100),
+    queryKey: ["custom-fields", "editor-definitions", subjectJson],
+    queryFn: () => collectAllPages((limit, offset) => listCustomFields({ limit, offset, subject: subjectJson }), 100),
     enabled: loadDefinitions,
   });
 
-  // The masked map's KEYS are the exact set of definitions scoped to this entity
-  // (the backend materializes every applicable definition, valued or not). We
-  // intersect global definitions by globally-unique `name`.
   const applicable = useMemo(() => {
-    const fields = customFields ?? {};
-    const keys = new Set(Object.keys(fields));
     return (defsQuery.data ?? [])
-      .filter((d) => creating ? scopeSupported && !!scope && d.object_types.includes(scope.id) : keys.has(d.name))
+      .slice()
       .sort((a, b) => a.weight - b.weight || a.label.localeCompare(b.label));
-  }, [defsQuery.data, customFields, creating, scope, scopeSupported]);
+  }, [defsQuery.data]);
 
   const needsChoices = applicable.some(def => isChoiceFieldType(def.field_type));
   const choiceSetsQuery = useQuery({
@@ -179,9 +178,9 @@ const EntityCustomFieldsSection = ({
     enabled: needsChoices,
   });
   const choiceSetsById = useMemo(() => new Map((choiceSetsQuery.data ?? []).map(choice => [choice.id, choice])), [choiceSetsQuery.data]);
-  const pending = (loadDefinitions && defsQuery.isPending) || (creating && creationScopeToken !== "" && scopeQuery.isPending) || (needsChoices && choiceSetsQuery.isPending);
-  const unsupported = creating && (!creationScopeToken || (!scopeQuery.isPending && !scopeSupported));
-  const unavailable = defsQuery.isError || (creating && scopeQuery.isError) || (needsChoices && choiceSetsQuery.isError) ||
+  const pending = (loadDefinitions && defsQuery.isPending) || (scopeToken !== "" && scopeQuery.isPending) || (needsChoices && choiceSetsQuery.isPending);
+  const unsupported = !scopeToken || (!scopeQuery.isPending && !scopeSupported);
+  const unavailable = defsQuery.isError || scopeQuery.isError || (needsChoices && choiceSetsQuery.isError) ||
     applicable.some(def => !(FIELD_TYPES as readonly string[]).includes(def.field_type) || (isChoiceFieldType(def.field_type) && !choiceSetsById.has(def.choice_set_id ?? "")));
   const ready = !pending && !unsupported && !unavailable;
 
@@ -200,11 +199,15 @@ const EntityCustomFieldsSection = ({
   }, [setDraft]);
 
   const buildPayload = useCallback((): Record<string, unknown> | undefined => {
-    if (!creating && state.dirty.length === 0) return undefined;
     if (!ready) throw new CustomFieldValidationError("", "unavailable");
     setDraft(prev => ({ ...prev, validated: true }));
+    if (!creating) {
+      const newlyRequired = applicable.find(def => def.required && !Object.hasOwn(customFields ?? {}, def.name) && !state.dirty.includes(def.name));
+      if (newlyRequired) throw new CustomFieldValidationError(newlyRequired.label, "required");
+      if (state.dirty.length === 0) return undefined;
+    }
     return buildCustomFieldDraftPayload(applicable, draft, state, creating, choiceSetsById);
-  }, [ready, setDraft, applicable, draft, state, creating, choiceSetsById]);
+  }, [ready, setDraft, applicable, customFields, draft, state, creating, choiceSetsById]);
 
   useLayoutEffect(() => {
     onRegister({ buildPayload });
@@ -335,6 +338,7 @@ const CustomFieldInput = ({
   revealedValue, revealing, revealDenied, canReveal, onReveal,
 }: CustomFieldInputProps) => {
   const { t } = useTranslation();
+  const controlId = useId();
   const readOnly = def.ui_editable !== "yes";
   const str = typeof value === "string" ? value : "";
   const bool = value === true;
@@ -345,15 +349,15 @@ const CustomFieldInput = ({
     [choiceSet],
   );
 
-  const label = (
-    <FieldLabel required={def.required}>
+  const labelContent = (
+    <>
       {def.label}
       {readOnly && (
         <span className="ml-1.5 inline-flex items-center gap-0.5 text-xs font-normal text-muted-foreground">
           <Lock className="h-2.5 w-2.5" /> {t("customFields.entity.readOnly")}
         </span>
       )}
-    </FieldLabel>
+    </>
   );
 
   const help = def.description ? (
@@ -364,10 +368,10 @@ const CustomFieldInput = ({
   if (def.is_secret) {
     const showCleartext = revealedValue !== undefined;
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <div className="relative">
           <Input
+            id={controlId}
             className="h-9 text-sm font-mono pr-8"
             type={showCleartext ? "text" : "password"}
             value={showCleartext && str === "" ? revealedValue : str}
@@ -375,7 +379,6 @@ const CustomFieldInput = ({
             onChange={(e) => onChange(e.target.value)}
             disabled={readOnly}
             autoComplete="off"
-            aria-label={def.label}
             spellCheck={false}
           />
           {canReveal && hasStoredSecret && !revealDenied && (
@@ -400,7 +403,7 @@ const CustomFieldInput = ({
             {hasStoredSecret ? t("customFields.entity.secretEditHint") : t("customFields.entity.secretUnset")}
           </p>
         )}
-      </div>
+      </FormField>
     );
   }
 
@@ -409,7 +412,7 @@ const CustomFieldInput = ({
     return (
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          {label}
+          <FieldLabel required={def.required}>{labelContent}</FieldLabel>
           {help}
         </div>
         <Switch checked={bool} onCheckedChange={onChange} disabled={readOnly} aria-label={def.label} />
@@ -420,9 +423,9 @@ const CustomFieldInput = ({
   // ── Select (single choice) ──
   if (isChoiceFieldType(def.field_type) && !isMultiFieldType(def.field_type)) {
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <EntitySelect
+          id={controlId}
           items={choiceItems}
           value={str}
           onValueChange={onChange}
@@ -431,16 +434,16 @@ const CustomFieldInput = ({
           aria-label={def.label}
         />
         {help}
-      </div>
+      </FormField>
     );
   }
 
   // ── Multiselect (choice-backed) ──
   if (def.field_type === "multiselect") {
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <MultiSelect
+          id={controlId}
           items={choiceItems}
           value={arr}
           onValueChange={onChange}
@@ -448,7 +451,7 @@ const CustomFieldInput = ({
           aria-label={def.label}
         />
         {help}
-      </div>
+      </FormField>
     );
   }
 
@@ -458,11 +461,10 @@ const CustomFieldInput = ({
   // picker.
   if (def.field_type === "multiobject") {
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField group label={labelContent} required={def.required}>
         <MultiUuidInput value={arr} onChange={onChange} disabled={readOnly} ariaLabel={def.label} />
         {help}
-      </div>
+      </FormField>
     );
   }
 
@@ -471,9 +473,9 @@ const CustomFieldInput = ({
   // resolvable client-side without a content-type listing, so we accept the id).
   if (isObjectFieldType(def.field_type)) {
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <Input
+          id={controlId}
           className="h-9 text-sm font-mono"
           value={str}
           onChange={(e) => onChange(e.target.value)}
@@ -482,7 +484,7 @@ const CustomFieldInput = ({
           spellCheck={false}
         />
         {help}
-      </div>
+      </FormField>
     );
   }
 
@@ -490,9 +492,9 @@ const CustomFieldInput = ({
   if (def.field_type === "json") {
     const valid = isValidJson(str);
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <Textarea
+          id={controlId}
           className={cn(
             "font-mono text-sm min-h-[120px] resize-y border-border",
             !valid && "border-status-negative/40 focus-visible:ring-status-negative/40",
@@ -507,16 +509,16 @@ const CustomFieldInput = ({
         {!valid ? (
           <p className="text-xs text-status-negative">{t("customFields.entity.invalidJson")}</p>
         ) : help}
-      </div>
+      </FormField>
     );
   }
 
   // ── Long text ──
   if (def.field_type === "longtext") {
     return (
-      <div className="space-y-1">
-        {label}
+      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
         <Textarea
+          id={controlId}
           className="text-sm min-h-[80px] resize-y"
           value={str}
           onChange={(e) => onChange(e.target.value)}
@@ -524,7 +526,7 @@ const CustomFieldInput = ({
           aria-label={def.label}
         />
         {help}
-      </div>
+      </FormField>
     );
   }
 
@@ -537,9 +539,9 @@ const CustomFieldInput = ({
     : "text";
 
   return (
-    <div className="space-y-1">
-      {label}
+    <FormField label={labelContent} required={def.required} htmlFor={controlId}>
       <Input
+        id={controlId}
         className="h-9 text-sm"
         type={inputType}
         inputMode={def.field_type === "decimal" ? "decimal" : def.field_type === "integer" ? "numeric" : undefined}
@@ -551,7 +553,7 @@ const CustomFieldInput = ({
         spellCheck={inputType === "text" ? undefined : false}
       />
       {help}
-    </div>
+    </FormField>
   );
 };
 

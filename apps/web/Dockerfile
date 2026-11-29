@@ -49,7 +49,7 @@ RUN pnpm run build
 # Unprivileged nginx: runs as uid 101 (nginx), listens on 8080, and needs no
 # root — the image drops the master process' root and pre-creates the temp/pid
 # paths owned by that uid. Bind ports stay >1024 so no CAP_NET_BIND_SERVICE.
-FROM nginxinc/nginx-unprivileged:1.30-alpine AS runtime
+FROM nginx/nginx-unprivileged:1.30.7-alpine@sha256:0c53a1f2890c3526bfd201440f0fd3970e5b78f80630f58284aad0d34b5ec7bd AS runtime
 # The base image already defaults to uid 101 (see the USER note below), so
 # apk needs an explicit root switch here or it cannot open its own lock/log
 # files. Pull patched OS packages within this Alpine release: the base image

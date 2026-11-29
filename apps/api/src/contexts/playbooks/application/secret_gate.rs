@@ -40,11 +40,15 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::contexts::access_control::domain::{
-    Action, Policy, PolicyDecision, ResourceType, evaluate_policies_with_metadata,
+use piping_inventory_domain::access_control::domain::{
+    Action, Policy, PolicyDecision, Principal, ResourceType, ServicePrincipalId,
+    evaluate_policies_with_metadata,
 };
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::SERVICE_PRINCIPAL_CREDENTIAL_CONSUMER_TYPE;
+use piping_inventory_domain::secrets::domain::SecretUsageBinding;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// The RBAC action that authorizes exporting a secret into a playbook run env.
 pub const SECRET_USE_ACTION: Action = Action::Execute;
@@ -70,40 +74,24 @@ pub fn secret_use_allowed(
     key: &str,
     pat_allows: impl Fn(&str) -> bool,
 ) -> bool {
-    let candidates = secret_use_candidates(secret_id, key);
-
-    // (1) Deny veto: an explicit Deny on EITHER candidate wins over every Allow leg.
-    for candidate in &candidates {
+    let mut allowed = false;
+    let mut context = context.clone();
+    for candidate in secret_use_candidates(secret_id, key) {
+        context["resource"]["id"] = Value::String(candidate.clone());
+        context["attributes"]["resource_id"] = Value::String(candidate.clone());
         let metadata = evaluate_policies_with_metadata(
             policies,
             SECRET_USE_ACTION,
             ResourceType::SecretVariable,
             Some(candidate.as_str()),
-            context,
+            &context,
         );
         if !metadata.matched_deny.is_empty() {
             return false;
         }
+        allowed |= metadata.decision == PolicyDecision::Allow && pat_allows(&candidate);
     }
-
-    // (2) Allow legs: allow via EITHER candidate, each behind the PAT ceiling.
-    for candidate in &candidates {
-        if pat_allows(candidate.as_str())
-            && evaluate_policies_with_metadata(
-                policies,
-                SECRET_USE_ACTION,
-                ResourceType::SecretVariable,
-                Some(candidate.as_str()),
-                context,
-            )
-            .decision
-                == PolicyDecision::Allow
-        {
-            return true;
-        }
-    }
-
-    false
+    allowed
 }
 
 /// PAT token-scope ceiling for `Execute × SecretVariable` on one canonical
@@ -118,6 +106,45 @@ pub fn secret_use_pat_allows(request_context: &RequestContext, candidate: &str) 
         ResourceType::SecretVariable.as_str(),
         Some(candidate),
     )
+}
+
+/// In addition to C3 and the template's env binding, a service principal must
+/// have a live usage binding to the exact secret. This check never loads a value.
+pub async fn require_service_principal_secret_binding(
+    secrets: &impl SecretRepository,
+    principal: &Principal,
+    secret_id: Uuid,
+) -> Result<(), AppError> {
+    let Principal::ServicePrincipal(principal_id) = principal else {
+        return Ok(());
+    };
+    let bindings = secrets
+        .list_usage_bindings_for_consumer(
+            SERVICE_PRINCIPAL_CREDENTIAL_CONSUMER_TYPE,
+            principal_id.get(),
+        )
+        .await?;
+    require_matching_service_principal_secret_binding(*principal_id, &bindings, secret_id)
+}
+
+pub(crate) fn require_matching_service_principal_secret_binding(
+    principal_id: ServicePrincipalId,
+    bindings: &[SecretUsageBinding],
+    secret_id: Uuid,
+) -> Result<(), AppError> {
+    let principal_id = principal_id.get();
+    if !bindings.iter().any(|binding| {
+        binding.consumer_type == SERVICE_PRINCIPAL_CREDENTIAL_CONSUMER_TYPE
+            && binding.consumer_id == principal_id
+            && binding.owner_scope_type == ResourceType::ServicePrincipal.as_str()
+            && binding.owner_scope_id == principal_id
+            && binding.secret_id == secret_id
+    }) {
+        return Err(AppError::Forbidden(
+            "Playbook service principal has no binding for the requested secret".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A declared runtime secret already resolved to its stored row: the env name it
@@ -195,8 +222,8 @@ pub fn secret_env_authorization_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contexts::access_control::domain::PolicyEffect;
-    use crate::contexts::shared::request_context::{
+    use piping_inventory_domain::access_control::domain::PolicyEffect;
+    use piping_inventory_domain::shared::request_context::{
         ApiTokenScopeContext, RequestAuth, RequestContext,
     };
     use serde_json::json;
@@ -326,6 +353,29 @@ mod tests {
             &Value::Null,
             secret_id(),
             "grad-token",
+            allow_all(),
+        ));
+    }
+
+    #[test]
+    fn deny_on_the_key_resource_attribute_vetoes_an_id_grant() {
+        let mut denied = policy(PolicyEffect::Deny, vec!["*"]);
+        denied.constraints = Some(json!({
+            "attributes": {"resource_id": "secret_variable:key:grad-token"}
+        }));
+        let policies = [policy(PolicyEffect::Allow, vec!["*"]), denied];
+        assert!(!secret_use_allowed(
+            &policies,
+            &Value::Null,
+            secret_id(),
+            "grad-token",
+            allow_all(),
+        ));
+        assert!(secret_use_allowed(
+            &policies,
+            &Value::Null,
+            secret_id(),
+            "other-token",
             allow_all(),
         ));
     }

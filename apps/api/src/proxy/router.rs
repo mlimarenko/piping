@@ -34,6 +34,7 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
         .route("/proxy/v1/ws/rdp/{connection_id}", get(ws_rdp))
         .route("/proxy/v1/ws/vnc/{connection_id}", get(ws_vnc))
         .route("/proxy/v1/ws/observe/{connection_id}", get(ws_observe))
+        .route("/proxy/v1/ws/forward/{connection_id}", get(ws_forward))
         .with_state(state)
 }
 
@@ -125,6 +126,19 @@ async fn ws_observe(
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
     ws_observe_handler(state, connection_id, query.token, ws)
+}
+
+/// Admission for one forwarding leg happens before the upgrade: a token that is
+/// not a proxy-scoped `Forward` grant, a stale generation, a session without an
+/// authenticated ControlMaster or an exhausted tunnel budget is an HTTP status,
+/// never a socket.
+async fn ws_forward(
+    State(state): State<Arc<ProxyState>>,
+    Path(connection_id): Path<Uuid>,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    super::ws_forward_handler(state, connection_id, headers, ws).await
 }
 
 pub fn ws_observe_handler(

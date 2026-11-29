@@ -61,9 +61,22 @@ pub fn parse_custom_provider_config(config: &Value) -> Result<CustomProviderConf
 }
 
 pub const SYNC_PROVIDER_CONSUMER_TYPE: &str = "sync_provider";
-pub const SYNC_PROVIDER_OWNER_SCOPE_TYPE: &str = "provider";
 pub const SYNC_PROVIDER_FIELD_KEY_API_TOKEN: &str = "api_token";
 pub const SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET: &str = "webhook_secret";
+
+/// An endpoint change requires a new continuity decision for existing bindings;
+/// endpoint equality alone never proves that two connections share an identity.
+pub fn endpoint_changed(current: &Value, next: &Value) -> bool {
+    let endpoint = |config: &Value| {
+        config
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    endpoint(current) != endpoint(next)
+}
 
 /// Provider type enum
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,9 +98,14 @@ impl ProviderType {
 }
 
 /// Provider domain model
+///
+/// `id` is the transport identity used by mappings, jobs and outbox work.
+/// `domain_id` is the durable remote-inventory identity used by every binding
+/// and live observation; it survives replacement of this transport.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub id: Uuid,
+    pub domain_id: Uuid,
     pub name: String,
     pub provider_type: ProviderType,
     pub config: Value,

@@ -41,6 +41,7 @@ function renderLogin(initialEntry = "/auth/login", customBrand = false) {
       <BrandingProvider><MemoryRouter initialEntries={[initialEntry]}>
         <Routes>
           <Route path="/auth/login" element={<AuthLogin />} />
+          <Route path="/" element={<div>Permission-aware landing</div>} />
           <Route path="/connections" element={<div>Connections</div>} />
           <Route path="/inventory/resources" element={<div>Inventory</div>} />
         </Routes>
@@ -107,7 +108,7 @@ describe("AuthLogin", () => {
     expect(screen.queryByLabelText(i18n.t("auth.identifier"))).not.toBeInTheDocument();
     fireEvent.click(remember);
     fireEvent.click(screen.getByRole("button", { name: /sso/i }));
-    expect(buildSsoStartUrl).toHaveBeenLastCalledWith("/connections", true);
+    expect(buildSsoStartUrl).toHaveBeenLastCalledWith("/", true);
   });
 
   it("locks the submitted credentials until login settles and retains them on failure", async () => {

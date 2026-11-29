@@ -6,6 +6,7 @@ import { inventoryResourceStatusLabel } from "@/features/inventory/resourceStatu
 export type ConnectionTargetsTableColumnKey =
   | "name"
   | "status"
+  | "monitoring"
   | "targetKind"
   | "region"
   | "site"
@@ -63,6 +64,7 @@ export const CONNECTION_TARGETS_TABLE_CONFIG: ConnectionTargetsTableContract = {
   viewColumns: [
       "name",
       "status",
+      "monitoring",
       "targetKind",
       "region",
       "site",
@@ -80,6 +82,10 @@ export const CONNECTION_TARGETS_TABLE_CONFIG: ConnectionTargetsTableContract = {
       sortable: true,
       sortParam: "status",
       filter: { param: "status", source: "status" },
+    },
+    monitoring: {
+      key: "monitoring",
+      sortable: false,
     },
     targetKind: {
       key: "targetKind",

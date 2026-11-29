@@ -25,8 +25,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use uuid::Uuid;
 
-use crate::errors::AppError;
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
 
 use super::super::guac::{
     GUAC_STATUS_CLIENT_BAD_TYPE, GUAC_STATUS_RESOURCE_CLOSED, GUAC_STATUS_UPSTREAM_ERROR,
@@ -2166,7 +2166,10 @@ mod tests {
     use serde_json::json;
 
     fn test_state() -> Arc<ProxyState> {
-        Arc::new(ProxyState::new(&crate::config::ProxyConfig::default()).expect("proxy state"))
+        Arc::new(
+            ProxyState::new(&piping_inventory_domain::config::ProxyConfig::default())
+                .expect("proxy state"),
+        )
     }
 
     fn test_entry() -> ProxyConnection {

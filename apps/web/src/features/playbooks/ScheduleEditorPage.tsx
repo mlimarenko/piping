@@ -19,6 +19,8 @@ import { consumeTargetSetReturnFlow, readTargetSetReturnFlow, startTargetSetRetu
 import type { TargetSetPreviewState } from "./TargetSetPicker";
 import { useJobVarsSchema } from "./useJobVarsSchema";
 import { launchResourceFromQuery } from "./launchReadiness";
+import { ConnectionReadiness } from "./ConnectionReadiness";
+import { useConnectionReadiness } from "./useConnectionReadiness";
 
 function SnapshotChangeList({ title, items }: Readonly<{ title: string; items: ResolvedTarget[] }>) {
   if (!items.length) return null;
@@ -55,6 +57,17 @@ function ScheduleFormPage({ initial, jobId, jobs, targets, back, referenceError 
   // The list already carries the resolved count from the same server path as the
   // preview; the schedule must not fetch the composition twice.
   const selectedTargetSet = targets.find((item) => item.id === form.targetSetId);
+  let connectionSelection: { selector: Record<string, unknown> } | null = null;
+  if (form.selectionMode === "dynamic") {
+    try {
+      const selector: unknown = JSON.parse(form.targetsJson);
+      if (selector && typeof selector === "object" && !Array.isArray(selector)) connectionSelection = { selector: selector as Record<string, unknown> };
+    } catch { /* Invalid drafts are rejected by the existing schedule validator. */ }
+  }
+  const connectionPreview = useConnectionReadiness(connectionSelection, canReadTargetSet);
+  const builtinSchedule = Boolean(initial && initial.metadata && typeof initial.metadata === "object"
+    && "builtin_catalog_slug" in initial.metadata && initial.metadata.builtin_catalog_slug === "system-auto-update-inventory");
+  const enableDisabled = !form.enabled && builtinSchedule && (!can("UPDATE", "SETTINGS") || connectionPreview.isPending || connectionPreview.isError);
   const targetSetPreview: TargetSetPreviewState = !form.targetSetId
     ? { kind: "idle" }
     : !canReadTargetSet ? { kind: "denied" }
@@ -112,7 +125,11 @@ function ScheduleFormPage({ initial, jobId, jobs, targets, back, referenceError 
     setSnapshot(null);
   }
   return <>
-    <ScheduleEditor varsSchema={launchResourceFromQuery(varsSchema)} form={form} jobTemplates={jobs} targetSets={targets} onFormChange={setForm} onBack={back} submitting={mutation.isPending || resolving} editing={Boolean(initial)} dirty={JSON.stringify(form) !== JSON.stringify(baseline)} referenceError={error || referenceError || (!allowed ? t("playbooks.permissionDenied", { defaultValue: "You do not have permission to save this schedule." }) : undefined)} onSave={allowed ? () => { setError(""); mutation.mutate(); } : undefined} onSelectTargetSet={(id) => { void selectTargetSet(id); }} onRefreshSnapshot={form.selectionMode === "static" ? () => { void refreshSnapshot(); } : undefined} snapshotPending={snapshotPending} targetSetPreview={targetSetPreview} onCreateTargetSet={can("CREATE", "PLAYBOOK_TARGET_SET") ? createTargetSet : undefined} onBrowseTargetSets={canReadTargetSet ? openTargetSetList : undefined} />
+    <ScheduleEditor varsSchema={launchResourceFromQuery(varsSchema)} form={form} jobTemplates={jobs} targetSets={targets} onFormChange={setForm} onBack={back} submitting={mutation.isPending || resolving} editing={Boolean(initial)} dirty={JSON.stringify(form) !== JSON.stringify(baseline)} referenceError={error || referenceError || (!allowed ? t("playbooks.permissionDenied", { defaultValue: "You do not have permission to save this schedule." }) : undefined)} onSave={allowed ? () => { setError(""); mutation.mutate(); } : undefined} onSelectTargetSet={(id) => { void selectTargetSet(id); }} onRefreshSnapshot={form.selectionMode === "static" ? () => { void refreshSnapshot(); } : undefined} snapshotPending={snapshotPending} targetSetPreview={targetSetPreview} onCreateTargetSet={can("CREATE", "PLAYBOOK_TARGET_SET") ? createTargetSet : undefined} onBrowseTargetSets={canReadTargetSet ? openTargetSetList : undefined}
+      enableDisabled={enableDisabled}
+      enableDescription={builtinSchedule ? t("playbooks.connectionReadiness.explicitScheduleEnable", { defaultValue: "This schedule starts disabled. An administrator must enable it explicitly after checking readiness. Startup and upgrades preserve your settings." }) : undefined}
+      readiness={connectionSelection && <ConnectionReadiness preview={canReadTargetSet ? launchResourceFromQuery(connectionPreview) : { status: "failed" }} pending={connectionPreview.isFetching} onRetry={() => { void connectionPreview.refetch(); }} />}
+    />
     <Dialog open={Boolean(snapshot)} onOpenChange={(open) => { if (!open && !snapshotPending) setSnapshot(null); }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>

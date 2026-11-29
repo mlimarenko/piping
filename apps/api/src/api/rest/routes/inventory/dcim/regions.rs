@@ -7,28 +7,31 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::api::rest::routes::custom_fields::CONTENT_TYPE_REGION;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::Region;
-use crate::contexts::inventory::infrastructure::persistence::{
-    REGION_COLUMNS, SortSpec, parse_csv_uuids,
+use piping_inventory_domain::access_control::domain::RowFacets;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::Region;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    REGION_COLUMNS, RegionFilter, RegionRepository, SortSpec, parse_csv_uuids,
 };
-use crate::errors::AppError;
 
+use super::super::mutation_access::MutationAccess;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, BulkCreatedBatch, InventoryListEnvelope,
-    RegionListRowResponse, RegionPayload, bump_host_config_cache_generation, ensure_access,
-    ensure_create_inventory_access, finalize_bulk_created, masked_custom_fields,
-    parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
-    validate_and_split_custom_fields,
+    RegionListRowResponse, RegionPayload, bump_host_config_cache_generation, finalize_bulk_created,
+    masked_custom_fields, parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error,
+    require_bulk_items, validate_and_split_custom_fields,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 /// Query parameters for region listing — pagination, free-text search, and
 /// allowlisted sorting.
@@ -71,16 +74,20 @@ pub async fn list_regions(
     Query(query): Query<RegionListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        CONTENT_TYPE_REGION,
+        &[],
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let sort = match SortSpec::parse_columns(
         query.sort.as_deref(),
         query.order.as_deref(),
@@ -101,17 +108,16 @@ pub async fn list_regions(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", s));
-    let service = state.services.inventory_admin.clone();
-    match service
-        .list_regions_hydrated(
-            crate::contexts::inventory::application::InventoryListQuery::new(
-                query.limit,
-                query.offset,
-                search,
-            )
-            .with_parent_id(parent_id)
-            .with_sort(sort),
-        )
+    let filter = RegionFilter {
+        visibility: Some(visibility),
+        parent_id,
+        search,
+        sort,
+    };
+    match state
+        .repositories
+        .regions
+        .list_hydrated(filter, query.limit, query.offset)
         .await
     {
         Ok((rows, total)) => {
@@ -160,16 +166,20 @@ pub async fn get_region(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        CONTENT_TYPE_REGION,
+        &[],
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let region_id = match parse_uuid(&id, "region_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -177,6 +187,14 @@ pub async fn get_region(
     let service = state.services.inventory_admin.clone();
     match service.get_region(region_id).await {
         Ok(Some(mut region)) => {
+            let facets = RowFacets {
+                id: region.id.to_string(),
+                object_type: Some(CONTENT_TYPE_REGION.to_owned()),
+                ..Default::default()
+            };
+            if !visibility.matches(&facets) {
+                return handle_app_error(AppError::NotFound("Region not found".to_owned()));
+            }
             let raw_custom_fields = region
                 .custom_fields
                 .clone()
@@ -214,16 +232,6 @@ pub async fn create_region(
     EnvelopeJson(payload): EnvelopeJson<RegionPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -274,7 +282,11 @@ pub async fn create_region(
     match state
         .repositories
         .regions
-        .create_with_secret_intents(&region, inputs)
+        .create_with_secret_intents(
+            &region,
+            inputs,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
         Ok(()) => {
@@ -298,7 +310,11 @@ pub async fn create_region(
 /// Validate, persist, and secret-bind one bulk region payload. Any failure
 /// (parse, custom-field validation, create, or secret intent) fails just this
 /// item.
-async fn create_region_item(state: &AppState, payload: RegionPayload) -> Result<Region, AppError> {
+async fn create_region_item(
+    state: &AppState,
+    payload: RegionPayload,
+    authorize: &mut MutationAccess<'_>,
+) -> Result<Region, AppError> {
     let name = parse_required_string(&payload.name, "name")?;
     let slug = parse_required_string(&payload.slug, "slug")?;
     let parent_id = parse_optional_uuid(payload.parent_id.clone(), "parent_id")?;
@@ -328,7 +344,7 @@ async fn create_region_item(state: &AppState, payload: RegionPayload) -> Result<
     state
         .repositories
         .regions
-        .create_with_secret_intents(&region, inputs)
+        .create_with_secret_intents(&region, inputs, authorize)
         .await?;
     Ok(region)
 }
@@ -353,9 +369,6 @@ pub async fn bulk_create_regions(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<RegionPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -365,9 +378,10 @@ pub async fn bulk_create_regions(
     let mut created = Vec::new();
     let mut created_indices: Vec<usize> = Vec::new();
     let mut errors = Vec::new();
+    let mut authorize = MutationAccess::new(&state, &request_context);
 
     for (index, payload) in items.into_iter().enumerate() {
-        match create_region_item(&state, payload).await {
+        match create_region_item(&state, payload, &mut authorize).await {
             Ok(region) => {
                 created.push(region);
                 created_indices.push(index);
@@ -418,16 +432,6 @@ pub async fn update_region(
     EnvelopeJson(payload): EnvelopeJson<RegionPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let region_id = match parse_uuid(&id, "region_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -484,6 +488,7 @@ pub async fn update_region(
         parent_id,
         description: payload.description,
         custom_fields,
+        tags: existing.tags,
         piping_synced_at: existing.piping_synced_at,
         ..Default::default()
     };
@@ -491,7 +496,11 @@ pub async fn update_region(
     match state
         .repositories
         .regions
-        .update_with_secret_intents(&region, inputs)
+        .update_with_secret_intents(
+            &region,
+            inputs,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
         Ok(()) => {
@@ -530,21 +539,11 @@ pub async fn update_region(
 pub async fn delete_region(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let region_id = match parse_uuid(&id, "region_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -555,11 +554,19 @@ pub async fn delete_region(
         Ok(Some(_)) => (),
         Err(error) => return handle_app_error(error),
     };
-    match service.delete_region(region_id).await {
+    match service
+        .delete_region(
+            region_id,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

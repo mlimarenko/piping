@@ -15,6 +15,10 @@ describe("WebhookEventPicker", () => {
     render(<WebhookEventPicker catalog={catalog} loading={false} value={[]} onChange={onChange} />);
 
     const created = screen.getByRole("checkbox", { name: "inventory.host.created" });
+    fireEvent.focus(created);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("inventory.host.created");
+    expect(created.closest("label")).not.toHaveAttribute("title");
+    fireEvent.blur(created);
     fireEvent.click(created);
     expect(onChange).toHaveBeenCalledWith(["inventory.host.created"]);
 

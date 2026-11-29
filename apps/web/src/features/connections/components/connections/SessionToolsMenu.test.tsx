@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@/shared/i18n";
 import { vi } from "vitest";
 import SessionToolsMenu from "./SessionToolsMenu";
@@ -11,7 +12,6 @@ const baseSession: LiveSession = {
   protocol: "ssh",
   status: "connected",
   websocketUrl: "",
-  token: "",
 };
 
 function openMenu(session: LiveSession = baseSession, overrides = {}) {
@@ -25,7 +25,7 @@ function openMenu(session: LiveSession = baseSession, overrides = {}) {
     ...overrides,
   };
 
-  render(<SessionToolsMenu {...props} />);
+  render(<QueryClientProvider client={new QueryClient()}><SessionToolsMenu {...props} /></QueryClientProvider>);
   fireEvent.pointerDown(screen.getByRole("button", { name: "Session and panel actions" }), {
     button: 0,
     ctrlKey: false,
@@ -152,5 +152,20 @@ describe("SessionToolsMenu", () => {
     openMenu();
 
     expect(screen.queryByText("Send browser clipboard")).not.toBeInTheDocument();
+  });
+
+  it("opens the forwarding dialog with a browser explanation and restores keyboard focus", async () => {
+    openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Forward port/ }));
+    expect(await screen.findByRole("dialog", { name: "Port forwarding" })).toBeInTheDocument();
+    expect(screen.getByText("Port forwarding is available in Piping Desktop.")).toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Session and panel actions" })).toHaveFocus());
+  });
+
+  it.each(["rdp", "vnc"] as const)("does not offer SSH forwarding for %s", protocol => {
+    openMenu({ ...baseSession, protocol });
+    expect(screen.queryByRole("menuitem", { name: /^Forward port/ })).not.toBeInTheDocument();
   });
 });

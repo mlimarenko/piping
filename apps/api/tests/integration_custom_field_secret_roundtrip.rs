@@ -8,10 +8,10 @@ mod common;
 mod secret_field_inventory_fixtures;
 
 use common::{build_test_app_state, build_test_db_pool};
-use piping_backend::contexts::custom_fields::{
+use piping_inventory_domain::custom_fields::{
     CustomFieldType, FilterLogic, NewCustomFieldDefinition, UiEditable, UiVisible,
 };
-use piping_backend::contexts::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -57,6 +57,7 @@ fn secret_text_def(name: &str, content_type_id: Uuid) -> NewCustomFieldDefinitio
         search_weight: 1000,
         filter_logic: FilterLogic::Loose,
         object_types: vec![content_type_id],
+        applicability: Default::default(),
     }
 }
 
@@ -103,7 +104,7 @@ async fn masked_secret_round_trip_does_not_overwrite_cleartext()
         let mut incoming = Map::new();
         incoming.insert(field_name.to_string(), json!(cleartext));
         let outcome = values
-            .write_for_entity_token(&token, &incoming)
+            .write_for_entity_token(&token, &incoming, Default::default())
             .await
             .unwrap_or_else(|e| panic!("initial write for {token}: {e}"));
         values
@@ -130,7 +131,7 @@ async fn masked_secret_round_trip_does_not_overwrite_cleartext()
             .expect("masked map is an object")
             .clone();
         let outcome = values
-            .write_for_entity_token(&token, &put_back)
+            .write_for_entity_token(&token, &put_back, Default::default())
             .await
             .unwrap_or_else(|e| panic!("round-trip write for {token}: {e}"));
         // The masked `****` for THIS field must emit no intent (keep existing).
@@ -171,7 +172,7 @@ async fn masked_secret_round_trip_does_not_overwrite_cleartext()
             "virtualmachine" => "virtualization_virtualmachine",
             _ => panic!("unsupported native fixture model"),
         };
-        let deleted = piping_backend::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record(&pool, table, entity_id).await?;
+        let deleted = piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record(&pool, table, entity_id).await?;
         assert_eq!(deleted, 1);
         assert_retired(&pool, secret_id).await?;
     }
@@ -204,7 +205,7 @@ async fn blank_secret_value_clears_existing() -> Result<(), Box<dyn std::error::
     let mut set = Map::new();
     set.insert(field_name.to_string(), json!("to-be-cleared"));
     let outcome = values
-        .write_for_entity_token("dcim.device", &set)
+        .write_for_entity_token("dcim.device", &set, Default::default())
         .await
         .expect("set");
     values
@@ -230,7 +231,7 @@ async fn blank_secret_value_clears_existing() -> Result<(), Box<dyn std::error::
     let mut blank = Map::new();
     blank.insert(field_name.to_string(), json!(""));
     let outcome = values
-        .write_for_entity_token("dcim.device", &blank)
+        .write_for_entity_token("dcim.device", &blank, Default::default())
         .await
         .expect("clear");
     values

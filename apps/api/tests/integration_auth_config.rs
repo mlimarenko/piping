@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::config::{self, ConfigValidationError};
+use piping_inventory_domain::config::{self, ConfigValidationError};
 
 #[test]
 fn validate_rejects_local_auth_password_min_below_internal_baseline() {

@@ -24,6 +24,7 @@ import {
 import { PhaseGlyph } from "./RunStatusBar";
 import { latestReadableStatusMessage } from "./runEventText";
 import { useAccumulatedRunGroupEvents } from "./useAccumulatedRunGroupEvents";
+import { RunOutcomeSummary } from "./RunOutcomeSummary";
 
 // Structured event records are not a native byte stream.
 export function RunGroupEventsPanel({
@@ -81,6 +82,7 @@ export function RunGroupEventsPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col space-y-2">
+      <RunOutcomeSummary events={events} loading={eventsPending} failed={eventsError} />
       <div className="flex flex-wrap items-center gap-2 px-0.5">
         {failed ? (
           <XCircle className="h-3.5 w-3.5 shrink-0 text-status-negative" />

@@ -23,13 +23,16 @@ it("submits on target B while target A is pending and keeps B locked after A set
     .mockReturnValueOnce(new Promise<DeviceUsersOutcome>(resolve => { finishB = resolve; }));
   const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
   const action: PendingDeviceUserWrite = { kind: "delete", nonce: 1, title: "Remove operator", usernames: ["operator"] };
+  const onApplied = vi.fn();
+  const onWritesDisabled = vi.fn();
   const view = (pending: PendingDeviceUserWrite | null, targetId: string) => <QueryClientProvider client={client}>
-    <DeviceUserWriteDialog pending={pending} targetId={targetId} onClose={() => undefined} onApplied={() => undefined} onWritesDisabled={() => undefined} />
+    <DeviceUserWriteDialog pending={pending} targetId={targetId} onClose={() => undefined} onApplied={onApplied} onWritesDisabled={onWritesDisabled} />
   </QueryClientProvider>;
   const rendered = render(view(action, "target-a"));
   await waitFor(() => expect(screen.getByRole("button", { name: /confirm/i })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
   await waitFor(() => expect(api.deleteDeviceUsers).toHaveBeenCalledTimes(1));
+  expect(api.deleteDeviceUsers).toHaveBeenNthCalledWith(1, "target-a", ["operator"]);
   rendered.rerender(view(null, "target-a"));
   rendered.rerender(view({ ...action, nonce: 2 }, "target-b"));
   await waitFor(() => expect(screen.getByRole("button", { name: /confirm/i })).toBeEnabled());
@@ -38,8 +41,17 @@ it("submits on target B while target A is pending and keeps B locked after A set
   expect(api.deleteDeviceUsers).toHaveBeenNthCalledWith(2, "target-b", ["operator"]);
   await act(async () => { finishA({ succeeded: ["operator"], failed: [], all_succeeded: true }); await Promise.resolve(); });
   expect(screen.getByRole("button", { name: /confirm/i })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /confirm/i }));
+  expect(api.deleteDeviceUsers).toHaveBeenCalledTimes(2);
+  expect(onApplied).not.toHaveBeenCalled();
+  expect(onWritesDisabled).not.toHaveBeenCalled();
   await act(async () => { finishB({ succeeded: ["operator"], failed: [], all_succeeded: true }); await Promise.resolve(); });
-  await waitFor(() => expect(screen.getByRole("button", { name: /close/i })).toBeEnabled());
+  await waitFor(() => expect(screen.getByText(/succeeded/i)).toBeInTheDocument());
+  expect(onApplied).toHaveBeenCalledTimes(1);
+  expect(onWritesDisabled).not.toHaveBeenCalled();
+  const closeButtons = screen.getAllByRole("button", { name: /close/i });
+  expect(closeButtons).toHaveLength(2);
+  closeButtons.forEach(button => expect(button).toBeEnabled());
 });
 
 it("ignores a late permission denial from another action generation", async () => {

@@ -3,6 +3,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import type { PlaybookAssignmentScopeKind } from "@/features/playbooks/api";
 import { FieldHelp } from "./FieldHelp";
@@ -43,37 +44,29 @@ const PlaybookScopeFields = ({
   onScopeIdChange,
   entities,
 }: PlaybookScopeFieldsProps) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const options =
     scopeKind === "global" ? [] : entities.optionsByScope[scopeKind] ?? [];
 
   return (
     <TooltipProvider delayDuration={200}>
-    <div className="grid gap-3 md:grid-cols-2">
+    <FormGrid className="gap-3 md:grid-cols-2">
       <FormSelect
         value={scopeKind}
         onValueChange={(value) => {
           onScopeKindChange(value);
           onScopeIdChange("");
         }}
-        label={(
-          <span className="flex items-center gap-1">
-            {t("playbooks.page.fields.scopeKind")}
-            <FieldHelp text={t("playbooks.page.help.scopeKind")} href={automationDocUrl("targets", "assignments")} />
-          </span>
-        )}
+        label={t("playbooks.page.fields.scopeKind")}
+        labelAccessory={<FieldHelp text={t("playbooks.page.help.scopeKind")} href={automationDocUrl(i18n.resolvedLanguage, "targets", "assignments")} />}
         options={SCOPE_KINDS.map((kind) => ({
           value: kind,
           label: t(`playbooks.page.scope.${kind}`),
         }))}
       />
       <FormField
-          label={(
-            <span className="flex items-center gap-1">
-              {t("playbooks.page.fields.scopeTarget")}
-              <FieldHelp text={t("playbooks.page.help.scopeTarget")} href={automationDocUrl("targets", "assignments")} />
-            </span>
-          )}
+          label={t("playbooks.page.fields.scopeTarget")}
+          labelAccessory={<FieldHelp text={t("playbooks.page.help.scopeTarget")} href={automationDocUrl(i18n.resolvedLanguage, "targets", "assignments")} />}
           required={scopeKind !== "global"}
         >
         {scopeKind === "global" ? (
@@ -100,7 +93,7 @@ const PlaybookScopeFields = ({
           />
         )}
       </FormField>
-    </div>
+    </FormGrid>
     </TooltipProvider>
   );
 };

@@ -14,7 +14,25 @@ const api = vi.hoisted(() => ({
   createRole: vi.fn(), updateRole: vi.fn(), deleteRole: vi.fn(),
   listGroups: vi.fn(), listRoles: vi.fn(),
 }));
-vi.mock("./AccessDataContext", () => ({ useAccessData: () => ({ ...api, grants: [], policies: [] }) }));
+/** Dependent collections readable and loaded: the editors are the subject here. */
+const readyCollection = {
+  permitted: true,
+  isPending: false,
+  isError: false,
+  isDenied: false,
+  error: undefined,
+  refetch: () => {},
+};
+const readyCollections = {
+  users: readyCollection,
+  groups: readyCollection,
+  roles: readyCollection,
+  policies: readyCollection,
+  grants: readyCollection,
+};
+vi.mock("./AccessDataContext", () => ({
+  useAccessData: () => ({ ...api, grants: [], policies: [], collections: readyCollections }),
+}));
 vi.mock("@/features/access-control/api", async (original) => ({
   ...(await original()), listGroups: api.listGroups, listRoles: api.listRoles,
 }));
@@ -27,7 +45,7 @@ function renderEditor(Component: typeof AccessGroups, actions = ["READ", "CREATE
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => actions.includes(action), canAny: () => true, hasRole: () => false }}>
+      <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => actions.includes(action), canAny: () => true, hasRole: () => false, userId: "test-identity-editor", scopeKey: `test:identity:${actions.join(",")}` }}>
         <MemoryRouter><Link to="/audit-logs">Sidebar audit</Link><NavigationProbe /><PageChrome title="Access control" /><main id="main-content"><div><Component /></div></main></MemoryRouter>
       </PermissionsContext.Provider>
     </QueryClientProvider>,

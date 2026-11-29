@@ -89,6 +89,9 @@ const DISK_MIXED_STATES: DeviceDisk = {
   disks: [
     { name: "HDD-ERR", total_bytes: 1_000_000_000, used_bytes: 500_000_000, state: "error", is_error: true },
     { name: "HDD-RO", total_bytes: 1_000_000_000, used_bytes: 200_000_000, state: "read_only", is_error: false },
+    { name: "HDD-OK", total_bytes: 1_000_000_000, used_bytes: 400_000_000, state: "ok", is_error: false },
+    { name: "HDD-FLAG", total_bytes: 1_000_000_000, used_bytes: 300_000_000, state: "ok", is_error: true },
+    { name: "HDD-UNKNOWN", total_bytes: 1_000_000_000, used_bytes: 100_000_000, state: "unknown", is_error: false },
   ],
 };
 
@@ -273,7 +276,7 @@ describe("DeviceDashboardPage", () => {
     expect(screen.getByText("No user accounts reported.")).toBeInTheDocument();
   });
 
-  it("labels an errored disk 'Error' and a read-only disk 'Read-only'", async () => {
+  it("shows disk usage without a normal chip while preserving warnings", async () => {
     deviceApiMock.getDeviceInfo.mockResolvedValue(INFO);
     deviceApiMock.getDeviceUsers.mockResolvedValue(USERS);
     deviceApiMock.getDeviceDisk.mockResolvedValue(DISK_MIXED_STATES);
@@ -281,10 +284,19 @@ describe("DeviceDashboardPage", () => {
 
     renderPage();
 
-    expect(await screen.findByText("HDD-ERR")).toBeInTheDocument();
-    expect(screen.getByText("HDD-RO")).toBeInTheDocument();
-    expect(screen.getByText("Error")).toBeInTheDocument();
-    expect(screen.getByText("Read-only")).toBeInTheDocument();
+    const row = async (name: string) => {
+      const element = (await screen.findByText(name)).closest("li");
+      expect(element).not.toBeNull();
+      return within(element!);
+    };
+    const ok = await row("HDD-OK");
+    expect(ok.getByText("40%")).toBeInTheDocument();
+    expect(ok.getByText(`${formatBytes(400_000_000)} / ${formatBytes(1_000_000_000)}`)).toBeInTheDocument();
+    expect(ok.queryByText("OK")).not.toBeInTheDocument();
+    expect((await row("HDD-ERR")).getByText("Error")).toBeInTheDocument();
+    expect((await row("HDD-FLAG")).getByText("Error")).toBeInTheDocument();
+    expect((await row("HDD-RO")).getByText("Read-only")).toBeInTheDocument();
+    expect((await row("HDD-UNKNOWN")).getByText("Unknown")).toBeInTheDocument();
   });
 
   it("keeps the dashboard grid when a single section fails with a 400 (op unsupported), rendering it muted", async () => {

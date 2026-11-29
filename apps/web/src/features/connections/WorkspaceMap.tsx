@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ArrowLeft, ChevronRight, LocateFixed, MapPin, MapPinOff, Loader2 } from "lucide-react";
@@ -6,20 +6,20 @@ import { listAllResources } from "@/features/inventory/api";
 import InventoryMapView from "@/features/inventory/components/map/InventoryMapView";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { TablePagination } from "@/shared/ui-shared/Pagination";
 import { groupWorkspaceLocations, projectWorkspaceTargets, type WorkspaceMapLocation } from "./workspace-map-model";
-import WorkspaceMapTargets from "./WorkspaceMapTargets";
+import WorkspaceMapTargets, { type RenderMapTargetActions } from "./WorkspaceMapTargets";
 
 interface WorkspaceMapProps {
   targets: readonly ConnectionTarget[];
   selectedTarget: ConnectionTarget | null;
   onSelect: (target: ConnectionTarget) => void;
-  renderActions?: (target: ConnectionTarget) => ReactNode;
-  onIntent?: (target: ConnectionTarget) => void;
+  renderActions?: RenderMapTargetActions;
 }
 
-export default function WorkspaceMap({ targets, selectedTarget, onSelect, renderActions, onIntent }: WorkspaceMapProps) {
+export default function WorkspaceMap({ targets, selectedTarget, onSelect, renderActions }: WorkspaceMapProps) {
   const { t } = useTranslation();
   const [fitKey, setFitKey] = useState(0);
   const [focus, setFocus] = useState<{ id: string; key: number } | null>(null);
@@ -59,7 +59,7 @@ export default function WorkspaceMap({ targets, selectedTarget, onSelect, render
       <Button ref={locationsTrigger} variant="ghost" size="sm" className="min-h-11 min-w-0 gap-2 px-0" onClick={back}><MapPin className="size-4 shrink-0 text-primary" /><span>{t("connections.map.placed", { count: located.length, sites: new Set(located.map(item => item.site.id)).size })}</span></Button>
       <div className="flex items-center gap-2">
         {unplaced.length > 0 && <Button variant={unplacedOpen ? "secondary" : "ghost"} size="sm" aria-label={t("connections.map.unplacedTitle", { count: unplaced.length })} className="min-h-11 gap-2 px-2" onClick={() => { setLocationId(null); setUnplacedOpen(true); setMobileView("list"); }}><MapPinOff className="size-4" /><span>{t("connections.map.unplaced")}</span><span className="rounded-md bg-muted px-2 py-0.5 text-xs">{unplaced.length}</span></Button>}
-        <Button variant="outline" size="icon" className="size-11" disabled={groups.length === 0} onClick={() => { setLocationQuery(""); setLocationPage(0); setFitKey(value => value + 1); }} aria-label={t("connections.map.fit")} title={t("connections.map.fit")}><LocateFixed className="size-4" /></Button>
+        <Hint content={t("connections.map.fit")}><Button variant="outline" size="icon" className="size-11" disabled={groups.length === 0} onClick={() => { setLocationQuery(""); setLocationPage(0); setFitKey(value => value + 1); }} aria-label={t("connections.map.fit")}><LocateFixed className="size-4" /></Button></Hint>
       </div>
     </div>
     <div className="flex gap-2 border-b border-border p-2 md:hidden">
@@ -73,11 +73,11 @@ export default function WorkspaceMap({ targets, selectedTarget, onSelect, render
       </div>
       <aside aria-label={t("connections.map.locations")} className={`min-h-0 flex-1 flex-col bg-card md:order-1 md:flex md:w-[22rem] md:flex-none md:border-r md:border-border ${mobileView === "list" ? "flex" : "hidden"}`}>
         {selectedLocation || unplacedOpen ? <>
-          <div className="flex items-center gap-2 border-b border-border px-3 py-2"><Button ref={backButton} variant="ghost" size="icon" className="size-11 shrink-0" aria-label={t("connections.map.allLocations")} title={t("connections.map.allLocations")} onClick={back}><ArrowLeft className="size-4" /></Button><div className="min-w-0"><h2 className="line-clamp-2 break-words text-base font-semibold leading-tight" title={selectedLocation?.name}>{selectedLocation?.name ?? t("connections.map.unplacedTitle", { count: unplaced.length })}</h2>{selectedLocation && selectedLocation.sites.length > 1 && <p className="text-xs text-muted-foreground">{t("connections.map.locationSummary", { count: selectedLocation.targets.length, sites: selectedLocation.sites.length })}</p>}</div></div>
-          <WorkspaceMapTargets key={selectedLocation?.id ?? "unplaced"} targets={selectedLocation?.targets ?? unplaced.map(item => item.target)} sites={selectedLocation?.sites} reasons={unplacedOpen ? unplaced : undefined} selectedTarget={selectedTarget} onSelect={onSelect} renderActions={renderActions} onIntent={onIntent} />
+          <div className="flex items-center gap-2 border-b border-border px-3 py-2"><Hint content={t("connections.map.allLocations")}><Button ref={backButton} variant="ghost" size="icon" className="size-11 shrink-0" aria-label={t("connections.map.allLocations")} onClick={back}><ArrowLeft className="size-4" /></Button></Hint><div className="min-w-0"><h2 className="break-words text-base font-semibold leading-tight">{selectedLocation?.name ?? t("connections.map.unplacedTitle", { count: unplaced.length })}</h2>{selectedLocation && selectedLocation.sites.length > 1 && <p className="text-xs text-muted-foreground">{t("connections.map.locationSummary", { count: selectedLocation.targets.length, sites: selectedLocation.sites.length })}</p>}</div></div>
+          <WorkspaceMapTargets key={selectedLocation?.id ?? "unplaced"} targets={selectedLocation?.targets ?? unplaced.map(item => item.target)} sites={selectedLocation?.sites} reasons={unplacedOpen ? unplaced : undefined} selectedTarget={selectedTarget} onSelect={onSelect} renderActions={renderActions} />
         </> : <>
           <div className="flex flex-col gap-2 border-b border-border p-3"><h2 className="text-sm font-semibold">{t("connections.map.locations")}</h2><p className="text-xs text-muted-foreground">{t("connections.map.chooseLocation")}</p><SearchInput aria-label={t("connections.map.searchLocations")} placeholder={t("connections.map.searchLocations")} value={locationQuery} onValueChange={value => { setLocationQuery(value); setLocationPage(0); }} onClear={() => { setLocationQuery(""); setLocationPage(0); }} clearLabel={t("connections.map.clearSearch")} containerClassName="sm:w-full" className="h-11" /></div>
-          <ul className="min-h-0 flex-1 overflow-y-auto p-2">{visibleGroups.slice(page * locationPageSize, (page + 1) * locationPageSize).map(group => <li key={group.id}><button type="button" onClick={() => openLocation(group.id)} className="flex min-h-16 w-full items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"><span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><MapPin className="size-5" /></span><span className="min-w-0 flex-1"><span title={locationName(group)} className="line-clamp-2 break-words text-sm font-medium">{locationName(group)}</span><span className="text-xs text-muted-foreground">{t("connections.map.locationSummary", { count: group.targets.length, sites: group.sites.length })}</span></span><ChevronRight className="size-4 shrink-0 text-muted-foreground" /></button></li>)}{visibleGroups.length === 0 && <li className="p-4 text-sm text-muted-foreground">{t("connections.map.noResults")}</li>}</ul>
+          <ul className="min-h-0 flex-1 overflow-y-auto p-2">{visibleGroups.slice(page * locationPageSize, (page + 1) * locationPageSize).map(group => <li key={group.id}><button type="button" onClick={() => openLocation(group.id)} className="flex min-h-16 w-full items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"><span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><MapPin className="size-5" /></span><span className="min-w-0 flex-1"><TooltipText className="line-clamp-2 whitespace-normal break-words text-sm font-medium">{locationName(group)}</TooltipText><span className="text-xs text-muted-foreground">{t("connections.map.locationSummary", { count: group.targets.length, sites: group.sites.length })}</span></span><ChevronRight className="size-4 shrink-0 text-muted-foreground" /></button></li>)}{visibleGroups.length === 0 && <li className="p-4 text-sm text-muted-foreground">{t("connections.map.noResults")}</li>}</ul>
           {visibleGroups.length > 25 && <nav aria-label={t("connections.map.pages")} className="border-t border-border p-2"><TablePagination compact page={page} pageSize={locationPageSize} total={visibleGroups.length} pageSizeOptions={[25, 50, 100]} onPageChange={setLocationPage} onPageSizeChange={size => { setLocationPageSize(size); setLocationPage(0); }} /></nav>}
         </>}
       </aside>

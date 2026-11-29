@@ -1,4 +1,4 @@
-use piping_backend::contexts::inventory::application::{
+use piping_inventory_domain::inventory::application::{
     BackupService, FullBackupImportRequest, FullBackupSection, FullBackupSelection,
 };
 use serde_json::json;

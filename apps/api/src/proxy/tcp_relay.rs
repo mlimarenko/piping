@@ -8,8 +8,8 @@ use tokio::sync::RwLock;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::errors::AppError;
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
 
 use super::metrics::{
     ConnectionMetricsState, LinkType, TrafficDirection, mark_connection_metrics_connected,

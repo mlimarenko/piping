@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
 import { navLabelClass, navLabelIconClass } from "@/shared/ui-shared/navLabel";
 import PipingLogo from "@/shared/ui-shared/PipingLogo";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { useBranding } from "@/app/BrandingContext";
 import {
   DropdownMenu,
@@ -71,11 +72,10 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
       )}
     >
       {/* Logo as sidebar toggle */}
-      <button
+      <Hint content={t("topBar.toggleSidebar")}><button
         type="button"
         onClick={onToggle}
         aria-label={t("topBar.toggleSidebar")}
-        title={t("topBar.toggleSidebar")}
         className={cn(
           "flex h-14 w-full shrink-0 items-center border-b border-sidebar-border transition-colors hover:bg-sidebar-accent",
           collapsed ? "justify-center px-1" : "justify-between px-4"
@@ -90,7 +90,7 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
             <PanelLeftClose className="ml-auto size-4 text-muted-foreground" aria-hidden="true" />
           </div>
         )}
-      </button>
+      </button></Hint>
 
       {/* Nav */}
       <nav className="flex flex-1 flex-col gap-1 overflow-y-auto p-2" role="navigation" aria-label={t("nav.mainNavigation")}>
@@ -104,7 +104,7 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
           if (collapsed) {
             return (
               <DropdownMenu key={section.labelKey}>
-                <DropdownMenuTrigger asChild>
+                <Hint content={label}><DropdownMenuTrigger asChild>
                   <button
                     type="button"
                     className={cn(
@@ -114,20 +114,19 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                         : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-foreground"
                     )}
                     aria-label={label}
-                    title={label}
                   >
                     <Icon className="h-4 w-4 shrink-0" />
                   </button>
-                </DropdownMenuTrigger>
+                </DropdownMenuTrigger></Hint>
                 <DropdownMenuContent
                   side="right"
                   align="start"
                   sideOffset={6}
                   className="w-56 p-1 border-border/40"
                 >
-                  <div className={cn(navLabelClass, "px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground")} title={label}>
+                  <TooltipText className={cn(navLabelClass, "whitespace-normal px-2 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground")}>
                     {label}
-                  </div>
+                  </TooltipText>
                   <div className="flex flex-col gap-1">
                     {section.items.map(item => {
                       const ItemIcon = item.icon;
@@ -135,11 +134,6 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                       const itemLabel = t(item.labelKey, { defaultValue: item.labelDefault });
                       return (
                         <div key={item.path}>
-                          {item.subheaderKey && (
-                            <div className={cn(navLabelClass, "px-2 pt-2 pb-0.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground/70")} title={t(item.subheaderKey)}>
-                              {t(item.subheaderKey)}
-                            </div>
-                          )}
                           <button
                             type="button"
                             onClick={() => { void navigate(item.path); onNavigate?.(); }}
@@ -152,7 +146,7 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                             )}
                           >
                             <ItemIcon className={cn(navLabelIconClass, "h-3.5 w-3.5")} />
-                            <span className={navLabelClass} title={itemLabel}>{itemLabel}</span>
+                            <TooltipText className={cn(navLabelClass, "whitespace-normal")}>{itemLabel}</TooltipText>
                           </button>
                         </div>
                       );
@@ -177,7 +171,7 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                 aria-expanded={isOpen}
               >
                 <Icon className="size-4 shrink-0" aria-hidden="true" />
-                <span className={cn(navLabelClass, "text-left")} title={label}>{label}</span>
+                <TooltipText className={cn(navLabelClass, "whitespace-normal text-left")}>{label}</TooltipText>
                 <ChevronDown className={cn(
                   navLabelIconClass,
                   "size-3.5 transition-transform duration-150",
@@ -193,11 +187,6 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                     const itemLabel = t(item.labelKey, { defaultValue: item.labelDefault });
                     return (
                       <div key={item.path}>
-                        {item.subheaderKey && (
-                          <div className={cn(navLabelClass, "px-2 pb-1 pt-4 text-xs font-medium text-muted-foreground")} title={t(item.subheaderKey)}>
-                            {t(item.subheaderKey)}
-                          </div>
-                        )}
                         <Link
                           to={item.path}
                           onClick={onNavigate}
@@ -210,7 +199,7 @@ const AppSidebar = ({ collapsed, onToggle, onNavigate }: AppSidebarProps) => {
                           )}
                         >
                           <ItemIcon className={cn(navLabelIconClass, "size-4")} aria-hidden="true" />
-                          <span className={navLabelClass} title={itemLabel}>{itemLabel}</span>
+                          <TooltipText className={cn(navLabelClass, "whitespace-normal")}>{itemLabel}</TooltipText>
                         </Link>
                       </div>
                     );

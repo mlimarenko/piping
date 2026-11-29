@@ -17,7 +17,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::contexts::sync::domain::{JournalState, ProviderRequestJournalEntry};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Result of an inbound webhook echo-dedup probe.
 #[derive(Debug, Clone)]

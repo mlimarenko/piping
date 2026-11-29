@@ -176,7 +176,7 @@ describe("HostMetricOverrideDrawer", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
-        <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action) => action === "READ", canAny: () => false, hasRole: () => false }}>
+        <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action) => action === "READ", canAny: () => false, hasRole: () => false, userId: null, scopeKey: "test:read-only" }}>
           <HostMetricOverrideDrawer open onOpenChange={vi.fn()} host={HOST} metric={baseMetric} metricQueryId={METRIC_QUERY_ID} />
         </PermissionsContext.Provider>
       </QueryClientProvider>,

@@ -8,21 +8,24 @@ use super::{
     worker_backoff::{WorkerBackoff, WorkerRetryConfig},
 };
 use crate::api::sync_helpers::{build_inventory_pull_runner, build_pull_schedule_service};
-use crate::config::constants::SYNC_LOCK_TTL_SECONDS;
 use crate::contexts::sync::application::inventory_pull::InventoryPullError;
-use crate::contexts::sync::application::lock::{ProviderLease, ProviderLeaseError};
-use crate::contexts::sync::application::pull_schedule::{
-    PullOccurrenceLease, next_occurrence, schedule_principal,
-};
+use crate::contexts::sync::application::lock::{DomainLease, DomainLeaseError, LivenessFence};
+use crate::contexts::sync::application::pull_schedule::{PullOccurrenceLease, next_occurrence};
 use crate::contexts::sync::domain::{MappingRef, SyncStatus};
 use crate::contexts::sync::infrastructure::persistence::{
     OccurrenceResult, PullOccurrence, PullSchedule, SqlxPullScheduleRepository, SyncJobRepository,
 };
-use crate::errors::AppError;
-use crate::observability::metrics::{self, Worker};
+use piping_inventory_domain::config::constants::SYNC_LOCK_TTL_SECONDS;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics::{self, Worker};
 
 const POLL_MS: u64 = 5_000;
 const LEASE_SECONDS: i32 = 90;
+
+enum OccurrenceDisposition {
+    Finish(OccurrenceResult, &'static str),
+    Release,
+}
 
 pub(super) async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let mut backoff = WorkerBackoff::starting_immediately(POLL_MS, WorkerRetryConfig::POLLER);
@@ -102,11 +105,12 @@ async fn process(
     let recovery = occurrence.status == "running" || schedule.cancelled_at.is_some();
     let action = execute(state, repo, &schedule, &occurrence, lease);
     tokio::pin!(action);
-    let mut renewal = tokio::time::interval(Duration::from_secs((LEASE_SECONDS / 3) as u64));
+    let interval = Duration::from_secs((LEASE_SECONDS / 3) as u64);
+    let mut renewal = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let disposition = loop {
         tokio::select! {
-            outcome = &mut action => return outcome,
+            outcome = &mut action => break outcome?,
             changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { return Ok(()); },
             _ = renewal.tick() => {
                 metrics::record_worker_heartbeat(Worker::PullSchedule);
@@ -122,7 +126,24 @@ async fn process(
                 if !owned { return Err(AppError::Conflict("pull occurrence lease lost or cancelled".into())); }
             }
         }
+    };
+    // Completion drops the lease; do not race it with our heartbeat.
+    let owned = match disposition {
+        OccurrenceDisposition::Finish(status, code) => {
+            repo.finish(schedule.id, occurrence.scheduled_for, lease, status, code)
+                .await?
+        }
+        OccurrenceDisposition::Release => {
+            repo.release(schedule.id, occurrence.scheduled_for, lease)
+                .await?
+        }
+    };
+    if !owned {
+        return Err(AppError::Conflict(
+            "pull occurrence completion lost lease".into(),
+        ));
     }
+    Ok(())
 }
 
 async fn execute(
@@ -131,59 +152,39 @@ async fn execute(
     schedule: &PullSchedule,
     occurrence: &PullOccurrence,
     lease: Uuid,
-) -> Result<(), AppError> {
+) -> Result<OccurrenceDisposition, AppError> {
+    use OccurrenceDisposition::Finish;
     if occurrence.status == "running" {
         return reconcile(state, repo, schedule, occurrence, lease).await;
     }
     if schedule.cancelled_at.is_some() {
-        return finish(
-            repo,
-            schedule,
-            occurrence,
-            lease,
-            OccurrenceResult::Failed,
-            "CANCELLED",
-        )
-        .await;
+        return Ok(Finish(OccurrenceResult::Failed, "CANCELLED"));
     }
     let service = build_pull_schedule_service(state);
     let mapping = MappingRef::new(schedule.mapping_logical_id, schedule.mapping_version_id);
-    match service.validate_source(schedule.provider_id, mapping).await {
-        Ok(()) => {}
+    let provider = match service.validate_source(schedule.provider_id, mapping).await {
+        Ok(provider) => provider,
         Err(AppError::Validation(_) | AppError::NotFound(_)) => {
-            return finish(
-                repo,
-                schedule,
-                occurrence,
-                lease,
+            return Ok(Finish(
                 OccurrenceResult::Failed,
                 "SOURCE_OR_MAPPING_UNAVAILABLE",
-            )
-            .await;
+            ));
         }
         Err(error) => return Err(error),
-    }
-    let provider = state
-        .services
-        .sync_queries
-        .get_provider(schedule.provider_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
+    };
+    let principal = match service.authorize_occurrence(schedule, &provider).await {
+        Ok(principal) => principal,
+        Err(AppError::Auth(_) | AppError::Forbidden(_) | AppError::NotFound(_)) => {
+            return Ok(Finish(OccurrenceResult::Failed, "PRINCIPAL_UNAUTHORIZED"));
+        }
+        Err(error) => return Err(error),
+    };
     let runner = match build_inventory_pull_runner(state, &provider).await {
         Ok(runner) => runner,
         Err(_) => {
-            return finish(
-                repo,
-                schedule,
-                occurrence,
-                lease,
-                OccurrenceResult::Failed,
-                "SOURCE_UNAVAILABLE",
-            )
-            .await;
+            return Ok(Finish(OccurrenceResult::Failed, "SOURCE_UNAVAILABLE"));
         }
     };
-    let principal = schedule_principal(schedule)?;
     let admission = Arc::new(PullOccurrenceLease {
         repository: repo.clone(),
         schedule_id: schedule.id,
@@ -195,36 +196,24 @@ async fn execute(
         .run_scheduled(
             schedule.provider_id,
             &mapping.to_wire(),
-            principal.request_context(Uuid::now_v7().to_string()),
+            principal,
             admission,
         )
         .await;
     let (status, code) = match result {
         Ok(_) => (OccurrenceResult::Completed, "COMPLETED"),
         Err(InventoryPullError::Busy(_)) => (OccurrenceResult::Skipped, "PROVIDER_BUSY"),
-        Err(InventoryPullError::Failed(_)) => (OccurrenceResult::Failed, "PULL_FAILED"),
+        Err(InventoryPullError::Failed(error)) => {
+            let code = crate::api::rest::error_mapping::rest_error_metadata(error).code;
+            tracing::warn!(
+                schedule_id = %schedule.id,
+                error_code = code,
+                "scheduled pull failed"
+            );
+            (OccurrenceResult::Failed, "PULL_FAILED")
+        }
     };
-    finish(repo, schedule, occurrence, lease, status, code).await
-}
-
-async fn finish(
-    repo: &SqlxPullScheduleRepository,
-    schedule: &PullSchedule,
-    occurrence: &PullOccurrence,
-    lease: Uuid,
-    status: OccurrenceResult,
-    code: &str,
-) -> Result<(), AppError> {
-    if repo
-        .finish(schedule.id, occurrence.scheduled_for, lease, status, code)
-        .await?
-    {
-        Ok(())
-    } else {
-        Err(AppError::Conflict(
-            "pull occurrence completion lost lease".into(),
-        ))
-    }
+    Ok(Finish(status, code))
 }
 
 async fn reconcile(
@@ -233,28 +222,30 @@ async fn reconcile(
     schedule: &PullSchedule,
     occurrence: &PullOccurrence,
     lease_id: Uuid,
-) -> Result<(), AppError> {
-    let lease = match ProviderLease::acquire(
+) -> Result<OccurrenceDisposition, AppError> {
+    use OccurrenceDisposition::{Finish, Release};
+    // Reconcile the recorded job after its writer leaves; never rerun the pull.
+    let Some(provider) = state
+        .services
+        .sync_queries
+        .get_provider(schedule.provider_id)
+        .await?
+    else {
+        return Ok(Finish(OccurrenceResult::Failed, "SOURCE_UNAVAILABLE"));
+    };
+    let lease = match DomainLease::acquire(
         state.redis.clone(),
-        schedule.provider_id,
+        provider.domain_id,
         SYNC_LOCK_TTL_SECONDS as usize,
     )
     .await
     {
         Ok(lease) => lease,
-        Err(ProviderLeaseError::Busy(_)) => {
-            if !repo
-                .release(schedule.id, occurrence.scheduled_for, lease_id)
-                .await?
-            {
-                return Err(AppError::Conflict("recovery lease lost".into()));
-            }
-            return Ok(());
-        }
+        Err(DomainLeaseError::Busy(_)) => return Ok(Release),
         Err(error) => return Err(error.into()),
     };
     lease
-        .run(|authorisation| async move {
+        .run(|lease| async move {
             let job_id = occurrence
                 .job_id
                 .ok_or_else(|| AppError::Internal("running occurrence has no job id".into()))?;
@@ -276,7 +267,7 @@ async fn reconcile(
                     (OccurrenceResult::Completed, "COMPLETED")
                 }
                 Some(job) if matches!(job.status, SyncStatus::Queued | SyncStatus::Running) => {
-                    authorisation.ensure_owned().await?;
+                    lease.ensure_live().await?;
                     if repo
                         .fail_abandoned_job(
                             schedule.id,
@@ -300,19 +291,7 @@ async fn reconcile(
                 }
                 Some(_) => (OccurrenceResult::Failed, "PULL_FAILED"),
             };
-            if !repo
-                .finish(
-                    schedule.id,
-                    occurrence.scheduled_for,
-                    lease_id,
-                    status,
-                    code,
-                )
-                .await?
-            {
-                return Err(AppError::Conflict("recovery lease lost".into()));
-            }
-            Ok(())
+            Ok(Finish(status, code))
         })
         .await
 }
@@ -320,12 +299,19 @@ async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contexts::sync::application::CommitPrincipal;
+    use crate::contexts::sync::domain::{Provider, ProviderType};
+    use crate::contexts::sync::infrastructure::ProviderRepository;
     use chrono::Duration as ChronoDuration;
+    use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+    use piping_inventory_domain::access_control::domain::{
+        Action, ResourceType, UserApiTokenScope,
+    };
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]
     #[ignore = "requires a PostgreSQL superuser and an isolated Redis fixture"]
-    async fn worker_preserves_busy_job_then_recovers_and_refuses_disabled_source()
+    async fn worker_recovers_busy_job_and_refuses_invalid_source_or_legacy_principals()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let admin_url = std::env::var("PIPING_DATABASE__URL")?;
         let admin = PgPoolOptions::new()
@@ -347,7 +333,7 @@ mod tests {
         sqlx::migrate!("./migrations").run(&pool).await?;
         let redis_url = std::env::var("PIPING_REDIS__URL")?;
         let redis = redis::aio::ConnectionManager::new(redis::Client::open(redis_url)?).await?;
-        let mut settings = crate::config::load_settings()?;
+        let mut settings = piping_inventory_domain::config::load_settings()?;
         settings.database.url = url.to_string();
         settings.redis.url = std::env::var("PIPING_REDIS__URL")?;
         settings.auth.local_enabled = false;
@@ -356,41 +342,140 @@ mod tests {
         let repo = SqlxPullScheduleRepository::new(pool.clone());
         let now = repo.database_now().await?;
         let mut schedules = Vec::new();
-        for disabled in [false, true] {
+        let legacy_user = Uuid::now_v7();
+        let username = format!("schedule-{legacy_user}");
+        sqlx::query("INSERT INTO identity_user(id, username, email, status, auth_source) VALUES ($1, $2, $3, 'active', 'local')")
+            .bind(legacy_user)
+            .bind(&username)
+            .bind(format!("{username}@example.test"))
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO license_seat_assignment(user_id) VALUES ($1)")
+            .bind(legacy_user)
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT INTO rbac_policy(name, effect, actions, resource_types, subjects, resources) VALUES ($1, 'allow', '[\"EXECUTE\"]', '[\"INVENTORY\"]', $2, '[\"*\"]')")
+            .bind(&username)
+            .bind(serde_json::json!([format!("user:{legacy_user}")]))
+            .execute(&pool)
+            .await?;
+        let legacy_token = state
+            .services
+            .user_api_tokens
+            .create_for_user(
+                legacy_user,
+                CreateUserApiTokenInput {
+                    name: "Legacy pull".into(),
+                    scopes: vec![UserApiTokenScope {
+                        action: Action::Execute,
+                        resource_type: ResourceType::Inventory,
+                        resource_pattern: "*".into(),
+                    }],
+                    expires_in_seconds: Some(3600),
+                },
+                now,
+            )
+            .await?
+            .token
+            .id;
+        for (minutes, case) in [
+            (4, "recover"),
+            (3, "disabled"),
+            (2, "revoked"),
+            (1, "legacy-token"),
+        ] {
             let provider = Uuid::now_v7();
             let mapping = Uuid::now_v7();
-            sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES($1,$2,'netbox','{\"sync_mode\":\"pull_only\"}',true)")
-                .bind(provider).bind(format!("worker-test-{provider}")).execute(&pool).await?;
-            sqlx::query("INSERT INTO mapping_configurations(logical_id,version_id,name,source_provider_id,status,direction,conflict_mode) VALUES($1,1,'worker-test',$2,'active','pull','netbox_wins')")
-                .bind(mapping).bind(provider).execute(&pool).await?;
-            let due = now - ChronoDuration::minutes(2);
-            let schedule = repo
-                .create(&PullSchedule {
-                    id: Uuid::now_v7(),
-                    provider_id: provider,
-                    mapping_logical_id: mapping,
-                    mapping_version_id: 1,
-                    principal_method: "session".into(),
-                    principal_user_id: Uuid::now_v7(),
-                    principal_token_id: None,
-                    cron_expression: "* * * * *".into(),
-                    timezone: "UTC".into(),
-                    enabled: true,
-                    cancelled_at: None,
-                    next_run_at: Some(due),
-                    last_run_at: None,
-                    created_at: now,
-                    updated_at: now,
+            state
+                .repositories
+                .sync_providers
+                .create(Provider {
+                    id: provider,
+                    domain_id: provider,
+                    name: format!("worker-test-{provider}"),
+                    provider_type: ProviderType::Netbox,
+                    config: serde_json::json!({"sync_mode": "pull_only"}),
+                    is_enabled: true,
                 })
                 .await?;
-            if disabled {
+            sqlx::query("INSERT INTO mapping_configurations(logical_id,version_id,name,source_provider_id,status,direction,conflict_mode) VALUES($1,1,'worker-test',$2,'active','pull','source_wins')")
+                .bind(mapping).bind(provider).execute(&pool).await?;
+            let due = now - ChronoDuration::minutes(minutes);
+            let principal = state
+                .repositories
+                .sync_providers
+                .domain_principal(provider, provider, Some(true))
+                .await?
+                .ok_or("source principal missing")?;
+            let schedule = if case == "legacy-token" {
+                sqlx::query_as::<_, PullSchedule>(
+                    "INSERT INTO sync_pull_schedule \
+                     (id, provider_id, mapping_logical_id, mapping_version_id, principal_method, \
+                      principal_user_id, principal_token_id, cron_expression, timezone, next_run_at) \
+                     VALUES ($1,$2,$3,1,'api_token',$4,$5,'* * * * *','UTC',$6) RETURNING *",
+                )
+                .bind(Uuid::now_v7())
+                .bind(provider)
+                .bind(mapping)
+                .bind(legacy_user)
+                .bind(legacy_token)
+                .bind(due)
+                .fetch_one(&pool)
+                .await?
+            } else {
+                repo.create(
+                    provider,
+                    MappingRef::new(mapping, 1),
+                    principal,
+                    "* * * * *",
+                    "UTC",
+                    due,
+                )
+                .await?
+            };
+            if case == "disabled" {
                 sqlx::query("UPDATE sync_provider SET is_enabled = false WHERE id = $1")
                     .bind(provider)
                     .execute(&pool)
                     .await?;
+            } else if case == "revoked" {
+                sqlx::query(
+                    "UPDATE service_principal SET status='revoked', revoked_at=now() WHERE id=$1",
+                )
+                .bind(principal)
+                .execute(&pool)
+                .await?;
             }
             schedules.push((schedule, due));
         }
+        let legacy_schedule = &schedules[3].0;
+        let service = build_pull_schedule_service(&state);
+        let provider = service
+            .validate_source(
+                legacy_schedule.provider_id,
+                MappingRef::new(
+                    legacy_schedule.mapping_logical_id,
+                    legacy_schedule.mapping_version_id,
+                ),
+            )
+            .await?;
+        let CommitPrincipal::User(identity) = service
+            .authorize_occurrence(legacy_schedule, &provider)
+            .await?
+        else {
+            return Err("an existing PAT schedule changed principal".into());
+        };
+        assert_eq!(identity.user_id, Some(legacy_user));
+        assert_eq!(
+            identity.api_token_id.as_deref(),
+            Some(legacy_token.to_string().as_str())
+        );
+        state
+            .services
+            .user_api_tokens
+            .revoke_for_user(legacy_user, legacy_token, now)
+            .await?;
+
         let (recovery, due) = &schedules[0];
         let lease_id = Uuid::now_v7();
         repo.claim_due(
@@ -403,7 +488,9 @@ mod tests {
         .await?
         .ok_or("claim missing")?;
         let job_id = Uuid::now_v7();
-        let initial = ProviderLease::acquire(redis.clone(), recovery.provider_id, 60).await?;
+        // A transport created by its own domain keeps that UUID, so the fixed
+        // holder below contends with the worker's domain lock.
+        let initial = DomainLease::acquire(redis.clone(), recovery.provider_id, 60).await?;
         initial.run(|_| async {
             if !repo.record_admitted_job(recovery.id, *due, lease_id, job_id).await? {
                 return Err(AppError::Conflict("initial occurrence admission failed".into()));
@@ -417,7 +504,7 @@ mod tests {
         sqlx::query("UPDATE sync_pull_schedule_occurrence SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE schedule_id = $1 AND scheduled_for = $2")
             .bind(recovery.id).bind(*due).execute(&pool).await?;
         let (_shutdown_tx, mut shutdown) = watch::channel(false);
-        let manual = ProviderLease::acquire(redis, recovery.provider_id, 60).await?;
+        let manual = DomainLease::acquire(redis, recovery.provider_id, 60).await?;
         manual
             .run(|_| async {
                 tick_once(&state, &mut shutdown).await?;
@@ -467,6 +554,35 @@ mod tests {
             .pop()
             .ok_or("occurrence missing")?;
         assert_eq!(occurrence.result_code.as_deref(), Some("ABANDONED_PULL"));
+        let revoked = repo
+            .occurrences(schedules[2].0.id, 1)
+            .await?
+            .pop()
+            .ok_or("revoked occurrence missing")?;
+        assert_eq!(revoked.status, "failed");
+        assert_eq!(
+            revoked.result_code.as_deref(),
+            Some("PRINCIPAL_UNAUTHORIZED")
+        );
+        assert!(revoked.job_id.is_none());
+        tick_once(&state, &mut shutdown).await?;
+        let legacy = repo
+            .occurrences(schedules[3].0.id, 1)
+            .await?
+            .pop()
+            .ok_or("legacy occurrence missing")?;
+        assert_eq!(
+            legacy.result_code.as_deref(),
+            Some("PRINCIPAL_UNAUTHORIZED")
+        );
+        assert!(legacy.job_id.is_none());
+        let stored = repo
+            .get(legacy.schedule_id)
+            .await?
+            .ok_or("legacy schedule missing")?;
+        assert_eq!(stored.principal_user_id, Some(legacy_user));
+        assert_eq!(stored.principal_token_id, Some(legacy_token));
+        assert!(stored.service_principal_id.is_none());
         Ok(())
     }
 }

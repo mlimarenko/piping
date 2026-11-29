@@ -11,6 +11,14 @@ pub(super) enum ResourceIdSource {
         key: &'static str,
         prefix: &'static str,
     },
+    /// A path parameter the REST owner reads as a UUID. The resource id carries
+    /// its canonical hyphenated lowercase form, so a differently cased UUID in
+    /// the request still matches an exact token scope instead of failing the
+    /// scope check before dispatch.
+    PathParamUuid {
+        key: &'static str,
+        prefix: &'static str,
+    },
     QueryParam {
         key: &'static str,
         prefix: &'static str,
@@ -32,6 +40,29 @@ pub(super) struct McpRestTool {
     pub(super) resource_id_source: ResourceIdSource,
     pub(super) input_schema: fn() -> Value,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum McpEndpointAuthority {
+    TokenScope,
+    AuthenticatedOwner,
+    InventoryListFields,
+    /// The portal search operation. No single scope pair covers it: each search
+    /// category authorizes the caller from the caller's own principal and token
+    /// scope, so the operation stays reachable for a token that may read any one
+    /// participating domain and the REST owner decides every category. There is
+    /// no synthetic search resource and no administrative fallback.
+    DelegatedSearch,
+    DataflowBulkAction,
+    /// The generic secret-field operations, whose scope depends on the
+    /// `consumer_type` argument (and, for the write, the `intent`).
+    SecretFieldArguments,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum McpRestRbacPrecheck {
+    Direct,
+    RestOwner,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StaticMcpRestEndpoint {
     pub(super) operation_id: &'static str,
@@ -42,6 +73,10 @@ pub(super) struct StaticMcpRestEndpoint {
     pub(super) action: &'static str,
     pub(super) resource_type: &'static str,
     pub(super) resource_id_source: ResourceIdSource,
+    pub(super) static_resource_id: Option<&'static str>,
+    pub(super) authority: McpEndpointAuthority,
+    pub(super) additional_scope: Option<(&'static str, &'static str)>,
+    pub(super) rbac_precheck: McpRestRbacPrecheck,
 }
 
 #[derive(Debug, Clone)]
@@ -55,13 +90,12 @@ pub(super) struct McpRestEndpoint {
     pub(super) resource_type: &'static str,
     pub(super) resource_id_source: ResourceIdSource,
     pub(super) static_resource_id: Option<String>,
-    pub(super) full_control_only: bool,
+    pub(super) authority: McpEndpointAuthority,
+    pub(super) additional_scope: Option<(&'static str, &'static str)>,
+    pub(super) rbac_precheck: McpRestRbacPrecheck,
     /// Contract-derived `path_params`/`query`/`body` envelope of the operation.
     pub(super) input_schema: Option<Arc<Value>>,
 }
-
-pub(super) static OPENAPI_REST_FALLBACK_ENDPOINTS: Lazy<Vec<McpRestEndpoint>> =
-    Lazy::new(openapi_rest_fallback_endpoints);
 
 #[derive(Clone, Copy)]
 pub(super) struct InventoryEntityRoute {

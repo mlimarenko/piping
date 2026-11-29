@@ -4,19 +4,39 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
 import "@/shared/i18n";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { PermissionsContext, buildPermissions } from "@/shared/auth/permissionsContext";
+import type { AccessAction, Capability, CurrentUser } from "@/features/auth/api";
 import MonitoringSection from "./MonitoringSection";
 import { collectorTargetsOf } from "./coverage";
+import { targetRuleEditorHref } from "./observabilityRoutes";
 import type * as Api from "./api";
-import type { MonitoringCoverageResponse } from "./api";
+import type * as InventoryApi from "@/features/inventory/api";
+import type { MonitoringCoverageResponse, TargetRule } from "./api";
+
+async function findRuleLink(id: string) {
+  return waitFor(() => {
+    const link = screen.getAllByRole("link").find(
+      item => item.getAttribute("href") === targetRuleEditorHref(id),
+    );
+    if (!link) throw new Error(`Rule link ${id} not rendered`);
+    return link;
+  });
+}
 
 const api = vi.hoisted(() => ({
   getMonitoringCoverage: vi.fn(),
   listAllProfiles: vi.fn(),
+  listAllTargetRules: vi.fn(),
+  getTargetRule: vi.fn(),
   createProfileAssignment: vi.fn(),
   deleteProfileAssignment: vi.fn(),
 }));
 vi.mock("./api", async (original) => ({ ...(await original<typeof Api>()), ...api }));
+const inventory = vi.hoisted(() => ({ getResource: vi.fn() }));
+vi.mock("@/features/inventory/api", async (original) => ({
+  ...(await original<typeof InventoryApi>()),
+  getResource: inventory.getResource,
+}));
 
 const coverage: MonitoringCoverageResponse = {
   hosts: [
@@ -71,6 +91,96 @@ const coverage: MonitoringCoverageResponse = {
   offset: 0,
 };
 
+const targetRule: TargetRule = {
+  id: "rule-1",
+  enabled: true,
+  canonical_match: { kind: ["device"], status: ["active"] },
+  profile_ids: ["profile-1"],
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const ruleCoverage: MonitoringCoverageResponse = {
+  ...coverage,
+  hosts: [
+    {
+      host_id: "host-1",
+      host_name: "db-01",
+      kind: "device",
+      status: "active",
+      state: "covered",
+      reason: null,
+      scrapes: 1,
+      targets: [
+        {
+          assignment_id: "child-1",
+          assignment_name: "Linux baseline",
+          exporter_slug: "node",
+          assignment_scope_type: "rule",
+          assignment_scope_id: "rule-1",
+          job: "node",
+          target: "10.0.0.10:9100",
+          labels: {},
+        },
+      ],
+    },
+    {
+      host_id: "host-2",
+      host_name: "db-02",
+      kind: "device",
+      status: "active",
+      state: "covered",
+      reason: null,
+      scrapes: 1,
+      targets: [
+        {
+          assignment_id: "child-2",
+          assignment_name: "Linux baseline",
+          exporter_slug: "node",
+          assignment_scope_type: "rule",
+          assignment_scope_id: "rule-1",
+          job: "node",
+          target: "10.0.0.20:9100",
+          labels: {},
+        },
+      ],
+    },
+  ],
+  assignments: [
+    {
+      assignment_id: "child-1",
+      name: "Linux baseline",
+      profile_slug: "linux-baseline",
+      scope_type: "rule",
+      scope_id: "rule-1",
+      matched_hosts: 1,
+      targets: 1,
+      duplicates: 0,
+    },
+    {
+      assignment_id: "child-2",
+      name: "Linux baseline",
+      profile_slug: "linux-baseline",
+      scope_type: "rule",
+      scope_id: "rule-1",
+      matched_hosts: 1,
+      targets: 1,
+      duplicates: 0,
+    },
+    {
+      assignment_id: "child-9",
+      name: "Unmatched",
+      profile_slug: "unmatched",
+      scope_type: "rule",
+      scope_id: "rule-2",
+      matched_hosts: 0,
+      targets: 0,
+      duplicates: 0,
+    },
+  ],
+  totals: { hosts_total: 2, covered: 2, no_scrape: 0, duplicate: 0, filtered: 0 },
+};
+
 function mount(canWrite = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -80,7 +190,7 @@ function mount(canWrite = true) {
   return render(
     <QueryClientProvider client={client}>
       <PermissionsContext.Provider
-        value={{ roles: [], isAdmin: false, can, canAny: () => false, hasRole: () => false }}
+        value={{ roles: [], isAdmin: false, can, canAny: () => false, hasRole: () => false, userId: null, scopeKey: `test:monitoring-section:${canWrite}` }}
       >
         <MemoryRouter>
           <MonitoringSection subject={{ kind: "role", id: "role-1", label: "Linux servers" }} />
@@ -93,6 +203,8 @@ function mount(canWrite = true) {
 beforeEach(() => {
   vi.clearAllMocks();
   api.getMonitoringCoverage.mockResolvedValue(coverage);
+  api.listAllTargetRules.mockResolvedValue([]);
+  api.getTargetRule.mockResolvedValue(undefined);
   api.listAllProfiles.mockResolvedValue([
       {
         id: "exporter-1",
@@ -129,6 +241,13 @@ it("shows the profile slug when an assignment has no name", async () => {
   mount();
 
   expect(await screen.findByText("linux-profile")).toBeVisible();
+});
+
+it("states how many hosts the bounded page shows when the scope has more", async () => {
+  api.getMonitoringCoverage.mockResolvedValue({ ...coverage, total: 250, limit: 200 });
+  mount();
+
+  expect(await screen.findByText("Showing 2 of 250 matching hosts.")).toBeVisible();
 });
 
 it("creates an assignment at the object scope from the exporter catalog", async () => {
@@ -181,6 +300,47 @@ it("hides add and remove when the operator cannot write monitoring configuration
   expect(screen.queryByRole("button", { name: /^delete$/i })).toBeNull();
 });
 
+function mountWithEntries(entryActions: AccessAction[]) {
+  const allActions: AccessAction[] = ["READ", "CREATE", "UPDATE", "DELETE"];
+  const capability = (action: AccessAction): Capability => ({ action, resourceType: "MONITORING" });
+  const user: CurrentUser = {
+    id: "user-1",
+    username: "operator",
+    email: "operator@example.test",
+    roles: [],
+    // Any-object availability must not stand in for the server entry decision.
+    capabilities: allActions.map(capability),
+    uiCapabilities: entryActions.map(capability),
+  };
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <PermissionsContext.Provider value={buildPermissions(user)}>
+        <MemoryRouter>
+          <MonitoringSection subject={{ kind: "role", id: "role-1", label: "Linux servers" }} />
+        </MemoryRouter>
+      </PermissionsContext.Provider>
+    </QueryClientProvider>,
+  );
+}
+
+it("does not treat any-object monitoring writes as entry launchers", async () => {
+  mountWithEntries(["READ"]);
+
+  expect(await screen.findByText("db-01")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /add scrape/i })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^delete$/i })).toBeNull();
+});
+
+it("shows config launchers for entitled entry actions", async () => {
+  mountWithEntries(["READ", "CREATE", "DELETE"]);
+
+  expect(await screen.findByRole("button", { name: /add scrape/i })).toBeVisible();
+  expect(await screen.findByRole("button", { name: /^delete$/i })).toBeVisible();
+});
+
 it("offers the collector artifact for the resolved targets", async () => {
   expect(collectorTargetsOf(coverage)).toHaveLength(1);
   mount();
@@ -188,3 +348,80 @@ it("offers the collector artifact for the resolved targets", async () => {
   expect(await screen.findByRole("heading", { name: /collector configuration/i })).toBeVisible();
   expect(screen.getByText(/relabel_configs/)).toBeVisible();
 }, 15000);
+
+it("renders the rule -> profile -> scrape chain and links to the rule editor", async () => {
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockResolvedValue([targetRule]);
+  mount();
+
+  const link = await findRuleLink("rule-1");
+  expect(link).toHaveAttribute("href", targetRuleEditorHref("rule-1"));
+  expect(link.getAttribute("href")).not.toContain("child-1");
+  expect(screen.getAllByRole("link").some(item => item.getAttribute("href") === targetRuleEditorHref("rule-2"))).toBe(false);
+  expect(screen.getAllByText(/Linux baseline/).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/10\.0\.0\.10:9100/).length).toBeGreaterThan(0);
+});
+
+it("reads the shared rule list once for several hosts instead of per host", async () => {
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockResolvedValue([targetRule]);
+  mount();
+
+  await findRuleLink("rule-1");
+  expect(api.listAllTargetRules).toHaveBeenCalledTimes(1);
+  expect(api.getTargetRule).not.toHaveBeenCalled();
+  expect(screen.getByText("db-02")).toBeVisible();
+});
+
+it("loads rule metadata from matched scope summaries outside the returned host page", async () => {
+  api.getMonitoringCoverage.mockResolvedValue({ ...ruleCoverage, hosts: [] });
+  api.listAllTargetRules.mockResolvedValue([targetRule]);
+  mount();
+  await findRuleLink("rule-1");
+  expect(api.listAllTargetRules).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(/no longer available/i)).toBeNull();
+  expect(screen.getAllByRole("link").some(link => link.getAttribute("href") === targetRuleEditorHref("rule-2"))).toBe(false);
+});
+
+it("uses the shared inventory name resolver for rule chips across hosts", async () => {
+  const tag = "018f0f2a-0000-7000-8000-0000000000aa";
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockResolvedValue([{ ...targetRule, canonical_match: { tag_ids: [tag] } }]);
+  inventory.getResource.mockResolvedValue({ id: tag, name: "docker" });
+  mount();
+  const link = await findRuleLink("rule-1");
+  await waitFor(() => expect(link).toHaveAccessibleName(/Tags:\s*docker/));
+  expect(inventory.getResource).toHaveBeenCalledTimes(1);
+  expect(api.listAllTargetRules).toHaveBeenCalledTimes(1);
+});
+
+it("keeps rule children read-only and never deletes a rule association", async () => {
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockResolvedValue([targetRule]);
+  mount();
+
+  await findRuleLink("rule-1");
+  expect(screen.queryByRole("button", { name: /^delete$/i })).toBeNull();
+  expect(api.deleteProfileAssignment).not.toHaveBeenCalled();
+});
+
+it("shows the actual rule id and keeps the profile chain when the rule is unavailable", async () => {
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockResolvedValue([]);
+  mount();
+
+  const ruleIds = await screen.findAllByText("rule-1");
+  expect(ruleIds.length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/Linux baseline/).length).toBeGreaterThan(0);
+  expect(screen.getAllByText(/10\.0\.0\.10:9100/).length).toBeGreaterThan(0);
+});
+
+it("keeps existing host coverage when the rule list fails", async () => {
+  api.getMonitoringCoverage.mockResolvedValue(ruleCoverage);
+  api.listAllTargetRules.mockRejectedValue(new Error("rules unavailable"));
+  mount();
+
+  expect(await screen.findByText("db-01")).toBeVisible();
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect((await screen.findAllByText("rule-1")).length).toBeGreaterThan(0);
+});

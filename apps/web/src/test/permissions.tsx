@@ -13,6 +13,10 @@ import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permiss
 const ALLOW_ALL_PERMISSIONS: PermissionsValue = {
   roles: ["admin"],
   isAdmin: true,
+  // Fixed test principal: the allow-all shortcut reports every action without a
+  // real capability grid, so it names one identity and one stable scope key.
+  userId: "test-allow-all",
+  scopeKey: "test:allow-all",
   can: () => true,
   canAny: () => true,
   hasRole: () => true,

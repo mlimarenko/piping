@@ -7,8 +7,8 @@ use crate::contexts::licensing::infrastructure::repositories::repository::{
     ActivationContext, EntitlementMetadata, LicenseStateRecord, LicensingRepository,
     RefreshFailure, RefreshSuccess,
 };
-use crate::contexts::shared::row::col;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::row::col;
 
 #[derive(Debug, Clone)]
 pub struct SqlxLicensingRepository {

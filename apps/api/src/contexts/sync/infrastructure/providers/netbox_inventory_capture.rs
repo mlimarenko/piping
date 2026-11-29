@@ -22,9 +22,9 @@ use crate::contexts::sync::domain::inventory_export::{
     ProcessCoverage, ResourceCensus, SourceAuthority, digest,
 };
 use crate::contexts::sync::domain::{SourceEntity, SourceRecord};
-use crate::errors::AppError;
 use crate::integrations::netbox::client::CaptureGetResponse;
 use crate::integrations::netbox::{NetboxClient, NetboxPage};
+use piping_inventory_domain::errors::AppError;
 
 use super::immutable_inventory_source::seal_bundle;
 use super::netbox_inventory_source::record_from_value;
@@ -156,10 +156,12 @@ async fn status(client: &NetboxClient) -> Result<Value, AppError> {
 pub async fn capture_inventory(
     client: &NetboxClient,
     provider_id: Uuid,
+    source_domain_id: Uuid,
     exporter_source_sha: &str,
     options: &CaptureOptions,
 ) -> Result<NetboxInventoryCapture, AppError> {
     if provider_id.is_nil()
+        || source_domain_id.is_nil()
         || options.page_size == 0
         || options.max_pages_per_resource == 0
         || (!options.collection_grants.is_empty()
@@ -222,8 +224,15 @@ pub async fn capture_inventory(
             Classification::Other(reason) => (None, reason),
         };
         if let Some(entity) = entity {
-            let (mut census, records, capture_evidence) =
-                read_collection(client, provider_id, path, &entity, options).await;
+            let (mut census, records, capture_evidence) = read_collection(
+                client,
+                provider_id,
+                source_domain_id,
+                path,
+                &entity,
+                options,
+            )
+            .await;
             if census.status != CaptureStatus::Inaccessible {
                 let file = format!("resource-{index:06}.json");
                 census.payload = Some(add_payload(&mut payloads, &file, encode(&records)?));
@@ -290,6 +299,7 @@ pub async fn capture_inventory(
     let manifest = ExportManifest {
         format_version: EXPORT_FORMAT_VERSION,
         source_provider_id: provider_id,
+        source_domain_id,
         observed_netbox_version: NETBOX_VERSION.into(),
         exporter_source_sha: exporter_source_sha.into(),
         // A live read attests nothing beyond itself; the assessment treats this
@@ -418,7 +428,8 @@ fn parent_collection(path: &str) -> Option<(String, bool)> {
 
 async fn read_collection(
     client: &NetboxClient,
-    provider_id: Uuid,
+    _provider_id: Uuid,
+    source_domain_id: Uuid,
     path: &str,
     entity: &SourceEntity,
     options: &CaptureOptions,
@@ -500,7 +511,7 @@ async fn read_collection(
         // Only presence of next/previous is checked. Their values are NEVER
         // followed, parsed as request destinations or included in diagnostics.
         for row in page.results {
-            let Ok(record) = record_from_value(provider_id, &entity, row) else {
+            let Ok(record) = record_from_value(source_domain_id, &entity, row) else {
                 evidence.failure = Some(ResourceFailure::InvalidIdentity);
                 break;
             };
@@ -687,7 +698,14 @@ mod tests {
         options: &CaptureOptions,
     ) -> Result<NetboxInventoryCapture, AppError> {
         let client = NetboxClient::new(server.base_url.clone(), "private-test-token".into())?;
-        capture_inventory(&client, Uuid::from_u128(1), SOURCE_SHA, options).await
+        capture_inventory(
+            &client,
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            SOURCE_SHA,
+            options,
+        )
+        .await
     }
 
     fn discovery(capture: &NetboxInventoryCapture) -> Value {
@@ -814,8 +832,14 @@ mod tests {
         let output = tempfile::tempdir().expect("private output parent");
         let directory = output.path().join("capture");
         let expected = captured.seal(&directory).expect("seal assessment evidence");
-        let source = ImmutableInventorySource::open(&directory, &expected, Uuid::from_u128(1), 2)
-            .expect("verified assessment source");
+        let source = ImmutableInventorySource::open(
+            &directory,
+            &expected,
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            2,
+        )
+        .expect("verified assessment source");
         assert_eq!(source.supported_entities().len(), 4);
         assert!(captured.seal(&directory).is_err());
     }
@@ -1164,11 +1188,17 @@ mod tests {
                 .replacen("http://", &format!("http://user:{CANARY}@"), 1);
         let client =
             NetboxClient::new(credential_url, "private-test-token".into()).expect("client");
-        let error = capture_inventory(&client, Uuid::from_u128(1), SOURCE_SHA, &options())
-            .await
-            .err()
-            .expect("userinfo rejected")
-            .to_string();
+        let error = capture_inventory(
+            &client,
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            SOURCE_SHA,
+            &options(),
+        )
+        .await
+        .err()
+        .expect("userinfo rejected")
+        .to_string();
         assert!(!error.contains(CANARY));
         assert_eq!(server.state.lock().await.calls.len(), 2);
     }

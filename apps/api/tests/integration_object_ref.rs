@@ -12,7 +12,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use piping_backend::contexts::inventory::infrastructure::persistence::SqlxObjectRefResolver;
+use piping_inventory_domain::inventory::infrastructure::persistence::SqlxObjectRefResolver;
 use sqlx::Row;
 use uuid::Uuid;
 

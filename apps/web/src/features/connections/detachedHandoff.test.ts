@@ -10,7 +10,6 @@ describe("normalizeDetachedHandoff", () => {
       hostName: "Регистратор 1-1",
       protocol: "cctv",
       websocketUrl: "",
-      token: "",
     };
     expect(normalizeDetachedHandoff(handoff)).toEqual(handoff);
   });
@@ -23,7 +22,6 @@ describe("normalizeDetachedHandoff", () => {
         hostName: "host",
         protocol: "ssh",
         websocketUrl: "",
-        token: "",
       }),
     ).toBeNull();
   });
@@ -36,7 +34,6 @@ describe("normalizeDetachedHandoff", () => {
         hostName: "n",
         protocol: "video",
         websocketUrl: "",
-        token: "",
       }),
     ).toBeNull();
   });

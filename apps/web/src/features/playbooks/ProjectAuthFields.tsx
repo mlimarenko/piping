@@ -1,10 +1,11 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import { Input } from "@/shared/ui-primitives/input";
 
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import type { ProjectForm } from "./projectFormModel";
 import type { ProjectAuthOptions } from "./useProjectAuthOptions";
 
@@ -36,16 +37,18 @@ export function ProjectAuthFields({ form, onChange, options, disabled = false }:
   disabled?: boolean;
 }>) {
   const { t } = useTranslation();
+  const fieldId = useId();
   const patch = (value: Partial<ProjectForm>) => onChange((prev) => ({ ...prev, ...value }));
   const secretSelected = options.secrets.find((secret) => secret.id === form.secretId);
   const sshSelected = options.sshRecords.find((record) => record.id === form.sshRecordId);
   return (
     <>
       <FormSelect label={t("playbooks.page.projects.workspace.authentication", { defaultValue: "Authentication" })} value={form.authKind} onValueChange={(value) => patch({ authKind: value })} options={[{ value: "anonymous", label: "Anonymous" }, { value: "https_basic", label: "HTTPS basic" }, { value: "https_bearer", label: "HTTPS bearer" }, { value: "ssh_record", label: "SSH record" }]} />
-      {form.authKind === "https_basic" && <FormField label={t("playbooks.page.projects.workspace.username", { defaultValue: "Username" })}><Input value={form.username} disabled={disabled} onChange={(event) => patch({ username: event.target.value })} /></FormField>}
+      {form.authKind === "https_basic" && <FormField label={t("playbooks.page.projects.workspace.username", { defaultValue: "Username" })} htmlFor={`${fieldId}-username`}><Input id={`${fieldId}-username`} value={form.username} disabled={disabled} onChange={(event) => patch({ username: event.target.value })} /></FormField>}
       {(form.authKind === "https_basic" || form.authKind === "https_bearer") && (
-        <FormField label={t("playbooks.page.projects.workspace.secret", { defaultValue: "Secret" })}>
+        <FormField label={t("playbooks.page.projects.workspace.secret", { defaultValue: "Secret" })} htmlFor={`${fieldId}-secret`}>
           <SearchableSelect
+            id={`${fieldId}-secret`}
             value={form.secretId}
             onValueChange={(secretId) => patch({ secretId })}
             disabled={disabled || options.secretsLoading || options.secretsGap !== null}
@@ -64,8 +67,9 @@ export function ProjectAuthFields({ form, onChange, options, disabled = false }:
         </FormField>
       )}
       {form.authKind === "ssh_record" && (
-        <FormField label={t("playbooks.page.projects.workspace.sshRecord", { defaultValue: "SSH record" })}>
+        <FormField label={t("playbooks.page.projects.workspace.sshRecord", { defaultValue: "SSH record" })} htmlFor={`${fieldId}-ssh-record`}>
           <SearchableSelect
+            id={`${fieldId}-ssh-record`}
             value={form.sshRecordId}
             onValueChange={(sshRecordId) => patch({ sshRecordId })}
             disabled={disabled || options.sshRecordsLoading || options.sshRecordsGap !== null}

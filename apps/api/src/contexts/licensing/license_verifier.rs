@@ -9,8 +9,8 @@
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 
 use crate::contexts::licensing::infrastructure::control_plane_dto::EntitlementClaims;
-use crate::errors::AppError;
-use crate::observability::metrics;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics;
 
 /// Committed dev/test Ed25519 public key. Matches the signing key used by the
 /// local `com-backend` in `docker-compose.licensing.yml` and the test fixtures.

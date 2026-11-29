@@ -35,6 +35,10 @@ export function prefetchConnectionLaunchOptions(
   return queryClient.prefetchQuery(connectionLaunchOptionsQueryOptions(hostId));
 }
 
+export function fetchCurrentConnectionLaunchOptions(queryClient: QueryClient, hostId: string) {
+  return queryClient.fetchQuery({ ...connectionLaunchOptionsQueryOptions(hostId), staleTime: 0 });
+}
+
 /** Fetches connection launch options (protocols + accounts) for a target. */
 export function useConnectionLaunchOptions(
   hostId: string,

@@ -1,10 +1,82 @@
 use super::*;
+use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Query, RequireAuthenticated};
 
 macro_rules! access_control_admin {
     ($state:expr) => {
         $state.services.access_control_admin.clone()
     };
+}
+
+/// Canonical `<type>:<uuid>` resource id of one access-control object.
+///
+/// `ResourceType::as_str` is the same lowercase vocabulary the MCP resource
+/// prefixes (`user:`, `role:`, `policy:`) publish, so a policy authored against
+/// a concrete object matches the id this route checks.
+pub(crate) fn access_control_object_id(resource_type: &ResourceType, id: Uuid) -> String {
+    format!("{}:{id}", resource_type.as_str())
+}
+
+/// Canonical `<type>:*` resource id that names every object of a type. It is the
+/// same idiom the inventory collection guard uses (`inventory:*`), and no real
+/// object id can equal it.
+pub(crate) fn access_control_collection_id(resource_type: &ResourceType) -> String {
+    format!("{}:*", resource_type.as_str())
+}
+
+/// Enforce an access decision for one concrete access-control object.
+///
+/// The target id is what lets an object-scoped grant authorize exactly its own
+/// object, and an object-scoped deny veto it.
+pub(crate) async fn ensure_object_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    action: Action,
+    resource_type: ResourceType,
+    resource_id: String,
+) -> Result<(), AppError> {
+    ensure_access_with_resource(
+        state,
+        request_context,
+        action,
+        resource_type,
+        Some(resource_id.as_str()),
+    )
+    .await
+}
+
+/// Enforce an access decision over every object of one type.
+///
+/// Deliberately two checks, and both must pass:
+/// - `ensure_access` names no object, which the evaluator scopes to the
+///   collection, and it keeps an object-scoped deny's veto;
+/// - the literal `<type>:*` collection id, which no object-scoped grant can
+///   match.
+///
+/// Either check alone would be enough under today's evaluator, and the pair is
+/// fail-closed: a grant scoped to one object cannot satisfy collection-wide
+/// administration however a missing resource id is scoped.
+pub(crate) async fn ensure_collection_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    action: Action,
+    resource_type: ResourceType,
+) -> Result<(), AppError> {
+    ensure_access(
+        state,
+        request_context,
+        action.clone(),
+        resource_type.clone(),
+    )
+    .await?;
+    ensure_object_access(
+        state,
+        request_context,
+        action,
+        resource_type.clone(),
+        access_control_collection_id(&resource_type),
+    )
+    .await
 }
 
 /// List role assignments.
@@ -172,11 +244,6 @@ pub async fn create_role_assignment(
     EnvelopeJson(payload): EnvelopeJson<RoleAssignmentInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Create, ResourceType::Role).await
-    {
-        return handle_app_error(error);
-    }
 
     let has_user = payload.user_id.is_some();
     let has_group = payload.group_id.is_some();
@@ -198,6 +265,23 @@ pub async fn create_role_assignment(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+
+    // Handing out a role is role administration, and the grant must cover the
+    // role being handed out. `CREATE`/`UPDATE` on ROLE is role *lifecycle*: a
+    // grant scoped to one subordinate role would otherwise assign the
+    // administrator role. The concrete role id keeps delegation possible — a
+    // policy that names this role authorizes assigning exactly this role.
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+        access_control_object_id(&ResourceType::Role, role_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let assignment = DomainRoleAssignment {
         id: Uuid::now_v7(),
@@ -241,16 +325,27 @@ pub async fn delete_role_assignment(
     Path(assignment_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Delete, ResourceType::Role).await
-    {
-        return handle_app_error(error);
-    }
 
     let assignment_id = match parse_uuid(&assignment_id, "assignment_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+
+    // Revoking an assignment is the same authority as granting it, but the
+    // request names the assignment, not the role, and the admin service exposes
+    // no assignment lookup: the target role cannot be resolved here. Ask for
+    // collection-wide role administration rather than guessing, so no caller
+    // can revoke a binding it was never entitled to touch.
+    if let Err(error) = ensure_collection_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let service = access_control_admin!(state);
     match service.delete_role_assignment(assignment_id).await {
@@ -406,10 +501,13 @@ pub async fn create_policy(
     EnvelopeJson(payload): EnvelopeJson<PolicyInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
+    // A policy *writes* grants, so creating one is policy administration, not
+    // policy lifecycle: `CREATE` on POLICY alone must not author grants. The
+    // target id is server-generated, so the collection is the target.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
-        Action::Create,
+        Action::ManagePolicies,
         ResourceType::Policy,
     )
     .await
@@ -450,10 +548,20 @@ pub async fn update_policy(
     EnvelopeJson(payload): EnvelopeJson<PolicyInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
+
+    let policy_id = match parse_uuid(&policy_id, "policy_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Editing a policy rewrites the grants it carries, so the authority is
+    // collection-wide policy administration, not `UPDATE` on POLICY (policy
+    // metadata) and not a grant scoped to this policy: whoever may edit A could
+    // otherwise widen A into unrestricted grants, so scope over a single policy
+    // never confers the right to change it.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
-        Action::Update,
+        Action::ManagePolicies,
         ResourceType::Policy,
     )
     .await
@@ -461,10 +569,6 @@ pub async fn update_policy(
         return handle_app_error(error);
     }
 
-    let policy_id = match parse_uuid(&policy_id, "policy_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
     let policy = match build_policy_from_input(payload, policy_id) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -494,21 +598,23 @@ pub async fn delete_policy(
     Path(policy_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+
+    let policy_id = match parse_uuid(&policy_id, "policy_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Deleting a policy removes every grant it carries, so it needs the same
+    // collection-wide policy administration its edit does.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
-        Action::Delete,
+        Action::ManagePolicies,
         ResourceType::Policy,
     )
     .await
     {
         return handle_app_error(error);
     }
-
-    let policy_id = match parse_uuid(&policy_id, "policy_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
 
     let service = access_control_admin!(state);
     match service.delete_policy(policy_id).await {
@@ -534,21 +640,24 @@ pub async fn enable_policy(
     Path(policy_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+
+    let policy_id = match parse_uuid(&policy_id, "policy_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Enabling or disabling a policy turns its grants on or off, which is
+    // collection-wide policy administration: a grant scoped to one policy would
+    // otherwise re-enable it after its grants were widened.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
-        Action::Update,
+        Action::ManagePolicies,
         ResourceType::Policy,
     )
     .await
     {
         return handle_app_error(error);
     }
-
-    let policy_id = match parse_uuid(&policy_id, "policy_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
 
     let service = access_control_admin!(state);
     match service.set_policy_enabled(policy_id, true).await {
@@ -574,21 +683,24 @@ pub async fn disable_policy(
     Path(policy_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+
+    let policy_id = match parse_uuid(&policy_id, "policy_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Enabling or disabling a policy turns its grants on or off, which is
+    // collection-wide policy administration: a grant scoped to one policy would
+    // otherwise re-enable it after its grants were widened.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
-        Action::Update,
+        Action::ManagePolicies,
         ResourceType::Policy,
     )
     .await
     {
         return handle_app_error(error);
     }
-
-    let policy_id = match parse_uuid(&policy_id, "policy_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
 
     let service = access_control_admin!(state);
     match service.set_policy_enabled(policy_id, false).await {

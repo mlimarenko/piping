@@ -8,40 +8,42 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::Site;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Facet, RowFacets};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::Site;
+use piping_inventory_domain::inventory::domain::dcim::site::validate_coordinates;
 
+use super::super::list_fields::prepare_inventory_ordering;
+use super::super::mutation_access::MutationAccess;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, BulkCreatedBatch, InventoryListEnvelope,
     SiteListRowResponse, SitePayload, build_custom_field_list_filter,
-    bump_host_config_cache_generation, enqueue_site_outbound_event, ensure_access,
-    ensure_create_inventory_access, finalize_bulk_created, masked_custom_fields,
+    bump_host_config_cache_generation, finalize_bulk_created, masked_custom_fields,
     masked_custom_fields_page, parse_optional_uuid, parse_required_string, parse_uuid,
-    push_bulk_error, require_bulk_items, resolve_inventory_outbound_destination,
-    validate_and_split_custom_fields,
+    push_bulk_error, require_bulk_items, validate_subject_custom_fields,
 };
 use crate::api::rest::routes::custom_fields::CONTENT_TYPE_SITE;
-use crate::contexts::inventory::infrastructure::persistence::{
-    SITE_COLUMNS, SiteFilter, SortSpec, parse_csv_strings, parse_csv_uuids, parse_id_filter,
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    SITE_COLUMNS, SiteFilter, parse_csv_strings, parse_csv_uuids, parse_id_filter,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::sync::domain::InventoryEntity;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+
+const SITE_READ_FACETS: &[Facet] = &[Facet::RegionId, Facet::TenantId, Facet::Status];
 
 /// Query parameters for site listing — pagination, free-text search, optional
 /// parent-FK filters, multi-value status, and allowlisted sorting.
 ///
 /// FK and `status` filters accept comma-separated values (`?region_id=a,b`) and
-/// combine with AND across fields, `IN` within a field. `sort` is a stable
-/// logical column key (e.g. `name`, `slug`, `status`, `tenant`, `region`,
-/// `site_group`, `facility`); `order` is `asc` (default) or `desc`. An unknown
-/// sort key or invalid order is rejected with 400.
+/// combine with AND across fields, `IN` within a field.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
 pub struct SiteListQuery {
@@ -57,12 +59,11 @@ pub struct SiteListQuery {
     pub tenant_id: Option<String>,
     /// Comma-separated site-group ids; matches any (`IN`).
     pub site_group_id: Option<String>,
+    /// Comma-separated site-type ids; matches any (`IN`).
+    pub site_type_id: Option<String>,
     /// Comma-separated site statuses; matches any (`IN`).
     pub status: Option<String>,
-    /// Logical sort column key (allowlisted; unknown keys are rejected).
-    pub sort: Option<String>,
-    /// Sort direction: `asc` (default) or `desc`.
-    pub order: Option<String>,
+    pub ordering: Option<String>,
     #[serde(flatten)]
     #[param(ignore)]
     pub custom_field_filters: BTreeMap<String, String>,
@@ -88,16 +89,20 @@ pub async fn list_sites(
     Query(query): Query<SiteListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        CONTENT_TYPE_SITE,
+        SITE_READ_FACETS,
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let ids = match parse_id_filter(query.ids.as_deref()) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -114,6 +119,10 @@ pub async fn list_sites(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let site_type_id = match parse_csv_uuids(query.site_type_id.as_deref(), "site_type_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let status = parse_csv_strings(query.status.as_deref());
     let custom_fields = match build_custom_field_list_filter(
         &state,
@@ -125,11 +134,15 @@ pub async fn list_sites(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let sort = match SortSpec::parse_columns(
-        query.sort.as_deref(),
-        query.order.as_deref(),
+    let ordering = match prepare_inventory_ordering(
+        &state,
+        &request_context,
+        CONTENT_TYPE_SITE,
+        query.ordering.as_deref(),
         SITE_COLUMNS,
-    ) {
+    )
+    .await
+    {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -142,18 +155,20 @@ pub async fn list_sites(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", s));
     let filter = SiteFilter {
+        visibility: Some(visibility),
         ids,
         region_id,
         tenant_id,
         site_group_id,
+        site_type_id,
         status,
         custom_fields,
-        sort,
+        ordering: Some(ordering),
     };
     let service = state.services.inventory_admin.clone();
     match service
         .list_sites_hydrated(
-            crate::contexts::inventory::application::InventorySiteListQuery::new(
+            piping_inventory_domain::inventory::application::InventorySiteListQuery::new(
                 filter,
                 query.limit,
                 query.offset,
@@ -192,6 +207,8 @@ pub async fn list_sites(
                     region_name: r.region_name,
                     site_group_id: r.site_group_id,
                     site_group_name: r.site_group_name,
+                    site_type_id: r.site_type_id,
+                    site_type_name: r.site_type_name,
                     facility: r.facility,
                     time_zone: r.time_zone,
                     physical_address: r.physical_address,
@@ -236,16 +253,20 @@ pub async fn get_site(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        CONTENT_TYPE_SITE,
+        SITE_READ_FACETS,
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let site_id = match parse_uuid(&id, "site_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -253,6 +274,17 @@ pub async fn get_site(
     let service = state.services.inventory_admin.clone();
     match service.get_site(site_id).await {
         Ok(Some(mut site)) => {
+            let facets = RowFacets {
+                id: site.id.to_string(),
+                object_type: Some(CONTENT_TYPE_SITE.to_owned()),
+                region_id: site.region_id.map(|id| id.to_string()),
+                tenant_id: site.tenant_id.map(|id| id.to_string()),
+                status: site.status.clone(),
+                ..Default::default()
+            };
+            if !visibility.matches(&facets) {
+                return handle_app_error(AppError::NotFound("Site not found".to_owned()));
+            }
             let raw_custom_fields = site
                 .custom_fields
                 .clone()
@@ -289,16 +321,6 @@ pub async fn create_site(
     EnvelopeJson(payload): EnvelopeJson<SitePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -315,24 +337,32 @@ pub async fn create_site(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let site_id = Uuid::now_v7();
-    let destination =
-        match resolve_inventory_outbound_destination(&state, InventoryEntity::Site, site_id, true)
-            .await
-        {
-            Ok(destination) => destination,
+    let site_type_id =
+        match parse_optional_uuid(payload.site_type_id.clone().flatten(), "site_type_id") {
+            Ok(value) => value,
             Err(error) => return handle_app_error(error),
         };
+    if let Err(error) = validate_coordinates(payload.latitude, payload.longitude) {
+        return handle_app_error(error);
+    }
+    let site_id = Uuid::now_v7();
     // Split before writing; the repository commits the row and secrets together.
-    let custom_field_outcome = match validate_and_split_custom_fields(
+    let custom_field_outcome = match validate_subject_custom_fields(
         &state,
         CONTENT_TYPE_SITE,
         payload.custom_fields,
-        true,
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            applicability: piping_inventory_domain::custom_fields::domain::ApplicabilityContext {
+                site_type_id,
+                ..Default::default()
+            },
+            require_complete: true,
+            ..Default::default()
+        },
     )
     .await
     {
-        Ok(value) => value,
+        Ok(value) => Some(value),
         Err(error) => return handle_app_error(error),
     };
     let custom_field_data = custom_field_outcome
@@ -347,6 +377,7 @@ pub async fn create_site(
         tenant_id,
         region_id,
         site_group_id,
+        site_type_id,
         facility: payload.facility,
         time_zone: payload.time_zone,
         physical_address: payload.physical_address,
@@ -355,6 +386,7 @@ pub async fn create_site(
         longitude: payload.longitude,
         description: payload.description,
         comments: payload.comments,
+        asn_ids: payload.asn_ids.unwrap_or_default(),
         custom_fields: custom_field_data,
         piping_synced_at: None,
         ..Default::default()
@@ -371,14 +403,21 @@ pub async fn create_site(
     match state
         .repositories
         .sites
-        .create_with_secret_intents(&site, inputs)
+        .create_with_secret_intents(
+            &site,
+            inputs,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
         Ok(()) => {
-            if let Err(error) =
-                enqueue_site_outbound_event(&state, &request_id, "create", &site, destination).await
-            {
-                return handle_app_error(error);
+            match state.services.inventory_admin.get_site(site.id).await {
+                Ok(Some(saved)) => {
+                    site.site_type_name = saved.site_type_name;
+                    site.asn_ids = saved.asn_ids;
+                }
+                Ok(None) => return handle_app_error(AppError::NotFound("Site not found".into())),
+                Err(error) => return handle_app_error(error),
             }
             bump_host_config_cache_generation(&state).await;
             let raw_custom_fields = site
@@ -396,27 +435,41 @@ pub async fn create_site(
     }
 }
 
-/// Validate, persist, secret-bind, and enqueue the outbound event for one bulk
-/// site payload. Any failure fails just this item.
+/// Validate, persist, and secret-bind one bulk site payload. Any failure fails
+/// just this item.
 async fn create_site_item(
     state: &AppState,
-    request_id: &RequestId,
     payload: SitePayload,
+    authorize: &mut MutationAccess<'_>,
 ) -> Result<Site, AppError> {
     let site_id = Uuid::now_v7();
-    let destination =
-        resolve_inventory_outbound_destination(state, InventoryEntity::Site, site_id, true).await?;
     let name = parse_required_string(&payload.name, "name")?;
     let tenant_id = parse_optional_uuid(payload.tenant_id.clone(), "tenant_id")?;
     let region_id = parse_optional_uuid(payload.region_id.clone(), "region_id")?;
     let site_group_id = parse_optional_uuid(payload.site_group_id.clone(), "site_group_id")?;
-    let custom_field_outcome =
-        validate_and_split_custom_fields(state, CONTENT_TYPE_SITE, payload.custom_fields, true)
-            .await?;
+    let site_type_id = parse_optional_uuid(payload.site_type_id.clone().flatten(), "site_type_id")?;
+    validate_coordinates(payload.latitude, payload.longitude)?;
+    let custom_field_outcome = Some(
+        validate_subject_custom_fields(
+            state,
+            CONTENT_TYPE_SITE,
+            payload.custom_fields,
+            piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+                applicability:
+                    piping_inventory_domain::custom_fields::domain::ApplicabilityContext {
+                        site_type_id,
+                        ..Default::default()
+                    },
+                require_complete: true,
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
     let custom_field_data = custom_field_outcome
         .as_ref()
         .map(|outcome| outcome.custom_field_data.clone());
-    let site = Site {
+    let mut site = Site {
         id: site_id,
         external_id: None,
         name,
@@ -425,6 +478,7 @@ async fn create_site_item(
         tenant_id,
         region_id,
         site_group_id,
+        site_type_id,
         facility: payload.facility,
         time_zone: payload.time_zone,
         physical_address: payload.physical_address,
@@ -433,6 +487,7 @@ async fn create_site_item(
         longitude: payload.longitude,
         description: payload.description,
         comments: payload.comments,
+        asn_ids: payload.asn_ids.unwrap_or_default(),
         custom_fields: custom_field_data,
         piping_synced_at: None,
         ..Default::default()
@@ -446,9 +501,16 @@ async fn create_site_item(
     state
         .repositories
         .sites
-        .create_with_secret_intents(&site, inputs)
+        .create_with_secret_intents(&site, inputs, authorize)
         .await?;
-    enqueue_site_outbound_event(state, request_id, "create", &site, destination).await?;
+    let saved = state
+        .services
+        .inventory_admin
+        .get_site(site.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Site not found".into()))?;
+    site.site_type_name = saved.site_type_name;
+    site.asn_ids = saved.asn_ids;
     Ok(site)
 }
 
@@ -472,10 +534,6 @@ pub async fn bulk_create_sites(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<SitePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
-
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
@@ -484,9 +542,10 @@ pub async fn bulk_create_sites(
     let mut created = Vec::new();
     let mut created_indices = Vec::new();
     let mut errors = Vec::new();
+    let mut authorize = MutationAccess::new(&state, &request_context);
 
     for (index, payload) in items.into_iter().enumerate() {
-        match create_site_item(&state, &request_id, payload).await {
+        match create_site_item(&state, payload, &mut authorize).await {
             Ok(site) => {
                 created.push(site);
                 created_indices.push(index);
@@ -537,16 +596,6 @@ pub async fn update_site(
     EnvelopeJson(payload): EnvelopeJson<SitePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let site_id = match parse_uuid(&id, "site_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -567,31 +616,39 @@ pub async fn update_site(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) = validate_coordinates(payload.latitude, payload.longitude) {
+        return handle_app_error(error);
+    }
     let service = state.services.inventory_admin.clone();
     let previous_site = match service.get_site(site_id).await {
         Ok(None) => return handle_app_error(AppError::NotFound("Site not found".to_string())),
         Ok(Some(site)) => site,
         Err(error) => return handle_app_error(error),
     };
-    let destination =
-        match resolve_inventory_outbound_destination(&state, InventoryEntity::Site, site_id, false)
-            .await
-        {
-            Ok(destination) => destination,
+    let site_type_id = match payload.site_type_id.clone() {
+        None => previous_site.site_type_id,
+        Some(value) => match parse_optional_uuid(value, "site_type_id") {
+            Ok(value) => value,
             Err(error) => return handle_app_error(error),
-        };
-
-    // An omitted `custom_fields` leaves the stored data untouched; a present
-    // map is validated, split, and replaces it.
-    let outcome = match validate_and_split_custom_fields(
+        },
+    };
+    let outcome = match validate_subject_custom_fields(
         &state,
         CONTENT_TYPE_SITE,
         payload.custom_fields,
-        false,
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            applicability: piping_inventory_domain::custom_fields::domain::ApplicabilityContext {
+                site_type_id,
+                ..Default::default()
+            },
+            existing_values: previous_site.custom_fields.clone().unwrap_or_default(),
+            entity_id: Some(site_id),
+            require_complete: true,
+        },
     )
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(outcome) => Some(outcome),
         Err(error) => return handle_app_error(error),
     };
     let custom_field_data = outcome
@@ -617,6 +674,7 @@ pub async fn update_site(
         tenant_id,
         region_id,
         site_group_id,
+        site_type_id,
         facility: payload.facility,
         time_zone: payload.time_zone,
         physical_address: payload.physical_address,
@@ -625,6 +683,7 @@ pub async fn update_site(
         longitude: payload.longitude,
         description: payload.description,
         comments: payload.comments,
+        asn_ids: payload.asn_ids.unwrap_or(previous_site.asn_ids),
         custom_fields: custom_field_data,
         piping_synced_at: None,
         ..Default::default()
@@ -632,14 +691,21 @@ pub async fn update_site(
     match state
         .repositories
         .sites
-        .update_with_secret_intents(&site, inputs)
+        .update_with_secret_intents(
+            &site,
+            inputs,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
         Ok(()) => {
-            if let Err(error) =
-                enqueue_site_outbound_event(&state, &request_id, "update", &site, destination).await
-            {
-                return handle_app_error(error);
+            match state.services.inventory_admin.get_site(site.id).await {
+                Ok(Some(saved)) => {
+                    site.site_type_name = saved.site_type_name;
+                    site.asn_ids = saved.asn_ids;
+                }
+                Ok(None) => return handle_app_error(AppError::NotFound("Site not found".into())),
+                Err(error) => return handle_app_error(error),
             }
             bump_host_config_cache_generation(&state).await;
             let raw_custom_fields = site
@@ -680,50 +746,27 @@ pub async fn delete_site(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let site_id = match parse_uuid(&id, "site_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
-    let site_to_delete = match service.get_site(site_id).await {
+    let _site_to_delete = match service.get_site(site_id).await {
         Ok(None) => return handle_app_error(AppError::NotFound("Site not found".to_string())),
         Ok(Some(site)) => site,
         Err(error) => return handle_app_error(error),
     };
-    let destination =
-        match resolve_inventory_outbound_destination(&state, InventoryEntity::Site, site_id, false)
-            .await
-        {
-            Ok(destination) => destination,
-            Err(error) => return handle_app_error(error),
-        };
 
-    match service.delete_site(site_id).await {
+    match service
+        .delete_site(site_id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => {
-            if let Err(error) = enqueue_site_outbound_event(
-                &state,
-                &request_id,
-                "delete",
-                &site_to_delete,
-                destination,
-            )
-            .await
-            {
-                return handle_app_error(error);
-            }
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

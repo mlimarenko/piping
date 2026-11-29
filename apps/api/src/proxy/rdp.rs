@@ -9,8 +9,8 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::contexts::connections::domain::normalize_rdp_username_domain;
-use crate::errors::AppError;
-use crate::observability::{EventFields, LogLevel, log_event};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_event};
 
 use super::guac::{
     GUAC_STATUS_UPSTREAM_ERROR, GUAC_STATUS_UPSTREAM_TIMEOUT, GUAC_STATUS_UPSTREAM_UNAVAILABLE,
@@ -918,9 +918,9 @@ mod tests {
         rdp_session_drive_path, resolve_rdp_security_mode, safe_rdp_session_drive_dir,
         send_client_handshake,
     };
-    use crate::errors::AppError;
     use crate::proxy::guac::{SliceBuffer, encode_guac_instruction, parse_guac_instruction};
     use crate::proxy::metrics::ConnectionMetricsState;
+    use piping_inventory_domain::errors::AppError;
     use serde_json::json;
     use std::sync::Arc;
     use std::{fs, time::Duration};

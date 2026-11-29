@@ -11,13 +11,14 @@ use crate::api::access_control_helpers::build_policy_evaluation_service;
 use crate::api::middleware::{error::handle_app_error, request_id::RequestId};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::sync_jobs::load_readable_job_source;
 use crate::api::sync_helpers::build_pull_schedule_service;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::shared::request_context::RequestContext;
 use crate::contexts::sync::domain::MappingRef;
 use crate::contexts::sync::infrastructure::persistence::{PullOccurrence, PullSchedule};
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +58,9 @@ impl From<PullSchedule> for PullScheduleResponse {
             provider_id: value.provider_id,
             mapping_version: MappingRef::new(value.mapping_logical_id, value.mapping_version_id)
                 .to_wire(),
-            principal_method: value.principal_method,
+            principal_method: value
+                .principal_method
+                .unwrap_or_else(|| "service_principal".into()),
             cron_expression: value.cron_expression,
             timezone: value.timezone,
             enabled: value.enabled,
@@ -104,7 +107,11 @@ async fn authorize(
 }
 
 #[utoipa::path(post, path = "/api/v1/sync/pull-schedules", tag = "sync-jobs", request_body = CreatePullScheduleRequest,
-    responses((status = 201, body = PullScheduleResponse), (status = 400, body = crate::api::rest::error_mapping::ApiErrorResponse), (status = 403, body = crate::api::rest::error_mapping::ApiErrorResponse)))]
+    responses(
+        (status = 201, description = "The created pull schedule", body = PullScheduleResponse),
+        (status = 400, description = "The mapping reference, cron expression or timezone is invalid", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Sync execution was denied", body = crate::api::rest::error_mapping::ApiErrorResponse)
+    ))]
 pub async fn create(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -139,7 +146,7 @@ pub async fn create(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/sync/pull-schedules", tag = "sync-jobs", params(ScheduleListQuery), responses((status = 200, body = [PullScheduleResponse])))]
+#[utoipa::path(get, path = "/api/v1/sync/pull-schedules", tag = "sync-jobs", params(ScheduleListQuery), responses((status = 200, description = "The pull schedules", body = [PullScheduleResponse])))]
 pub async fn list(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -172,7 +179,12 @@ pub async fn list(
     }
 }
 
-#[utoipa::path(get, path = "/api/v1/sync/pull-schedules/{id}", tag = "sync-jobs", params(("id" = Uuid, Path)), responses((status = 200, body = PullScheduleDetail), (status = 404, body = crate::api::rest::error_mapping::ApiErrorResponse)))]
+#[utoipa::path(get, path = "/api/v1/sync/pull-schedules/{id}", tag = "sync-jobs", params(("id" = Uuid, Path)),
+    responses(
+        (status = 200, description = "One pull schedule with its recent occurrences", body = PullScheduleDetail),
+        (status = 403, description = "Inventory or source access denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "The pull schedule or its source does not exist", body = crate::api::rest::error_mapping::ApiErrorResponse)
+    ))]
 pub async fn get(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -190,6 +202,9 @@ pub async fn get(
         Ok(None) => return handle_app_error(AppError::NotFound("Schedule not found".into())),
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) = load_readable_job_source(&state, &request, schedule.provider_id).await {
+        return handle_app_error(error);
+    }
     match service.schedules.occurrences(id, 100).await {
         Ok(occurrences) => Json(PullScheduleDetail {
             schedule: schedule.into(),
@@ -200,7 +215,7 @@ pub async fn get(
     }
 }
 
-#[utoipa::path(delete, path = "/api/v1/sync/pull-schedules/{id}", tag = "sync-jobs", params(("id" = Uuid, Path)), responses((status = 204, description = "Schedule cancelled"), (status = 404, body = crate::api::rest::error_mapping::ApiErrorResponse)))]
+#[utoipa::path(delete, path = "/api/v1/sync/pull-schedules/{id}", tag = "sync-jobs", params(("id" = Uuid, Path)), responses((status = 204, description = "Schedule cancelled"), (status = 404, description = "The pull schedule does not exist", body = crate::api::rest::error_mapping::ApiErrorResponse)))]
 pub async fn cancel(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,

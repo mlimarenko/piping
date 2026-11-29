@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::validate_scope_token;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::validate_scope_token;
 use crate::contexts::sync::domain::InventoryEntity;
 use crate::contexts::sync::domain::inventory_preflight::{Capability, Finding, FindingCode};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::{ColumnValue, LocalInventoryBatch, PlannedRow, prepared_finding};
 

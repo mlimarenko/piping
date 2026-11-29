@@ -4,9 +4,9 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use super::{begin_provider_transaction_with_mode, fingerprint_tables};
+use super::{begin_domain_transaction_with_mode, fingerprint_tables};
 use crate::contexts::sync::domain::inventory_export::digest;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 fn busy() -> AppError {
     AppError::Conflict("inventory_transfer:busy".into())
@@ -28,13 +28,13 @@ fn fence_error(error: sqlx::Error) -> AppError {
     }
 }
 
-/// Use the same provider advisory key as ordinary pulls without waiting on a
-/// live owner. All subsequent heavyweight locks have the same bounded wait.
+/// Use the same durable-domain advisory key as ordinary pulls without waiting
+/// on a live owner. All subsequent heavyweight locks have the same bounded wait.
 pub(super) async fn begin(
     pool: &PgPool,
-    provider_id: Uuid,
+    domain_id: Uuid,
 ) -> Result<Transaction<'_, Postgres>, AppError> {
-    begin_provider_transaction_with_mode(pool, provider_id, true).await
+    begin_domain_transaction_with_mode(pool, domain_id, true).await
 }
 
 /// Resolve an uncertain outcome without re-entering the inventory writer.

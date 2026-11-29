@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::contexts::setup::domain::WizardProgress;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct WizardProgressRepository {

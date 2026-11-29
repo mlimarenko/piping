@@ -1,5 +1,5 @@
 use super::*;
-use piping_backend::contexts::inventory::infrastructure::caching::HostConfigCache;
+use piping_inventory_domain::inventory::infrastructure::caching::HostConfigCache;
 
 async fn seed_context_cache(redis: &mut redis::aio::ConnectionManager) -> Uuid {
     let target_id = Uuid::now_v7();

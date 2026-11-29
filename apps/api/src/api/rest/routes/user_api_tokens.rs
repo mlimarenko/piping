@@ -8,24 +8,23 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAccountSession};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::application::CreateUserApiTokenInput;
-use crate::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+use piping_inventory_domain::access_control::domain::{
     Action, Principal, ResourceType, UserApiToken, UserApiTokenScope,
 };
-use crate::contexts::access_control::infrastructure::persistence::{
+use piping_inventory_domain::access_control::infrastructure::persistence::{
     UserApiTokenListFilter, UserRepository,
 };
-use crate::contexts::access_control::infrastructure::persistence::repositories::user_api_token_repository::USER_API_TOKEN_COLUMNS;
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::infrastructure::persistence::repositories::user_api_token_repository::USER_API_TOKEN_COLUMNS;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 use tracing::warn;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -126,16 +125,17 @@ pub struct UserApiTokenScopeCatalogResponse {
         (status = 200, description = "User API tokens", body = UserApiTokenListResponse),
         (status = 400, description = "Invalid API token list query", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required; personal API tokens cannot manage tokens", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_user_api_tokens(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Query(query): Query<ListUserApiTokensQuery>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let user_id = match request_context.require_authenticated_user_id() {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -195,13 +195,13 @@ pub async fn list_user_api_tokens(
         (status = 201, description = "User API token created", body = CreatedUserApiTokenResponse),
         (status = 400, description = "Invalid API token payload", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
-        (status = 403, description = "Requested scope exceeds the issuer's own permissions", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required, or the requested scope exceeds the issuer's own permissions", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn create_user_api_token(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    RequireAuthenticated(auth_context): RequireAuthenticated,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     EnvelopeJson(payload): EnvelopeJson<CreateUserApiTokenRequest>,
 ) -> impl IntoResponse {
@@ -268,17 +268,18 @@ pub async fn create_user_api_token(
         (status = 200, description = "User API token revoked", body = UserApiTokenResponse),
         (status = 400, description = "Invalid API token UUID", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required; personal API tokens cannot revoke tokens", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "API token not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn revoke_user_api_token(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
     Path(token_id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let user_id = match request_context.require_authenticated_user_id() {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -303,15 +304,16 @@ pub async fn revoke_user_api_token(
     responses(
         (status = 200, description = "User API token scope catalog", body = UserApiTokenScopeCatalogResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Interactive account session required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_user_api_token_scope_catalog(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAccountSession(auth_context): RequireAccountSession,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     if request_context.require_authenticated_user_id().is_err() {
         return handle_app_error(AppError::Auth("Authentication required".to_string()));
     }
@@ -533,7 +535,7 @@ fn parse_resource_type(value: &str) -> Result<ResourceType, AppError> {
 }
 
 fn scope_wire_value(action: &Action, resource_type: &ResourceType) -> String {
-    crate::contexts::access_control::domain::pat_scope_wire_value(action, resource_type)
+    piping_inventory_domain::access_control::domain::pat_scope_wire_value(action, resource_type)
 }
 
 fn action_key(action: &Action) -> &'static str {

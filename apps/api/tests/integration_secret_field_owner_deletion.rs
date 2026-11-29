@@ -8,11 +8,12 @@ use std::sync::Arc;
 use piping_backend::contexts::connections::infrastructure::ConnectionRepository;
 use piping_backend::contexts::connections::infrastructure::persistence::repositories::sqlx_connection_repository::SqlxConnectionRepository;
 use piping_backend::contexts::connection_config::infrastructure::persistence::record_repository::{ConnConfRecordRepository, SqlxConnConfRecordRepository};
-use piping_backend::contexts::custom_fields::domain::UpdateCustomFieldDefinition;
-use piping_backend::contexts::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{CustomFieldDefinitionRepository, SqlxCustomFieldDefinitionRepository};
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
-use piping_backend::contexts::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService};
-use piping_backend::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_inventory_domain::custom_fields::domain::UpdateCustomFieldDefinition;
+use piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{CustomFieldDefinitionRepository, SqlxCustomFieldDefinitionRepository};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
+use piping_inventory_domain::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService};
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_backend::contexts::sync::domain::{Provider, ProviderType};
 use piping_backend::contexts::sync::infrastructure::persistence::repositories::{ProviderRepository, SqlxProviderRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -30,7 +31,7 @@ async fn set(
     scope: &str,
     owner: Uuid,
     field: &str,
-) -> Result<Uuid, piping_backend::errors::AppError> {
+) -> Result<Uuid, piping_inventory_domain::errors::AppError> {
     Ok(SecretFieldIntentService::new(repository.clone())
         .apply_intent(ApplySecretFieldIntentInput {
             consumer_type: consumer_type.into(),
@@ -128,8 +129,16 @@ async fn credential_sets_personal_shared_records_and_providers_retire_only_owned
     }
 
     let provider = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider (id, name, provider_type, config) VALUES ($1, $2, 'netbox', '{}')")
-        .bind(provider).bind(format!("synthetic-provider-{provider}")).execute(pool).await?;
+    providers
+        .create(Provider {
+            id: provider,
+            domain_id: provider,
+            name: format!("synthetic-provider-{provider}"),
+            provider_type: ProviderType::Netbox,
+            config: serde_json::json!({}),
+            is_enabled: true,
+        })
+        .await?;
     let field = set(
         &secrets,
         "sync_provider",
@@ -280,7 +289,7 @@ async fn definition_scope_secrecy_toggle_and_inventory_blocker_are_atomic() -> T
         .await?;
     assert!(matches!(
         delete_inventory_record(pool, "dcim_site", site).await,
-        Err(piping_backend::errors::AppError::DeleteBlocked(_))
+        Err(piping_inventory_domain::errors::AppError::DeleteBlocked(_))
     ));
     retained(pool, secret, 1).await?;
     assert_eq!(

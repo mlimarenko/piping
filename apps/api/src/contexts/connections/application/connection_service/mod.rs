@@ -1,4 +1,7 @@
 //! Connection application service for sessions, proxy nodes and routing.
+use piping_inventory_domain::config::constants::{
+    PROXY_NODE_ID_ENV_KEY, PROXY_NODE_SECRET_ENV_KEY,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -9,46 +12,47 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::routing_decision_service::{ConnectionRoutingDecision, RoutingDecisionService};
-use crate::contexts::audit::application::AuditRecorder;
-use crate::contexts::audit::domain::{
-    AuditContext, AuditCorrelation, AuditEmitter, AuditEmitterKind, AuditEvent,
-    AuditLifecycleState, AuditOutcome, AuditSessionState,
-};
 use crate::contexts::connection_config::{
-    ConnConfAssignment, ConnConfAssignmentRepository, ConnConfProtocol, ConnConfRecord,
-    ConnConfRecordRepository, ConnConfScope, LaunchAccount, ResolveInput, resolve_launch_accounts,
+    ConnConfAssignment, ConnConfAssignmentRepository, ConnConfRecord, ConnConfRecordRepository,
+    ConnConfScope, LaunchAccount,
 };
 use crate::contexts::connections::domain::{
     ConnectionLaunchParams, ConnectionProtocol, ConnectionSession, ConnectionStatus,
     ConnectionTemplate, NewProxyNodeAssignment, ProxyNode, ProxyNodeAssignment,
-    TargetProxyAssignment, USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
-    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_USERNAME,
-    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
-    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
-    USER_CONNECTION_CREDENTIAL_FIELD_KEY_VNC_PASSWORD,
-    USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE, UpdateProxyNodeAssignment, UserCredentialSet,
+    TargetProxyAssignment, UpdateProxyNodeAssignment, UserCredentialSet,
 };
 use crate::contexts::connections::infrastructure::persistence::ConnectionRepository;
 use crate::contexts::connections::infrastructure::{
     ConnectionSessionFilter, ConnectionTemplateFilter, ProxyNodeAssignmentFilter, ProxyNodeFilter,
     UserCredentialSetFilter,
 };
-use crate::contexts::inventory::application::TargetMaterializer;
-use crate::contexts::secrets::application::{
-    ApplySecretFieldIntentInput, PROXY_NODE_CREDENTIAL_CONSUMER_TYPE, SecretFieldIntent,
-    SecretFieldIntentService, SecretStore, SecretVisibilityChecker,
+use crate::integrations::proxy::{ProxyClient, ProxyCredential, generate_proxy_secret_material};
+use piping_inventory_domain::access_control::domain::{Action, PolicyDecision, ServicePrincipalId};
+use piping_inventory_domain::audit::application::AuditRecorder;
+use piping_inventory_domain::audit::domain::{
+    AuditContext, AuditCorrelation, AuditEmitter, AuditEmitterKind, AuditEvent,
+    AuditLifecycleState, AuditOutcome, AuditSessionState,
 };
-use crate::contexts::secrets::infrastructure::persistence::SecretRepository;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::integrations::proxy::{
-    PROXY_NODE_ID_ENV_KEY, PROXY_NODE_SECRET_ENV_KEY, ProxyClient, ProxyCredential,
-    generate_proxy_secret_material,
-};
-use crate::observability::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::TargetMaterializer;
+use piping_inventory_domain::observability::{
     EventFields, LogLevel, instrument_span, log_connection_event, log_error_event, log_event,
     metrics, operation_span, proxy_call_span,
 };
+use piping_inventory_domain::secrets::application::{
+    ApplySecretFieldIntentInput, PROXY_NODE_CREDENTIAL_CONSUMER_TYPE, SecretFieldIntent,
+    SecretFieldIntentService, SecretStore, SecretVisibilityChecker,
+};
+use piping_inventory_domain::secrets::domain::user_connection_credentials::{
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_USERNAME,
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_VNC_PASSWORD,
+    USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE,
+};
+use piping_inventory_domain::secrets::infrastructure::persistence::SecretRepository;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 mod connconf_resolve;
 mod entry_selector;
@@ -59,7 +63,10 @@ mod routing;
 mod session_credentials;
 mod sessions;
 mod validation;
-pub use connconf_resolve::{SshRecordDelegationAuthorizer, SshRecordPurpose};
+pub use connconf_resolve::{
+    LaunchRouteEvidence, SshRecordDelegationAuthorizer, SshRecordPurpose,
+    ensure_ssh_launch_route_unchanged,
+};
 pub(crate) use proxy_payload::normalize_launch_params;
 
 #[cfg(test)]
@@ -104,7 +111,8 @@ fn session_audit_context(
 fn bounded_audit_text(value: Option<&str>) -> Option<&str> {
     value.filter(|text| {
         !text.is_empty()
-            && text.len() <= crate::contexts::audit::domain::event_context::MAX_AUDIT_LABEL_BYTES
+            && text.len()
+                <= piping_inventory_domain::audit::domain::event_context::MAX_AUDIT_LABEL_BYTES
             && !text.chars().any(char::is_control)
     })
 }
@@ -150,7 +158,7 @@ pub struct ConnectionServiceDeps<R, P, A, M, SR, SS> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum UserCredentialSetMergePolicy {
+pub(crate) enum UserCredentialSetMergePolicy {
     FillMissing,
     OverrideExisting,
 }
@@ -285,7 +293,14 @@ pub struct CreateSessionInput {
 pub struct ResolveSshExecutionLaunchInput {
     pub execution_id: Uuid,
     pub target_id: Uuid,
+    /// Whose personal credential set may overlay the shared account, if any.
     pub credential_user_id: Option<Uuid>,
+    /// The authenticated actor whose live authority on the concrete target gates
+    /// stored-credential export. This is NOT the credential user: a
+    /// device-management command uses the shared account
+    /// (`credential_user_id: None`) on behalf of the requesting operator. `None`
+    /// (no live actor) never exports stored credentials.
+    pub authority_actor_id: Option<Uuid>,
     pub session_metadata: Option<Value>,
     pub protocol_params: Option<ConnectionLaunchParams>,
     pub requested_proxy_node_id: Option<Uuid>,
@@ -307,14 +322,207 @@ pub struct ResolvedSshExecutionLaunch {
     pub proxy_payload: Value,
 }
 
-/// Resolved connection-config (`connconf_*`) source for one connect attempt.
+/// The canonical stored-credential action set a non-session caller has proven
+/// for ONE concrete connection target.
+///
+/// The connection service re-evaluates this set itself, with the target's
+/// resolved inventory attributes, at the moment stored credentials would be
+/// materialized. Callers name the kind; they never pass a decision or a boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredCredentialDelegation {
+    /// Scheduled/worker automation: the existing live launch gate —
+    /// `Connect` plus `DelegateCredentials` on the concrete target.
+    AutomationLaunch,
+    /// Device management running an SSH command on the actor's behalf.
+    ///
+    /// Requires the route's `DeviceUsers` grant on the concrete target **and**
+    /// explicit credential authority — `Secret` or `DelegateCredentials` on the
+    /// same target. `DeviceUsers` alone is an operation grant and never exports
+    /// saved credentials.
+    DeviceManagement,
+}
+
+impl StoredCredentialDelegation {
+    /// The action the operation itself already requires at its route. This is
+    /// NOT credential authority: on its own it never exports stored credentials.
+    fn operation_actions(self) -> &'static [Action] {
+        match self {
+            Self::AutomationLaunch => &[Action::Connect],
+            Self::DeviceManagement => &[Action::DeviceUsers],
+        }
+    }
+
+    /// Explicit credential authority for the delegation. `AutomationLaunch`
+    /// requires the existing live delegation grant; `DeviceManagement` accepts
+    /// Secret OR DelegateCredentials on the concrete target. The internal mode
+    /// name never confers authority by itself.
+    fn credential_actions(self) -> &'static [Action] {
+        match self {
+            Self::AutomationLaunch => &[Action::DelegateCredentials],
+            Self::DeviceManagement => &[Action::Secret, Action::DelegateCredentials],
+        }
+    }
+}
+
+/// Proof that ONE launch may materialize stored (server-held) credentials for
+/// ONE concrete target on behalf of ONE actor.
+///
+/// The fields are private and there is no public constructor: a value exists
+/// only as the return of [`ConnectionService::authorize_stored_credentials`] or
+/// [`ConnectionService::authorize_delegated_stored_credentials`], both of which
+/// evaluate the target's live policy first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredCredentialAuthority {
+    target_id: Uuid,
+    actor_id: Option<Uuid>,
+}
+
+impl StoredCredentialAuthority {
+    #[must_use]
+    pub fn target_id(self) -> Uuid {
+        self.target_id
+    }
+
+    /// Whether this proof covers exactly this target and actor. A proof never
+    /// transfers to another target, another actor, or an anonymous launch.
+    #[must_use]
+    pub fn covers(self, target_id: Uuid, actor_id: Option<Uuid>) -> bool {
+        self.target_id == target_id && self.actor_id == actor_id
+    }
+
+    /// Unit-test constructor. Production code has no unchecked constructor: a
+    /// proof exists only as the return of the authorizing service methods.
+    #[cfg(test)]
+    pub(super) fn test_only_proof(target_id: Uuid, actor_id: Option<Uuid>) -> Self {
+        Self {
+            target_id,
+            actor_id,
+        }
+    }
+}
+
+/// One SSH credential leaf and its exact shared record binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributedSecretReference {
+    pub secret_id: Uuid,
+    pub payload_path: String,
+    pub record_id: Uuid,
+    pub field_key: String,
+}
+
+/// Read exactly the attributed credentials in one database snapshot. Check the
+/// target, prepared route, every contributing record, live secret grants and
+/// bindings before reading ciphertext. The caller has no other value source.
+#[async_trait::async_trait]
+pub trait ServicePrincipalSecretGate: Send + Sync {
+    async fn read_secret_values(
+        &self,
+        principal: ServicePrincipalId,
+        target_id: Uuid,
+        protocol: &ConnectionProtocol,
+        route: &LaunchRouteEvidence,
+        references: &[AttributedSecretReference],
+    ) -> Result<HashMap<Uuid, String>, AppError>;
+}
+
+/// A validated service principal's authority over one launch's credential
+/// export.
+///
+/// `principal` is opaque and exists only as the return of the validated loader
+/// (`load_service_principal`); the id alone grants nothing. The launch resolver
+/// never infers a user from it, never applies a personal credential set, keeps
+/// any actor identity out of the launch, and accepts no credential leaf that is
+/// not an identified, gated secret reference.
+#[derive(Clone, Copy)]
+pub struct ServicePrincipalLaunchAuthority<'a> {
+    pub principal: ServicePrincipalId,
+    /// The gate that authorizes and reads this launch's secret set. Required:
+    /// there is no gate-less construction and therefore no fallback to the
+    /// generic store.
+    pub secret_gate: &'a dyn ServicePrincipalSecretGate,
+}
+
+/// The one denial for stored-credential materialization. It carries no secret
+/// value and no client-supplied wording.
+fn stored_credential_forbidden() -> AppError {
+    AppError::Forbidden(
+        "Stored connection credentials require Secret permission on the connection target; provide credentials with the launch or request Secret access"
+            .to_string(),
+    )
+}
+
+/// Log and deny. The resolver calls this once, with the exact credential leaves
+/// that would have been exported.
+fn stored_credential_denied(
+    target_id: Uuid,
+    actor_id: Option<Uuid>,
+    stored_paths: &[String],
+) -> AppError {
+    log_event(
+        LogLevel::Warning,
+        "connection.secrets.stored_credential.denied",
+        EventFields::default()
+            .with_operation("stored_credential_authority")
+            .with_resource("target_id", target_id.to_string())
+            .with_context(
+                "user_id",
+                actor_id.map_or_else(|| "none".to_string(), |id| id.to_string()),
+            )
+            .with_context("stored_credential_paths", stored_paths.join(",")),
+    );
+    stored_credential_forbidden()
+}
+
+/// Log and deny a service-principal credential export that has no attributable
+/// reference for a credential leaf, or whose gate refused or returned a set that
+/// is not exactly the requested one.
+fn service_principal_secret_denied(
+    target_id: Uuid,
+    principal: ServicePrincipalId,
+    reason: &str,
+    details: &[String],
+) -> AppError {
+    log_event(
+        LogLevel::Warning,
+        "connection.secrets.service_principal.denied",
+        EventFields::default()
+            .with_operation("service_principal_secret_authority")
+            .with_resource("target_id", target_id.to_string())
+            .with_context("service_principal_id", principal.get().to_string())
+            .with_context("reason", reason)
+            .with_context("details", details.join(",")),
+    );
+    AppError::Forbidden(
+        "Service principal credentials require a live credential grant on this connection target"
+            .to_string(),
+    )
+}
+
+/// A launch's transport inputs, independent of which principal exports the
+/// credentials.
+struct ExecutionLaunchRequest {
+    execution_id: Uuid,
+    target_id: Uuid,
+    credential_user_id: Option<Uuid>,
+    session_metadata: Option<Value>,
+    protocol_params: Option<ConnectionLaunchParams>,
+    requested_proxy_node_id: Option<Uuid>,
+}
+
+/// Who may export stored connection credentials for one launch.
+enum SecretExportAuthority<'a> {
+    /// The live request user: `Secret` on the target, or the named delegation.
+    User {
+        actor_id: Option<Uuid>,
+        delegation: Option<StoredCredentialDelegation>,
+    },
+    /// A validated service principal whose gate authorizes and reads the launch's
+    /// exact secret set.
+    ServicePrincipal(ServicePrincipalLaunchAuthority<'a>),
+}
+
 struct ConnConfLaunchResolution {
-    /// Launch-param fields in the shape `build_proxy_payload` consumes.
     fields: ConnectionLaunchParams,
-    /// Per-secret-UUID attribution: each candidate secret leaf maps to the
-    /// `(record_id, field_key)` sources that produced it. The fence resolves a
-    /// UUID only when one of those records has a matching
-    /// `connection_config:record` binding — never a blanket trust.
     secret_attributions: HashMap<Uuid, Vec<connconf_resolve::SecretLeafAttribution>>,
 }
 
@@ -404,7 +612,47 @@ fn select_launch_account(
     }
 }
 
-fn merge_launch_params_map_values(
+pub(crate) fn user_credential_payload_fields(
+    protocol: &ConnectionProtocol,
+) -> &'static [(&'static str, &'static str, bool)] {
+    match protocol {
+        ConnectionProtocol::Ssh => &[
+            (
+                "password",
+                USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+                true,
+            ),
+            (
+                "private_key",
+                USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
+                true,
+            ),
+        ],
+        ConnectionProtocol::Rdp => &[
+            (
+                "username",
+                USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_USERNAME,
+                false,
+            ),
+            (
+                "password",
+                USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
+                true,
+            ),
+        ],
+        ConnectionProtocol::Vnc => &[(
+            "password",
+            USER_CONNECTION_CREDENTIAL_FIELD_KEY_VNC_PASSWORD,
+            true,
+        )],
+        ConnectionProtocol::App
+        | ConnectionProtocol::Cctv
+        | ConnectionProtocol::Winrm
+        | ConnectionProtocol::Psrp => &[],
+    }
+}
+
+pub(crate) fn merge_launch_params_map_values(
     base: &mut ConnectionLaunchParams,
     overlay: ConnectionLaunchParams,
     merge_policy: UserCredentialSetMergePolicy,
@@ -464,9 +712,9 @@ fn filter_client_credentials(
     // client must know for protocol auth.
     let allowed: &[&str] = match protocol {
         ConnectionProtocol::Vnc => &["password"],
-        ConnectionProtocol::Rdp
-        | ConnectionProtocol::Winrm
-        | ConnectionProtocol::Psrp => &["username", "password", "domain"],
+        ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => {
+            &["username", "password", "domain"]
+        }
         ConnectionProtocol::Ssh => &["username", "password", "private_key"],
         ConnectionProtocol::App | ConnectionProtocol::Cctv => &[],
     };
@@ -513,18 +761,6 @@ where
         }
     }
 
-    fn connconf_protocol(protocol: &ConnectionProtocol) -> Option<ConnConfProtocol> {
-        match protocol {
-            ConnectionProtocol::Ssh => Some(ConnConfProtocol::Ssh),
-            ConnectionProtocol::Rdp => Some(ConnConfProtocol::Rdp),
-            ConnectionProtocol::Vnc => Some(ConnConfProtocol::Vnc),
-            ConnectionProtocol::App => Some(ConnConfProtocol::App),
-            ConnectionProtocol::Cctv => Some(ConnConfProtocol::Cctv),
-            ConnectionProtocol::Winrm => Some(ConnConfProtocol::Winrm),
-            ConnectionProtocol::Psrp => Some(ConnConfProtocol::Psrp),
-        }
-    }
-
     async fn proxy_assignment_scopes(
         &self,
         target_id: Uuid,
@@ -539,47 +775,27 @@ where
         Ok(connconf_resolve::build_device_scopes(&device_scope_ids))
     }
 
-    /// Resolve the connection-config (`connconf_*`) launch params for a target +
-    /// protocol, honoring the SELECTED account. It builds the SAME ordered
-    /// shared-account list the read
-    /// endpoint exposes (via [`Self::resolve_shared_launch_accounts`] — the one
-    /// resolver that owns the entry_id ordering contract), selects ONE account
-    /// from it, then maps that account's params + per-leaf attribution onto
-    /// launch-param fields (strips `ui`, preserves the `jump` chain, pairs each
-    /// bare-UUID secret leaf with its contributing record so the connect-time
-    /// fence can enforce per-record bindings).
-    ///
-    /// Selection (see the entry_id ordering contract in
-    /// `connection_config::resolve_launch_accounts`):
-    /// * `selected_entry_index = Some(i)` (a `config:…` selector): account `i`.
-    ///   An out-of-range index is a [`AppError::Validation`], never a panic.
-    /// * `None` (default launch): account at index 0. When there are no identity
-    ///   accounts, the resolver returns exactly ONE fallback account equal
-    ///   to today's merged config, so index 0 reproduces the prior single-config
-    ///   behavior with no regression.
-    ///
-    /// Returns `Ok(None)` when no `connconf` config applies to the target (no
-    /// matching records), so the caller can fall back to user credential sets.
-    /// The returned secret ids must be allowed through the connect-time fence.
+    /// Resolve the selected account using the same ordering as launch options.
     async fn resolve_connconf_launch_params(
         &self,
         target_id: Uuid,
         protocol: &ConnectionProtocol,
-        selected_entry_index: Option<usize>,
-        allow_missing_selected_entry: bool,
+        selection: connconf_resolve::LaunchAccountSelection,
+        evidence: Option<&mut LaunchRouteEvidence>,
     ) -> Result<Option<ConnConfLaunchResolution>, AppError> {
-        let accounts = self
-            .resolve_shared_launch_accounts(target_id, protocol)
-            .await?;
-
-        // No participating records -> no connconf config for this target/protocol.
-        if accounts.is_empty() && selected_entry_index.is_some() && allow_missing_selected_entry {
-            return Ok(None);
-        }
-        let Some(account) = select_launch_account(&accounts, selected_entry_index)? else {
+        let inputs = self.load_shared_launch_inputs(target_id).await?;
+        let accounts = connconf_resolve::shared_launch_accounts(inputs.as_ref(), protocol)?;
+        let Some(account) = connconf_resolve::select_connect_launch_account(&accounts, selection)?
+        else {
             return Ok(None);
         };
 
+        if let Some(evidence) = evidence {
+            let inputs = inputs.as_ref().ok_or_else(|| {
+                AppError::Internal("Selected account has no resolution inputs".into())
+            })?;
+            evidence.capture_account(account, &inputs.records)?;
+        }
         let Some(mapped) =
             connconf_resolve::map_effective_params(&account.params, &account.attribution)
         else {
@@ -870,41 +1086,10 @@ where
         merge_policy: UserCredentialSetMergePolicy,
         payload: &mut Value,
     ) -> Result<(), AppError> {
-        let mappings: &[(&str, &str, bool)] = match protocol {
-            ConnectionProtocol::Ssh => &[
-                (
-                    "password",
-                    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
-                    true,
-                ),
-                (
-                    "private_key",
-                    USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
-                    true,
-                ),
-            ],
-            ConnectionProtocol::Rdp => &[
-                (
-                    "username",
-                    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_USERNAME,
-                    false,
-                ),
-                (
-                    "password",
-                    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
-                    true,
-                ),
-            ],
-            ConnectionProtocol::Vnc => &[(
-                "password",
-                USER_CONNECTION_CREDENTIAL_FIELD_KEY_VNC_PASSWORD,
-                true,
-            )],
-            ConnectionProtocol::App
-            | ConnectionProtocol::Cctv
-            | ConnectionProtocol::Winrm
-            | ConnectionProtocol::Psrp => return Ok(()),
-        };
+        let mappings = user_credential_payload_fields(protocol);
+        if mappings.is_empty() {
+            return Ok(());
+        }
 
         let Value::Object(map) = payload else {
             return Ok(());
@@ -962,7 +1147,8 @@ where
         actor_id: Option<Uuid>,
         access_control: Option<&dyn SecretVisibilityChecker>,
         request_context: Option<&RequestContext>,
-    ) -> Result<crate::contexts::inventory::application::MaterializedTargetConfig, AppError> {
+    ) -> Result<piping_inventory_domain::inventory::application::MaterializedTargetConfig, AppError>
+    {
         let secret_scope = self
             .secret_repository
             .list_scope_secrets("connection_target", target_id)
@@ -982,7 +1168,7 @@ where
 
         self.materializer
             .materialize_target_config(
-                crate::contexts::inventory::application::materialization::MaterializeTargetConfigInput {
+                piping_inventory_domain::inventory::application::materialization::MaterializeTargetConfigInput {
                     redis: None,
                     target_id,
                     local_context_data: None,
@@ -1131,80 +1317,14 @@ where
         filter_client_credentials(protocol, credentials)
     }
 
-    /// Resolve non-interactive SSH launch material without creating a browser
-    /// connection session or proxy session.
-    ///
-    /// This is the worker-safe sibling of [`Self::create_session`]: it reuses
-    /// the same connection-config account selection, user credential set merge,
-    /// secret fence, endpoint-bound validation, and proxy routing decision, then
-    /// returns only in-memory launch material for the caller to execute
-    /// immediately.
-    /// Resolve the connection-config default params (and per-secret attribution)
-    /// for a launch, collapsing the "no record applies" case to `(None, empty)`.
-    async fn resolve_connconf_defaults(
-        &self,
-        target_id: Uuid,
-        protocol: &ConnectionProtocol,
-        selected_entry_index: Option<usize>,
-        allow_missing_selected_entry: bool,
-    ) -> Result<
-        (
-            Option<ConnectionLaunchParams>,
-            HashMap<Uuid, Vec<connconf_resolve::SecretLeafAttribution>>,
-        ),
-        AppError,
-    > {
-        Ok(
-            match self
-                .resolve_connconf_launch_params(
-                    target_id,
-                    protocol,
-                    selected_entry_index,
-                    allow_missing_selected_entry,
-                )
-                .await?
-            {
-                Some(resolution) => (Some(resolution.fields), resolution.secret_attributions),
-                None => (None, HashMap::new()),
-            },
-        )
-    }
-
-    /// Resolve the one transport this target is permitted to use.
-    ///
-    /// The transport is never guessed from a hostname or platform name: it is
-    /// the protocol of the connection-config record(s) actually assigned to the
-    /// target. Exactly one of SSH, WinRM or PSRP must participate; a target with
-    /// several transports is ambiguous and is refused instead of silently
-    /// falling back to SSH, and a target with none is refused explicitly.
+    /// A worker launch requires exactly one assigned SSH, WinRM or PSRP transport.
     async fn resolve_launch_transport(
         &self,
         target_id: Uuid,
     ) -> Result<ConnectionProtocol, AppError> {
-        let mut found = Vec::new();
-        for candidate in [
-            ConnectionProtocol::Ssh,
-            ConnectionProtocol::Winrm,
-            ConnectionProtocol::Psrp,
-        ] {
-            if !self
-                .resolve_shared_launch_accounts(target_id, &candidate)
-                .await?
-                .is_empty()
-            {
-                found.push(candidate);
-            }
-        }
-        match found.len() {
-            0 => Err(AppError::Validation(
-                "Target has no SSH, WinRM or PSRP connection record".to_string(),
-            )),
-            1 => Ok(found.remove(0)),
-            _ => Err(AppError::Validation(
-                "Target has more than one of SSH, WinRM and PSRP; keep exactly one transport record"
-                    .to_string(),
-            )),
-        }
+        let inputs = self.load_shared_launch_inputs(target_id).await?;
+        let (protocol, _) = connconf_resolve::resolve_launch_transport(inputs.as_ref())?;
+        Ok(protocol)
     }
 
     /// Merge connconf defaults, the selected user credential set and any
@@ -1265,26 +1385,240 @@ where
         Ok(endpoint_host)
     }
 
-    // SECURITY: `access_control` is `Option` to match the established
-    // connections-context convention, but for playbook execution it MUST NOT be
-    // `None`. The (future) playbook worker MUST pass a real `SecretVisibilityChecker`
-    // here so secrets are fenced against the original requester's visibility; the
-    // run-group create path only authorizes the *reference* (see
-    // `routes/playbooks.rs::create_run_group`), not the at-execution resolution.
+    /// Resolve the target's policy attributes for stored-credential export.
+    ///
+    /// Same inventory facets the connect route authorizes with
+    /// (`role_id`/`site_id`/`region_id`/`tenant_id`/`platform_id`/`cluster_id`)
+    /// plus the server-parsed protocol. They come from the connection-config
+    /// scope ancestry, never from launch input. A target whose inventory row is
+    /// missing contributes no facets, so a facet-constrained policy fails
+    /// closed.
+    async fn stored_credential_target_attributes(
+        &self,
+        target_id: Uuid,
+        protocol: &ConnectionProtocol,
+    ) -> Result<HashMap<String, Value>, AppError> {
+        use piping_inventory_domain::access_control::domain::vocabulary::{
+            ATTR_CLUSTER_ID, ATTR_PLATFORM_ID, ATTR_PROTOCOL, ATTR_REGION_ID, ATTR_ROLE_ID,
+            ATTR_SITE_ID, ATTR_TENANT_ID,
+        };
+        let mut attributes = HashMap::new();
+        if let Some(scopes) = self
+            .connconf_assignments
+            .get_device_scopes(target_id)
+            .await?
+        {
+            for (key, value) in [
+                (ATTR_ROLE_ID, scopes.role_id),
+                (ATTR_SITE_ID, scopes.site_id),
+                (ATTR_REGION_ID, scopes.region_id),
+                (ATTR_TENANT_ID, scopes.tenant_id),
+                (ATTR_PLATFORM_ID, scopes.platform_id),
+                (ATTR_CLUSTER_ID, scopes.cluster_id),
+            ] {
+                if let Some(id) = value {
+                    attributes.insert(key.to_string(), Value::String(id.to_string()));
+                }
+            }
+        }
+        attributes.insert(
+            ATTR_PROTOCOL.to_string(),
+            Value::String(protocol.as_str().to_string()),
+        );
+        Ok(attributes)
+    }
+
+    /// Mint direct-use authority for stored credentials: `Secret` on
+    /// `connection_target:{target_id}` for this actor, evaluated with the
+    /// target's resolved attributes.
+    ///
+    /// A missing checker or a missing request context is a denial, never a
+    /// bypass: an internal caller that cannot present live request authority
+    /// must use [`Self::authorize_delegated_stored_credentials`] with the
+    /// canonical action set it actually proved.
+    pub async fn authorize_stored_credentials(
+        &self,
+        target_id: Uuid,
+        protocol: &ConnectionProtocol,
+        actor_id: Uuid,
+        access_control: Option<&dyn SecretVisibilityChecker>,
+        request_context: Option<&RequestContext>,
+    ) -> Result<StoredCredentialAuthority, AppError> {
+        let (Some(access_control), Some(request_context)) = (access_control, request_context)
+        else {
+            return Err(stored_credential_forbidden());
+        };
+        let attributes = self
+            .stored_credential_target_attributes(target_id, protocol)
+            .await?;
+        let decision = access_control
+            .check_connection_target_actions(
+                actor_id,
+                Some(request_context),
+                target_id,
+                attributes,
+                &[Action::Secret],
+            )
+            .await?;
+        if decision != PolicyDecision::Allow {
+            return Err(stored_credential_forbidden());
+        }
+        Ok(StoredCredentialAuthority {
+            target_id,
+            actor_id: Some(actor_id),
+        })
+    }
+
+    /// Mint delegated authority for a non-session caller (scheduled automation
+    /// or device management). The delegation names the canonical live action
+    /// set; this method evaluates it on the concrete target before returning a
+    /// proof. The caller never supplies the decision and the mode name alone
+    /// never confers credential authority.
+    pub async fn authorize_delegated_stored_credentials(
+        &self,
+        target_id: Uuid,
+        protocol: &ConnectionProtocol,
+        actor_id: Uuid,
+        access_control: Option<&dyn SecretVisibilityChecker>,
+        request_context: Option<&RequestContext>,
+        delegation: StoredCredentialDelegation,
+    ) -> Result<StoredCredentialAuthority, AppError> {
+        let Some(access_control) = access_control else {
+            return Err(stored_credential_forbidden());
+        };
+        let attributes = self
+            .stored_credential_target_attributes(target_id, protocol)
+            .await?;
+        // (1) The operation itself must still be authorized at the route grain.
+        let operation = access_control
+            .check_connection_target_actions(
+                actor_id,
+                request_context,
+                target_id,
+                attributes.clone(),
+                delegation.operation_actions(),
+            )
+            .await?;
+        if operation != PolicyDecision::Allow {
+            return Err(stored_credential_forbidden());
+        }
+        // (2) Explicit credential authority: every listed action for scheduled
+        // automation, ANY of them for device management. DeviceUsers on its own
+        // is an operation grant, not permission to export saved credentials.
+        let mut credential_allowed = false;
+        for action in delegation.credential_actions() {
+            let decision = access_control
+                .check_connection_target_actions(
+                    actor_id,
+                    request_context,
+                    target_id,
+                    attributes.clone(),
+                    std::slice::from_ref(action),
+                )
+                .await?;
+            if decision == PolicyDecision::Allow {
+                credential_allowed = true;
+                break;
+            }
+        }
+        if !credential_allowed {
+            return Err(stored_credential_forbidden());
+        }
+        Ok(StoredCredentialAuthority {
+            target_id,
+            actor_id: Some(actor_id),
+        })
+    }
+
+    /// Resolve SSH launch material for a non-interactive caller.
+    ///
+    /// SECURITY: stored credentials materialize only through a proof minted by
+    /// [`Self::authorize_stored_credentials`] (direct request) or
+    /// [`Self::authorize_delegated_stored_credentials`] (the canonical action
+    /// set named by `delegation`). `delegation` is `Some` for server-internal
+    /// callers that hold the live target gate themselves; an interactive
+    /// request passes `None` and needs `Secret` on the concrete target.
     pub async fn resolve_ssh_execution_launch(
         &self,
         input: ResolveSshExecutionLaunchInput,
         access_control: Option<&dyn SecretVisibilityChecker>,
         request_context: Option<&RequestContext>,
+        delegation: Option<StoredCredentialDelegation>,
     ) -> Result<ResolvedSshExecutionLaunch, AppError> {
         let ResolveSshExecutionLaunchInput {
+            execution_id,
+            target_id,
+            credential_user_id,
+            authority_actor_id,
+            session_metadata,
+            protocol_params,
+            requested_proxy_node_id,
+        } = input;
+        self.resolve_execution_launch(
+            ExecutionLaunchRequest {
+                execution_id,
+                target_id,
+                credential_user_id,
+                session_metadata,
+                protocol_params,
+                requested_proxy_node_id,
+            },
+            SecretExportAuthority::User {
+                actor_id: authority_actor_id,
+                delegation,
+            },
+            access_control,
+            request_context,
+        )
+        .await
+    }
+
+    /// Resolve the target's shared SSH defaults, without a user or overrides.
+    pub(crate) async fn resolve_service_principal_ssh_execution_launch(
+        &self,
+        execution_id: Uuid,
+        target_id: Uuid,
+        authority: ServicePrincipalLaunchAuthority<'_>,
+    ) -> Result<ResolvedSshExecutionLaunch, AppError> {
+        self.resolve_execution_launch(
+            ExecutionLaunchRequest {
+                execution_id,
+                target_id,
+                credential_user_id: None,
+                session_metadata: None,
+                protocol_params: None,
+                requested_proxy_node_id: None,
+            },
+            SecretExportAuthority::ServicePrincipal(authority),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// The one managed SSH launch resolver. The principal only selects the
+    /// credential-export authority: a user mints a target-scoped proof here, a
+    /// service principal supplies its gate's read. Target resolution, config
+    /// hydration, jump expansion, secret fencing, endpoint binding, host-key
+    /// pinning and routing are shared by every caller.
+    async fn resolve_execution_launch(
+        &self,
+        request: ExecutionLaunchRequest,
+        authority: SecretExportAuthority<'_>,
+        access_control: Option<&dyn SecretVisibilityChecker>,
+        request_context: Option<&RequestContext>,
+    ) -> Result<ResolvedSshExecutionLaunch, AppError> {
+        let ExecutionLaunchRequest {
             execution_id,
             target_id,
             credential_user_id,
             session_metadata,
             protocol_params,
             requested_proxy_node_id,
-        } = input;
+        } = request;
+        // The caller's own overrides decide which credential leaves are
+        // caller-supplied; every other credential leaf is stored server-side.
+        let caller_overrides = protocol_params.clone();
         let protocol = self.resolve_launch_transport(target_id).await?;
 
         if let Some(metadata) = session_metadata.as_ref() {
@@ -1297,13 +1631,22 @@ where
                 session_metadata.as_ref(),
             )
             .await?;
+        // Host-config hydration resolves secret values through the request's
+        // visibility checker. A service principal lends no user identity to it:
+        // visibility is denied so hydration performs no secret-store read before
+        // the launch gate, and the non-secret `config` this launch consumes is
+        // unchanged (visibility only selects `secret_values`).
+        let (hydration_access_control, hydration_request_context) = match &authority {
+            SecretExportAuthority::User { .. } => (access_control, request_context),
+            SecretExportAuthority::ServicePrincipal(_) => (None, None),
+        };
         let materialized = self
             .materialize_target_config_for_connection(
                 execution_id,
                 target_id,
                 credential_user_id,
-                access_control,
-                request_context,
+                hydration_access_control,
+                hydration_request_context,
             )
             .await?;
 
@@ -1313,14 +1656,27 @@ where
             protocol_params
         };
 
-        let (host_default_params, mut connconf_secret_attributions) = self
-            .resolve_connconf_defaults(
+        let connconf_selection = connconf_resolve::LaunchAccountSelection {
+            selected_entry_index: credential_selection.selected_config_entry_index,
+            allow_missing_selected_entry: credential_selection.allow_missing_selected_config_entry,
+        };
+        let capture_route = matches!(&authority, SecretExportAuthority::ServicePrincipal(_));
+        let mut launch_route = LaunchRouteEvidence {
+            selection: connconf_selection,
+            ..LaunchRouteEvidence::default()
+        };
+        let connconf_resolution = self
+            .resolve_connconf_launch_params(
                 target_id,
                 &protocol,
-                credential_selection.selected_config_entry_index,
-                credential_selection.allow_missing_selected_config_entry,
+                connconf_selection,
+                capture_route.then_some(&mut launch_route),
             )
             .await?;
+        let (host_default_params, mut connconf_secret_attributions) = match connconf_resolution {
+            Some(resolution) => (Some(resolution.fields), resolution.secret_attributions),
+            None => (None, HashMap::new()),
+        };
 
         let effective_protocol_params = Some(Self::resolve_effective_launch_params(
             &protocol,
@@ -1365,6 +1721,7 @@ where
             &mut payload,
             credential_user_id,
             &mut connconf_secret_attributions,
+            capture_route.then_some(&mut launch_route),
         )
         .await?;
         let connconf_secret_attributions_ref = if connconf_secret_attributions.is_empty() {
@@ -1372,15 +1729,49 @@ where
         } else {
             Some(&connconf_secret_attributions)
         };
-        payload = self
-            .resolve_proxy_payload_secrets(
-                target_id,
-                credential_user_id,
-                payload,
-                Some(&materialized.config),
-                connconf_secret_attributions_ref,
-            )
-            .await?;
+        let owner_credential_set_id = credential_selection
+            .selected_user_credential_set
+            .as_ref()
+            .map(|set| set.id);
+        // A service principal never carries a user, an actor identity or a
+        // delegation: the launch has exactly one authority.
+        let (authority_actor_id, delegation, service_principal) = match authority {
+            SecretExportAuthority::User {
+                actor_id,
+                delegation,
+            } => (actor_id, delegation, None),
+            SecretExportAuthority::ServicePrincipal(service_principal) => {
+                (None, None, Some(service_principal))
+            }
+        };
+        let resolution = proxy_payload::ProxySecretResolution {
+            target_id,
+            user_id: credential_user_id,
+            authority_actor_id,
+            protocol: &protocol,
+            host_config: Some(&materialized.config),
+            connconf_secret_attributions: connconf_secret_attributions_ref,
+            caller_overrides: caller_overrides.as_ref(),
+            owner_credential_set_id,
+            access_control,
+            request_context,
+            delegation,
+        };
+        payload = match service_principal {
+            Some(service_principal) => {
+                self.resolve_service_principal_proxy_payload_secrets(
+                    payload,
+                    resolution,
+                    service_principal,
+                    &launch_route,
+                )
+                .await?
+            }
+            None => {
+                self.resolve_proxy_payload_secrets(payload, resolution)
+                    .await?
+            }
+        };
         connconf_resolve::validate_resolved_jump_credentials(&payload)?;
         Self::ensure_required_proxy_payload_credentials(&protocol, &payload)?;
 
@@ -1715,7 +2106,7 @@ where
         user_id: Uuid,
         protocol: &ConnectionProtocol,
     ) -> Result<ConnectionLaunchOptions, AppError> {
-        let shared_accounts = Self::shared_launch_accounts_from_inputs(inputs, protocol)?;
+        let shared_accounts = connconf_resolve::shared_launch_accounts(inputs, protocol)?;
         self.launch_options_from_shared_accounts(shared_accounts, target_id, user_id, protocol)
             .await
     }
@@ -1735,7 +2126,7 @@ where
             let materialized = self
                 .materializer
                 .materialize_target_config(
-                    crate::contexts::inventory::application::materialization::MaterializeTargetConfigInput {
+                    piping_inventory_domain::inventory::application::materialization::MaterializeTargetConfigInput {
                         redis: None,
                         target_id,
                         local_context_data: None,
@@ -1793,11 +2184,8 @@ where
         target_id: Uuid,
         protocol: &ConnectionProtocol,
     ) -> Result<Vec<LaunchAccount>, AppError> {
-        if Self::connconf_protocol(protocol).is_none() {
-            return Ok(Vec::new());
-        }
         let inputs = self.load_shared_launch_inputs(target_id).await?;
-        Self::shared_launch_accounts_from_inputs(inputs.as_ref(), protocol)
+        connconf_resolve::shared_launch_accounts(inputs.as_ref(), protocol)
     }
 
     /// Load the three protocol-independent DB inputs the shared launch-account
@@ -1835,35 +2223,6 @@ where
             assignments,
             records,
         }))
-    }
-
-    /// Run the non-merging account resolver over preloaded inputs. Returns an
-    /// empty vec when no `connconf` config applies (no inputs / no matching
-    /// records), mirroring [`Self::resolve_connconf_launch_params`]'s `Ok(None)`.
-    ///
-    /// This is the SINGLE owner of the entry_id ordering contract: BOTH the
-    /// read endpoint ([`Self::resolve_launch_options`]) and the connect path
-    /// ([`Self::resolve_connconf_launch_params`]) build their ordered account
-    /// list here, so an index from a `config:` selector means the same account
-    /// in both. Do not duplicate the ordering logic elsewhere.
-    fn shared_launch_accounts_from_inputs(
-        inputs: Option<&SharedLaunchInputs>,
-        protocol: &ConnectionProtocol,
-    ) -> Result<Vec<LaunchAccount>, AppError> {
-        let Some(connconf_protocol) = Self::connconf_protocol(protocol) else {
-            return Ok(Vec::new());
-        };
-        let Some(inputs) = inputs else {
-            return Ok(Vec::new());
-        };
-
-        let input = ResolveInput {
-            protocol: connconf_protocol,
-            device_scopes: &inputs.device_scopes,
-            assignments: &inputs.assignments,
-            records: &inputs.records,
-        };
-        resolve_launch_accounts(&input).map_err(|error| AppError::Validation(error.to_string()))
     }
 
     pub async fn create_proxy_node(

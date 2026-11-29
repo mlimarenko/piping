@@ -5,6 +5,8 @@
 //! `cargo test -p piping-backend --test integration_backup_restore -- --ignored --test-threads=1`
 
 mod common;
+#[path = "common/isolated_app.rs"]
+mod isolated_app;
 
 #[path = "backup_restore/engine_tests.rs"]
 mod engine_tests;

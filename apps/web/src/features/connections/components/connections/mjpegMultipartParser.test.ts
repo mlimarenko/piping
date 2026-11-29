@@ -12,7 +12,7 @@ function frameParts(boundary: string, body: string): Uint8Array {
 
 describe("MjpegMultipartParser", () => {
   it("decodes frames from the fetch-safe binary response contract", async () => {
-    const response = new Response(frameParts("camera", "jpeg-frame").slice().buffer as ArrayBuffer, {
+    const response = new Response(frameParts("camera", "jpeg-frame").slice().buffer, {
       headers: { "Content-Type": 'Application/Octet-Stream; boundary="camera"' },
     });
     const boundary = multipartBoundary(response.headers.get("Content-Type"));

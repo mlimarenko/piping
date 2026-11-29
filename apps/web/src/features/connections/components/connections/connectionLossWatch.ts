@@ -2,7 +2,11 @@ import { useEffect, useRef } from "react";
 
 import type { ConnectionSessionHealth } from "@/features/connections/api";
 import type { ViewerSessionStatus } from "@/shared/api/types";
-import { getHealthTopology, normalizeHealthState } from "./sessionHealthProjection";
+import {
+  getHealthTopology,
+  isTerminalHealthSnapshot,
+  normalizeHealthState,
+} from "./sessionHealthProjection";
 
 // Consecutive health snapshots (≈1s polls) the authoritative relay must report
 // the user↔backend leg down before a viewer that still believes it is
@@ -33,6 +37,11 @@ export function isVisualSessionRouteDown(health: ConnectionSessionHealth): boole
  * snapshot (keyed on `dataUpdatedAt`) so an unstable `onConnectionLost` identity
  * cannot inflate the streak, and re-arms whenever the viewer leaves the
  * `connected` state (so a later reconnect can be detected again).
+ *
+ * A confirmed ended session is the one exception: the health poll stops on that
+ * snapshot, so the streak could never reach the threshold and the frozen viewer
+ * would never be told. Terminal state is read from the persisted session reason,
+ * never from a transient dependency failure.
  */
 export function useConnectionLossWatch(
   health: ConnectionSessionHealth | undefined,
@@ -52,6 +61,14 @@ export function useConnectionLossWatch(
     }
     if (!health || dataUpdatedAt === lastProcessedRef.current) return;
     lastProcessedRef.current = dataUpdatedAt;
+
+    if (isTerminalHealthSnapshot(health)) {
+      if (!firedRef.current) {
+        firedRef.current = true;
+        onConnectionLost?.();
+      }
+      return;
+    }
 
     if (!isVisualSessionRouteDown(health)) {
       streakRef.current = 0;

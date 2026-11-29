@@ -8,6 +8,8 @@ import {
   ScrollText,
 } from "lucide-react";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import { usePermissions } from "@/shared/auth/permissionsContext";
+import { Hint } from "@/shared/ui-shared/Hint";
 import SurfaceCard, { SurfaceCardContent } from "@/shared/ui-shared/SurfaceCard";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
@@ -20,6 +22,10 @@ const CREATE_TOKEN_TO = "/user/settings?create=token";
 
 const McpAdminPage = () => {
   const { t } = useTranslation();
+  // The audit link leads to a VIEW_AUDIT-gated route; MCP onboarding itself stays
+  // available to every authenticated caller because it uses a personal PAT.
+  const { can } = usePermissions();
+  const canOpenAudit = can("VIEW_AUDIT", "AUDIT_EVENT", "entry");
   const endpoint =
     typeof window === "undefined" ? "/api/v1/mcp" : `${window.location.origin}/api/v1/mcp`;
   const clientConfig = JSON.stringify(
@@ -60,12 +66,14 @@ const McpAdminPage = () => {
                 {t("mcpAdmin.actions.openDocs")}
               </a>
             </Button>
-            <Button asChild variant="outline" size="sm" className="gap-1.5">
-              <Link to="/audit-logs">
-                <ScrollText className="h-3.5 w-3.5" />
-                {t("mcpAdmin.actions.openAudit")}
-              </Link>
-            </Button>
+            {canOpenAudit && (
+              <Button asChild variant="outline" size="sm" className="gap-1.5">
+                <Link to="/audit-logs">
+                  <ScrollText className="h-3.5 w-3.5" />
+                  {t("mcpAdmin.actions.openAudit")}
+                </Link>
+              </Button>
+            )}
             <Button asChild className="gap-1.5">
               <Link to={CREATE_TOKEN_TO}>
                 <KeyRound className="h-3.5 w-3.5" />
@@ -105,16 +113,15 @@ const McpAdminPage = () => {
             </div>
             <div className="mt-2 flex min-w-0 items-center gap-2 rounded-md border border-border/35 bg-card p-2">
               <code className="min-w-0 flex-1 truncate font-mono text-sm text-foreground">{endpoint}</code>
-              <Button
+              <Hint content={t("copy")}><Button
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                title={t("copy")}
                 aria-label={t("copy")}
                 onClick={() => copy(endpoint)}
               >
                 <Copy className="h-3.5 w-3.5" />
-              </Button>
+              </Button></Hint>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
               {t("mcpAdmin.endpoint.description")}
@@ -125,16 +132,15 @@ const McpAdminPage = () => {
                 <span className="text-sm font-medium text-foreground">
                   {t("mcpAdmin.config.title")}
                 </span>
-                <Button
+                <Hint content={t("copy")}><Button
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  title={t("copy")}
                   aria-label={t("copy")}
                   onClick={() => copy(clientConfig)}
                 >
                   <Copy className="h-3.5 w-3.5" />
-                </Button>
+                </Button></Hint>
               </div>
               <pre className="mt-2 max-h-56 overflow-auto rounded-md border border-border/35 bg-card p-2.5 font-mono text-xs leading-relaxed text-muted-foreground">
                 {clientConfig}

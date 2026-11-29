@@ -11,7 +11,7 @@ vi.mock("@/features/user-settings/api", () => ({ createMyCredential: mocks.save,
 
 const failed = { id: "old-a", hostId: "host-a", hostName: "SSH A", protocol: "ssh" as const };
 const account: ConnectionLaunchAccount = { entryId: "current-account", kind: "shared", label: "Operator", username: "qa", requiresInput: true, isDefault: false, source: {} };
-const opened = { session: { id: "new-a", hostId: "host-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new-a", token: "synthetic-token" } } as OpenSessionResponse;
+const opened = { session: { id: "new-a", hostId: "host-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new-a" } } as OpenSessionResponse;
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
@@ -30,6 +30,17 @@ describe("fresh session launch controller", () => {
     mocks.options.mockResolvedValue({ protocols: [{ protocol: "ssh", accounts: [account] }] });
     mocks.open.mockResolvedValue(opened);
     mocks.close.mockResolvedValue(undefined);
+  });
+
+  it("forwards a username-only challenge without a secret override", async () => {
+    const { result } = setup();
+    const context = { protocol: "ssh" as const, host: { id: "host-a", name: "A" }, account: { entryId: "config:connconf:ssh:0", name: "Shared", usernameOnly: true } };
+    act(() => result.current.openCredentials(context, "form-a"));
+    await act(async () => {
+      await result.current.submit({ protocol: "ssh", host: context.host, entryId: context.account.entryId, username: "operator", credentials: { username: "operator" }, makeDefault: false }, result.current.intent!.attempt);
+    });
+    expect(mocks.open).toHaveBeenCalledWith({ hostId: "host-a", protocol: "ssh", entryId: context.account.entryId, credentials: { username: "operator" } });
+    expect(mocks.save).not.toHaveBeenCalled();
   });
 
   it.each([[0, 1], [1, 0]])("accepts independent normal launches in response order %j then %j", async (first, second) => {

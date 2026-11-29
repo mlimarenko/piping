@@ -14,7 +14,7 @@ import PageState from "@/shared/ui-shared/PageState";
 import DataflowCatalogMetadataFields from "./DataflowCatalogMetadataFields";
 import type { EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
 import { customFieldDataRecord } from "./components/custom-fields/entityCustomFieldDraft";
-import { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES } from "./dataflowCatalogRoutes";
 import { inventoryErrorMessage } from "./inventoryErrors";
 import { createApplication, getApplication, listApplicationRoles, updateApplication } from "./dataflowCatalog-api";
 import type { Application } from "./dataflowCatalog-api";
@@ -71,7 +71,7 @@ function ApplicationForm({ application }: Readonly<{ application?: Application }
     if (!allowed || mutation.isPending) return;
     if (!draft.name.trim()) { setNameError(t("required")); return; }
     setNameError(null);
-    let custom_field_data = draft.custom_field_data;
+    let custom_field_data: ApplicationDraft["custom_field_data"];
     try {
       custom_field_data = customFields.current?.buildPayload() ?? draft.custom_field_data;
       setCustomError(null);
@@ -89,7 +89,7 @@ function ApplicationForm({ application }: Readonly<{ application?: Application }
     saving={mutation.isPending}
     error={mutation.isError ? <p role="alert" className="text-sm text-destructive">{inventoryErrorMessage(t, mutation.error)}</p> : undefined}>
     <form className="flex min-w-0 flex-col gap-4" noValidate onSubmit={event => { event.preventDefault(); save(); }}>
-      <FormSection contentClassName="grid min-w-0 gap-4 @lg:grid-cols-2">
+      <FormSection fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("dataflows.applicationName")} htmlFor="application-name" required error={nameError}>
           <Input id="application-name" value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} disabled={!allowed || mutation.isPending} />
         </FormField>
@@ -115,7 +115,7 @@ function ApplicationForm({ application }: Readonly<{ application?: Application }
           onChange={metadata => setDraft({ ...draft, owner_id: metadata.owner_id ?? null, tenant_id: metadata.tenant_id ?? null, tags: metadata.tags ?? [] })}
           disabled={!allowed || mutation.isPending}
           entityKind="inventory.application" entityId={application?.id}
-          creationScopeToken={application ? undefined : "inventory.application"}
+          subject={{ content_type: "inventory.application" }} creating={!application}
           customFields={draft.custom_field_data}
           onRegisterCustomFields={handle => { customFields.current = handle; }} />
         {customError && <p role="alert" className="text-sm text-destructive">{customError}</p>}

@@ -32,7 +32,6 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::rest::request_context::{RequestContextExtractor, build_request_context};
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::connections::application::{RelayHealthState, RelayLegHealthSnapshot};
 use crate::contexts::connections::domain::{
     ConnectionProtocol, ConnectionSession, ConnectionStatus, ProxyNode, parse_connection_protocol,
@@ -42,15 +41,16 @@ use crate::contexts::connections::infrastructure::persistence::{
     CONNECTION_SESSION_COLUMNS, CONNECTION_TEMPLATE_COLUMNS, ConnectionSessionFilter,
     ConnectionTemplateFilter,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
 use crate::integrations::proxy::{
     ProxyLinkMetricsResponse, ProxyMetricsResponse, ProxyRuntimePresence, build_client_ws_url,
-    client_ws_path, create_proxy_ws_token,
+    client_ws_path,
 };
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 const LAUNCH_SOURCE_TEMPLATE: &str = "template";
 const LAUNCH_SOURCE_PARAMS: &str = "params";
@@ -142,12 +142,17 @@ pub struct ConnectionSessionListQuery {
     pub order: Option<String>,
 }
 
+/// Browser-side transport bootstrap for an opened session.
+///
+/// Only the API owns the proxy credential: the browser attaches to
+/// `websocket_url` with its session cookie and the API mints the short-lived
+/// proxy token for its own upstream leg. No internal proxy secret ever reaches
+/// the browser, so there is no token query parameter to leak, replay or land in
+/// browser history and edge logs.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ProxyConnectionDetailsResponse {
     pub connection_id: String,
     pub websocket_url: String,
-    pub token: String,
-    pub token_ttl_seconds: u64,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -837,8 +842,11 @@ pub async fn get_connection_session_health(
         return handle_app_error(error);
     }
 
+    // Health is polled by an open session view, including after the session
+    // ends. The shared metrics guard skips a finished session, so a released
+    // connection is never asked for evidence the proxy no longer has.
     let proxy_metrics_result = if session.proxy_id.is_some() {
-        service.get_connection_metrics(session.id).await
+        service.get_loaded_session_metrics(&session).await
     } else {
         Ok(None)
     };
@@ -860,7 +868,7 @@ pub async fn get_connection_session_health(
                 .reconcile_runtime_end(
                     &session,
                     runtime,
-                    crate::contexts::audit::domain::AuditEmitterKind::Api,
+                    piping_inventory_domain::audit::domain::AuditEmitterKind::Api,
                     Some(&request_context.correlation_id),
                 )
                 .await
@@ -2508,7 +2516,7 @@ async fn scan_session_runtimes(
                     .reconcile_runtime_end(
                         &session,
                         runtime,
-                        crate::contexts::audit::domain::AuditEmitterKind::Api,
+                        piping_inventory_domain::audit::domain::AuditEmitterKind::Api,
                         Some(&context.correlation_id),
                     )
                     .await?;
@@ -2580,7 +2588,7 @@ async fn hydrate_session_with_runtime(
                 .reconcile_runtime_end(
                     session,
                     &runtime,
-                    crate::contexts::audit::domain::AuditEmitterKind::Api,
+                    piping_inventory_domain::audit::domain::AuditEmitterKind::Api,
                     Some(&context.correlation_id),
                 )
                 .await
@@ -2650,30 +2658,19 @@ async fn build_session_proxy_details(
     headers: &HeaderMap,
     session: &ConnectionSession,
 ) -> Result<ProxyConnectionDetailsResponse, AppError> {
-    let settings = state.settings.as_ref();
-    let route = state
-        .services
-        .connection
-        .resolve_session_proxy_route(session)
-        .await?;
-    let credential = match route.credential {
-        Some(value) => value,
-        None => state.services.proxy_shared_secret_provider.get()?,
-    };
-    let token = create_proxy_ws_token(&credential.secret, session.id, session.user_id)?;
     // Prefer the public-facing base URL derived from incoming request headers
     // (X-Forwarded-Host / X-Forwarded-Proto) so browser-visible WebSocket URLs hit
     // the edge proxy, not the backend's internal bind. Fall back to the
     // internal bind when headers are missing (e.g. direct tests).
-    let ws_base_url = crate::config::public_base_url_from_headers(headers)
-        .unwrap_or_else(|| crate::config::effective_proxy_base_url(settings));
+    let ws_base_url = piping_inventory_domain::config::public_base_url_from_headers(headers)
+        .unwrap_or_else(|| {
+            piping_inventory_domain::config::effective_proxy_base_url(state.settings.as_ref())
+        });
     let client_path = client_ws_path(&session.protocol, session.id)?;
     let websocket_url = build_client_ws_url(&ws_base_url, &client_path)?;
     Ok(ProxyConnectionDetailsResponse {
         connection_id: session.id.to_string(),
         websocket_url,
-        token,
-        token_ttl_seconds: settings.proxy.ws_token_ttl_seconds,
     })
 }
 
@@ -2884,9 +2881,9 @@ mod tests {
     use crate::contexts::connections::domain::{
         ConnectionProtocol, ConnectionSession, ConnectionStatus, RoutingSource,
     };
-    use crate::errors::AppError;
     use crate::integrations::proxy::{ProxyLinkMetricsResponse, ProxyMetricsResponse};
     use chrono::Utc;
+    use piping_inventory_domain::errors::AppError;
     use serde_json::json;
     use uuid::Uuid;
 

@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use piping_backend::config::Settings;
 use piping_backend::contexts::licensing::application::service::LicensingService;
 use piping_backend::contexts::licensing::infrastructure::repositories::{
     LicensingRepository, SqlxLicensingRepository,
 };
-use piping_backend::errors::AppError;
+use piping_inventory_domain::config::Settings;
+use piping_inventory_domain::errors::AppError;
 use sqlx::postgres::PgPoolOptions;
 
 #[path = "common/mod.rs"]

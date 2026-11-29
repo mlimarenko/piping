@@ -14,13 +14,10 @@
 # reports the payload without the write and never relaxes that context.
 - name: Collect inventory facts for the selected groups
   hosts: all
-  gather_facts: true
-  gather_subset:
-    - "!all"
-    - "!min"
-    - platform
-    - distribution
+  become: false
+  gather_facts: false
   vars:
+    ansible_become: false
     piping_api_url: "{{ lookup('ansible.builtin.env', 'PIPING_API_URL') | trim | regex_replace('/+$', '') }}"
     piping_run_tokens_file: "{{ lookup('ansible.builtin.env', 'PIPING_RUN_TOKENS_FILE') | trim }}"
     piping_run_group_id: "{{ lookup('ansible.builtin.env', 'PIPING_RUN_GROUP_ID') | trim }}"
@@ -29,15 +26,64 @@
     piping_source_kind_effective: "{{ hostvars[inventory_hostname].piping_source_kind | default('', true) | trim }}"
     piping_source_id_effective: "{{ hostvars[inventory_hostname].piping_source_id | default('', true) | trim }}"
     piping_target_name_effective: "{{ hostvars[inventory_hostname].piping_target_name | default('', true) | trim }}"
-    piping_inventory_windows: "{{ (ansible_facts.os_family | default('', true)) == 'Windows' }}"
+    piping_inventory_windows: "{{ (piping_inventory_current_facts.os_family | default('', true)) == 'Windows' }}"
     piping_inventory_preview_effective: "{{ piping_inventory_preview | default(false) | bool }}"
     piping_inventory_gather_timeout_effective: "{{ piping_inventory_gather_timeout | default(8, true) | int }}"
     piping_inventory_rest_timeout_effective: "{{ piping_inventory_rest_timeout | default(10, true) | int }}"
     piping_inventory_rest_retries_effective: "{{ piping_inventory_rest_retries | default(1, true) | int }}"
     piping_inventory_rest_delay_effective: "{{ piping_inventory_rest_delay | default(1, true) | int }}"
     piping_collection_gaps: []
+    piping_inventory_group_names:
+      - platform
+      - device_type
+      - serial
+      - resources
+      - interfaces
+      - ip_addresses
+      - mac_addresses
+      - virtual_disks
+      - ansible_custom_fields
+    piping_inventory_collect: {}
+    piping_inventory_provider_failed: {}
 
   pre_tasks:
+    - name: Reject a higher-precedence escalation override before gathering
+      ansible.builtin.assert:
+        that:
+          - not (ansible_become | bool)
+        quiet: true
+
+    - name: Reset observations for this invocation
+      ansible.builtin.set_fact:
+        piping_inventory_current_facts: {}
+        piping_inventory_provider_failed: {}
+        piping_inventory_collect: {}
+        piping_collection_gaps: []
+
+    - name: Capture the scan start on the controller
+      ansible.builtin.set_fact:
+        piping_inventory_observed_at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: Validate collection and write switches
+      ansible.builtin.assert:
+        that:
+          - (vars['piping_inventory_collect_' ~ item] | default(true)) is boolean
+          - (vars['piping_inventory_write_' ~ item] | default(true)) is boolean
+        quiet: true
+      loop: "{{ piping_inventory_group_names }}"
+
+    - name: Validate explicit privilege choice
+      ansible.builtin.assert:
+        that:
+          - (piping_inventory_become | default(false)) is boolean
+        quiet: true
+
+    - name: Resolve independent collection switches
+      ansible.builtin.set_fact:
+        piping_inventory_collect: >-
+          {{ piping_inventory_collect | combine({item: vars['piping_inventory_collect_' ~ item] | default(true)}) }}
+      loop: "{{ piping_inventory_group_names }}"
+
     - name: Verify the scoped inventory write context
       ansible.builtin.assert:
         that:
@@ -58,30 +104,41 @@
       no_log: true
       when: not piping_inventory_preview_effective
 
-  tasks:
-    - name: Gather Linux facts
-      ansible.builtin.setup:
-        gather_subset:
-          - "!all"
-          - "!min"
-          - distribution
-          - hardware
-          - network
-          - virtual
+    - name: Gather fresh OS classification without escalation
+      ansible.builtin.gather_facts:
+        gather_subset: ["!all", "!min", platform, distribution]
         gather_timeout: "{{ piping_inventory_gather_timeout_effective }}"
-      when: not piping_inventory_windows
+      register: piping_inventory_bootstrap
 
-    - name: Gather Windows facts
-      ansible.windows.setup:
-        gather_subset:
-          - "!all"
-          - "!min"
-          - platform
-          - distribution
-          - hardware
-          - interfaces
-        gather_timeout: "{{ piping_inventory_gather_timeout_effective }}"
-      when: piping_inventory_windows
+    - name: Retain only fresh bootstrap observations
+      ansible.builtin.include_tasks: auto-update-inventory-observations.yml
+      vars:
+        piping_provider_facts: "{{ piping_inventory_bootstrap.ansible_facts | default({}) }}"
+
+  tasks:
+    - name: Collect the providers required by enabled groups
+      ansible.builtin.include_tasks: auto-update-inventory-provider.yml
+      loop:
+        - name: platform
+          linux: distribution
+          windows: distribution
+          groups: [platform]
+        - name: hardware
+          linux: hardware
+          windows: hardware
+          groups: [device_type, serial, resources, virtual_disks, ansible_custom_fields]
+        - name: network
+          linux: network
+          windows: interfaces
+          groups: [interfaces, ip_addresses, mac_addresses]
+        - name: metadata
+          linux: virtual
+          windows: platform
+          groups: [ansible_custom_fields]
+      loop_control:
+        loop_var: piping_provider
+      when: >-
+        piping_provider.groups | map('extract', piping_inventory_collect) | select('equalto', true) | list | length > 0
 
     # The setup module has no disk or mount fact on Windows, so the read-only
     # disk/volume module supplies them. It needs an elevated account: without
@@ -94,18 +151,23 @@
           - volumes
       register: piping_windows_disk_info
       changed_when: false
-      failed_when: false
-      when: piping_inventory_windows
+      ignore_errors: true
+      when:
+        - piping_inventory_windows
+        - piping_inventory_collect.resources or piping_inventory_collect.virtual_disks
 
     - name: Note the Windows disk facts gap
       ansible.builtin.set_fact:
         piping_collection_gaps: "{{ piping_collection_gaps + ['windows_disks_unavailable'] }}"
       when:
         - piping_inventory_windows
+        - piping_inventory_collect.resources or piping_inventory_collect.virtual_disks
         - piping_windows_disk_info.disks is not defined
 
     - name: Project the gathered facts onto the collected-facts payload
       ansible.builtin.include_tasks: auto-update-inventory-payload.yml
+      vars:
+        ansible_facts: "{{ piping_inventory_current_facts }}"
 
     - name: Select the run-scoped API token
       ansible.builtin.set_fact:

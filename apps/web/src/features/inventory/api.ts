@@ -1,4 +1,6 @@
 import { apiClient, unwrap } from "@/shared/api/client";
+import { serializeOrdering, type OrderingKey } from "@/shared/api/ordering";
+import { inventoryOrderingContext } from "./orderingContexts";
 import { assertUuid } from "@/shared/lib/ids";
 import { interfaceNetworkingFields, interfaceNetworkingPayload } from "./interfaceNetworking";
 import { L2VPN_ENDPOINT_TYPES, L2VPN_TYPES, L2VPN_STATUSES, VIRTUAL_TERMINATION_ROLES, parseL2VPNIdentifier } from "./terminationGraph";
@@ -20,6 +22,7 @@ import {
 } from "@/shared/entity-icon-utils";
 import type {
   InventoryEntityKey,
+  CollectedPresence,
   InventoryTemplate,
   ListQuery,
   ObjectRefProjection,
@@ -68,6 +71,7 @@ const ENTITY_RESOURCE_TYPE: Record<InventoryEntityKey, string> = {
   "Contact Assignments": "contact_assignment",
   Manufacturers: "manufacturer",
   "Site Groups": "site_group",
+  "Site Types": "site_type",
   Platforms: "platform",
   "Device Types": "device_type",
   Racks: "rack",
@@ -138,6 +142,16 @@ const ENTITY_RESOURCE_TYPE: Record<InventoryEntityKey, string> = {
   "Service Templates": "service_template",
   "FHRP Groups": "fhrp_group",
   "FHRP Group Assignments": "fhrp_group_assignment",
+  "Console Ports": "console_port",
+  "Console Server Ports": "console_server_port",
+  "Device Bays": "device_bay",
+  "Front Ports": "front_port",
+  "Power Outlets": "power_outlet",
+  "Power Ports": "power_port",
+  "Rear Ports": "rear_port",
+  "Application Roles": "application_role",
+  "IPAM Roles": "ipam_role",
+  "VLAN Groups": "vlan_group",
 };
 
 /** Native DCIM component-template owners: one hardware parent each, no tags,
@@ -168,6 +182,7 @@ type BackendObjectRef = components["schemas"]["ObjectRef"];
 // Schema contract gap: No single generated schema component covers this polymorphic
 // UI projection across all inventory entity list/detail responses.
 interface BackendInventoryRecord {
+  collected_presence?: unknown;
   virtual_circuit_id?: string;
   virtual_circuit_name?: string;
   l2vpn_id?: string;
@@ -175,7 +190,9 @@ interface BackendInventoryRecord {
   import_targets?: string[];
   export_targets?: string[];
   policy_id?: string;
-  policy_name?: string;
+  /** Structural FK always arrives; the policy name is null when the read
+   *  policy hides the referenced policy row. */
+  policy_name?: string | null;
   local_vid?: number;
   remote_vid?: number;
   vlan_translation_policy_id?: string | null;
@@ -203,6 +220,7 @@ interface BackendInventoryRecord {
   interface_b_id?: string | null;
   wireless_link_id?: string | null;
   wireless_lans?: string[];
+  asn_ids?: string[] | null;
   tags?: string[];
   object_types?: string[];
   id: string;
@@ -238,6 +256,7 @@ interface BackendInventoryRecord {
   device_type_id?: string | null;
   cluster_id?: string | null;
   site_group_id?: string | null;
+  site_type_id?: string | null;
   device_id?: string | null;
   vm_id?: string | null;
   parent_id?: string | null;
@@ -270,6 +289,7 @@ interface BackendInventoryRecord {
   device_type_name?: string | null;
   cluster_name?: string | null;
   site_group_name?: string | null;
+  site_type_name?: string | null;
   device_name?: string | null;
   vm_name?: string | null;
   parent_name?: string | null;
@@ -369,6 +389,8 @@ interface BackendInventoryRecord {
   wwn?: string | null;
   channel_id?: number | null;
   channels?: number | null;
+  cable_id?: string | null;
+  is_full_depth?: boolean | null;
   cable_connector?: number | null;
   cable_end?: string | null;
   cable_positions?: number[] | null;
@@ -428,6 +450,8 @@ interface BackendInventoryRecord {
   // Tunnel-termination polymorphic target — materialized into a nested
   // `termination` ObjectRef on read (was `termination_type_id` + `termination_id`).
   termination?: BackendObjectRef | null;
+  termination_type?: string | null;
+  termination_id?: string | null;
   outside_ip_id?: string | null;
   outside_ip?: string | null;
   // Resolved names for VPN FK relations.
@@ -531,6 +555,7 @@ interface InventoryListParams {
   limit: number;
   offset: number;
   search?: string;
+  ordering?: string;
 }
 
 interface InventoryEntityApi {
@@ -579,6 +604,30 @@ async function listInventoryEnvelope(
     ) => Promise<{ data?: unknown; error?: unknown }>)(path, { params: { query } }),
   );
   return asBackendInventoryEnvelope(raw);
+}
+
+/**
+ * Build the read-only list/get surface for a native inventory entity.
+ *
+ * The generated client types are per-path; the inventory resource owner uses
+ * one polymorphic envelope projector, so the dynamic path is confined to this
+ * helper rather than repeated as ten untyped call sites.
+ */
+function readOnlyInventoryEntity(path: string): InventoryEntityApi {
+  return {
+    list: (query) => listInventoryEnvelope(path, query),
+    get: async (id, signal) => asBackendInventoryRecord(
+      unwrap(
+        await (apiClient.GET as unknown as (
+          p: string,
+          init: { params: { path: { id: string } }; signal?: AbortSignal },
+        ) => Promise<{ data?: unknown; error?: unknown }>)(`${path}/{id}`, {
+          params: { path: { id } },
+          ...(signal ? { signal } : {}),
+        }),
+      ),
+    ),
+  };
 }
 
 /*
@@ -1116,6 +1165,25 @@ const ENTITY_API: Record<InventoryEntityKey, InventoryEntityApi> = {
       await apiClient.DELETE("/api/v1/inventory/site_groups/{id}", {
         params: { path: { id } },
       });
+    },
+  },
+  "Site Types": {
+    list: async (query) => listInventoryEnvelope("/api/v1/inventory/site_types", query),
+    get: async (id) => asBackendInventoryRecord(unwrap(
+      await apiClient.GET("/api/v1/inventory/site_types/{id}", { params: { path: { id } } }),
+    )),
+    create: async (body) => asBackendInventoryRecord(unwrap(
+      await apiClient.POST("/api/v1/inventory/site_types", {
+        body,
+      }),
+    )),
+    update: async (id, body) => asBackendInventoryRecord(unwrap(
+      await apiClient.PUT("/api/v1/inventory/site_types/{id}", {
+        params: { path: { id } }, body,
+      }),
+    )),
+    delete: async (id) => {
+      await apiClient.DELETE("/api/v1/inventory/site_types/{id}", { params: { path: { id } } });
     },
   },
   // Platforms are normalized through the paginated list helper.
@@ -2880,6 +2948,19 @@ const ENTITY_API: Record<InventoryEntityKey, InventoryEntityApi> = {
       await apiClient.DELETE("/api/v1/inventory/service-templates/{id}", { params: { path: { id } } });
     },
   },
+  // ── Read-only component/catalogue records ──
+  // Reached through GlobalSearch and the persisted detail route. The backend
+  // exposes list/get only for these kinds, so no write method is declared.
+  "Console Ports": readOnlyInventoryEntity("/api/v1/inventory/console-ports"),
+  "Console Server Ports": readOnlyInventoryEntity("/api/v1/inventory/console-server-ports"),
+  "Device Bays": readOnlyInventoryEntity("/api/v1/inventory/device-bays"),
+  "Front Ports": readOnlyInventoryEntity("/api/v1/inventory/front-ports"),
+  "Power Outlets": readOnlyInventoryEntity("/api/v1/inventory/power-outlets"),
+  "Power Ports": readOnlyInventoryEntity("/api/v1/inventory/power-ports"),
+  "Rear Ports": readOnlyInventoryEntity("/api/v1/inventory/rear-ports"),
+  "Application Roles": readOnlyInventoryEntity("/api/v1/inventory/application-roles"),
+  "IPAM Roles": readOnlyInventoryEntity("/api/v1/inventory/ipam_roles"),
+  "VLAN Groups": readOnlyInventoryEntity("/api/v1/inventory/vlan_groups"),
 };
 
 /** Map a raw `ObjectRef` (or null) into the UI `ObjectRefProjection`. Returns
@@ -2917,6 +2998,19 @@ function objectRefDisplay(ref: BackendObjectRef | null | undefined): string | un
   if (!ref) return undefined;
   if (ref.label) return ref.label;
   return `${ref.object_type} #${ref.object_id.slice(0, 8)}`;
+}
+
+function parseCollectedPresence(value: unknown): CollectedPresence | null {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid collected presence");
+  const record = value as Record<string, unknown>;
+  if ((record.state !== "present" && record.state !== "absent") ||
+      typeof record.source_kind !== "string" || !record.source_kind ||
+      typeof record.source_id !== "string" || !record.source_id ||
+      typeof record.observed_at !== "string" || !Number.isFinite(Date.parse(record.observed_at))) {
+    throw new Error("Invalid collected presence");
+  }
+  return { state: record.state, source_kind: record.source_kind, source_id: record.source_id, observed_at: record.observed_at };
 }
 
 function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Resource {
@@ -2986,6 +3080,7 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
   const persistedIcon = extractPersistedIcon(customFields);
   const hasNativeChangeDates = entity.startsWith("Cooling ") || ["Virtual Circuit Terminations", "L2VPNs", "L2VPN Terminations", "VLAN Translation Policies", "VLAN Translation Rules", "Circuit Group Assignments", "Module Type Profiles", "Rack Groups", "Module Bay Types", "Cable Bundles", "Wireless LAN Groups", "Wireless LANs", "Wireless Links", "FHRP Groups", "FHRP Group Assignments"].includes(entity);
   return {
+    collectedPresence: parseCollectedPresence(raw.collected_presence),
     users: raw.users,
     userGroups: raw.user_groups,
     id: raw.id,
@@ -3044,6 +3139,7 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     interfaceBId: raw.interface_b_id,
     wirelessLinkId: raw.wireless_link_id,
     wirelessLans: raw.wireless_lans,
+    asnIds: raw.asn_ids ?? undefined,
     tags: raw.tags,
     objectTypes: entity === "Tags" ? raw.object_types : undefined,
     externalId: raw.external_id,
@@ -3056,6 +3152,7 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     deviceType: raw.device_type_name ?? undefined,
     cluster: raw.cluster_name ?? undefined,
     siteGroupName: raw.site_group_name ?? undefined,
+    siteTypeName: raw.site_type_name ?? undefined,
     parentName: raw.parent_name ?? raw.parent_id ?? undefined,
     groupName: raw.group_name ?? undefined,
     deviceName: raw.device_name ?? undefined,
@@ -3072,7 +3169,10 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     parentObject: toObjectRefProjection(raw.parent_object),
     assignedObject: toObjectRefProjection(raw.assigned_object),
     member: toObjectRefProjection(raw.member),
-    termination: toObjectRefProjection(raw.termination),
+    termination: toObjectRefProjection(raw.termination)
+      ?? (entity === "Circuit Terminations" && raw.termination_type && raw.termination_id
+        ? { objectType: raw.termination_type, objectId: raw.termination_id, label: raw.termination_id }
+        : null),
     component: toObjectRefProjection(raw.component)
       ?? (entity === "Inventory Item Templates" ? componentReferenceProjection(raw.component_type_id, raw.component_id) : null),
     priority: raw.priority != null ? String(raw.priority) : undefined,
@@ -3096,6 +3196,7 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     airflow: raw.airflow ?? undefined,
     width: raw.width != null ? String(raw.width) : undefined,
     uHeight: raw.u_height != null ? String(raw.u_height) : undefined,
+    isFullDepth: typeof raw.is_full_depth === "boolean" ? raw.is_full_depth : undefined,
     rackType: entity === "Racks" || entity === "Power Feeds" ? raw.type ?? undefined : undefined,
     // DCIM component-template scalars: the wire `type` is the model's own type
     // (connector or interface), never the UI resource marker.
@@ -3105,6 +3206,7 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     positions: raw.positions != null ? String(raw.positions) : undefined,
     powerPortId: raw.power_port_id ?? undefined,
     feedLeg: raw.feed_leg ?? undefined,
+    cableId: raw.cable_id ?? undefined,
     bridgeId: raw.bridge_id ?? undefined,
     subdeviceRole: raw.subdevice_role ?? undefined,
     componentTypeId: raw.component_type_id ?? undefined,
@@ -3125,12 +3227,13 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
     deviceTypeId: raw.device_type_id ?? undefined,
     clusterId: raw.cluster_id ?? undefined,
     siteGroupId: raw.site_group_id ?? undefined,
+    siteTypeId: raw.site_type_id ?? undefined,
     deviceId: raw.device_id ?? undefined,
     vmId: raw.vm_id ?? undefined,
     parentId: raw.parent_id ?? undefined,
     groupId: entity !== "FHRP Groups" && raw.group_id != null ? String(raw.group_id) : undefined,
     policyId: raw.policy_id,
-    policyName: raw.policy_name,
+    policyName: raw.policy_name ?? undefined,
     localVid: raw.local_vid == null ? undefined : String(raw.local_vid),
     remoteVid: raw.remote_vid == null ? undefined : String(raw.remote_vid),
     vlanTranslationPolicyId: raw.vlan_translation_policy_id ?? undefined,
@@ -3351,18 +3454,25 @@ function toResource(entity: InventoryEntityKey, raw: BackendInventoryRecord): Re
  *  `offset` in the envelope so the UI can page correctly when needed. */
 const DEFAULT_PAGE_SIZE = 1000;
 
+type InventoryResourceOrdering =
+  | { sort?: string; ordering?: never }
+  | { sort?: never; ordering?: readonly OrderingKey[] };
+type InventoryResourceListQuery = Omit<ListQuery, "sort"> & InventoryResourceOrdering;
+
 /** GET /api/v1/inventory/{entity}. The response is the canonical envelope
  *  `{items, total, limit, offset}` with *_name fields hydrated where relevant. */
 export async function listResources(
   entity: InventoryEntityKey,
-  q?: ListQuery,
+  q?: InventoryResourceListQuery,
 ): Promise<Paginated<Resource>> {
   const limit = q?.limit ?? DEFAULT_PAGE_SIZE;
   const offset = q?.offset ?? 0;
   const search = q?.search || undefined;
+  if (inventoryOrderingContext(entity) && q?.sort !== undefined) throw new Error("Legacy sort is not supported by this inventory list");
+  if (!inventoryOrderingContext(entity) && q?.ordering !== undefined) throw new Error("Multi-key ordering is not supported by this inventory list");
 
   await prepareContentTypeCatalogForRead(entity);
-  const envelope = await ENTITY_API[entity].list({ limit, offset, search });
+  const envelope = await ENTITY_API[entity].list({ limit, offset, search, ...(q?.ordering !== undefined ? { ordering: serializeOrdering(q.ordering) } : {}) });
   const items = envelope.items.map((r) => toResource(entity, r));
   return { items, total: envelope.total, limit: envelope.limit, offset: envelope.offset };
 }
@@ -3377,11 +3487,11 @@ export async function listResources(
  */
 export async function listAllResources(
   entity: InventoryEntityKey,
-  q?: Omit<ListQuery, "limit" | "offset">,
+  q?: Omit<ListQuery, "limit" | "offset" | "sort"> & InventoryResourceOrdering,
 ): Promise<Resource[]> {
   const search = q?.search || undefined;
   return collectAllPages(
-    (limit, offset) => listResources(entity, { search, limit, offset }),
+    (limit, offset) => listResources(entity, { ...q, search, limit, offset }),
     DEFAULT_PAGE_SIZE,
   );
 }
@@ -3570,6 +3680,7 @@ const ENTITY_LIST_PATH: Partial<Record<InventoryEntityKey, keyof paths>> = {
   Tenants: "/api/v1/inventory/tenants",
   "Tenant Groups": "/api/v1/inventory/tenant_groups",
   "Site Groups": "/api/v1/inventory/site_groups",
+  "Site Types": "/api/v1/inventory/site_types",
   "Device Roles": "/api/v1/inventory/device_roles",
   Platforms: "/api/v1/inventory/platforms",
   "Provider Networks": "/api/v1/inventory/provider-networks",
@@ -3653,27 +3764,32 @@ export function inventoryTableListPathEntities(): InventoryEntityKey[] {
  *  backend's allowlisted sort contract; `filters` is `param -> selected values`
  *  and is serialized to comma-joined query strings (SQL `IN`). Empty filter
  *  value lists are dropped so an inactive filter sends no param. */
-export interface InventoryTableQuery {
+interface InventoryTableQueryBase {
   limit: number;
   offset: number;
   search?: string;
-  sort?: string;
-  order?: "asc" | "desc";
   /** Backend param name -> selected values (joined with `,`). */
   filters?: Record<string, string[]>;
 }
+export type InventoryTableQuery = InventoryTableQueryBase & (
+  | { sort?: string; order?: "asc" | "desc"; ordering?: never }
+  | { ordering?: readonly OrderingKey[]; sort?: never; order?: never }
+);
 
 /** Build the flat query object sent to a sort/filter-aware list endpoint.
  *  Exported for unit testing the param-building contract (the new backend is
  *  not reachable from the local stack, so this is the unit under test). */
-export function buildInventoryTableParams(query: InventoryTableQuery): InventoryRouteQuery {
+export function buildInventoryTableParams(query: InventoryTableQuery, contract: "ordering" | "legacy" = "legacy"): InventoryRouteQuery {
   const params: InventoryRouteQuery = {
     limit: query.limit,
     offset: query.offset,
   };
   const search = query.search?.trim();
   if (search) params.search = search;
-  if (query.sort) {
+  if (contract === "ordering" && (query.sort !== undefined || query.order !== undefined)) throw new Error("Legacy sort is not supported by this inventory list");
+  if (contract === "legacy" && query.ordering !== undefined) throw new Error("Multi-key ordering is not supported by this inventory list");
+  if (contract === "ordering" && query.ordering !== undefined) params.ordering = serializeOrdering(query.ordering);
+  if (contract === "legacy" && query.sort) {
     params.sort = query.sort;
     params.order = query.order ?? "asc";
   }
@@ -3689,8 +3805,9 @@ export function buildInventoryTableParams(query: InventoryTableQuery): Inventory
  *  entities without sort/filter support (degrade gracefully). */
 export async function listResourcesForTable(
   entity: InventoryEntityKey,
-  query: InventoryTableQuery,
+  query: InventoryTableQuery & { signal?: AbortSignal },
 ): Promise<Paginated<Resource>> {
+  const params = buildInventoryTableParams(query, inventoryOrderingContext(entity) ? "ordering" : "legacy");
   const path = ENTITY_LIST_PATH[entity];
   if (!path) {
     return listResources(entity, {
@@ -3699,13 +3816,12 @@ export async function listResourcesForTable(
       search: query.search,
     });
   }
-  const params = buildInventoryTableParams(query);
   await prepareContentTypeCatalogForRead(entity);
   const raw = unwrap(
     await (apiClient.GET as unknown as (
       p: string,
-      init: { params: { query: InventoryRouteQuery } },
-    ) => Promise<{ data?: unknown; error?: unknown }>)(path, { params: { query: params } }),
+      init: { params: { query: InventoryRouteQuery }; signal?: AbortSignal },
+    ) => Promise<{ data?: unknown; error?: unknown }>)(path, { params: { query: params }, signal: query.signal }),
   );
   const envelope = asBackendInventoryEnvelope(raw);
   return {
@@ -3740,6 +3856,75 @@ export function listIpAddressesForDevice(deviceId: string, signal?: AbortSignal)
   }, signal);
 }
 
+export function listRackPowerFeeds(rackId: string, signal?: AbortSignal): Promise<Resource[]> {
+  return listResourcesByRouteQuery("Power Feeds", "/api/v1/inventory/power-feeds", {
+    rack_id: rackId,
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+  }, signal);
+}
+
+export function listRackDevices(rackId: string, signal?: AbortSignal): Promise<Resource[]> {
+  return listResourcesByRouteQuery("Devices", "/api/v1/inventory/devices", {
+    rack_id: rackId,
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+  }, signal);
+}
+
+export function listPowerPortsForDevices(deviceIds: string[], signal?: AbortSignal): Promise<Resource[]> {
+  if (deviceIds.length === 0) return Promise.resolve([]);
+  return listResourcesByRouteQuery("Power Ports", "/api/v1/inventory/power-ports", {
+    device_id: deviceIds.join(","),
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+  }, signal);
+}
+
+export function listPowerOutletsForDevices(deviceIds: string[], signal?: AbortSignal): Promise<Resource[]> {
+  if (deviceIds.length === 0) return Promise.resolve([]);
+  return listResourcesByRouteQuery("Power Outlets", "/api/v1/inventory/power-outlets", {
+    device_id: deviceIds.join(","),
+    limit: DEFAULT_PAGE_SIZE,
+    offset: 0,
+  }, signal);
+}
+
+/**
+ * Occupancy projection shared by every prefix surface (resources table, IPAM
+ * tree, inspector). The backend publishes `utilized_addresses`,
+ * `usable_addresses` and `utilization_percent` only to callers unrestricted on
+ * both prefix and IP-address reads and sends `null` otherwise, so an absent
+ * value stays `null`: the UI must never turn it into zero or a full prefix.
+ */
+export interface PrefixOccupancy {
+  utilized: number | null;
+  usable: number | null;
+  free: number | null;
+  /** 0..100 when the backend published it; `null` when occupancy is unknown. */
+  percent: number | null;
+}
+
+function occupancyNumber(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function prefixOccupancy(input: {
+  utilized?: number | null;
+  usable?: number | null;
+  percent?: number | null;
+}): PrefixOccupancy {
+  const utilized = occupancyNumber(input.utilized);
+  const usable = occupancyNumber(input.usable);
+  const percent = occupancyNumber(input.percent);
+  return {
+    utilized,
+    usable,
+    free: utilized != null && usable != null ? Math.max(usable - utilized, 0) : null,
+    percent: percent == null ? null : Math.min(100, Math.max(0, percent)),
+  };
+}
+
 export interface PrefixTreeNode {
   id: string;
   node_id: string;
@@ -3759,7 +3944,8 @@ export interface PrefixTreeNode {
   tenant_id?: string | null;
   tenant_name?: string | null;
   mark_utilized: boolean;
-  utilized_addresses: number;
+  /** Null when the caller is not unrestricted on both prefix and IP reads. */
+  utilized_addresses: number | null;
   usable_addresses?: number | null;
   utilization_percent?: number | null;
   breadcrumbs: string[];
@@ -3832,98 +4018,24 @@ export async function previewNextAvailablePrefix(
   );
 }
 
-export type CablingEndpointKind =
-  | "interface"
-  | "front-port"
-  | "rear-port"
-  | "console-port"
-  | "console-server-port"
-  | "power-port"
-  | "power-outlet"
-  | "power-feed"
-  | "circuit-termination";
-
-export type CablingLinkState = "available" | "cabled" | "marked-connected" | "unknown";
-export type CablingTraceState =
-  | "complete"
-  | "incomplete"
-  | "split"
-  | "invalid"
-  | "position-conflict"
-  | "unsupported";
-export type CablingTraversal = "cable" | "front-rear-map" | "power-chain" | "circuit-hand-off";
-export type CablingIssueCode =
-  | "open-end"
-  | "multiple-next-hops"
-  | "dangling-reference"
-  | "position-mismatch"
-  | "unsupported-endpoint"
-  | "marked-connected"
-  | "trace-truncated";
-
-export interface CablingResourceLink {
-  entity: string;
-  id: string;
-  label: string;
-}
-
-export interface CablingEndpointRef {
-  kind: CablingEndpointKind;
-  id: string;
-  label: string;
-}
-
-export interface CablingLocation {
-  site?: CablingResourceLink | null;
-  rack?: CablingResourceLink | null;
-  location?: CablingResourceLink | null;
-}
-
-export interface CablingCableSummary {
-  id: string;
-  label: string;
-  status: string;
-  color?: string | null;
-}
-
-export interface CablingEndpointItem {
-  endpoint: CablingEndpointRef;
-  parent?: CablingResourceLink | null;
-  location: CablingLocation;
-  link_state: CablingLinkState;
-  trace_state?: CablingTraceState | null;
-  cable?: CablingCableSummary | null;
-  related_links: CablingResourceLink[];
-}
-
-export interface CablingTraceSegment {
-  index: number;
-  traversal: CablingTraversal;
-  from: CablingEndpointRef;
-  to?: CablingEndpointRef | null;
-  cable?: CablingCableSummary | null;
-  note?: string | null;
-}
-
-export interface CablingTraceIssue {
-  code: CablingIssueCode;
-  endpoint?: CablingEndpointRef | null;
-  message: string;
-}
-
-export interface CablingTrace {
-  start: CablingEndpointRef;
-  state: CablingTraceState;
-  summary: {
-    hop_count: number;
-    cable_count: number;
-    issue_count: number;
-  };
-  segments: CablingTraceSegment[];
-  issues: CablingTraceIssue[];
-  related_links: CablingResourceLink[];
-  generated_at: string;
-}
+/** Cabling wire contract: every shape and enum below is owned by the generated
+ *  schema component. Reference names (`label`) and cable `status` are null when
+ *  the caller may not read the referenced row; ids, endpoint rows and trace
+ *  state stay structural. `CablingEndpointQuery` is the frontend filter knob
+ *  object (camelCase, optional) and is not a wire shape. */
+export type CablingEndpointKind = components["schemas"]["CableEndpointKind"];
+export type CablingLinkState = components["schemas"]["CablingLinkState"];
+export type CablingTraceState = components["schemas"]["CablingTraceState"];
+export type CablingTraversal = components["schemas"]["CablingTraversal"];
+export type CablingIssueCode = components["schemas"]["CablingIssueCode"];
+export type CablingResourceLink = components["schemas"]["CablingResourceLink"];
+export type CablingEndpointRef = components["schemas"]["CablingEndpointRef"];
+export type CablingLocation = components["schemas"]["CablingLocation"];
+export type CablingCableSummary = components["schemas"]["CablingCableSummary"];
+export type CablingEndpointItem = components["schemas"]["CablingEndpointItem"];
+export type CablingTraceSegment = components["schemas"]["CablingTraceSegment"];
+export type CablingTraceIssue = components["schemas"]["CablingTraceIssue"];
+export type CablingTrace = components["schemas"]["CablingTrace"];
 
 export interface CablingEndpointQuery {
   query?: string;
@@ -4153,6 +4265,7 @@ function withIconPayload(
 
   const iconWasEdited = "iconName" in body || "iconDataUrl" in body;
   if (!iconWasEdited && body.customFields === undefined) return compacted;
+  if (!iconWasEdited) return { ...compacted, custom_fields: body.customFields };
 
   const customFields = mergePersistedIcon(body.customFields, {
     name: isEntityIconName(body.iconName) ? body.iconName : undefined,
@@ -4262,6 +4375,14 @@ function toDcimPayload(
     });
   }
 
+  if (entity === "Site Types") {
+    return withCustomFieldsPayload(entity, body, compactPayload({
+      name: body.name,
+      slug: body.name ? slugify(body.name) : undefined,
+      description: body.description,
+    }));
+  }
+
   // PlatformCreatePayload: name + slug + manufacturer_id + napalm_driver + description.
   if (entity === "Platforms") {
     return compactPayload({
@@ -4277,13 +4398,13 @@ function toDcimPayload(
   // `name` from the generic form maps to `model`.
   if (entity === "Device Types") {
     const model = body.model ?? body.name;
-    return compactPayload({
+    return withCustomFieldsPayload(entity, body, compactPayload({
       manufacturer_id: body.manufacturerId,
       model,
       slug: model ? slugify(model) : undefined,
       description: body.description,
       comments: body.comments,
-    });
+    }));
   }
 
   // RackCreatePayload: name + site_id (+ status/type/facility_id/serial/asset_tag/
@@ -4830,13 +4951,14 @@ function toCircuitsPayload(
   // ASN Ranges) and the inventory item payloads below (Inventory Item Roles,
   // Inventory Items). ──
 
-  // ProviderCreatePayload: name + slug + description + comments.
+  // ProviderCreatePayload: name + slug + description + comments + asn_ids (keep/set/clear).
   if (entity === "Providers") {
     return compactPayload({
       name: body.name,
       slug: body.name ? slugify(body.name) : undefined,
       description: body.description,
       comments: body.comments,
+      asn_ids: body.asnIds,
     });
   }
 
@@ -5083,9 +5205,22 @@ function toCircuitTerminationPayload(
   }
 
   if (entity === "Circuit Terminations") {
-    return compactPayload({
+    const allowedTargetTypes = [
+      "dcim.site",
+      "dcim.location",
+      "dcim.region",
+      "dcim.sitegroup",
+      "circuits.providernetwork",
+    ];
+    const ref = body.termination;
+    if (ref && !allowedTargetTypes.includes(ref.objectType)) {
+      throw new Error(`Unsupported circuit termination target type: ${ref.objectType}`);
+    }
+    const payload = compactPayload({
       term_side: body.termSide,
       circuit_id: body.circuitId,
+      termination_type: ref ? ref.objectType : undefined,
+      termination_id: ref ? ref.objectId : undefined,
       xconnect_id: body.xconnectId,
       pp_info: body.ppInfo,
       port_speed: toNumberOrUndefined(body.portSpeed),
@@ -5093,6 +5228,11 @@ function toCircuitTerminationPayload(
       mark_connected: toBoolOrUndefined(body.markConnected),
       description: body.description,
     });
+    if (ref === null) {
+      payload.termination_type = null;
+      payload.termination_id = null;
+    }
+    return payload;
   }
 
   if (entity === "Virtual Circuit Types") {
@@ -5279,12 +5419,14 @@ function toExpandedFormPayload(
       tenant_id: body.tenantId,
       region_id: body.regionId,
       site_group_id: body.siteGroupId,
+      site_type_id: body.siteTypeId === "" ? null : body.siteTypeId,
       facility: body.facility,
       time_zone: body.timeZone,
       physical_address: body.physicalAddress,
       shipping_address: body.shippingAddress,
       latitude: toNumberOrUndefined(body.latitude),
       longitude: toNumberOrUndefined(body.longitude),
+      asn_ids: body.asnIds,
       description: body.description,
       comments: body.comments,
     }));
@@ -5530,6 +5672,9 @@ const CUSTOM_FIELD_ENTITY_KIND: Partial<Record<InventoryEntityKey, CustomFieldEn
   "Wireless Links": "wireless_links",
   "FHRP Groups": "fhrp-groups",
   Sites: "sites",
+  "Site Types": "site_types",
+  "Device Roles": "device_roles",
+  "Device Types": "device_types",
   Devices: "devices",
   Regions: "regions",
   Clusters: "clusters",

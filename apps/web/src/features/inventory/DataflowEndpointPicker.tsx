@@ -51,10 +51,11 @@ function MembershipPreview({ value, label, resolution }: Readonly<{
   value: DataflowEndpoint; label: string; resolution: ReturnType<typeof useDataflowEndpointResolution>;
 }>) {
   const { t } = useTranslation();
+  if (!resolution.readable) return <p role="status" className="text-sm text-muted-foreground">{t("dataflows.resolutionUnavailable")}</p>;
   if (value.address_mode === "selected" && !value.ipaddresses?.length) return <p className="text-sm text-muted-foreground">{t("dataflows.addressError")}</p>;
   if (resolution.isPending) return <output className="text-sm text-muted-foreground">{t("dataflows.membersLoading")}</output>;
-  if (resolution.isError) return <><p role="alert" className="text-sm text-destructive">{t("dataflows.resolutionFailed")}</p><Button type="button" variant="outline" size="sm" onClick={() => void resolution.refetch()}>{t("retry")}</Button></>;
-  return <DataflowMemberList key={dataflowEndpointKey(value)} data={resolution.data} label={label} />;
+  if (resolution.isError) return <><p role="alert" className="text-sm text-destructive">{t("dataflows.resolutionFailed")}</p><Button type="button" variant="outline" size="sm" onClick={resolution.retry}>{t("retry")}</Button></>;
+  return resolution.data ? <DataflowMemberList key={dataflowEndpointKey(value)} data={resolution.data} label={label} /> : null;
 }
 
 export default function DataflowEndpointPicker({ label, value, onChange, hostsOnly = false, disabled = false, allowedTypes }: Readonly<{
@@ -123,8 +124,8 @@ export default function DataflowEndpointPicker({ label, value, onChange, hostsOn
     {supportsAddresses && addressModes.includes("selected") && value.address_mode === "selected" && <>
       <p className="text-xs text-muted-foreground">{t("dataflows.selectedAddressHint")}</p>
       <MultiSelect aria-label={t("dataflows.selectedAddresses", { label })} description={t("inventory.resources.hints.entities.IP Addresses")} items={(choices.data?.ipaddresses ?? []).map(row => ({ id: row.id, label: row.address, searchText: row.vrf_id ?? undefined }))}
-        value={value.ipaddresses ?? []} onValueChange={ipaddresses => onChange({ ...value, ipaddresses: [...ipaddresses].sort((left, right) => left.localeCompare(right)) })} disabled={disabled || choices.isPending || choices.isError} />
-      {choices.isError && <p role="alert" className="text-sm text-destructive">{t("dataflows.optionsFailed")}</p>}
+        value={value.ipaddresses ?? []} onValueChange={ipaddresses => onChange({ ...value, ipaddresses: [...ipaddresses].sort((left, right) => left.localeCompare(right)) })} disabled={disabled || !choices.data} />
+      {!choices.readable ? <p role="status" className="text-sm text-muted-foreground">{t("dataflows.resolutionUnavailable")}</p> : choices.isError && <p role="alert" className="text-sm text-destructive">{t("dataflows.optionsFailed")}</p>}
     </>}
     {supportsAddresses && (value.address_mode ?? "default") === "default" && addressData && <DefaultAddressSummary data={addressData} group={metadata.kind === "group" || metadata.kind === "tag"} />}
     {!hostsOnly && (builtin || value.object_id) && (!isTag || !!value.tag_object_type) && <details className="min-w-0 border-t border-border pt-2">

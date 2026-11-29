@@ -28,7 +28,7 @@ async function settle(workspace: Locator) {
   });
 }
 
-async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 }, touch = false, sessionIds: readonly string[] = ids) {
+async function openRoutedSessions(page: Page, viewport: { width: number; height: number }, sessionIds: readonly string[] = ids) {
   const sockets: string[] = [];
   const closes: string[] = [];
   const messages = new Map<string, number>();
@@ -46,8 +46,7 @@ async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 
   await page.addInitScript(sessionIds => {
     (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = sessionIds.map((id, index) => ({
       sessionId: id, hostId: id, hostName: `Local terminal ${index + 1}`,
-      protocol: "ssh", websocketUrl: `ws://127.0.0.1:4173/pane-proof/${id}`,
-      token: "fixture",
+      protocol: "ssh", websocketUrl: `ws://${window.location.host}/pane-proof/${id}`,
     }));
   }, sessionIds);
   await page.setViewportSize(viewport);
@@ -55,6 +54,12 @@ async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 
   const workspace = page.getByTestId("session-workspace");
   await expect(workspace).toBeVisible();
   await expect.poll(() => sockets.length).toBe(sessionIds.length);
+  for (const url of sockets) expect(new URL(url).searchParams.has("token")).toBe(false);
+  return { workspace, sockets, closes, messages };
+}
+
+async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 }, touch = false, sessionIds: readonly string[] = ids) {
+  const { workspace, sockets, closes, messages } = await openRoutedSessions(page, viewport, sessionIds);
     await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).click();
     await page.getByRole("menuitem", { name: touch ? "Split pane 1 stacked" : "Split pane 1 side-by-side", exact: true }).click();
   await workspace.getByRole("combobox", { name: "Session in pane 2", exact: true }).selectOption(ids[1]);
@@ -73,6 +78,20 @@ async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 
     await expect.poll(() => [...messages.values()].reduce((sum, count) => sum + count, 0)).toBeGreaterThan(previous);
   };
   return { workspace, sockets, closes, typeIntoFirstViewer };
+}
+
+for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
+  test(`credential-free websocket handoff renders at ${viewport.width}px`, async ({ page }) => {
+    const { workspace, sockets, closes } = await openRoutedSessions(page, viewport);
+    await expect(workspace.locator(".xterm-screen").first()).toBeVisible();
+    await settle(workspace);
+    const screen = await box(workspace.locator(".xterm-screen").first());
+    expect(screen.width).toBeGreaterThan(0);
+    expect(screen.height).toBeGreaterThan(0);
+    expect(sockets).toHaveLength(ids.length);
+    expect(closes).toHaveLength(0);
+    await screenshot(page, `security-handoff-${viewport.width}`);
+  });
 }
 
 test.describe("ConnectionsPanel native pane geometry", () => {

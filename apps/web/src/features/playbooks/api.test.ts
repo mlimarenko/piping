@@ -21,7 +21,7 @@ vi.mock("@/shared/api/client", async (original) => ({
   },
 }));
 
-import { changeProjectRevision, forkProject, getProjectRevision, getRunGroupConsole, launchJobTemplate, syncProject, type ChangeProjectRevisionRequest } from "./api";
+import { changeProjectRevision, forkProject, getProjectRevision, getRunGroupConsole, launchJobTemplate, previewPlaybookTargetSet, previewTargetSelector, syncProject, type ChangeProjectRevisionRequest } from "./api";
 
 beforeEach(() => {
   Object.values(apiMocks).forEach((mock) => mock.mockReset());
@@ -69,6 +69,19 @@ describe("durable console API", () => {
 });
 
 describe("job template launch API", () => {
+  it("opts into connection precheck through the normal preview APIs", async () => {
+    apiMocks.GET.mockResolvedValue({ data: { total: 0 } });
+    apiMocks.POST.mockResolvedValue({ data: { total: 0 } });
+    await previewPlaybookTargetSet("targets", 50, true);
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/playbooks/target-sets/{id}/preview", {
+      params: { path: { id: "targets" }, query: { limit: 50, check_connections: true } },
+    });
+    const selector = { connection_protocol: ["ssh", "winrm", "psrp"] };
+    await previewTargetSelector(selector, undefined, true);
+    expect(apiMocks.POST).toHaveBeenCalledWith("/api/v1/playbooks/target-sets/preview", {
+      body: { selector, limit: 50, check_connections: true }, signal: undefined,
+    });
+  });
   it("sends selected target IDs and metadata without retired overrides", async () => {
     const body = { target_ids: ["target-1", "target-2"], metadata: { source: "connections.bulk_launch" } };
     apiMocks.POST.mockResolvedValue({ data: { run_group: { id: "group" }, runs: [] } });

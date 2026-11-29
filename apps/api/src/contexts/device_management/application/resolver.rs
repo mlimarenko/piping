@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::contexts::device_management::domain::{DeviceFamily, Secret};
+use crate::contexts::device_management::domain::Secret;
 use crate::contexts::device_management::infrastructure::transport::DeviceEndpoint;
+use piping_inventory_domain::device_family::DeviceFamily;
 
 /// A connection target resolved to everything a driver needs to reach it.
 #[derive(Debug)]
@@ -44,9 +45,34 @@ pub enum DeviceResolveError {
     /// No device admin credentials are stored for this target.
     #[error("no device credentials configured for connection target {0}")]
     NoCredentials(Uuid),
+    /// The caller has no authority to export this target's STORED credentials.
+    ///
+    /// Distinct from [`Self::NoCredentials`]: the credential exists, but the
+    /// request may not materialize it. Mapped to 403 by the REST layer.
+    #[error("stored device credentials denied for connection target {0}")]
+    Denied(Uuid),
     /// An unexpected internal failure while resolving.
     #[error("failed to resolve connection target: {0}")]
     Internal(String),
+}
+
+/// Request-scoped authority for exporting a target's STORED device credentials.
+///
+/// Called once per resolution, before any stored value is read from the secret
+/// store (and before a literal stored credential is returned). Implementations
+/// evaluate live policy for the authenticated actor on the concrete target with
+/// its resolved inventory attributes; a request without an authenticated actor
+/// denies. No resolver may materialize stored credentials without calling this.
+#[async_trait]
+pub trait DeviceStoredCredentialAuthority: Send + Sync {
+    /// Authorize stored-credential export for exactly this target.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceResolveError::Denied`] when the request lacks target authority;
+    /// [`DeviceResolveError::Internal`] on a policy-evaluation failure.
+    async fn authorize_stored_credentials(&self, target_id: Uuid)
+    -> Result<(), DeviceResolveError>;
 }
 
 /// Resolves a connection target id to a [`ResolvedDevice`].

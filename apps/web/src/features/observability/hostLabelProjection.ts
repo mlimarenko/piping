@@ -4,30 +4,27 @@ import type {
   MonitoringMetricDescriptor,
 } from "@/features/observability/api";
 
-/**
- * Projects a cached `HostLabelMetric` onto the live `LatestMetricItem` shape so
- * the shared metricHelpers / metricDisplay formatting and coloring path applies
- * unchanged. Single source for this conversion, reused by the list label, the
- * alert rollup and the hover card instead of re-deriving it per call site.
- */
 export function hostLabelMetricItem(metric: HostLabelMetric): LatestMetricItem {
   return {
+    metric_query_id: metric.metric_query_id,
+    source_type: metric.source_type,
+    query_type: metric.query_type,
     query: metric.query,
     value: metric.value,
     error: null,
     unit: metric.unit ?? null,
     value_type: metric.value_type ?? null,
     status: "success",
+    observed_at: metric.observed_at ?? null,
+    expires_at: metric.expires_at ?? null,
   };
 }
 
-/**
- * Projects a cached `HostLabelMetric` onto the `MonitoringMetricDescriptor`
- * shape so the same status/threshold logic the inspector card uses applies to
- * the list label, the alert rollup and the hover card.
- */
 export function hostLabelMetricDescriptor(metric: HostLabelMetric): MonitoringMetricDescriptor {
   return {
+    metric_query_id: metric.metric_query_id,
+    source_type: metric.source_type,
+    query_type: metric.query_type,
     name: metric.label ?? metric.query,
     label: metric.label ?? null,
     query: metric.query,
@@ -37,9 +34,6 @@ export function hostLabelMetricDescriptor(metric: HostLabelMetric): MonitoringMe
     options: metric.options,
     list_render: metric.list_render,
     show_in_list: true,
-    // Round-trip the grouping affordance so the descriptor surface stays
-    // consistent across the cache-projected path (list label / hover card)
-    // and the inspector path; any future grouping consumer reads one shape.
     category: metric.category ?? null,
     semantic: metric.semantic ?? null,
   };

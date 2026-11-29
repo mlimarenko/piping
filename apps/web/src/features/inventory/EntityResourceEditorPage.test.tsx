@@ -39,13 +39,22 @@ vi.mock("@/features/inventory/api", async (original) => ({
 
 const RETURN = "/inventory/resources?entity=Sites";
 
-vi.mock("@/features/inventory/custom-fields-api", async (original) => ({
-  ...(await original()),
-  listCustomFields: vi.fn(() => Promise.resolve({ items: [], total: 0, limit: 100, offset: 0 })),
-  listContentTypes: vi.fn(() => Promise.resolve(["dcim.site", "dcim.device", "virtualization.virtualmachine", "dcim.moduletypeprofile"].map((token, index) => ({
-    id: `scope-${index}`, token, app_label: token.split(".")[0], model: token.split(".")[1], label: token, supported_for_custom_fields: true,
-  })))),
-}));
+vi.mock("@/features/inventory/custom-fields-api", async (original) => {
+  const tokens = ["dcim.site", "dcim.device", "virtualization.virtualmachine", "dcim.moduletypeprofile", "wireless.wirelesslan"];
+  return {
+    ...(await original()),
+    listCustomFields: vi.fn(({ limit, offset, subject }: { limit: number; offset: number; subject: string }) => {
+      const parsed: unknown = JSON.parse(subject);
+      if (!parsed || typeof parsed !== "object" || !("content_type" in parsed) || !tokens.includes(String(parsed.content_type))) {
+        throw new Error("Unexpected custom-field subject");
+      }
+      return Promise.resolve({ items: [], total: 0, limit, offset });
+    }),
+    listContentTypes: vi.fn(() => Promise.resolve(tokens.map((token, index) => ({
+      id: `scope-${index}`, token, app_label: token.split(".")[0], model: token.split(".")[1], label: token, supported_for_custom_fields: true,
+    })))),
+  };
+});
 
 function renderEditor(initialEntry: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -68,7 +77,7 @@ describe("EntityResourceEditorPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiMocks.listAllResources.mockResolvedValue([]);
-    apiMocks.listChildResourcesByRouteQuery.mockResolvedValue({ rows: [], total: 0, limit: 50, offset: 0 });
+      apiMocks.listChildResourcesByRouteQuery.mockResolvedValue({ rows: [], total: 0, limit: 50, offset: 0 });
   });
 
   it.each([
@@ -213,10 +222,12 @@ describe("EntityResourceEditorPage", () => {
     apiMocks.updateResource.mockResolvedValue({ id: "lan", name: "Staff", ssid: "Staff", type: "wireless_lan" });
     renderEditor("/inventory/resources/Wireless%20LANs/lan/edit");
     await screen.findByRole("heading", { level: 1, name: "Campus" });
+    await screen.findByText("No custom fields apply to this entity type.");
     expect(screen.queryByRole("textbox", { name: /^Name/ })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Pre-shared key")).toHaveAttribute("type", "password");
     fireEvent.change(screen.getByRole("textbox", { name: /^SSID/ }), { target: { value: "Staff" } });
     fireEvent.click(screen.getByRole("button", { name: "Clear Wireless LAN group" }));
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(apiMocks.updateResource).toHaveBeenCalledWith("Wireless LANs", "lan", { ssid: "Staff", groupId: null }));
   });
@@ -333,7 +344,9 @@ describe("EntityResourceEditorPage", () => {
     expect(name).toHaveValue("Old name");
     expect(apiMocks.getResource).toHaveBeenCalledWith("Sites", "site-1");
 
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.change(name, { target: { value: "New name" } });
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() =>
@@ -378,6 +391,7 @@ describe("EntityResourceEditorPage", () => {
       </MemoryRouter>
     </AllPermissions></QueryClientProvider>);
     fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "New target" } });
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(apiMocks.updateResource).toHaveBeenCalledTimes(1));
     expect(client.getQueryState(rootKey)?.isInvalidated).toBe(false);
@@ -430,6 +444,7 @@ describe("EntityResourceEditorPage", () => {
     fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), {
       target: { value: "New name" },
     });
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => expect(apiMocks.updateResource).toHaveBeenCalled());
@@ -457,6 +472,7 @@ describe("EntityResourceEditorPage", () => {
     apiMocks.updateResource.mockResolvedValue({ id: "p", name: "Fiber", type: "module_type_profile" });
     renderEditor("/inventory/resources/Module%20Type%20Profiles/p/edit");
     fireEvent.change(await screen.findByRole("textbox", { name: "Schema" }), { target: { value: "" } });
+    await screen.findByText("No custom fields apply to this entity type.");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(apiMocks.updateResource).toHaveBeenCalledWith("Module Type Profiles", "p", { schemaSummary: null }));
   });

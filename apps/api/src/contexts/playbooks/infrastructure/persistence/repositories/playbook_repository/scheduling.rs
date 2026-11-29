@@ -1,7 +1,7 @@
 use crate::contexts::playbooks::domain::{
     PlaybookScheduleConcurrencyPolicy, parse_schedule_concurrency_policy,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use sqlx::{Postgres, Row};
 use uuid::Uuid;
 
@@ -9,6 +9,7 @@ pub(super) async fn apply_scheduled_run_concurrency_policy(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     schedule_id: Option<Uuid>,
     template_id: Uuid,
+    owner: (Option<Uuid>, Option<Uuid>),
 ) -> Result<(), AppError> {
     let Some(schedule_id) = schedule_id else {
         return Ok(());
@@ -16,7 +17,7 @@ pub(super) async fn apply_scheduled_run_concurrency_policy(
 
     let Some(schedule_row) = sqlx::query(
         r#"
-        SELECT template_id, concurrency_policy
+        SELECT template_id, concurrency_policy, owner_user_id, service_principal_id
         FROM playbook_schedule
         WHERE id = $1
         FOR UPDATE
@@ -31,6 +32,20 @@ pub(super) async fn apply_scheduled_run_concurrency_policy(
             "Playbook schedule not found".to_string(),
         ));
     };
+
+    let schedule_owner: (Option<Uuid>, Option<Uuid>) = (
+        schedule_row
+            .try_get("owner_user_id")
+            .map_err(classify_sqlx_error_owned)?,
+        schedule_row
+            .try_get("service_principal_id")
+            .map_err(classify_sqlx_error_owned)?,
+    );
+    if schedule_owner != owner {
+        return Err(AppError::Conflict(
+            "Playbook schedule owner changed before the occurrence was created".to_string(),
+        ));
+    }
 
     let schedule_template_id: Uuid = schedule_row
         .try_get("template_id")

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::absence::AbsencePolicy;
+use super::inventory_selection::PullSelection;
 use super::inventory_sync::{MappingRef, MappingTarget, TargetSyncRequest};
 
 /// Lifecycle status of a mapping configuration version.
@@ -70,8 +71,8 @@ impl MappingDirection {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictMode {
-    NetboxWins,
-    PipingWins,
+    SourceWins,
+    TargetWins,
     LastWriteWins,
     FieldLevel,
 }
@@ -79,8 +80,8 @@ pub enum ConflictMode {
 impl ConflictMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            ConflictMode::NetboxWins => "netbox_wins",
-            ConflictMode::PipingWins => "piping_wins",
+            ConflictMode::SourceWins => "source_wins",
+            ConflictMode::TargetWins => "target_wins",
             ConflictMode::LastWriteWins => "last_write_wins",
             ConflictMode::FieldLevel => "field_level",
         }
@@ -88,8 +89,8 @@ impl ConflictMode {
 
     pub fn from_wire(value: &str) -> Option<Self> {
         match value {
-            "netbox_wins" => Some(ConflictMode::NetboxWins),
-            "piping_wins" => Some(ConflictMode::PipingWins),
+            "source_wins" => Some(ConflictMode::SourceWins),
+            "target_wins" => Some(ConflictMode::TargetWins),
             "last_write_wins" => Some(ConflictMode::LastWriteWins),
             "field_level" => Some(ConflictMode::FieldLevel),
             _ => None,
@@ -112,6 +113,13 @@ pub struct MappingConfiguration {
     pub conflict_mode: ConflictMode,
     #[serde(default)]
     pub absence_policy: AbsencePolicy,
+    /// Deliberate pull selection of this immutable version.
+    ///
+    /// `None` is the full rule: every enabled entity and field mapping, no
+    /// filters. `Some` states a selection; an empty filter set means the
+    /// enabled mappings and field mappings only, not "no selection".
+    #[serde(default)]
+    pub selection: Option<PullSelection>,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub retired_at: Option<DateTime<Utc>>,

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -138,6 +138,7 @@ pub struct LaunchOptions {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobTemplate {
     pub id: Uuid,
+    pub enabled: bool,
     pub name: String,
     pub project_id: Uuid,
     pub workdir: String,
@@ -160,12 +161,18 @@ pub struct ResolvedTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LaunchSpec {
+    /// Issued only by the canonical catalog owner from vetted launch inputs.
+    /// Older snapshots without this evidence remain observation-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_capability: Option<super::catalog::CatalogCapability>,
     pub template_id: Uuid,
     pub project_id: Uuid,
     pub revision_id: Uuid,
     pub tree_sha256: String,
     pub execution_environment_id: Uuid,
+    /// Canonical OCI repository resolved before launch; never a mutable tag.
     pub image: String,
+    /// Resolved `sha256:<64 lowercase hex>` manifest digest dispatched with `image`.
     pub image_digest: String,
     pub workdir: String,
     pub playbook_paths: Vec<String>,

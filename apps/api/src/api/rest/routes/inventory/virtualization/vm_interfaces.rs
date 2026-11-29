@@ -1,4 +1,5 @@
-//! VMInterfaces REST routes — full CRUD.
+//! VMInterfaces REST routes — full CRUD through typed read scopes and the
+//! transaction-bound mutation port.
 //!
 //! Handlers never run SQL directly; all persistence goes through `VmInterfaceRepository` on `AppState`.
 
@@ -11,25 +12,34 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkVmInterfaceResult, NewVmInterface, UpdateVmInterface, VM_INTERFACE_COLUMNS,
     VmInterfaceRecord, VmInterfaceRepository,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::virtualization::vm_interface_repository::VmInterfaceListFilter;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::virtualization::vm_interface_repository::VmInterfaceListFilter;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::ipam::vlan_translation_policies::authorize_vlan_translation_policy;
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
+
+const CONTENT_TYPE_VM_INTERFACE: &str = "virtualization.vminterface";
+const CONTENT_TYPE_VM: &str = "virtualization.virtualmachine";
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -60,7 +70,7 @@ pub struct VmInterfaceCreatePayload {
 pub struct VmInterfaceUpdatePayload {
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub vlan_translation_policy_id: Option<Option<Uuid>>,
     pub name: Option<String>,
@@ -79,6 +89,8 @@ pub struct VmInterfaceBulkCreatePayload {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct VmInterfaceResponse {
+    pub collected_presence:
+        Option<piping_inventory_domain::inventory::domain::collected_presence::CollectedPresence>,
     pub vlan_translation_policy_id: Option<Uuid>,
     pub id: Uuid,
     pub custom_fields: Option<serde_json::Value>,
@@ -101,6 +113,7 @@ super::super::impl_inventory_custom_fields!(VmInterfaceResponse, "virtualization
 
 fn map_vm_interface(record: VmInterfaceRecord) -> VmInterfaceResponse {
     VmInterfaceResponse {
+        collected_presence: record.collected_presence,
         vlan_translation_policy_id: record.vlan_translation_policy_id,
         id: record.id,
         custom_fields: None,
@@ -141,6 +154,43 @@ fn parse_bool_enum_values(raw: Option<&str>, label: &str) -> Result<Vec<String>,
     Ok(out)
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one VM-interface read. The class is coarse,
+/// so only the identity and the `virtualization.vminterface` discriminator are
+/// representable.
+fn vm_interface_read_predicate(
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(CONTENT_TYPE_VM_INTERFACE, &[])?)
+}
+
+/// The VM label scope of one VM-interface read: the canonical association helper
+/// compiles VM `Read × Inventory` and ANDs in the `Read × CONNECTION_TARGET`
+/// ceiling the host lists apply. A caller with no VM read keeps `Never`,
+/// withholding the label only.
+async fn vm_label_scope(
+    state: &AppState,
+    context: &RequestContext,
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let mut host_visibility = HostVisibility::default();
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        policy_context,
+        &mut host_visibility,
+        CONTENT_TYPE_VM,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
+}
+
 /// List VM interfaces.
 #[utoipa::path(
     get,
@@ -148,7 +198,7 @@ fn parse_bool_enum_values(raw: Option<&str>, label: &str) -> Result<Vec<String>,
     tag = "inventory",
     params(VmInterfaceListQuery),
     responses(
-        (status = 200, description = "VM interfaces", body = InventoryListEnvelope<VmInterfaceResponse>),
+        (status = 200, description = "VM interfaces; requires read access to virtualization.vminterface rows. The virtual_machine_name label is withheld unless the referenced VM is also visible", body = InventoryListEnvelope<VmInterfaceResponse>),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
@@ -160,16 +210,18 @@ pub async fn list_vm_interfaces(
     Query(query): Query<VmInterfaceListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match vm_interface_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let vm_label = match vm_label_scope(&state, &request_context, &read_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let virtual_machine_id =
         match parse_csv_uuids(query.virtual_machine_id.as_deref(), "virtual_machine_id") {
@@ -196,12 +248,14 @@ pub async fn list_vm_interfaces(
         .vm_interfaces
         .list(
             VmInterfaceListFilter {
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 virtual_machine_id,
                 enabled,
                 mode: parse_csv_strings(query.mode.as_deref()),
+                visibility: (!visibility.is_always()).then_some(visibility),
+                vm_label,
             },
             query.limit,
             query.offset,
@@ -253,21 +307,28 @@ pub async fn get_vm_interface(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match vm_interface_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let vm_label = match vm_label_scope(&state, &request_context, &read_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.vm_interfaces.get_by_id(id).await {
+    match state
+        .repositories
+        .vm_interfaces
+        .get_visible_by_id(id, &visibility, vm_label.as_ref())
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(
                 &state,
@@ -301,16 +362,6 @@ pub async fn create_vm_interface(
     EnvelopeJson(payload): EnvelopeJson<VmInterfaceCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(v) => v,
@@ -321,15 +372,6 @@ pub async fn create_vm_interface(
         Err(error) => return handle_app_error(error),
     };
 
-    if let Err(error) = authorize_vlan_translation_policy(
-        &state,
-        &request_context,
-        payload.vlan_translation_policy_id,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let new_iface = NewVmInterface {
         vlan_translation_policy_id: payload.vlan_translation_policy_id,
         id: Uuid::now_v7(),
@@ -341,7 +383,15 @@ pub async fn create_vm_interface(
         description: payload.description,
     };
 
-    match state.repositories.vm_interfaces.create(&new_iface).await {
+    match state
+        .repositories
+        .vm_interfaces
+        .create(
+            &new_iface,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => {
             super::super::masked_inventory_response(
                 &state,
@@ -383,27 +433,6 @@ pub async fn update_vm_interface(
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-
-    if let Err(error) = authorize_vlan_translation_policy(
-        &state,
-        &request_context,
-        payload.vlan_translation_policy_id.flatten(),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let changes = UpdateVmInterface {
         vlan_translation_policy_id: payload.vlan_translation_policy_id,
         name: payload.name,
@@ -413,7 +442,16 @@ pub async fn update_vm_interface(
         description: payload.description,
     };
 
-    match state.repositories.vm_interfaces.update(id, &changes).await {
+    match state
+        .repositories
+        .vm_interfaces
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(
                 &state,
@@ -447,21 +485,16 @@ pub async fn delete_vm_interface(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.vm_interfaces.delete(id).await {
+    match state
+        .repositories
+        .vm_interfaces
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -487,16 +520,6 @@ pub async fn bulk_create_vm_interfaces(
     EnvelopeJson(payload): EnvelopeJson<VmInterfaceBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -512,15 +535,6 @@ pub async fn bulk_create_vm_interfaces(
                 return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
             }
         };
-        if let Err(error) = authorize_vlan_translation_policy(
-            &state,
-            &request_context,
-            p.vlan_translation_policy_id,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
         items.push(NewVmInterface {
             vlan_translation_policy_id: p.vlan_translation_policy_id,
             id: Uuid::now_v7(),
@@ -533,7 +547,12 @@ pub async fn bulk_create_vm_interfaces(
         });
     }
 
-    match state.repositories.vm_interfaces.bulk_create(&items).await {
+    match state
+        .repositories
+        .vm_interfaces
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => {
             let mut body = map_bulk_vm_interface_result(result);
             match super::super::mask_inventory_projection_page(&state, &mut body.created).await {

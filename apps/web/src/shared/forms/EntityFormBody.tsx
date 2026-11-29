@@ -201,7 +201,7 @@ const EntityFormBody = ({
   };
 
   return (
-    <FormSection contentClassName="grid min-w-0 grid-cols-1 gap-4 @lg:grid-cols-2">
+    <FormSection fieldGrid contentClassName="min-w-0 grid-cols-1 gap-4 @lg:grid-cols-2">
       {hasName && (
         <FormField
           label={t("name")}

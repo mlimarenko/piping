@@ -36,5 +36,6 @@ pub mod racks;
 pub mod rear_ports;
 pub mod regions;
 pub mod site_groups;
+pub mod site_types;
 pub mod sites;
 pub mod virtual_chassis;

@@ -16,13 +16,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
+use piping_backend::contexts::playbooks::infrastructure::persistence::SqlxPlaybookRepository;
 use piping_backend::contexts::sync::application::inventory_preflight::{dry_run, preflight};
 use piping_backend::contexts::sync::application::inventory_transfer::{
     ApplyRequest, PreparationRequest, TransferApplication, TransferReport, load_offline,
     pin_descriptor, prepare_descriptor,
 };
+use piping_backend::contexts::sync::application::{PolicyPrincipalAuthority, PrincipalAuthority};
 use piping_backend::contexts::sync::domain::inventory_export::CaptureOutcome;
 use piping_backend::contexts::sync::domain::inventory_preflight::{
     PreflightReport, Severity, catalog_digest, tool_digest,
@@ -34,7 +37,12 @@ use piping_backend::contexts::sync::infrastructure::providers::{
     CaptureOptions, ImmutableInventorySource, capture_inventory, capture_snapshot,
 };
 use piping_backend::integrations::netbox::NetboxClient;
-use piping_backend::storage::cache::redis::client::build_connection_manager;
+use piping_inventory_domain::access_control::application::UserApiTokenService;
+use piping_inventory_domain::access_control::infrastructure::persistence::{
+    SqlxPolicyRepository, SqlxRoleRepository, SqlxUserApiTokenRepository, SqlxUserRepository,
+};
+use piping_inventory_domain::cache::redis::client::build_connection_manager;
+use piping_inventory_domain::config::ApiTokenConfig;
 use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -88,6 +96,7 @@ impl Arguments {
             "export" => &[
                 "--snapshot-transport",
                 "--provider-id",
+                "--source-domain-id",
                 "--operator-id",
                 "--endorse-provenance-digest",
                 "--output",
@@ -95,6 +104,7 @@ impl Arguments {
             "capture-http" => &[
                 "--url",
                 "--provider-id",
+                "--source-domain-id",
                 "--exporter-source-sha",
                 "--output",
                 "--collection-grants",
@@ -104,6 +114,7 @@ impl Arguments {
                 "--bundle",
                 "--bundle-digest",
                 "--provider-id",
+                "--source-domain-id",
                 "--mapping",
                 "--profile",
                 "--profile-digest",
@@ -112,6 +123,7 @@ impl Arguments {
                 "--bundle",
                 "--bundle-digest",
                 "--provider-id",
+                "--source-domain-id",
                 "--mapping",
                 "--profile",
                 "--profile-digest",
@@ -151,6 +163,7 @@ impl Arguments {
             "export" => &[
                 "--snapshot-transport",
                 "--provider-id",
+                "--source-domain-id",
                 "--operator-id",
                 "--endorse-provenance-digest",
                 "--output",
@@ -158,6 +171,7 @@ impl Arguments {
             "capture-http" => &[
                 "--url",
                 "--provider-id",
+                "--source-domain-id",
                 "--exporter-source-sha",
                 "--output",
             ],
@@ -165,6 +179,7 @@ impl Arguments {
                 "--bundle",
                 "--bundle-digest",
                 "--provider-id",
+                "--source-domain-id",
                 "--mapping",
                 "--profile",
                 "--profile-digest",
@@ -187,6 +202,7 @@ impl Arguments {
                 "--bundle",
                 "--bundle-digest",
                 "--provider-id",
+                "--source-domain-id",
                 "--mapping",
                 "--profile",
                 "--profile-digest",
@@ -214,6 +230,15 @@ impl Arguments {
             .map_err(|_| "inventory_transfer:provider_identity")?;
         if id.is_nil() {
             return Err("inventory_transfer:provider_identity");
+        }
+        Ok(id)
+    }
+
+    fn source_domain_id(&self) -> CliResult<Uuid> {
+        let id = Uuid::parse_str(self.required("--source-domain-id")?)
+            .map_err(|_| "inventory_transfer:domain_identity")?;
+        if id.is_nil() {
+            return Err("inventory_transfer:domain_identity");
         }
         Ok(id)
     }
@@ -295,6 +320,28 @@ async fn connect_pool(max_connections: u32) -> CliResult<PgPool> {
         .map_err(|_| "inventory_transfer:target_connection_failed")
 }
 
+/// The one principal authority of this process.
+///
+/// Admission (`descriptor`) and the writer's commit fence (`apply`/`resume`)
+/// share it, so the operator's identity, PAT scopes and policy grants are read
+/// from the same database owner in both places. Nothing is cached between the
+/// two boundaries and no remote service is contacted.
+fn principal_authority(pool: &PgPool) -> Arc<dyn PrincipalAuthority> {
+    let users = Arc::new(SqlxUserRepository::new(pool.clone()));
+    Arc::new(PolicyPrincipalAuthority::new(
+        users.clone(),
+        SqlxRoleRepository::new(pool.clone()),
+        SqlxPolicyRepository::new(pool.clone()),
+        Arc::new(UserApiTokenService::new(
+            Arc::new(SqlxUserApiTokenRepository::new(pool.clone())),
+            users,
+            ApiTokenConfig::default(),
+            None,
+        )),
+        Arc::new(SqlxPlaybookRepository::new(pool.clone())),
+    ))
+}
+
 async fn run(args: Arguments) -> CliResult<u8> {
     match args.command.as_str() {
         "export" => run_snapshot_export(&args),
@@ -307,12 +354,14 @@ async fn run(args: Arguments) -> CliResult<u8> {
 
 fn run_snapshot_export(args: &Arguments) -> CliResult<u8> {
     let provider_id = args.provider_id()?;
+    let source_domain_id = args.source_domain_id()?;
     let capture = capture_snapshot(
         &read_bounded_input(
             args.required("--snapshot-transport")?,
             MAX_SNAPSHOT_TRANSPORT_BYTES,
         )?,
         provider_id,
+        source_domain_id,
         args.uuid("--operator-id")?,
         args.required("--endorse-provenance-digest")?,
     )
@@ -323,6 +372,7 @@ fn run_snapshot_export(args: &Arguments) -> CliResult<u8> {
     output(&serde_json::json!({
         "bundle_digest": bundle_digest,
         "source_provider_id": provider_id,
+        "source_domain_id": source_domain_id,
         "capture_outcome": capture.manifest.capture.outcome,
         "authority": capture.manifest.authority.attestation_identity()
             .map_err(|_| "inventory_transfer:authority_invalid")?,
@@ -333,6 +383,7 @@ fn run_snapshot_export(args: &Arguments) -> CliResult<u8> {
 
 async fn run_http_capture(args: &Arguments) -> CliResult<u8> {
     let provider_id = args.provider_id()?;
+    let source_domain_id = args.source_domain_id()?;
     let mut options = CaptureOptions::default();
     if let Some(path) = args.values.get("--collection-grants") {
         let grants: Vec<String> = serde_json::from_slice(&read_input(path)?)
@@ -353,6 +404,7 @@ async fn run_http_capture(args: &Arguments) -> CliResult<u8> {
     let capture = capture_inventory(
         &client,
         provider_id,
+        source_domain_id,
         args.required("--exporter-source-sha")?,
         &options,
     )
@@ -364,6 +416,7 @@ async fn run_http_capture(args: &Arguments) -> CliResult<u8> {
     output(&serde_json::json!({
         "bundle_digest": bundle_digest,
         "source_provider_id": provider_id,
+        "source_domain_id": source_domain_id,
         "capture_outcome": capture.manifest.capture.outcome,
         "import_capability": "unavailable"
     }))?;
@@ -378,11 +431,13 @@ async fn run_http_capture(args: &Arguments) -> CliResult<u8> {
 
 async fn run_assessment(args: &Arguments) -> CliResult<u8> {
     let provider_id = args.provider_id()?;
+    let source_domain_id = args.source_domain_id()?;
     // Read and verify once. All subsequent assessment consumes verified memory.
     let source = ImmutableInventorySource::open(
         Path::new(args.required("--bundle")?),
         args.required("--bundle-digest")?,
         provider_id,
+        source_domain_id,
         100,
     )
     .map_err(|_| "inventory_transfer:bundle_verification_failed")?;
@@ -420,6 +475,7 @@ async fn run_descriptor(args: &Arguments) -> CliResult<u8> {
     let run_id = args.uuid("--run-id")?;
     let operator_id = args.uuid("--operator-id")?;
     let provider_id = args.provider_id()?;
+    let source_domain_id = args.source_domain_id()?;
     let approval: TransferApproval =
         serde_json::from_slice(&read_input(args.required("--approval")?)?)
             .map_err(|_| "inventory_transfer:approval_encoding")?;
@@ -434,6 +490,7 @@ async fn run_descriptor(args: &Arguments) -> CliResult<u8> {
         Path::new(args.required("--bundle")?),
         args.required("--bundle-digest")?,
         provider_id,
+        source_domain_id,
         &mapping,
         &profile,
         args.required("--profile-digest")?,
@@ -458,6 +515,7 @@ async fn run_descriptor(args: &Arguments) -> CliResult<u8> {
             scope,
         },
         offline,
+        principal_authority(&pool),
     )
     .await;
     pool.close().await;
@@ -468,6 +526,7 @@ async fn run_descriptor(args: &Arguments) -> CliResult<u8> {
                 "state": "prepared",
                 "run_id": prepared.pinned.descriptor().run_id,
                 "provider_id": prepared.pinned.descriptor().provider_id,
+                "source_domain_id": prepared.pinned.descriptor().source_domain_id,
                 "descriptor_digest": prepared.pinned.descriptor_digest(),
                 "report": prepared.report,
             }))?;
@@ -508,7 +567,7 @@ async fn run_apply(args: &Arguments) -> CliResult<u8> {
         .await
         .map_err(|_| "inventory_transfer:redis_connection_failed")?;
     let pool = connect_pool(4).await?;
-    let application = TransferApplication::new(pool.clone(), redis);
+    let application = TransferApplication::new(pool.clone(), redis, principal_authority(&pool));
     let result = application
         .apply(ApplyRequest {
             descriptor_bytes: &descriptor_bytes,

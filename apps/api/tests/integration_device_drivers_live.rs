@@ -102,7 +102,7 @@ fn export_request(prefix: &str, lookback: chrono::Duration) -> ExportRequest {
 /// channels so each family can assert its own expectation on top.
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
 async fn report_channels(
     driver: &dyn DeviceDriver,
@@ -123,7 +123,7 @@ async fn report_channels(
 
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
 async fn exercise_reads(
     driver: &dyn DeviceDriver,
@@ -185,7 +185,8 @@ async fn exercise_reads(
 
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_DVRIP_{HOST,USER,PASS}"]
-async fn live_dvrip_reads() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_dvrip_reads()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_DVRIP")?;
     let driver = dvrip_driver(host, user, pass);
     exercise_reads(&driver, "dvrip").await?;
@@ -199,7 +200,8 @@ async fn live_dvrip_reads() -> Result<(), Box<dyn std::error::Error + Send + Syn
 /// PTZ wiring is not asserted here, only that discovery reaches the device.
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_DVRIP_{HOST,USER,PASS}"]
-async fn live_dvrip_ptz_discovery() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_dvrip_ptz_discovery()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_DVRIP")?;
     let driver = dvrip_driver(host, user, pass);
     let channels = report_channels(&driver, "dvrip").await?;
@@ -218,9 +220,10 @@ async fn live_dvrip_ptz_discovery() -> Result<(), Box<dyn std::error::Error + Se
 #[ignore = "live device: set PIPING_LIVE_DVRIP_{HOST,USER,PASS}"]
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
-async fn live_dvrip_archive_download() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_dvrip_archive_download()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures_util::StreamExt as _;
 
     let (host, user, pass) = env_device("PIPING_LIVE_DVRIP")?;
@@ -268,7 +271,8 @@ async fn live_dvrip_archive_download() -> Result<(), Box<dyn std::error::Error +
 
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_DAHUA_{HOST,USER,PASS}"]
-async fn live_dahua_reads() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_dahua_reads()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_DAHUA")?;
     let driver = dahua_driver(host, user, pass);
     exercise_reads(&driver, "dahua").await?;
@@ -283,7 +287,8 @@ async fn live_dahua_reads() -> Result<(), Box<dyn std::error::Error + Send + Syn
 /// reaches the device and parses without failing the whole listing.
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_DAHUA_{HOST,USER,PASS}"]
-async fn live_dahua_ptz_discovery() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_dahua_ptz_discovery()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_DAHUA")?;
     let driver = dahua_driver(host, user, pass);
     let channels = report_channels(&driver, "dahua").await?;
@@ -293,7 +298,8 @@ async fn live_dahua_ptz_discovery() -> Result<(), Box<dyn std::error::Error + Se
 
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_HIK_{HOST,USER,PASS}"]
-async fn live_hikvision_reads() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_hikvision_reads()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_HIK")?;
     let driver = hikvision_driver(host, user, pass);
     exercise_reads(&driver, "hik").await?;
@@ -307,7 +313,8 @@ async fn live_hikvision_reads() -> Result<(), Box<dyn std::error::Error + Send +
 /// (empty `controlProtocol`).
 #[tokio::test]
 #[ignore = "live device: set PIPING_LIVE_HIK_{HOST,USER,PASS}"]
-async fn live_hikvision_ptz_discovery() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_hikvision_ptz_discovery()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, user, pass) = env_device("PIPING_LIVE_HIK")?;
     let driver = hikvision_driver(host, user, pass);
     let channels = report_channels(&driver, "hik").await?;
@@ -330,10 +337,10 @@ async fn live_hikvision_ptz_discovery() -> Result<(), Box<dyn std::error::Error 
 #[ignore = "live device: set PIPING_LIVE_DVRIP_{HOST,USER,PASS}"]
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
-async fn live_dvrip_archive_remuxes_to_mp4() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-{
+async fn requires_external_runtime_live_dvrip_archive_remuxes_to_mp4()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures_util::StreamExt as _;
     use piping_backend::contexts::device_management::application::remux::RemuxSource;
     use piping_backend::contexts::device_management::domain::ClipEncoding;
@@ -400,9 +407,10 @@ async fn live_dvrip_archive_remuxes_to_mp4() -> Result<(), Box<dyn std::error::E
 #[ignore = "live device: set PIPING_LIVE_HIK_{HOST,USER,PASS}"]
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
-async fn live_hikvision_export_download() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn requires_external_runtime_live_hikvision_export_download()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures_util::StreamExt as _;
 
     let (host, user, pass) = env_device("PIPING_LIVE_HIK")?;
@@ -440,9 +448,9 @@ async fn live_hikvision_export_download() -> Result<(), Box<dyn std::error::Erro
 #[ignore = "live device: set PIPING_LIVE_HIK_{HOST,USER,PASS}"]
 #[allow(
     clippy::print_stderr,
-    reason = "manual hardware suite: stderr is how the operator sees what the device actually answered. Excluded from the CI lane by name (--skip live_ in .gitlab-ci.yml), so this never prints in a pipeline"
+    reason = "operators need device stderr; tests with requires_external_runtime_ names are excluded from CI"
 )]
-async fn live_hikvision_export_remuxes_to_mp4()
+async fn requires_external_runtime_live_hikvision_export_remuxes_to_mp4()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use futures_util::StreamExt as _;
     use piping_backend::contexts::device_management::application::remux::RemuxSource;

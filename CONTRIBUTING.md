@@ -53,6 +53,29 @@ Use the `netbox`, `keycloak` or `demo` profile for the corresponding integration
 fixture. Configure private fixture credentials before running `make netbox-up`
 or `make keycloak-up`. Do not use `env/dev.env` for a deployed installation.
 
+### NetBox test matrix
+
+`make netbox-test` runs the seeded matrix. Its fixture comparisons check what
+was seeded in NetBox; they do not prove a round trip through Piping.
+
+```sh
+make netbox-test NETBOX_TEST_PROFILE=netbox-stock-site
+```
+
+This profile runs the Site round trip through the stock NetBox 4.7.1 webhook
+worker, the Piping API and its outbound worker. It builds the backend from this
+checkout. Use native Linux Docker at `/var/run/docker.sock`, system-installed
+Compose v2.24.4 or newer with Buildx, `jq`, and the workspace Rust toolchain.
+Have `postgres:18-alpine`, `redis:8.10.1` and the upstream NetBox 4.7.1 image
+pinned in `tests/compose/docker-compose.netbox-stock-site.yml` available locally.
+Building the backend has the normal Dockerfile build prerequisites.
+
+The test creates a fresh Compose project on a private bridge with no published
+ports or persistent volumes. It generates its own credentials, ignores
+`NETBOX_URL` and local installation state, and removes the containers, network
+and backend image it owns. The test prints the generated project name for
+identifying its resources if the process is forcibly killed.
+
 ## Checks and review
 
 Run the relevant checks for your change; `make check` is the combined local gate.

@@ -4,6 +4,14 @@ import { describe, expect, it, vi } from "vitest";
 import { TogglePill, TogglePillGroup } from "@/shared/ui-shared/TogglePill";
 
 describe("TogglePill", () => {
+  it("shows its responsive hint on keyboard focus", () => {
+    render(<TogglePill active={false} onClick={() => {}} title="Grid view" ariaLabel="Grid view">Grid</TogglePill>);
+    const button = screen.getByRole("button", { name: "Grid view" });
+    expect(button).not.toHaveAttribute("title");
+    fireEvent.focus(button);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Grid view");
+  });
+
   it("reflects active state via aria-pressed and fires onClick", () => {
     const onClick = vi.fn();
     render(

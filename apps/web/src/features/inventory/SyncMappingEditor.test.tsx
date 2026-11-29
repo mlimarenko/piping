@@ -1,31 +1,39 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AllPermissions } from "@/test/permissions";
-import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import { buildPermissions, PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
 import { changeAppLanguage } from "@/shared/i18n";
 import en from "@/shared/i18n/locales/en";
+import type { CurrentUser } from "@/features/auth/api";
 import type { MappingConfiguration } from "@/shared/api/types";
 import { ApiError } from "@/shared/api/client";
+import { notify } from "@/shared/lib/notifications";
+import { mappingConfigurationQueryKey } from "./sync-mapping-api";
 import SyncMappingEditor from "./SyncMappingEditor";
 
-const api = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn(), create: vi.fn(), providers: vi.fn(), operators: vi.fn(), suggest: vi.fn() }));
+const api = vi.hoisted(() => ({ get: vi.fn(), update: vi.fn(), create: vi.fn(), providers: vi.fn(), operators: vi.fn(), suggest: vi.fn(), nativeResource: vi.fn(), sourceResource: vi.fn(), sourceCatalogue: vi.fn(), sample: vi.fn(), preview: vi.fn(), boundPreview: vi.fn() }));
 vi.mock("./sync-api", async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), listProviders: api.providers }));
 vi.mock("./sync-mapping-api", async importOriginal => ({
   ...await importOriginal<Record<string, unknown>>(),
   getMappingConfiguration: api.get, updateMappingConfiguration: api.update, createMappingConfiguration: api.create,
   listOperators: api.operators,
   suggestReverse: api.suggest,
+  getSampleRecord: api.sample,
+  previewMapping: api.preview,
+  previewBoundSelection: api.boundPreview,
+  listLocalInventoryResources: api.nativeResource,
+  getSourceCatalogue: api.sourceCatalogue,
 }));
 vi.mock("@/shared/lib/notifications", () => ({ notify: vi.fn() }));
 
 const config: MappingConfiguration = {
   id: "mapping-1", logical_id: "logical-1", name: "Inventory pull", version: 1,
   is_latest: true, provider_id: "provider-1", target: { kind: "local_inventory" }, status: "active",
-  direction: "pull", conflict_mode: "netbox_wins", entity_mappings: [], created_at: "2026-01-01T00:00:00Z", in_flight_job_count: 0,
+  direction: "pull", conflict_mode: "source_wins", entity_mappings: [], created_at: "2026-01-01T00:00:00Z", in_flight_job_count: 0,
 };
 
 const configured: MappingConfiguration = { ...config, entity_mappings: [{
@@ -34,20 +42,33 @@ const configured: MappingConfiguration = { ...config, entity_mappings: [{
     forward_transform: { operator: "trim", args: { field: "name" } }, reverse_transform: null }],
 }] };
 
-function renderEditor(path = "/inventory/sync/mappings/mapping-1/edit", permissions?: PermissionsValue) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(<QueryClientProvider client={client}><AllPermissions>
+const PROVIDER_ID = "01a0f419-0000-4000-8000-000000000001";
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output aria-label="Current URL">{location.pathname}{location.search}{location.hash}</output>;
+}
+
+function renderEditor(
+  path = "/inventory/sync/mappings/mapping-1/edit",
+  permissions?: PermissionsValue,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
+  const withPermissions = (value?: PermissionsValue) => <QueryClientProvider client={client}><AllPermissions>
     <MemoryRouter initialEntries={["/inventory/sync/mappings", path]} initialIndex={1}>
-      <PermissionsContext.Provider value={permissions ?? { can: () => true, canAny: () => true, hasRole: () => true, roles: [], isAdmin: true }}>
+      <PermissionsContext.Provider value={value ?? { can: () => true, canAny: () => true, hasRole: () => true, roles: [], userId: null, scopeKey: "test:allow", isAdmin: true }}>
       <Routes>
         <Route path="/inventory/sync/mappings" element={<h1>Mapping list</h1>} />
         <Route path="/inventory/sync/:providerId/mappings" element={<h1>Mapping list</h1>} />
         <Route path="/inventory/sync/mappings/new" element={<SyncMappingEditor />} />
-        <Route path="/inventory/sync/mappings/:id/:mode" element={<SyncMappingEditor />} />
+        <Route path="/inventory/sync/:providerId/mappings/new" element={<SyncMappingEditor />} />
+        <Route path="/inventory/sync/mappings/:id/:mode" element={<><SyncMappingEditor /><LocationProbe /></>} />
       </Routes>
       </PermissionsContext.Provider>
     </MemoryRouter>
-  </AllPermissions></QueryClientProvider>);
+  </AllPermissions></QueryClientProvider>;
+  const { rerender } = render(withPermissions(permissions));
+  return { client, setPermissions: (value: PermissionsValue) => rerender(withPermissions(value)) };
 }
 
 beforeEach(async () => {
@@ -57,9 +78,167 @@ beforeEach(async () => {
   api.providers.mockResolvedValue({ items: [], total: 0 });
   api.update.mockResolvedValue({ ...config, id: "mapping-2", version: 2 });
   api.operators.mockResolvedValue([]);
+  api.nativeResource.mockResolvedValue({ resources: [
+    { sourceEntity: "dcim.devices", targetEntity: "Devices",
+      fields: [{ name: "name", fieldType: "string", required: true }, { name: "status", fieldType: "string", required: false }] },
+  ] });
+  api.sourceCatalogue.mockResolvedValue(sourceCatalogueFixture());
 });
 
 describe("SyncMappingEditor workbench", () => {
+  it("only observes bound VMs on demand from a fresh clean saved version and drops the old actor's result", async () => {
+    const ruleId = `${PROVIDER_ID}:2`;
+    const saved: MappingConfiguration = {
+      ...configured,
+      id: ruleId,
+      logical_id: PROVIDER_ID,
+      version: 2,
+      has_selection: true,
+      entity_mappings: [{
+        id: "vm-mapping", source_entity: "virtualization.virtual-machines",
+        target_entity: "piping.inventory.virtualmachine", enabled: true,
+        field_mappings: [{
+          id: "vm-name", source_field: "name", target_field: "name", enabled: true,
+          forward_transform: { operator: "identity", args: { field: "name" } }, reverse_transform: null,
+        }],
+      }],
+    };
+    const principal = (id: string, execute: boolean) => buildPermissions({
+      id, username: id, email: `${id}@example.test`, roles: ["inventory-editor"],
+      capabilities: [
+        { action: "READ", resourceType: "INVENTORY" },
+        { action: "UPDATE", resourceType: "INVENTORY" },
+        { action: "EXECUTE", resourceType: "INVENTORY" },
+      ],
+      uiCapabilities: execute ? [{ action: "EXECUTE", resourceType: "INVENTORY" }] : [],
+    });
+    api.get.mockResolvedValueOnce(saved).mockResolvedValue({ ...saved, is_latest: false });
+    let finish!: (page: unknown) => void;
+    api.boundPreview.mockReturnValueOnce(new Promise<unknown>((resolve) => { finish = resolve; }));
+    const { setPermissions } = renderEditor(
+      `/inventory/sync/mappings/${PROVIDER_ID.toUpperCase()}:002/edit`,
+      principal("first-editor", false),
+    );
+    const action = { name: /preview visible bound VMs/i };
+    await screen.findByRole("textbox", { name: /configuration name/i });
+    expect(screen.queryByRole("button", action)).not.toBeInTheDocument();
+    setPermissions(principal("first-editor", true));
+    await screen.findByRole("button", action);
+    const name = screen.getByRole("textbox", { name: /configuration name/i });
+    fireEvent.click(screen.getByRole("treeitem", { name: /name/ }));
+    expect(api.boundPreview).not.toHaveBeenCalled();
+
+    fireEvent.change(name, { target: { value: "Unsaved name" } });
+    expect(screen.queryByRole("button", action)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /save as v3/i })).toBeEnabled();
+    expect(api.boundPreview).not.toHaveBeenCalled();
+    fireEvent.change(name, { target: { value: saved.name } });
+    fireEvent.click(await screen.findByRole("button", action));
+    expect(api.boundPreview).toHaveBeenCalledExactlyOnceWith(
+      ruleId, { limit: 25, offset: 0 }, expect.any(AbortSignal),
+    );
+    const signal: unknown = api.boundPreview.mock.calls[0]?.[2];
+    if (!(signal instanceof AbortSignal)) throw new Error("Expected an AbortSignal");
+    setPermissions(principal("second-editor", true));
+    expect(signal.aborted).toBe(true);
+    await act(async () => finish({
+      scope: "visible_bound_virtual_machines", mapping_version: ruleId, limit: 25, offset: 0,
+      total: 1, items: [{
+        local_id: "first-editors-visible-vm", outcome: "included", reason: { reason: "unfiltered" },
+      }],
+    }));
+    await screen.findByRole("heading", { name: "Inventory pull v2" });
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.get).toHaveBeenLastCalledWith(ruleId, expect.any(AbortSignal));
+    expect(screen.queryByText("first-editors-visible-vm")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", action)).not.toBeInTheDocument();
+    expect(api.boundPreview).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the reverse disclosure focusable in read-only mode without enabling edits", async () => {
+    const entity = configured.entity_mappings[0];
+    if (!entity || !entity.field_mappings[0]) throw new Error("Expected configured field mapping");
+    api.get.mockResolvedValue({ ...configured, entity_mappings: [{ ...entity, field_mappings: [{
+      ...entity.field_mappings[0],
+      reverse_transform: { operator: "concat", canonical_json: '{"op":"concat","args":[1,2]}' },
+    }] }] });
+    renderEditor("/inventory/sync/mappings/mapping-1/readonly");
+    fireEvent.click(await screen.findByRole("treeitem", { name: /name/ }));
+    const disclosure = screen.getByRole("button", { name: /reverse transform/i });
+    expect(disclosure).toBeEnabled();
+    disclosure.focus();
+    expect(disclosure).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: /operator.*forward/i })).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: /field path/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: en.sync.mapping.clearReverse })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: en.sync.mapping.suggestReverse })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /save as/i })).not.toBeInTheDocument();
+    expect(screen.getByText(en.sync.mapping.savedExpressionNotEditable)).toBeInTheDocument();
+    fireEvent.click(disclosure);
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(en.sync.mapping.savedExpressionNotEditable)).not.toBeInTheDocument();
+    fireEvent.click(disclosure);
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(en.sync.mapping.savedExpressionNotEditable)).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("tab", { name: en.sync.mapping.tabSettings }), { key: "Enter" });
+    expect(screen.getByRole("switch", { name: en.sync.mapping.entityEnabled })).toBeDisabled();
+    expect(api.update).not.toHaveBeenCalled();
+    expect(api.suggest).not.toHaveBeenCalled();
+  });
+
+  it("preserves opaque nested concat and its large integer through JSON wire steps and preview", async () => {
+    const canonical = '{"op":"concat","args":[{"field":"name"},{"op":"upper","args":[{"field":"status"}]},{"literal":9007199254740993}]}';
+    const expression = { operator: "concat" as const, canonical_json: canonical };
+    const entity = configured.entity_mappings[0];
+    if (!entity || !entity.field_mappings[0]) throw new Error("Expected configured field mapping");
+    const saved: MappingConfiguration = { ...configured, entity_mappings: [{ ...entity, field_mappings: [
+      { ...entity.field_mappings[0], forward_transform: expression, reverse_transform: expression },
+      { id: "field-2", source_field: "status", target_field: "status", enabled: true, forward_transform: { operator: "trim", args: { field: "status" } }, reverse_transform: null },
+    ] }] };
+    api.get.mockResolvedValue(JSON.parse(JSON.stringify(saved)));
+    api.sample.mockResolvedValue({ name: "old", status: " active " });
+    api.preview.mockResolvedValue({ result: {}, errors: [], warnings: [] });
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: /name/ }));
+    expect(screen.getAllByText("concat")).toHaveLength(2);
+    expect(screen.getAllByText(en.sync.mapping.savedExpressionNotEditable)).toHaveLength(2);
+    expect(screen.queryByText("identity")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("treeitem", { name: /status/ }));
+    fireEvent.change(screen.getByRole("textbox", { name: /field path/i }), { target: { value: "name" } });
+    fireEvent.keyDown(screen.getByRole("tab", { name: en.sync.mapping.tabPreview }), { key: "Enter" });
+    await waitFor(() => expect(api.preview).toHaveBeenCalledWith(expect.objectContaining({
+      entity_mappings: [expect.objectContaining({ field_mappings: [
+        expect.objectContaining({ forward_transform: expression, reverse_transform: expression }),
+        expect.objectContaining({ forward_transform: { operator: "trim", args: { field: "name" } } }),
+      ] })],
+    }), { name: "old", status: " active " }, expect.any(AbortSignal)));
+    const sent = JSON.parse(JSON.stringify(api.preview.mock.calls[0]?.[0]));
+    expect(sent.entity_mappings[0].field_mappings[0].forward_transform.canonical_json).toBe(canonical);
+    expect(sent.entity_mappings[0].field_mappings[0].reverse_transform.canonical_json).toBe(canonical);
+  });
+
+  it("previews the edited expression without saving a mapping version", async () => {
+    api.get.mockResolvedValue(configured);
+    api.sample.mockResolvedValue({ name: "old", status: "  active  " });
+    api.preview.mockResolvedValue({ result: { Devices: { name: "active" } }, errors: [], warnings: [] });
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: /name/ }));
+    expect(api.nativeResource).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox", { name: /field path/i }), { target: { value: "status" } });
+    fireEvent.keyDown(screen.getByRole("tab", { name: en.sync.mapping.tabPreview }), { key: "Enter" });
+    await waitFor(() => expect(api.preview).toHaveBeenCalledWith(expect.objectContaining({
+      source_provider_id: configured.provider_id,
+      entity_mappings: [expect.objectContaining({ field_mappings: [
+        expect.objectContaining({ forward_transform: { operator: "trim", args: { field: "status" } } }),
+      ] })],
+    }), { name: "old", status: "  active  " }, expect.any(AbortSignal)));
+    expect(screen.getByText(en.sync.mapping.samplePreviewScope)).toBeInTheDocument();
+    expect(api.sourceCatalogue).not.toHaveBeenCalled();
+    expect(api.nativeResource).toHaveBeenCalledWith();
+    expect(api.update).not.toHaveBeenCalled();
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("exposes only persisted entity settings (readonly: %s)", async readonly => {
     const saved: MappingConfiguration = { ...configured, id: "mapping-2", version: 2,
       entity_mappings: configured.entity_mappings.map(entity => ({ ...entity, enabled: false })) };
@@ -109,7 +288,7 @@ describe("SyncMappingEditor workbench", () => {
     fireEvent.click(screen.getByRole("combobox", { name: /direction/i }));
     fireEvent.click(screen.getByRole("option", { name: en.sync.mapping.directionPush }));
     fireEvent.click(screen.getByRole("combobox", { name: /conflict mode/i }));
-    fireEvent.click(screen.getByRole("option", { name: en.sync.mapping.conflictLocalWins }));
+    fireEvent.click(screen.getByRole("option", { name: en.sync.mapping.conflictTargetWins }));
     fireEvent.click(screen.getByRole("treeitem", { name: /name/ }));
     fireEvent.change(screen.getByRole("textbox", { name: /field path/i }), { target: { value: "unsaved.field" } });
     fireEvent.click(screen.getByRole("button", { name: en.cancel }));
@@ -118,13 +297,13 @@ describe("SyncMappingEditor workbench", () => {
     await screen.findByRole("link", { name: en.edit });
     expect(screen.getByRole("heading", { name: "Inventory pull v1" })).toBeInTheDocument();
     expect(screen.getByText(en.sync.mapping.directionPull, { selector: "dd" })).toBeInTheDocument();
-    expect(screen.getByText(en.sync.mapping.conflictRemoteWins, { selector: "dd" })).toBeInTheDocument();
+    expect(screen.getByText(en.sync.mapping.conflictSourceWins, { selector: "dd" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("treeitem", { name: /name/ }));
     expect(screen.getByRole("textbox", { name: /field path/i })).toHaveValue("name");
     fireEvent.click(screen.getByRole("link", { name: en.edit }));
     expect(await screen.findByRole("textbox", { name: /configuration name/i })).toHaveValue("Inventory pull");
     expect(screen.getByRole("combobox", { name: /direction/i })).toHaveTextContent(en.sync.mapping.directionPull);
-    expect(screen.getByRole("combobox", { name: /conflict mode/i })).toHaveTextContent(en.sync.mapping.conflictRemoteWins);
+    expect(screen.getByRole("combobox", { name: /conflict mode/i })).toHaveTextContent(en.sync.mapping.conflictSourceWins);
     fireEvent.click(screen.getByRole("treeitem", { name: /name/ }));
     expect(screen.getByRole("textbox", { name: /field path/i })).toHaveValue("name");
     expect(api.update).not.toHaveBeenCalled();
@@ -134,7 +313,7 @@ describe("SyncMappingEditor workbench", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     function PermissionHarness() {
       const [allowed, setAllowed] = useState(true);
-      return <PermissionsContext.Provider value={{ can: () => allowed, canAny: () => allowed, hasRole: () => false, roles: [], isAdmin: allowed }}>
+      return <PermissionsContext.Provider value={{ can: () => allowed, canAny: () => allowed, hasRole: () => false, roles: [], userId: null, scopeKey: `test:allowed:${String(allowed)}`, isAdmin: allowed }}>
         <button onClick={() => setAllowed(value => !value)}>Toggle permission</button>
         <SyncMappingEditor />
       </PermissionsContext.Provider>;
@@ -161,7 +340,7 @@ describe("SyncMappingEditor workbench", () => {
       <Routes><Route path="/inventory/sync/mappings/:id/:mode" element={<RouteHarness />} /></Routes>
     </MemoryRouter></AllPermissions></QueryClientProvider>);
     fireEvent.change(await screen.findByRole("textbox", { name: /configuration name/i }), { target: { value: "Keep valid edits" } });
-    act(() => client.setQueryData(["sync", "mapping-configuration", "mapping-1"], { ...config, name: "Refreshed server name" }));
+    act(() => client.setQueryData(mappingConfigurationQueryKey("mapping-1", "test:allow-all"), { ...config, name: "Refreshed server name" }));
     expect(screen.getByRole("textbox", { name: /configuration name/i })).toHaveValue("Keep valid edits");
     fireEvent.click(screen.getByRole("button", { name: "Other mapping" }));
     expect(await screen.findByRole("heading", { name: "Other mapping v1" })).toBeInTheDocument();
@@ -211,6 +390,8 @@ describe("SyncMappingEditor workbench", () => {
     renderEditor();
     await screen.findByRole("alert");
     expectPageOwner();
+    expect(screen.getByText(en.notFound.title)).toBeInTheDocument();
+    expect(screen.queryByText(/returned an object instead of string/)).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: /configuration name/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /save as/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: en.sync.mapping.backToList }));
@@ -228,7 +409,7 @@ describe("SyncMappingEditor workbench", () => {
     expect(screen.queryByRole("textbox", { name: /configuration name/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /save as/i })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: en.sync.mapping.editLatest })).toHaveAttribute("href", "/inventory/sync/mappings/mapping-1/edit?context=inventory#fields");
-    expect(screen.getByRole("link", { name: en.sync.mapping.backToList })).toHaveAttribute("href", "/inventory/sync/provider-1/mappings?context=inventory#fields");
+    expect(screen.getByRole("link", { name: en.sync.mapping.backToList })).toHaveAttribute("href", "/inventory/sync/mappings?context=inventory#fields");
     fireEvent.click(screen.getByRole("treeitem", { name: /name/ }));
     expect(await screen.findByRole("tab", { name: en.sync.mapping.tabPreview })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: en.sync.mapping.addEntity })).not.toBeInTheDocument();
@@ -238,7 +419,7 @@ describe("SyncMappingEditor workbench", () => {
   });
 
   it("uses read-only detail for an edit URL without update permission", async () => {
-    renderEditor(undefined, { can: () => false, canAny: () => false, hasRole: () => false, roles: [], isAdmin: false });
+    renderEditor(undefined, { can: () => false, canAny: () => false, hasRole: () => false, roles: [], userId: null, scopeKey: "test:deny", isAdmin: false });
     await screen.findByRole("heading", { level: 1, name: "Inventory pull v1" });
     expect(screen.getByText("provider-1", { selector: "dd" })).toBeInTheDocument();
     expect(screen.queryByRole("textbox", { name: /configuration name/i })).not.toBeInTheDocument();
@@ -281,7 +462,7 @@ describe("SyncMappingEditor workbench", () => {
     fireEvent.click(screen.getByRole("button", { name: /save as v2/i }));
     await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
     expect(api.update).toHaveBeenCalledWith(config.id, {
-      name: "Updated mapping", direction: "pull", conflict_mode: "netbox_wins", entity_mappings: [],
+      name: "Updated mapping", direction: "pull", conflict_mode: "source_wins", entity_mappings: [],
     });
   });
 
@@ -352,7 +533,7 @@ describe("SyncMappingEditor workbench", () => {
     fireEvent.keyDown(settingsTab, { key: "Enter" });
     for (const control of screen.getAllByRole("switch")) expect(control).toBeDisabled();
     expect(api.update).toHaveBeenCalledWith(current.id, {
-      name: "Snapshot A", direction: "pull", conflict_mode: "netbox_wins", entity_mappings: current.entity_mappings,
+      name: "Snapshot A", direction: "pull", conflict_mode: "source_wins", entity_mappings: current.entity_mappings,
     });
     act(() => { resolveSave(saved); });
     await screen.findByRole("heading", { name: "Snapshot A v2" });
@@ -406,7 +587,7 @@ describe("SyncMappingEditor workbench", () => {
     });
     expect(screen.queryByRole("combobox", { name: /operator.*reverse/i })).not.toBeInTheDocument();
     expect(api.update).toHaveBeenCalledWith(configured.id, {
-      name: configured.name, direction: "pull", conflict_mode: "netbox_wins", entity_mappings: configured.entity_mappings,
+      name: configured.name, direction: "pull", conflict_mode: "source_wins", entity_mappings: configured.entity_mappings,
     });
     act(() => { resolveSave(saved); });
     await screen.findByRole("heading", { name: "Inventory pull v2" });
@@ -504,7 +685,7 @@ describe("SyncMappingEditor workbench", () => {
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`save as v${nextVersion}`, "i") }));
     await waitFor(() => expect(api.update).toHaveBeenCalledTimes(2));
     expect(api.update).toHaveBeenLastCalledWith(outcome === "success" ? saved.id : configured.id, {
-      name: "Saved A", direction: "pull", conflict_mode: "netbox_wins", entity_mappings: configured.entity_mappings,
+      name: "Saved A", direction: "pull", conflict_mode: "source_wins", entity_mappings: configured.entity_mappings,
     });
     await screen.findByRole("heading", { name: `Saved A v${nextVersion}` });
   });
@@ -526,7 +707,7 @@ describe("SyncMappingEditor workbench", () => {
     fireEvent.change(name, { target: { value: "Attempted B" } });
     expect(name).toHaveValue("Created A");
     expect(api.create).toHaveBeenCalledWith({ logical_id: expect.any(String), name: "Created A", provider_id: "provider-1",
-      target: { kind: "local_inventory" }, direction: "pull", conflict_mode: "netbox_wins", entity_mappings: [] });
+      target: { kind: "local_inventory" }, direction: "pull", conflict_mode: "source_wins", entity_mappings: [] });
     act(() => { resolveSave(saved); });
     await screen.findByRole("heading", { name: "Created A v1" });
     expect(name).toBeEnabled();
@@ -581,5 +762,440 @@ describe("SyncMappingEditor workbench", () => {
     expect(screen.queryByRole("textbox", { name: /configuration name/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /save as/i })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: en.sync.mapping.editLatest })).toBeInTheDocument();
+  });
+
+  it("opens the version-conflict dialog from the API conflict payload", async () => {
+    api.get.mockResolvedValue(configured);
+    api.update.mockRejectedValue(new ApiError({
+      status: 409,
+      message: "Value already exists",
+      details: { latest_version: 4, latest_id: "mapping-4", saved_by: "operator", saved_at: "2026-11-16T09:30:00Z" },
+    }));
+    renderEditor();
+    await screen.findByRole("textbox", { name: /configuration name/i });
+    fireEvent.click(screen.getByRole("button", { name: /save as v2/i }));
+    await screen.findByRole("heading", { name: en.sync.mapping.conflictTitle });
+    expect(screen.getByRole("button", { name: /view changes in v4/i })).toBeInTheDocument();
+    expect(notify).not.toHaveBeenCalledWith("error", en.sync.mapping.saveFailed);
+  });
+
+  it("reports a conflict without a version payload as a failed save instead of throwing", async () => {
+    api.get.mockResolvedValue(configured);
+    api.update.mockRejectedValue(new ApiError({ status: 409, message: "Value already exists" }));
+    renderEditor();
+    await screen.findByRole("textbox", { name: /configuration name/i });
+    fireEvent.click(screen.getByRole("button", { name: /save as v2/i }));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", en.sync.mapping.saveFailed));
+    expect(screen.queryByRole("heading", { name: en.sync.mapping.conflictTitle })).not.toBeInTheDocument();
+  });
+});
+
+function sourceCatalogueFixture(overrides: Record<string, unknown> = {}) {
+  return {
+    coverage: "complete",
+    ruleApplied: false,
+    resources: [{ entity: "dcim.devices", operations: ["read_page"], unmappedOperations: [], fields: [
+      { name: "name", value: { kind: "scalar", scalar: "text" }, required: true, nullable: false, readOnly: false, unit: undefined, description: "" },
+      { name: "status.value", value: { kind: "scalar", scalar: "text" }, required: false, nullable: true, readOnly: false, unit: undefined, description: "" },
+      { name: "primary_ip4.address", value: { kind: "relation", target: "ipam.ip-addresses", cardinality: "one" }, required: false, nullable: true, readOnly: true, unit: undefined, description: "" },
+      { name: "serial", value: { kind: "scalar", scalar: "text" }, required: false, nullable: true, readOnly: false, unit: undefined, description: "" },
+    ] }],
+    capabilities: [{ entity: "dcim.devices", operations: ["read_page"], fields: ["name", "status", "primary_ip4"] }],
+    ...overrides,
+  };
+}
+
+describe("SyncMappingEditor source catalogue consumer", () => {
+  it("updates the create mapping hint from the current forward draft without gating Save", async () => {
+    const target = "piping.inventory.site";
+    const field = configured.entity_mappings[0]!.field_mappings[0]!;
+    api.get.mockResolvedValue({
+      ...config,
+      entity_mappings: [{
+        id: "site", source_entity: "dcim.sites", target_entity: target, enabled: true,
+        field_mappings: [{
+          ...field, source_field: "shipping_address", target_field: "physical_address",
+          forward_transform: { operator: "literal", args: { value: "Address" } },
+        }],
+      }, {
+        id: "disabled-other-site", source_entity: "other.sites", target_entity: target, enabled: false,
+        field_mappings: [{ ...field, id: "other-field", target_field: "shipping_address" }],
+      }],
+    });
+    api.nativeResource.mockResolvedValue({
+      resources: [{
+        sourceEntity: "dcim.sites", targetEntity: target,
+        fields: [
+          { name: "physical_address", fieldType: "text", required: true },
+          { name: "shipping_address", fieldType: "text", required: true },
+          { name: "tags", fieldType: "textarray", required: false },
+          { name: "region", fieldType: "uuid", required: false },
+        ],
+      }],
+    });
+    const source = sourceCatalogueFixture();
+    api.sourceCatalogue.mockResolvedValue({
+      ...source,
+      resources: [{ ...source.resources[0], entity: "dcim.sites" }],
+      capabilities: [{ entity: "dcim.sites", operations: ["read_page"], fields: ["name"] }],
+    });
+    renderEditor();
+    const name = await screen.findByRole("textbox", { name: /configuration name/i });
+    fireEvent.change(name, { target: { value: "Site rule draft" } });
+    const hint = `Cannot create a new object of type ${target} until these fields are mapped: shipping_address.`;
+    expect(await screen.findByText(hint)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /save as v2/i })).toBeEnabled();
+
+    const direction = screen.getByRole("combobox", { name: en.sync.mapping.directionLabel });
+    fireEvent.click(direction);
+    fireEvent.click(screen.getByRole("option", { name: en.sync.mapping.directionPush }));
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+    fireEvent.click(direction);
+    fireEvent.click(screen.getByRole("option", { name: en.sync.mapping.directionBidirectional }));
+    expect(await screen.findByText(hint)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("treeitem", { name: "dcim.sites" }));
+    fireEvent.change(screen.getByLabelText(/source field/i), {
+      target: { value: "name" },
+    });
+    fireEvent.change(screen.getByLabelText(/target field/i), {
+      target: { value: "shipping_address" },
+    });
+    const addField = screen.getAllByRole("button", { name: en.sync.mapping.addField })
+      .find((button) => button.textContent?.includes(en.sync.mapping.addField))!;
+    await waitFor(() => expect(addField).toBeEnabled());
+    fireEvent.click(addField);
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /save as v2/i })).toBeEnabled();
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("does not count a disabled field or retain the create mapping hint after a denied refresh", async () => {
+    const entity = configured.entity_mappings[0]!;
+    api.get.mockResolvedValue({
+      ...configured, entity_mappings: [{
+        ...entity, field_mappings: [{ ...entity.field_mappings[0]!, enabled: false }],
+      }],
+    });
+    const { client } = renderEditor();
+    fireEvent.change(await screen.findByRole("textbox", { name: /configuration name/i }), {
+      target: { value: "Rule with unknown requirements" },
+    });
+    expect(await screen.findByText(
+      "Cannot create a new object of type Devices until these fields are mapped: name.",
+    )).toBeInTheDocument();
+    api.nativeResource.mockRejectedValue(new ApiError({ status: 403, message: "forbidden" }));
+    await client.refetchQueries({ queryKey: ["sync", "local-inventory-resources"] });
+    expect(await screen.findByText(
+      "Could not check which fields are required to create a new object of type Devices.",
+    )).toBeInTheDocument();
+    expect(screen.queryByText(/Cannot create a new object/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /save as v2/i }));
+    await waitFor(() => expect(api.update).toHaveBeenCalledTimes(1));
+  });
+
+  it("hides cached native fields and models when only object read remains", async () => {
+    api.get.mockResolvedValue({
+      ...configured, entity_mappings: [{ ...configured.entity_mappings[0]!, field_mappings: [] }],
+    });
+    const principal: CurrentUser = {
+      id: "editor", username: "editor", email: "editor@example.test", roles: ["inventory-editor"],
+      capabilities: [
+        { action: "READ", resourceType: "INVENTORY" },
+        { action: "UPDATE", resourceType: "INVENTORY" },
+      ],
+    };
+    const collectionRead = { action: "READ", resourceType: "INVENTORY" } as const;
+    const canReadCollection = buildPermissions({
+      ...principal, uiCapabilities: [collectionRead],
+    });
+    const canReadObject = buildPermissions({
+      ...principal, uiCapabilities: [],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+    const { setPermissions } = renderEditor(undefined, canReadCollection, client);
+    const name = await screen.findByRole("textbox", { name: /configuration name/i });
+    fireEvent.change(name, { target: { value: "Unsaved rule" } });
+    const hint = /Cannot create a new object of type Devices.*name/;
+    expect(await screen.findByText(hint)).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole("button", { name: en.sync.mapping.addEntity })[0]!);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox", { name: /target entity/i })).toBeEnabled();
+    setPermissions(canReadObject);
+
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+    expect(screen.getByText(/Could not check which fields are required/)).toBeInTheDocument();
+    expect(within(dialog).getByText(en.sync.mapping.catalogLoadFailed)).toBeInTheDocument();
+    expect(within(dialog).queryByRole("combobox", { name: /target entity/i })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: en.add })).toBeDisabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: en.cancel }));
+    expect(name).toHaveValue("Unsaved rule");
+    expect(await screen.findByRole("button", { name: /save as v2/i })).toBeEnabled();
+  });
+
+  it("proposes source fields from the provider catalogue and target fields from the native one", async () => {
+    api.get.mockResolvedValue(configured);
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+    const source = document.getElementById("sync-mapping-source-field-suggestions");
+    const target = document.getElementById("sync-mapping-target-field-suggestions");
+    await waitFor(() => {
+      // Only granted roots are proposed; the declared-but-ungranted field is not.
+      expect(Array.from(source?.querySelectorAll("option") ?? []).map(option => option.value))
+        .toEqual(["name", "status.value", "primary_ip4.address"]);
+    });
+    expect(Array.from(target?.querySelectorAll("option") ?? []).map(option => option.value))
+      .toEqual(["name", "status"]);
+    // The declared source field facts are shown as text, not as a colour or a guess.
+    fireEvent.change(document.getElementById("sync-mapping-source-field") as HTMLInputElement, {
+      target: { value: "primary_ip4.address" },
+    });
+    expect(
+      screen.getByText(
+        /relation → ipam\.ip-addresses \(one\) · nullable · read-only/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("never derives the target path from the source path", async () => {
+    api.get.mockResolvedValue(configured);
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+    const source = document.getElementById("sync-mapping-source-field") as HTMLInputElement;
+    const target = document.getElementById("sync-mapping-target-field") as HTMLInputElement;
+    fireEvent.change(source, { target: { value: "primary_ip4.address" } });
+    expect(target).toHaveValue("");
+    const addField = screen
+      .getAllByRole("button", { name: en.sync.mapping.addField })
+      .find((button) => button.textContent?.includes(en.sync.mapping.addField))!;
+    expect(addField).toBeDisabled();
+    fireEvent.change(target, { target: { value: "primary_ip4_address" } });
+    await waitFor(() => expect(addField).toBeEnabled());
+  });
+
+
+  it("resolves target fields from the saved target model, not from the source entity", async () => {
+    // dcim.cables is not in the native catalogue; its target model is devices.
+    const mapping: MappingConfiguration = { ...config, entity_mappings: [{
+      id: "entity-cables", source_entity: "dcim.cables", target_entity: "Devices", enabled: true, field_mappings: [],
+    }] };
+    api.get.mockResolvedValue(mapping);
+    api.nativeResource.mockResolvedValue({ resources: [
+      { sourceEntity: "dcim.cables", targetEntity: "cables",
+        fields: [{ name: "label", fieldType: "string", required: true }] },
+      { sourceEntity: "dcim.devices", targetEntity: "Devices",
+        fields: [{ name: "name", fieldType: "string", required: true }, { name: "status", fieldType: "string", required: false }] },
+    ] });
+    api.sourceCatalogue.mockResolvedValue({
+      coverage: "complete", ruleApplied: false,
+      resources: [{ entity: "dcim.cables", operations: ["read_page"], unmappedOperations: [], fields: [
+        { name: "label", value: { kind: "scalar", scalar: "text" }, required: true, nullable: false, readOnly: false, unit: undefined, description: "" },
+      ] }],
+      capabilities: [{ entity: "dcim.cables", operations: ["read_page"], fields: ["label"] }],
+    });
+
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.cables" }));
+    const target = document.getElementById("sync-mapping-target-field-suggestions");
+    await waitFor(() => {
+      expect(Array.from(target?.querySelectorAll("option") ?? []).map(option => option.value))
+        .toEqual(["name", "status"]);
+    });
+    const source = document.getElementById("sync-mapping-source-field-suggestions");
+    expect(Array.from(source?.querySelectorAll("option") ?? []).map(option => option.value))
+      .toEqual(["label"]);
+  });
+
+  it("states unknown target metadata instead of falling back to the source catalogue", async () => {
+    const mapping: MappingConfiguration = { ...config, entity_mappings: [{
+      id: "entity-unknown", source_entity: "dcim.devices", target_entity: "not_a_native_model", enabled: true, field_mappings: [],
+    }] };
+    api.get.mockResolvedValue(mapping);
+
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+    expect(await screen.findByText(en.sync.mapping.targetMetadataUnknown)).toBeInTheDocument();
+    const target = document.getElementById("sync-mapping-target-field-suggestions");
+    expect(Array.from(target?.querySelectorAll("option") ?? [])).toHaveLength(0);
+  });
+
+  it("refuses a declared field that the effective capability does not grant", async () => {
+    api.get.mockResolvedValue(configured);
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+
+    // "serial" is declared in metadata but not in the granted roots.
+    fireEvent.change(document.getElementById("sync-mapping-source-field") as HTMLInputElement, {
+      target: { value: "serial" },
+    });
+    fireEvent.change(document.getElementById("sync-mapping-target-field") as HTMLInputElement, {
+      target: { value: "serial" },
+    });
+    expect(
+      await screen.findByText(en.sync.mapping.sourceFieldNotPermitted.replace("{{field}}", "serial")),
+    ).toBeInTheDocument();
+    const addField = screen
+      .getAllByRole("button", { name: en.sync.mapping.addField })
+      .find((button) => button.textContent?.includes(en.sync.mapping.addField))!;
+    expect(addField).toBeDisabled();
+  });
+
+  it("authorises a nested path whose root the capability grants", async () => {
+    api.get.mockResolvedValue(configured);
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+
+    fireEvent.change(document.getElementById("sync-mapping-source-field") as HTMLInputElement, {
+      target: { value: "primary_ip4.address" },
+    });
+    fireEvent.change(document.getElementById("sync-mapping-target-field") as HTMLInputElement, {
+      target: { value: "primary_ip4_address" },
+    });
+    const addField = screen
+      .getAllByRole("button", { name: en.sync.mapping.addField })
+      .find((button) => button.textContent?.includes(en.sync.mapping.addField))!;
+    await waitFor(() => expect(addField).toBeEnabled());
+    expect(screen.queryByText(en.sync.mapping.sourceFieldNotPermitted.replace("{{field}}", "primary_ip4")))
+      .not.toBeInTheDocument();
+  });
+
+  it("does not treat a failed capability read as permission to author", async () => {
+    api.get.mockResolvedValue(configured);
+    api.sourceCatalogue.mockRejectedValue(new ApiError({ status: 403, message: "forbidden" }));
+    renderEditor();
+    fireEvent.click(await screen.findByRole("treeitem", { name: "dcim.devices" }));
+
+    expect(await screen.findByText(en.sync.mapping.sourceCapabilityUnavailable)).toBeInTheDocument();
+    fireEvent.change(document.getElementById("sync-mapping-source-field") as HTMLInputElement, {
+      target: { value: "name" },
+    });
+    fireEvent.change(document.getElementById("sync-mapping-target-field") as HTMLInputElement, {
+      target: { value: "name" },
+    });
+    const addField = screen
+      .getAllByRole("button", { name: en.sync.mapping.addField })
+      .find((button) => button.textContent?.includes(en.sync.mapping.addField))!;
+    expect(addField).toBeDisabled();
+  });
+
+  it("renders one in-flight job as a singular sentence", async () => {
+    api.get.mockResolvedValue({ ...configured, in_flight_job_count: 1 });
+    renderEditor();
+    expect(await screen.findByText("1 sync job is running on v1. Saving creates a new version; in-flight jobs continue."))
+      .toBeInTheDocument();
+  });
+
+  it("does not promise a save in a read-only in-flight banner", async () => {
+    api.get.mockResolvedValue({ ...configured, in_flight_job_count: 2 });
+    renderEditor("/inventory/sync/mappings/mapping-1/readonly");
+    expect(await screen.findByText("2 sync jobs are running on v1; in-flight jobs continue."))
+      .toBeInTheDocument();
+    expect(screen.queryByText(/Saving creates a new version/)).not.toBeInTheDocument();
+  });
+});
+
+describe("SyncMappingEditor list origin", () => {
+  it("returns to the scoped rules list that opened the editor, keeping filters and hash", async () => {
+    renderEditor(
+      `/inventory/sync/mappings/mapping-1/readonly?provider=${PROVIDER_ID}&ruleSearch=inv&ruleDirection=pull#fields`,
+    );
+    await screen.findByRole("heading", { level: 1, name: "Inventory pull v1" });
+
+    const back = screen.getByRole("link", { name: en.sync.mapping.backToList });
+    expect(back).toHaveAttribute(
+      "href",
+      `/inventory/sync/${PROVIDER_ID}/mappings?ruleSearch=inv&ruleDirection=pull#fields`,
+    );
+    expect(screen.getByRole("link", { name: /^edit$/i })).toHaveAttribute(
+      "href",
+      `/inventory/sync/mappings/mapping-1/edit?provider=${PROVIDER_ID}&ruleSearch=inv&ruleDirection=pull#fields`,
+    );
+    fireEvent.click(back);
+    expect(screen.getByRole("heading", { name: "Mapping list" })).toBeInTheDocument();
+  });
+
+  it("does not build a list path from a provider value that is not a sync id", async () => {
+    renderEditor("/inventory/sync/mappings/mapping-1/readonly?provider=..%2F..%2Fevil&context=list");
+    await screen.findByRole("heading", { level: 1, name: "Inventory pull v1" });
+
+    const back = screen.getByRole("link", { name: en.sync.mapping.backToList });
+    expect(back).toHaveAttribute("href", "/inventory/sync/mappings?provider=..%2F..%2Fevil&context=list");
+    expect(back.getAttribute("href")).not.toContain("/inventory/sync/../");
+  });
+
+  it("keeps the originating list query when a new version is saved", async () => {
+    renderEditor(`/inventory/sync/mappings/mapping-1/edit?provider=${PROVIDER_ID}&ruleSearch=inv`);
+    await screen.findByRole("textbox", { name: /configuration name/i });
+
+    fireEvent.click(screen.getByRole("button", { name: /save as v2/i }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Current URL")).toHaveTextContent(
+        `/inventory/sync/mappings/mapping-2/edit?provider=${PROVIDER_ID}&ruleSearch=inv`,
+      ),
+    );
+  });
+
+  it("carries the source scope from the scoped create route into the saved version", async () => {
+    const created = { ...config, id: "mapping-2", version: 1, name: "Created from source" };
+    api.create.mockResolvedValue(created);
+    renderEditor(`/inventory/sync/${PROVIDER_ID}/mappings/new`);
+
+    fireEvent.change(screen.getByRole("textbox", { name: /configuration name/i }), {
+      target: { value: "Created from source" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Current URL")).toHaveTextContent(
+        `/inventory/sync/mappings/mapping-2/edit?provider=${PROVIDER_ID}`,
+      ),
+    );
+  });
+
+  it("links the in-flight banner to the source runs, not to a version job list", async () => {
+    api.get.mockResolvedValue({ ...config, provider_id: PROVIDER_ID, in_flight_job_count: 2 });
+    renderEditor(`/inventory/sync/mappings/mapping-1/readonly?provider=${PROVIDER_ID}&ruleSearch=inv`);
+    await screen.findByText("2 sync jobs are running on v1; in-flight jobs continue.");
+
+    const runs = screen.getByRole("link", { name: "Source runs" });
+    expect(runs).toHaveAttribute("href", `/inventory/sync/${PROVIDER_ID}/runs?ruleSearch=inv`);
+    expect(runs.getAttribute("href")).not.toContain("/jobs");
+  });
+});
+
+describe("SyncMappingEditor provider-scoped catalogue", () => {
+  it("drops the previous provider's catalogue when the provider changes", async () => {
+    api.providers.mockResolvedValue({ items: [
+      { id: "provider-a", providerId: "netbox", name: "Provider A", config: {}, enabled: true, secretFields: [] },
+      { id: "provider-b", providerId: "custom", name: "Provider B", config: {}, enabled: true, secretFields: [] },
+    ], total: 2 });
+    api.sourceCatalogue.mockImplementation((providerId: string) => Promise.resolve(
+      providerId === "provider-a"
+        ? { coverage: "complete", ruleApplied: false,
+            resources: [{ entity: "dcim.cables", operations: ["read_page"], unmappedOperations: [], fields: [] }],
+            capabilities: [{ entity: "dcim.cables", operations: ["read_page"], fields: [] }] }
+        : { coverage: "unknown", ruleApplied: false, resources: [], capabilities: [] }));
+    renderEditor("/inventory/sync/mappings/new");
+
+    const providerSelect = screen.getByRole("combobox", { name: /provider/i });
+    await waitFor(() => expect(providerSelect).toBeEnabled());
+    fireEvent.click(providerSelect);
+    fireEvent.click(await screen.findByRole("option", { name: /Provider A/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: en.sync.mapping.addEntity })[0]!);
+    expect(await screen.findByText("dcim.cables")).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: en.cancel }));
+
+    fireEvent.click(providerSelect);
+    fireEvent.click(await screen.findByRole("option", { name: /Provider B/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: en.sync.mapping.addEntity })[0]!);
+    expect(
+      await screen.findByText(
+        en.sync.mapping.sourceCatalogueEmpty.replace("{{coverage}}", "unknown"),
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("dcim.cables")).not.toBeInTheDocument();
+    await waitFor(() => expect(api.sourceCatalogue).toHaveBeenCalledWith("provider-b", "pull"));
   });
 });

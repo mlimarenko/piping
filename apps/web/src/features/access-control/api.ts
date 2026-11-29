@@ -596,6 +596,7 @@ type BackendOidcSettings = components["schemas"]["OidcSettingsResponse"];
 
 function toSsoConfig(raw: BackendOidcSettings): SsoConfig {
   return {
+    canTestConnection: raw.can_test_connection,
     enabled: raw.enabled,
     issuerUrl: raw.issuer_url,
     clientId: raw.client_id,

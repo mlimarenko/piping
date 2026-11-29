@@ -1,15 +1,23 @@
 import type { ReactNode } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render as renderView, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { setupServer } from "msw/node";
 import i18n from "i18next";
 import "@/shared/i18n";
 import { handlers } from "@/demo/handlers";
-import type { ContentType } from "@/features/inventory/custom-fields-api";
+import {
+  parseJsonValidationSchema,
+  parseTypedDefaultValue,
+  type ContentType,
+} from "@/features/inventory/custom-fields-api";
 import CustomFieldDefinitionEditor from "./CustomFieldDefinitionEditor";
 import { customFieldContentTypeTokenFor } from "@/features/inventory/tableConfig";
 
 const server = setupServer(...handlers);
+const render = (children: ReactNode) => renderView(
+  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{children}</QueryClientProvider>,
+);
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterAll(() => server.close());
 
@@ -73,5 +81,84 @@ describe("new custom-field scope selection", () => {
       name: "installation_notes",
       object_types: ["ct-rack-group", "ct-cable-bundle"],
     }));
+  });
+
+  it("preserves default_value, filter_logic, is_cloneable, search_weight, and validation_schema when editing only label (PIP-387)", () => {
+    const onUpdate = vi.fn();
+    render(
+      <CustomFieldDefinitionEditor
+        open
+        onOpenChange={vi.fn()}
+        editing={{
+          id: "cf-json-1",
+          name: "service_meta",
+          label: "Service Meta",
+          field_type: "json",
+          description: "Structured metadata",
+          group_name: "Ops",
+          weight: 200,
+          required: false,
+          enforce_unique: false,
+          is_secret: false,
+          default_value: { tier: "gold" },
+          validation_minimum: null,
+          validation_maximum: null,
+          validation_regex: "",
+          validation_schema: { type: "object", required: ["tier"] },
+          choice_set_id: null,
+          related_object_type_id: null,
+          related_object_filter: null,
+          ui_visible: "if-set",
+          ui_editable: "yes",
+          is_cloneable: false,
+          search_weight: 250,
+          filter_logic: "exact",
+          object_types: [],
+          applicability: {},
+          created_at: "2026-11-22T00:00:00Z",
+          updated_at: "2026-11-22T00:00:00Z",
+        }}
+        choiceSets={[]}
+        contentTypes={[]}
+        contentTypesLoading={false}
+        contentTypesError={false}
+        saving={false}
+        onCreate={vi.fn()}
+        onUpdate={onUpdate}
+      />,
+    );
+
+    // Edit ONLY the label and save.
+    fireEvent.change(
+      screen.getByPlaceholderText(i18n.t("customFields.def.labelPlaceholder")),
+      { target: { value: "Service Metadata" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("saveChanges") }));
+
+    expect(onUpdate).toHaveBeenCalledWith(
+      "cf-json-1",
+      expect.objectContaining({
+        label: "Service Metadata",
+        default_value: { tier: "gold" },
+        filter_logic: "exact",
+        is_cloneable: false,
+        search_weight: 250,
+        validation_schema: { type: "object", required: ["tier"] },
+      }),
+    );
+  });
+
+  it("validates typed defaults and JSON validation schemas", () => {
+    expect(parseTypedDefaultValue("integer", "42")).toEqual({ ok: true, value: 42 });
+    expect(parseTypedDefaultValue("integer", "3.14")).toEqual({ ok: false });
+    expect(parseTypedDefaultValue("boolean", "true")).toEqual({ ok: true, value: true });
+    expect(parseTypedDefaultValue("boolean", "yes")).toEqual({ ok: false });
+    expect(parseTypedDefaultValue("json", '{"a":1}')).toEqual({ ok: true, value: { a: 1 } });
+    expect(parseTypedDefaultValue("json", "{bad")).toEqual({ ok: false });
+    expect(parseJsonValidationSchema('{"type":"object"}')).toEqual({
+      ok: true,
+      value: { type: "object" },
+    });
+    expect(parseJsonValidationSchema("[1,2]")).toEqual({ ok: false });
   });
 });

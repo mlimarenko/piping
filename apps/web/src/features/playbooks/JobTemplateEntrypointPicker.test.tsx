@@ -23,6 +23,8 @@ vi.mock("./api", () => ({
   createJobTemplate: api.create,
   getJobTemplate: api.get,
   updateJobTemplate: vi.fn(),
+  getBuiltinInventoryJob: vi.fn().mockResolvedValue({ available: false, template_id: null, slug: "system-auto-update-inventory" }),
+  previewPlaybookTargetSet: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 50, truncated: false }),
 }));
 vi.mock("@/features/automation-secrets/api", () => ({ AUTOMATION_SECRETS_QUERY_KEY: ["automation-secrets"], listAutomationSecrets: vi.fn().mockResolvedValue([]) }));
 

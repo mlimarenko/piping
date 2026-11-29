@@ -24,19 +24,23 @@ export function useCollectionPreviewFocus(anchor: RefObject<HTMLElement | null>,
     suppressed.current = false;
   }, []);
   const suppress = useCallback(() => { suppressed.current = true; opener.current = null; }, []);
-  const onCloseAutoFocus = useCallback((event: Event) => {
-    event.preventDefault();
+  const restoreFocus = useCallback(() => {
     const target = opener.current;
     opener.current = null;
     if (!allowed.current || suppressed.current) return;
-    const focused = document.activeElement;
-    if (focused instanceof HTMLElement && focused !== document.body && eligible(focused) &&
-        !(event.target instanceof HTMLElement && event.target.contains(focused))) return;
     for (const candidate of [target, anchor.current]) {
       if (!eligible(candidate)) continue;
       candidate.focus({ preventScroll: true });
       if (document.activeElement === candidate) break;
     }
   }, [anchor]);
-  return { capture, suppress, onCloseAutoFocus };
+  const onCloseAutoFocus = useCallback((event: Event) => {
+    event.preventDefault();
+    if (!allowed.current || suppressed.current) return;
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused !== document.body && eligible(focused) &&
+        !(event.target instanceof HTMLElement && event.target.contains(focused))) return;
+    restoreFocus();
+  }, [restoreFocus]);
+  return { capture, suppress, restoreFocus, onCloseAutoFocus };
 }

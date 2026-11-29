@@ -12,15 +12,14 @@ use piping_backend::contexts::playbooks::application::{
 };
 use piping_backend::contexts::playbooks::domain::{
     InventorySelection, PlaybookAssignmentScopeKind, PlaybookRunStatus,
-    PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy,
-    PlaybookTargetSetMode, ProjectEntry, ProjectEntryContent,
-    RevisionChange, ScheduleTargets,
+    PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, PlaybookTargetSetMode,
+    ProjectEntry, ProjectEntryContent, RevisionChange, ScheduleTargets,
 };
 use piping_backend::contexts::playbooks::infrastructure::persistence::{
     CreateScheduleRecord, CreateTargetSetRecord, PlaybookRepository, SqlxPlaybookRepository,
     StaticTargetMemberRecord, TimeoutStuckRunsRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
 };
-use piping_backend::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -167,6 +166,52 @@ async fn timeout_stuck_runs_leaves_within_timeout_runs_alone() -> TestResult {
         .await?;
     assert_eq!(status, "running");
     delete_group(&pool, group_id).await?;
+    workspace.cleanup(&pool).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn timeout_reaper_batches_groups_in_stable_order_and_skips_locked() -> TestResult {
+    let pool = common::build_test_db_pool().await?;
+    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
+    let mut groups = Vec::new();
+    for _ in 0..3 {
+        groups
+            .push(seed_running_run(&pool, &workspace, Utc::now() - Duration::minutes(5), 1).await?);
+    }
+    groups.sort_unstable_by_key(|(group, _)| *group);
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE")
+        .bind(groups[0].0)
+        .execute(&mut *gate)
+        .await?;
+    let repo = SqlxPlaybookRepository::new(pool.clone());
+    let reap = TimeoutStuckRunsRecord {
+        now: Utc::now(),
+        limit: 1,
+    };
+    for (_, run) in &groups[1..] {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            repo.timeout_stuck_runs(reap.clone()),
+        )
+        .await??;
+        assert_eq!(result.runs.len(), 1);
+        assert_eq!(result.runs[0].id, *run);
+    }
+    gate.commit().await?;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        repo.timeout_stuck_runs(reap),
+    )
+    .await??;
+    assert_eq!(result.runs.len(), 1);
+    assert_eq!(result.runs[0].id, groups[0].1);
+    for (group, _) in groups {
+        delete_group(&pool, group).await?;
+    }
     workspace.cleanup(&pool).await?;
     Ok(())
 }
@@ -325,7 +370,8 @@ async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResu
                 targets: vec![],
                 target_set_id: None,
             },
-            owner_user_id: user_id,
+            owner_user_id: Some(user_id),
+            service_principal_id: None,
             name: format!("nightly-{suffix}"),
             cron_expression: "0 0 * * *".into(),
             timezone: "UTC".into(),

@@ -297,9 +297,7 @@ export function uniqueLaunchAccounts(
     if (isApp && !account.uri?.trim()) return false;
     const key = isApp
       ? `uri:${account.uri?.trim().toLowerCase()}`
-      : account.username?.trim()
-        ? `u:${account.username.trim().toLowerCase()}`
-        : `e:${account.entryId}`;
+      : `entry:${account.kind}:${account.entryId}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -347,13 +345,29 @@ export function presentLaunchAccounts(
   return uniqueLaunchAccounts({ ...proto, accounts });
 }
 
+export function personalDefaultLaunchAccount(
+  proto: ConnectionLaunchProtocol,
+): ConnectionLaunchAccount | undefined {
+  if (!["ssh", "rdp", "vnc"].includes(proto.protocol)) return undefined;
+  const accounts = uniqueLaunchAccounts(proto);
+  // A personal selector overlays credentials on the resolver's first config.
+  // Do not silently choose that endpoint when several configs are available.
+  if (accounts.filter(account => account.kind === "shared").length > 1) return undefined;
+  const personal = accounts.filter(account => account.kind === "personal");
+  const defaults = personal.filter(account => account.isDefault);
+  const selected = defaults.length === 1
+    ? defaults[0]
+    : defaults.length === 0 && personal.length === 1 ? personal[0] : undefined;
+  return selected && (!selected.requiresInput || selected.usernameOnly) ? selected : undefined;
+}
+
 export function sessionAccountInput(
   host: { id: string; name: string },
   protocol: LaunchProtocol,
   account: ConnectionLaunchAccount,
 ): AdHocCredentialsContext | null {
   if ((protocol !== "ssh" && protocol !== "rdp" && protocol !== "vnc") || !account.requiresInput) return null;
-  return { protocol, host, account: { entryId: account.entryId, name: connectionAccountText(account, protocol), username: account.username ?? undefined } };
+  return { protocol, host, account: { entryId: account.entryId, name: connectionAccountText(account, protocol), username: account.username ?? undefined, usernameOnly: account.usernameOnly === true } };
 }
 
 export function launchConnectionAccount(

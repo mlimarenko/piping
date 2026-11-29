@@ -280,10 +280,13 @@ where
         })
     }
 
+    /// Record the activation caused by the admitted operator attach. `actor` is
+    /// the authenticated request principal and channel, never inferred from the
+    /// session owner; `None` is reserved for a transition no request performed.
     pub async fn mark_session_active(
         &self,
         session_id: Uuid,
-        _activated_by: Uuid,
+        actor: Option<(Uuid, &str)>,
         request_id: Option<&str>,
     ) -> Result<ConnectionSession, AppError> {
         let span = operation_span(
@@ -329,8 +332,8 @@ where
             let event = AuditEvent {
                 id: Uuid::now_v7(),
                 event_type: "connection.session.activated".to_string(),
-                actor_id: None,
-                actor_kind: "system".to_string(),
+                actor_id: actor.map(|(id, _)| id),
+                actor_kind: actor.map_or("system", |(_, kind)| kind).to_string(),
                 target_type: Some("connection_session".to_string()),
                 target_id: Some(session.id),
                 metadata: json!({
@@ -361,10 +364,14 @@ where
         .await;
     }
 
+    /// Record a failed transition. The setup failure that reaches this method is
+    /// a route/credential/proxy outcome, so the transition itself carries no
+    /// request actor: `actor` is `None` unless a caller can name the principal
+    /// whose request caused it.
     pub async fn mark_session_failed(
         &self,
         session_id: Uuid,
-        _failed_by: Uuid,
+        actor: Option<(Uuid, &str)>,
         request_id: Option<&str>,
         reason: Option<&str>,
     ) -> Result<ConnectionSession, AppError> {
@@ -409,8 +416,8 @@ where
             let event = AuditEvent {
                 id: Uuid::now_v7(),
                 event_type: "connection.session.failed".to_string(),
-                actor_id: None,
-                actor_kind: "system".to_string(),
+                actor_id: actor.map(|(id, _)| id),
+                actor_kind: actor.map_or("system", |(_, kind)| kind).to_string(),
                 target_type: Some("connection_session".to_string()),
                 target_id: Some(session.id),
                 metadata: json!({
@@ -443,10 +450,13 @@ where
         .await;
     }
 
+    /// Record a terminal disconnect. The recorded reasons are proxy/remote
+    /// endings, so the transition carries no request actor unless a caller can
+    /// name the principal whose request caused it.
     pub async fn mark_session_disconnected(
         &self,
         session_id: Uuid,
-        _disconnected_by: Uuid,
+        actor: Option<(Uuid, &str)>,
         request_id: Option<&str>,
         reason: Option<&str>,
     ) -> Result<ConnectionSession, AppError> {
@@ -491,8 +501,8 @@ where
             let event = AuditEvent {
                 id: Uuid::now_v7(),
                 event_type: "connection.session.disconnected".to_string(),
-                actor_id: None,
-                actor_kind: "system".to_string(),
+                actor_id: actor.map(|(id, _)| id),
+                actor_kind: actor.map_or("system", |(_, kind)| kind).to_string(),
                 target_type: Some("connection_session".to_string()),
                 target_id: Some(session.id),
                 metadata: json!({

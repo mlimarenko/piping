@@ -25,6 +25,7 @@ pub(crate) struct WorkspaceFixture {
 impl WorkspaceFixture {
     pub(crate) fn launch_spec(&self, targets: Vec<ResolvedTarget>) -> LaunchSpec {
         LaunchSpec {
+            catalog_capability: None,
             template_id: self.template.id,
             project_id: self.project.id,
             revision_id: self.revision.revision_id,
@@ -116,6 +117,7 @@ pub(crate) async fn seed_workspace(
     let template = repo
         .create_job_template(CreateJobTemplateRecord {
             template: JobTemplate {
+                enabled: true,
                 id: Uuid::now_v7(),
                 name: format!("automation-template-{suffix}"),
                 project_id: project.id,

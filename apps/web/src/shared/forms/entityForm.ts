@@ -248,6 +248,11 @@ export const draftToResourceUpdate = (
     }
     return resource;
   }
+  if (entity === "Providers") {
+    // Preserve existing Provider–ASN links when the user did not touch `asnIds`.
+    if (draft.asnIds === initialDraft.asnIds) delete resource.asnIds;
+    return resource;
+  }
   if (entity !== "Owners" && entity !== "Owner Groups" && entity !== "Virtual Machine Types" && !PARTIAL_UPDATE_ENTITIES.includes(entity)) return resource;
   const changed = Object.entries(resource).filter(
     ([key]) => key in initialDraft && (draft[key] !== initialDraft[key] ||
@@ -386,6 +391,14 @@ export const validateEntityDraft = (
       const decimal = f.numberMode === "decimal";
       if (!Number.isFinite(number) || (!decimal && !Number.isInteger(number)) || (decimal && !/^\d+(\.\d{1,2})?$/.test(value)) || (f.min !== undefined && number < f.min) || (f.max !== undefined && number > f.max)) {
         errs[stateKey] = t(decimal ? "inventory.resources.form.decimalRange" : "inventory.resources.form.integerRange", { min: f.min, max: f.max });
+        return;
+      }
+    }
+    if (f.type === "objectRef") {
+      const hasType = Boolean(draft[objectRefTypeKey(stateKey)]?.trim());
+      const hasId = Boolean(draft[stateKey]?.trim());
+      if (hasType !== hasId) {
+        errs[stateKey] = `${t(f.label, { defaultValue: f.label })}: ${t("required")}`;
         return;
       }
     }

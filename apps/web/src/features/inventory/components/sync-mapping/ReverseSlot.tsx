@@ -3,11 +3,11 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Undo2, ChevronDown, ChevronRight, X } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { cn } from "@/shared/lib/utils";
 import type { EntityMapping, FieldMapping, Transform } from "@/shared/api/types";
 import { suggestReverse } from "@/features/inventory/sync-mapping-api";
-import OperatorPicker from "./OperatorPicker";
-import OperatorArgsForm from "./OperatorArgsForm";
+import TransformForm from "./TransformForm";
 
 /**
  * Reverse-transform editor with read-only badge when reverse_transform is null.
@@ -58,10 +58,10 @@ const ReverseSlot = ({
   return (
     <section className="flex flex-col gap-4 border-t border-border pt-4">
       {/* Section header */}
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Button variant="ghost"
           type="button"
-           className="flex flex-wrap items-center gap-1.5 text-sm font-semibold text-foreground hover:text-foreground/80 transition-colors"
+          className="flex h-auto min-h-9 min-w-0 max-w-full flex-wrap justify-start gap-1.5 whitespace-normal text-left text-sm font-semibold text-foreground hover:text-foreground/80 transition-colors"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
         >
@@ -70,23 +70,23 @@ const ReverseSlot = ({
           ) : (
             <ChevronRight className="h-3 w-3" />
           )}
-          {t("sync.mapping.reverseTransform", "Reverse transform")}
-          <span className="ml-1 font-mono text-[11px] font-normal text-muted-foreground">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{t("sync.mapping.reverseTransform", "Reverse transform")}</span>
+          <span className="ml-1 min-w-0 font-mono text-[11px] font-normal text-muted-foreground [overflow-wrap:anywhere]">
             {entityMapping.target_entity} → {entityMapping.source_entity}
           </span>
         </Button>
 
         {/* Read-only badge when reverse is null */}
         {!hasReverse && (
-          <span
-            className="px-1.5 py-0.5 rounded text-xs font-medium bg-muted text-muted-foreground"
-            title={t(
-              "sync.mapping.readOnlyBadgeTooltip",
-              "This field is forward-only. Reverse direction is not authored. Target→source writes for this field will be blocked.",
-            )}
+          <Hint passive content={t(
+            "sync.mapping.readOnlyBadgeTooltip",
+            "This field is forward-only. Reverse direction is not authored. Target→source writes for this field will be blocked.",
+          )}><span
+            tabIndex={0}
+            className="max-w-full px-1.5 py-0.5 rounded text-xs font-medium bg-muted text-muted-foreground [overflow-wrap:anywhere]"
           >
             {t("sync.mapping.readOnlyBadge", "← read-only")}
-          </span>
+          </span></Hint>
         )}
 
         {/* Suggest reverse button */}
@@ -94,7 +94,7 @@ const ReverseSlot = ({
           <Button
             variant="outline"
             size="sm"
-            className="h-9 text-sm px-2 gap-1 ml-auto"
+            className="ml-auto h-auto min-h-9 max-w-full whitespace-normal px-2 text-left text-sm gap-1 [overflow-wrap:anywhere]"
             onClick={() => suggestMutation.mutate(onUpdate)}
             disabled={suggestMutation.isPending}
           >
@@ -108,7 +108,7 @@ const ReverseSlot = ({
           <Button
             variant="ghost"
             size="sm"
-            className="h-9 text-sm px-2 gap-1 ml-auto text-muted-foreground"
+            className="ml-auto h-auto min-h-9 max-w-full whitespace-normal px-2 text-left text-sm gap-1 text-muted-foreground [overflow-wrap:anywhere]"
             onClick={() => onUpdate(null)}
           >
             <X className="h-3 w-3" />
@@ -126,30 +126,13 @@ const ReverseSlot = ({
           )}
         >
           {hasReverse && fieldMapping.reverse_transform ? (
-            <>
-              <div className="space-y-2">
-                <div className="text-sm font-medium">
-                  {t("sync.mapping.operatorLabel", "Operator")}
-                </div>
-                <OperatorPicker
-                  value={fieldMapping.reverse_transform.operator}
-                  onChange={(op) =>
-                    onUpdate({ operator: op, args: {} })
-                  }
-                  disabled={readonly}
-                  slot="reverse"
-                />
-              </div>
-              <OperatorArgsForm
-                operator={fieldMapping.reverse_transform.operator}
-                args={fieldMapping.reverse_transform.args}
-                onChange={(args) =>
-                  onUpdate({ ...fieldMapping.reverse_transform!, args })
-                }
-                disabled={readonly}
-                sourceEntity={entityMapping.target_entity}
-              />
-            </>
+            <TransformForm
+              value={fieldMapping.reverse_transform}
+              onChange={onUpdate}
+              disabled={readonly}
+              slot="reverse"
+              sourceEntity={entityMapping.target_entity}
+            />
           ) : (
             <p className="text-xs text-muted-foreground italic py-1">
               {t(

@@ -9,17 +9,30 @@ import i18n from "i18next";
 import AuditLog from "./AuditLog";
 import type { AuditEntry } from "@/shared/api/types";
 import { AllPermissions } from "@/test/permissions";
+import { ApiError } from "@/shared/api/client";
+import { formatAuditTimestamp, formatAuditTimestampUtc } from "./lib/auditTime";
+
+function expectHint(element: HTMLElement, value: string) {
+  expect(element).not.toHaveAttribute("title");
+  fireEvent.focus(element);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(value);
+  fireEvent.blur(element);
+}
 
 const apiMocks = vi.hoisted(() => ({
   listAuditLogs: vi.fn(),
   getAuditLog: vi.fn(),
   searchAuditTargets: vi.fn(),
+  searchAuditActors: vi.fn(),
+  listAuditEventTypes: vi.fn(),
 }));
 
 vi.mock("@/features/audit/api", () => ({
   listAuditLogs: apiMocks.listAuditLogs,
   getAuditLog: apiMocks.getAuditLog,
   searchAuditTargets: apiMocks.searchAuditTargets,
+  searchAuditActors: apiMocks.searchAuditActors,
+  listAuditEventTypes: apiMocks.listAuditEventTypes,
 }));
 
 vi.mock("@/shared/hooks/useTablePageSize", () => ({
@@ -38,10 +51,27 @@ function renderAuditLog(ui: ReactElement = <AuditLog />) {
   return { ...view, client };
 }
 
-function comboboxContaining(text: string): HTMLElement {
-  const combobox = screen.getByText(text).closest<HTMLElement>("[role='combobox']");
-  if (!combobox) throw new Error(`No combobox contains ${text}`);
-  return combobox;
+/** The shared funnel trigger for an audit column. */
+function columnFunnel(key: string): HTMLElement {
+  const trigger = document.querySelector<HTMLElement>(
+    `button[data-column-filter-key="${key}"]`,
+  );
+  if (!trigger) throw new Error(`No column funnel for ${key}`);
+  return trigger;
+}
+
+/** The open funnel body for one audit column. */
+function funnelPanel(key: string): HTMLElement {
+  const panel = document.querySelector<HTMLElement>(
+    `[data-column-filter-content="true"][data-column-filter-key="${key}"]`,
+  );
+  if (!panel) throw new Error(`No open funnel panel for ${key}`);
+  return panel;
+}
+
+function lastAuditQuery(): Record<string, unknown> {
+  const calls = apiMocks.listAuditLogs.mock.calls;
+  return (calls.at(-1)?.[0] ?? {}) as Record<string, unknown>;
 }
 
 /** A hand-off promise the test resolves/rejects to control query timing. */
@@ -146,6 +176,12 @@ function envelope(items: AuditEntry[], total = items.length) {
 
 beforeEach(() => {
   apiMocks.searchAuditTargets.mockResolvedValue([]);
+  apiMocks.searchAuditActors.mockResolvedValue([]);
+  apiMocks.listAuditEventTypes.mockResolvedValue([
+    "connection.session.failed",
+    "mcp.tool.invoked",
+    "playbook.created",
+  ]);
   apiMocks.getAuditLog.mockImplementation(async (id: string) => {
     const response = await apiMocks.listAuditLogs.mock.results.at(-1)?.value;
     return response.items.find((item: AuditEntry) => item.id === id) ?? mcpEntry;
@@ -157,6 +193,29 @@ afterEach(() => {
 });
 
 describe("AuditLog rendering", () => {
+  it("replaces cached audit rows and an open detail with denial after a forbidden refetch", async () => {
+    await changeAppLanguage("en");
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    const { client } = renderAuditLog();
+    await screen.findByText("Alice");
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    await screen.findByRole("dialog");
+    apiMocks.listAuditLogs.mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
+    await act(async () => { await client.refetchQueries({ queryKey: ["audit"] }); });
+    expect(await screen.findByText(i18n.t("accessDenied.body"))).toBeInTheDocument();
+    expect(screen.queryByText("Alice")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("exposes the exact UTC timestamp on keyboard focus", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    renderAuditLog();
+    const local = formatAuditTimestamp(mcpEntry.timestamp, i18n.resolvedLanguage ?? i18n.language);
+    const timestamp = await screen.findByText(local);
+    expectHint(timestamp, formatAuditTimestampUtc(mcpEntry.timestamp));
+  });
+
   it("PIP-205 shows Russian initiator and truthful target types with advanced actor filtering", async () => {
     await changeAppLanguage("ru");
     const entry = (id: string, resourceType: string): AuditEntry => ({ ...createdEntry, id, resourceType, resourceId: id, targetRef: undefined });
@@ -164,20 +223,22 @@ describe("AuditLog rendering", () => {
     const view = renderAuditLog();
     try {
       expect(await screen.findByRole("columnheader", { name: /Инициатор/ })).toBeInTheDocument();
-      expect(await screen.findByTitle("connection_target")).toHaveTextContent(i18n.t("accessControl.policies.resourceTypes.connection_target"));
-      expect(screen.getByTitle("secret_variable")).toHaveTextContent(i18n.t("accessControl.policies.resourceTypes.secret_variable"));
-      expect(screen.getByTitle("historical_kind")).toHaveTextContent("Неизвестный тип цели");
-      expect(screen.getByTitle("connection.target")).toHaveTextContent("Неизвестный тип цели");
-      expect(screen.getByTitle("historical.action")).toHaveTextContent("historical.action");
+      await screen.findByText(i18n.t("accessControl.policies.resourceTypes.connection_target"));
+      const rows = screen.getAllByRole("row").slice(1);
+      expectHint(within(rows[0]!).getByText(i18n.t("accessControl.policies.resourceTypes.connection_target")), "connection_target");
+      expectHint(within(rows[1]!).getByText(i18n.t("accessControl.policies.resourceTypes.secret_variable")), "secret_variable");
+      expectHint(within(rows[2]!).getByText("Неизвестный тип цели"), "historical_kind");
+      expectHint(within(rows[3]!).getByText("Неизвестный тип цели"), "connection.target");
+      expectHint(within(rows[2]!).getByText("Historical action"), "historical.action");
       fireEvent.click(screen.getAllByRole("button", { name: "Детали" })[1]!);
       const dialog = await screen.findByRole("dialog");
       expect(await within(dialog).findByText("Секретная переменная (secret_variable)")).toBeVisible();
       fireEvent.click(within(dialog).getByRole("button", { name: /закрыть|close/i }));
       expect(screen.queryByLabelText("ID инициатора")).toBeNull();
       expect(screen.getByRole("combobox", { name: "Канал" })).toBeInTheDocument();
-      expect(screen.getByRole("combobox", { name: "Действие" })).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Фильтры" }));
-      expect(screen.getByLabelText("ID инициатора")).toBeInTheDocument();
+      expect(columnFunnel("action")).toBeInTheDocument();
+      expect(columnFunnel("actor")).toBeInTheDocument();
+      fireEvent.click(columnFunnel("target"));
       fireEvent.click(screen.getByRole("combobox", { name: "Тип цели" }));
       expect(await screen.findByRole("option", { name: i18n.t("accessControl.policies.resourceTypes.connection_target") })).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Сбросить фильтры" })).toBeInTheDocument();
@@ -238,8 +299,8 @@ describe("AuditLog rendering", () => {
     }]));
     renderAuditLog();
     expect(await screen.findByText("System")).toBeVisible();
-    expect(screen.getByTitle("inventory.custom_fields.reveal")).toHaveTextContent(/^Secret fields viewed$/);
-    expect(screen.getByTitle("inventory:dcim.device")).toHaveTextContent("Device");
+    expectHint(screen.getByText("Secret fields viewed"), "inventory.custom_fields.reveal");
+    expectHint(screen.getByText("Device"), "inventory:dcim.device");
     expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeVisible();
     expect(document.querySelector("img[src='x']")).toBeNull();
   });
@@ -250,10 +311,10 @@ describe("AuditLog rendering", () => {
     await screen.findByText("Alice");
     const errors = screen.getByRole("button", { name: "Errors and denials" });
     fireEvent.click(errors);
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({ outcomes: ["failed", "denied"], offset: 0 })));
+    await waitFor(() => expect(lastAuditQuery().outcomes).toEqual(["failed", "denied"]));
     expect(errors).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(errors);
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({ outcomes: [] })));
+    await waitFor(() => expect(lastAuditQuery().outcomes).toBeUndefined());
     fireEvent.click(screen.getByRole("button", { name: "Session lifecycle" }));
     await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenLastCalledWith(expect.objectContaining({ stateDomain: "session", stateValue: undefined })));
     fireEvent.click(screen.getByRole("button", { name: "Session lifecycle" }));
@@ -275,13 +336,12 @@ describe("AuditLog rendering", () => {
     renderAuditLog();
 
     // Raw event names remain inspectable even when the action label is translated.
-    const mcpChip = await screen.findByTitle("mcp.tool.invoked");
-    const createdChip = screen.getByTitle("playbook.created");
-    const failedChip = screen.getByTitle("connection.session.failed");
-
-    expect(mcpChip).toBeInTheDocument();
-    expect(createdChip).toBeInTheDocument();
-    expect(failedChip).toBeInTheDocument();
+    await screen.findByText("Alice");
+    const rows = screen.getAllByRole("row").slice(1);
+    for (const [index, action] of ["mcp.tool.invoked", "playbook.created", "connection.session.failed"].entries()) {
+      const cell = within(rows[index]!).getAllByRole("cell")[2]!;
+      expectHint(cell.firstElementChild as HTMLElement, action);
+    }
   });
 
   it.each([
@@ -292,10 +352,10 @@ describe("AuditLog rendering", () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([observeStarted, observeStopped, observeDenied, attachDenied]));
     const view = renderAuditLog();
     try {
-      expect(await screen.findByTitle("connection.session.observe.started")).toHaveTextContent(labels.started);
-      expect(screen.getByTitle("connection.session.observe.stopped")).toHaveTextContent(labels.stopped);
-      expect(screen.getByTitle("connection.session.observe.denied")).toHaveTextContent(labels.denied);
-      expect(screen.getByTitle("connection.session.websocket.attach_denied")).toHaveTextContent(labels.attachDenied);
+      expectHint(await screen.findByText(labels.started), "connection.session.observe.started");
+      expectHint(screen.getByText(labels.stopped), "connection.session.observe.stopped");
+      expectHint(screen.getByText(labels.denied), "connection.session.observe.denied");
+      expectHint(screen.getByText(labels.attachDenied), "connection.session.websocket.attach_denied");
     } finally {
       view.unmount();
       await changeAppLanguage("en");
@@ -320,7 +380,7 @@ describe("AuditLog rendering", () => {
     fireEvent.click(within(denied).getByRole("button", { name: "Details" }));
     const dialog = await screen.findByRole("dialog");
     expect(await within(dialog).findByText("connection.session.observe.denied")).toBeInTheDocument();
-    expect(within(dialog).getByTitle("denied")).toHaveTextContent("Denied");
+    expectHint(within(dialog).getAllByText("Denied").at(-1)!, "denied");
   });
 
   it("shows a refused second operator leg as denied without ending the live session", async () => {
@@ -366,11 +426,11 @@ describe("AuditLog rendering", () => {
     const view = renderAuditLog();
     try {
       expect(await screen.findByText(outcome)).toBeInTheDocument();
-      expect(screen.getByText(state)).toHaveAttribute("title", "session / active");
+      expectHint(screen.getByText(state), "session / active");
       fireEvent.click(screen.getByRole("button", { name: details }));
-      expect(await screen.findByTitle("allowed")).toHaveTextContent(decision);
-      expect(screen.getByTitle("worker")).toHaveTextContent(emitter);
-      expect(screen.getAllByTitle("session / active")).toHaveLength(2);
+      expectHint(await screen.findByText(decision), "allowed");
+      expectHint(screen.getByText(emitter), "worker");
+      expectHint(within(await screen.findByRole("dialog")).getByText(/Session \/ Active|Сессия \/ Активна/), "session / active");
     } finally {
       view.unmount();
       await changeAppLanguage("en");
@@ -384,9 +444,7 @@ describe("AuditLog rendering", () => {
     };
     apiMocks.listAuditLogs.mockResolvedValue(envelope([entry]));
     renderAuditLog();
-    expect(
-      await screen.findByText("Lifecycle state: Automation / Unreported"),
-    ).toHaveAttribute("title", "automation / unreported");
+    expectHint(await screen.findByText("Lifecycle state: Automation / Unreported"), "automation / unreported");
     expect(screen.getByText("Unconfirmed")).toBeInTheDocument();
     expect(screen.queryByText("Succeeded")).toBeNull();
     expect(screen.queryByText("Failed")).toBeNull();
@@ -397,7 +455,7 @@ describe("AuditLog rendering", () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([{ ...createdEntry, context }]));
     renderAuditLog();
     expect(await screen.findByText("Unconfirmed")).toBeInTheDocument();
-    expect(screen.getByText("Lifecycle state: Unknown state")).toHaveAttribute("title", "__proto__ / future");
+    expectHint(screen.getByText("Lifecycle state: Unknown state"), "__proto__ / future");
   });
 });
 
@@ -587,21 +645,74 @@ describe("AuditLog detail dialog", () => {
   });
 });
 
+const actorFilter = {
+  id: "123e4567-e89b-12d3-a456-426614174000",
+  label: "Alice Operator",
+  secondary: "mcp_agent",
+};
+
 describe("AuditLog filtering and pagination", () => {
-  it("combines channel and validated actor ID filters", async () => {
-    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+  it("filters by an initiator chosen by name, resets paging, and clears by chip", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry], 60));
+    apiMocks.searchAuditActors.mockResolvedValue([actorFilter]);
     renderAuditLog();
+
+    await screen.findByText("Alice");
     fireEvent.click(screen.getByRole("combobox", { name: "Channel" }));
     fireEvent.click(await screen.findByRole("option", { name: /MCP agent/i }));
     fireEvent.click(screen.getByRole("combobox", { name: "Channel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    const actor = screen.getByLabelText("Initiator ID");
-    fireEvent.change(actor, { target: { value: "invalid" } });
-    expect(actor).toHaveAttribute("aria-invalid", "true");
-    fireEvent.change(actor, { target: { value: "123e4567-e89b-12d3-a456-426614174000" } });
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(expect.objectContaining({ actorKinds: ["mcp_agent"], actorIds: ["123e4567-e89b-12d3-a456-426614174000"] })));
-    fireEvent.click(screen.getByRole("button", { name: /initiator: 123e4567/i }));
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(expect.objectContaining({ actorKinds: ["mcp_agent"], actorIds: [] })));
+
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await waitFor(() => expect(lastAuditQuery().offset).toBe(25));
+    apiMocks.listAuditLogs.mockClear();
+
+    fireEvent.click(columnFunnel("actor"));
+    const search = await screen.findByPlaceholderText("Search initiators...");
+    fireEvent.change(search, { target: { value: "alice" } });
+    await waitFor(() =>
+      expect(apiMocks.searchAuditActors).toHaveBeenCalledWith(
+        expect.objectContaining({ search: "alice", limit: 30 }),
+      ),
+    );
+    // The option names the principal; its channel and UUID stay secondary.
+    const option = await screen.findByRole("option", { name: /Alice Operator/ });
+    expect(option).toHaveTextContent("MCP agent · 123e4567-e89b-12d3-a456-426614174000");
+    fireEvent.click(option);
+
+    await waitFor(() => {
+      const query = lastAuditQuery();
+      expect(query.actorIds).toEqual(["123e4567-e89b-12d3-a456-426614174000"]);
+      expect(query.actorKinds).toEqual(["mcp_agent"]);
+      expect(query.offset).toBe(0);
+    });
+    // A committed single-value pick closes the funnel.
+    expect(document.querySelector('[data-column-filter-content="true"]')).toBeNull();
+
+    const chip = screen.getByRole("button", { name: /Initiator: Alice Operator/i });
+    expectHint(chip, `Initiator: Alice Operator · 123e4567-e89b-12d3-a456-426614174000`);
+    fireEvent.click(chip);
+    await waitFor(() => expect(lastAuditQuery().actorIds).toBeUndefined());
+    expect(screen.queryByRole("button", { name: /Initiator: Alice Operator/i })).toBeNull();
+  });
+
+  it("keeps a denied actor lookup unavailable instead of an empty recorded catalog", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    apiMocks.searchAuditActors
+      .mockResolvedValueOnce([actorFilter])
+      .mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
+    renderAuditLog();
+
+    fireEvent.click(await screen.findByRole("button", { name: /filter:\s*initiator/i }));
+    expect(await screen.findByRole("option", { name: /Alice Operator/ })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText("Search initiators..."), {
+      target: { value: "bob" },
+    });
+
+    const panel = funnelPanel("actor");
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Lookup unavailable");
+    expect(within(panel).queryByRole("option", { name: /Alice Operator/ })).toBeNull();
+    expect(within(panel).queryByText("No matches")).toBeNull();
   });
 
   it("scopes target lookup by type and forwards target and result selections", async () => {
@@ -610,113 +721,195 @@ describe("AuditLog filtering and pagination", () => {
 
     renderAuditLog();
 
-    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.click(columnFunnel("target"));
     fireEvent.click(screen.getByRole("combobox", { name: "Target type" }));
-    fireEvent.click(await screen.findByRole("option", { name: /^Device$/i }));
+    fireEvent.click(await screen.findByRole("option", { name: /^Connection target$/i }));
     fireEvent.click(screen.getByRole("combobox", { name: "Target type" }));
 
-    fireEvent.click(comboboxContaining("Choose target..."));
     expect(await screen.findByRole("option", { name: /Edge camera/i })).toBeInTheDocument();
     expect(apiMocks.searchAuditTargets).toHaveBeenCalledWith(
-      expect.objectContaining({ targetType: "device", limit: 30 }),
+      expect.objectContaining({ targetType: "connection_target", limit: 30 }),
     );
     fireEvent.click(screen.getByRole("option", { name: /Edge camera/i }));
 
-    fireEvent.click(screen.getByRole("combobox", { name: "Outcome" }));
-    fireEvent.click(await screen.findByRole("option", { name: /^Failed$/i }));
+    fireEvent.click(columnFunnel("outcome"));
+    fireEvent.click(await within(funnelPanel("outcome")).findByRole("button", { name: /^Failed$/i }));
 
     await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({
-          targetTypes: ["device"],
-          targetIds: ["device-filter-1"],
-          outcomes: ["failed"],
-        }),
-      );
+      const query = lastAuditQuery();
+      expect(query.targetTypes, JSON.stringify(query)).toEqual(["connection_target"]);
+      expect(query.targetIds, JSON.stringify(query)).toEqual(["device-filter-1"]);
+      expect(query.outcomes, JSON.stringify(query)).toEqual(["failed"]);
     });
 
-    const targetChip = screen.getByRole("button", { name: /target: Edge camera/i });
+    const targetChip = screen.getByRole("button", { name: /Target: Edge camera/i });
     apiMocks.listAuditLogs.mockClear();
     fireEvent.click(targetChip);
 
     await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({
-          targetTypes: ["device"],
-          targetIds: [],
-          outcomes: ["failed"],
-        }),
-      );
+      const query = lastAuditQuery();
+      expect(query.targetIds, JSON.stringify(query)).toEqual([]);
+      expect(query.targetTypes, JSON.stringify(query)).toEqual(["connection_target"]);
+      expect(query.outcomes, JSON.stringify(query)).toEqual(["failed"]);
     });
-    expect(screen.queryByRole("button", { name: /target: Edge camera/i })).toBeNull();
-    const targetTypeChip = screen.getByRole("button", { name: /resource type: Device/i });
-    const resultChip = screen.getByRole("button", { name: /outcome: Failed/i });
+    expect(screen.queryByRole("button", { name: /Target: Edge camera/i })).toBeNull();
+    const targetTypeChip = screen.getByRole("button", { name: /Resource Type: Connection target/i });
+    const resultChip = screen.getByRole("button", { name: /Outcome: Failed/i });
 
     apiMocks.listAuditLogs.mockClear();
     fireEvent.click(targetTypeChip);
     fireEvent.click(resultChip);
 
     await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({ targetTypes: [], targetIds: [], outcomes: [] }),
-      );
+      const query = lastAuditQuery();
+      expect(query.targetTypes, JSON.stringify(query)).toBeUndefined();
+      expect(query.targetIds, JSON.stringify(query)).toEqual([]);
+      expect(query.outcomes, JSON.stringify(query)).toBeUndefined();
     });
-    expect(screen.queryByRole("button", { name: /resource type: Device/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /outcome: Failed/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Resource Type: Connection target/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Outcome: Failed/i })).toBeNull();
   });
 
-  it("forwards date filters and clears them", async () => {
+  it("keeps a denied target lookup unavailable and drops received options", async () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    apiMocks.searchAuditTargets
+      .mockResolvedValueOnce([targetFilter])
+      .mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
     renderAuditLog();
-    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    expect(screen.queryByLabelText("MCP tool")).toBeNull();
-    fireEvent.change(screen.getByLabelText("From time"), { target: { value: "2026-08-10T08:00" } });
-    fireEvent.change(screen.getByLabelText("To time"), { target: { value: "2026-08-10T09:00" } });
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(expect.objectContaining({ from: expect.any(String), to: expect.any(String) })));
-    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-    await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(expect.objectContaining({ from: undefined, to: undefined })));
+
+    fireEvent.click(await screen.findByRole("button", { name: /filter:\s*target/i }));
+    expect(await screen.findByRole("option", { name: /Edge camera/i })).toBeInTheDocument();
+
+    // Changing the scoped type starts a new lookup that the backend denies.
+    fireEvent.click(screen.getByRole("combobox", { name: "Target type" }));
+    fireEvent.click(await screen.findByRole("option", { name: /^Device$/i }));
+
+    const panel = funnelPanel("target");
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Lookup unavailable");
+    expect(within(panel).queryByRole("option", { name: /Edge camera/i })).toBeNull();
   });
 
-  it("selects an event type from the toolbar and removes it through its chip", async () => {
+  it("forwards the timestamp range from its column and clears it", async () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
     renderAuditLog();
-
-    fireEvent.click(screen.getByRole("combobox", { name: "Action" }));
-    fireEvent.click(await screen.findByRole("option", { name: "MCP tool call" }));
-    await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({ eventTypes: ["mcp.tool.invoked"] }),
-      );
-    });
-
-    apiMocks.listAuditLogs.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: /Action: MCP tool call/i }));
-    await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({ eventTypes: [] }),
-      );
-    });
-  });
-
-  it("sends the selected event-type funnel value to the query", async () => {
-    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
-
-    renderAuditLog();
-
     await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalled());
-    apiMocks.listAuditLogs.mockClear();
 
-    // Open the Action-column funnel and check the "MCP tool call" value.
-    const funnel = await screen.findByRole("button", { name: /filter:\s*action/i });
-    fireEvent.click(funnel);
-    const option = await screen.findByRole("button", { name: /^mcp tool call$/i });
-    fireEvent.click(option);
-
+    fireEvent.click(columnFunnel("timestamp"));
+    const panel = funnelPanel("timestamp");
+    fireEvent.change(within(panel).getByLabelText("From time"), { target: { value: "2026-08-10T08:00" } });
+    fireEvent.change(within(panel).getByLabelText("To time"), { target: { value: "2026-08-10T09:00" } });
     await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({ eventTypes: ["mcp.tool.invoked"] }),
-      );
+      expect(lastAuditQuery().from).toEqual(expect.any(String));
+      expect(lastAuditQuery().to).toEqual(expect.any(String));
     });
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => {
+      expect(lastAuditQuery().from).toBeUndefined();
+      expect(lastAuditQuery().to).toBeUndefined();
+    });
+  });
+
+  it.each([
+    ["en", { template: "Job template created", notes: "Site notes consolidated" }],
+    ["ru", { template: "Шаблон задания создан", notes: "Заметки сайта объединены" }],
+  ] as const)("renders readable %s action options and keeps an unknown code as secondary context", async (language, labels) => {
+    await changeAppLanguage(language);
+    apiMocks.listAuditEventTypes.mockResolvedValue([
+      "playbook.job_template.created",
+      "inventory.sites.notes.consolidated",
+      "future.widget.something",
+    ]);
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([{ ...createdEntry, action: "future.widget.something" }]));
+    const view = renderAuditLog();
+    try {
+      // The row and the option use the same resolver: known labels localize,
+      // an unknown historical code gets a readable fallback, not the raw code.
+      expectHint(await screen.findByText("Future widget something"), "future.widget.something");
+      await waitFor(() => expect(columnFunnel("action")).toBeInTheDocument());
+      fireEvent.click(columnFunnel("action"));
+      const panel = funnelPanel("action");
+      expect(await within(panel).findByText(labels.template)).toBeInTheDocument();
+      expect(within(panel).getByText(labels.notes)).toBeInTheDocument();
+      expect(within(panel).getByText("Future widget something")).toBeInTheDocument();
+      expect(within(panel).getByText("future.widget.something")).toBeInTheDocument();
+
+      fireEvent.change(within(panel).getByPlaceholderText(i18n.t("dataTable.searchValues")), {
+        target: { value: "future.widget" },
+      });
+      expect(within(panel).queryByText(labels.template)).toBeNull();
+      fireEvent.click(within(panel).getByRole("option", { name: /Future widget something/i }));
+
+      await waitFor(() => expect(lastAuditQuery().eventTypes).toEqual(["future.widget.something"]));
+      expectHint(
+        screen.getByRole("button", { name: new RegExp(`${i18n.t("auditLog.action")}: Future widget something`, "i") }),
+        `${i18n.t("auditLog.action")}: future.widget.something`,
+      );
+    } finally {
+      view.unmount();
+      await changeAppLanguage("en");
+    }
+  });
+
+  it("keeps the action funnel discoverable and retries a denied event-type catalog", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    apiMocks.listAuditEventTypes.mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
+    renderAuditLog();
+    await screen.findByText("Alice");
+
+    // The shared funnel stays present even when the catalog read fails.
+    fireEvent.click(columnFunnel("action"));
+    const panel = funnelPanel("action");
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Lookup unavailable");
+    expect(within(panel).queryByText("No matches")).toBeNull();
+
+    apiMocks.listAuditEventTypes.mockResolvedValue(["mcp.tool.invoked"]);
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry" }));
+    expect(await within(panel).findByRole("option", { name: /MCP tool call/ })).toBeInTheDocument();
+    expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("preserves a selected action and masks the catalog when a later read fails", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    apiMocks.listAuditEventTypes.mockResolvedValue(["mcp.tool.invoked"]);
+    renderAuditLog();
+    await screen.findByText("Alice");
+
+    fireEvent.click(columnFunnel("action"));
+    let panel = funnelPanel("action");
+    fireEvent.click(await within(panel).findByRole("option", { name: /MCP tool call/ }));
+    await waitFor(() => expect(lastAuditQuery().eventTypes).toEqual(["mcp.tool.invoked"]));
+
+    fireEvent.keyDown(panel, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector('[data-column-filter-content="true"]')).toBeNull());
+
+    apiMocks.listAuditEventTypes.mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
+    fireEvent.click(columnFunnel("action"));
+    panel = funnelPanel("action");
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("Lookup unavailable");
+    // The chosen action stays editable user input; no stale catalog row is exposed.
+    expect(within(panel).getByRole("button", { name: /Remove MCP tool call/i })).toBeInTheDocument();
+    expect(within(panel).queryByRole("option", { name: /MCP tool call/ })).toBeNull();
+    expect(within(panel).queryByText("No matches")).toBeNull();
+
+    apiMocks.listAuditEventTypes.mockResolvedValue(["mcp.tool.invoked"]);
+    fireEvent.click(within(panel).getByRole("button", { name: "Retry" }));
+    expect(await within(panel).findByRole("option", { name: /MCP tool call/ })).toBeInTheDocument();
+  });
+
+  it("keeps only technical lifecycle and correlation options in the advanced panel", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    renderAuditLog();
+    await screen.findByText("Alice");
+
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    expect(screen.getByLabelText("State domain")).toBeInTheDocument();
+    expect(screen.getByLabelText("Request ID")).toBeInTheDocument();
+    // Primary dimensions live on their columns now, not in this grid.
+    expect(screen.queryByLabelText("Initiator ID")).toBeNull();
+    expect(screen.queryByLabelText("From time")).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Target type" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Outcome" })).toBeNull();
   });
 
   it("offers unreported as an automation lifecycle filter", async () => {
@@ -746,7 +939,7 @@ describe("AuditLog filtering and pagination", () => {
     );
   });
 
-  it("applies a date preset, exercising the advanced panel and its filter chip", async () => {
+  it("applies a date preset from the timestamp column and shows its chip", async () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
 
     renderAuditLog();
@@ -754,20 +947,25 @@ describe("AuditLog filtering and pagination", () => {
     await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalled());
     apiMocks.listAuditLogs.mockClear();
 
-    // Expand the advanced-filters panel, then apply the "Last 24h" preset.
-    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Last 24h" }));
+    fireEvent.click(columnFunnel("timestamp"));
+    fireEvent.click(await within(funnelPanel("timestamp")).findByRole("button", { name: "Last 24h" }));
 
-    // A `created_from` bound is sent and a "From time: …" chip appears.
-    await waitFor(() => {
-      expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
-        expect.objectContaining({ from: expect.any(String) }),
-      );
-    });
-    expect(screen.getByRole("button", { name: /^from time:/i })).toBeInTheDocument();
-    // The advanced-filter count badge now reads 1 on the Filters toggle
-    // (`^filters` avoids matching the "Clear filters" reset control).
-    expect(screen.getByRole("button", { name: /^filters/i })).toHaveTextContent("1");
+    await waitFor(() => expect(lastAuditQuery().from).toEqual(expect.any(String)));
+    expect(screen.getByRole("button", { name: /^From time:/i })).toBeInTheDocument();
+  });
+
+  it("closes a column funnel on Escape", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    renderAuditLog();
+    await screen.findByText("Alice");
+
+    await waitFor(() => expect(columnFunnel("action")).toBeInTheDocument());
+    fireEvent.click(columnFunnel("action"));
+    expect(funnelPanel("action")).toBeInTheDocument();
+    fireEvent.keyDown(funnelPanel("action"), { key: "Escape" });
+    await waitFor(() =>
+      expect(document.querySelector('[data-column-filter-content="true"]')).toBeNull(),
+    );
   });
 
   it("clears every active filter via the reset control", async () => {
@@ -781,16 +979,16 @@ describe("AuditLog filtering and pagination", () => {
     // No active filters yet → the reset control is disabled.
     expect(reset).toBeDisabled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Last hour" }));
+    fireEvent.click(columnFunnel("timestamp"));
+    fireEvent.click(await within(funnelPanel("timestamp")).findByRole("button", { name: "Last hour" }));
 
-    expect(screen.getByRole("button", { name: /^from time:/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^From time:/i })).toBeInTheDocument();
     expect(reset).toBeEnabled();
 
     fireEvent.click(reset);
 
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /^from time:/i })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^From time:/i })).toBeNull();
     });
     expect(reset).toBeDisabled();
   });

@@ -16,6 +16,132 @@ const PREVIEW_PATH: &str = "/api/v1/playbooks/target-sets/preview";
 
 #[tokio::test]
 #[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn connection_precheck_uses_connect_and_delegation_not_target_execute() -> TestResult {
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let prefix = format!("precheck-actions-{}", common::unique_suffix());
+    common::seed_device(&pool, &prefix).await?;
+    for (allowed, denied, denied_hosts, unprepared_hosts) in
+        [("CONNECT", "EXECUTE", 0, 1), ("EXECUTE", "CONNECT", 1, 0)]
+    {
+        let user = Uuid::now_v7();
+        let username = format!("precheck-{}", user.simple());
+        sqlx::query("INSERT INTO identity_user (id,username,email,status,auth_source) VALUES ($1,$2,$3,'active','local')")
+            .bind(user).bind(&username).bind(format!("{username}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO auth_user_credential (user_id,password_hash,password_changed_at) SELECT $1,c.password_hash,now() FROM auth_user_credential c JOIN identity_user u ON u.id=c.user_id WHERE u.username=$2")
+            .bind(user).bind(common::TEST_ADMIN_USERNAME).execute(&pool).await?;
+        for (suffix, effect, actions, resource) in [
+            ("read", "allow", json!(["READ"]), "PLAYBOOK_TARGET_SET"),
+            (
+                "launch",
+                "allow",
+                json!([allowed, "DELEGATE_CREDENTIALS"]),
+                "CONNECTION_TARGET",
+            ),
+            (
+                "denied-action",
+                "deny",
+                json!([denied]),
+                "CONNECTION_TARGET",
+            ),
+        ] {
+            sqlx::query("INSERT INTO rbac_policy (name,effect,actions,resource_types,subjects,resources) VALUES ($1,$2,$3,$4,$5,'[]')")
+                .bind(format!("{username}-{suffix}")).bind(effect).bind(actions).bind(json!([resource]))
+                .bind(json!([format!("user:{user}")])).execute(&pool).await?;
+        }
+        let cookie = common::login_and_get_cookie(&app, &username, common::TEST_ADMIN_PASSWORD)
+            .await
+            .ok_or("precheck user login failed")?;
+        let preview = api(
+            &app,
+            "POST",
+            PREVIEW_PATH,
+            Some(json!({"selector":{"name":prefix}, "check_connections":true})),
+            Some(&cookie),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(preview["total"], 1);
+        assert_eq!(
+            preview["connection_readiness"]["denied_hosts"],
+            denied_hosts
+        );
+        assert_eq!(
+            preview["connection_readiness"]["unprepared_hosts"],
+            unprepared_hosts
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn connection_precheck_reports_empty_unprepared_and_partial_without_launching() -> TestResult
+{
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_run_group")
+        .fetch_one(&pool)
+        .await?;
+    let app = piping_backend::app::build_router(state);
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("admin login failed")?;
+    let prefix = format!("precheck-{}", common::unique_suffix());
+    let empty = api(
+        &app,
+        "POST",
+        PREVIEW_PATH,
+        Some(json!({"selector":{"name":prefix}, "check_connections":true})),
+        Some(&cookie),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["connection_readiness"]["checked_hosts"], 0);
+    assert_eq!(empty["connection_readiness"]["ready_hosts"], 0);
+    common::seed_device(&pool, &prefix).await?;
+    let unprepared = api(
+        &app,
+        "POST",
+        PREVIEW_PATH,
+        Some(json!({"selector":{"name":prefix}, "check_connections":true})),
+        Some(&cookie),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(unprepared["total"], 1);
+    assert_eq!(unprepared["connection_readiness"]["checked_hosts"], 1);
+    assert_eq!(unprepared["connection_readiness"]["ready_hosts"], 0);
+    assert_eq!(unprepared["connection_readiness"]["unprepared_hosts"], 1);
+    assert_eq!(unprepared["connection_readiness"]["complete"], true);
+    common::seed_device(&pool, &prefix).await?;
+    let partial = api(
+        &app,
+        "POST",
+        PREVIEW_PATH,
+        Some(json!({"selector":{"name":prefix}, "limit":1, "check_connections":true})),
+        Some(&cookie),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(partial["total"], 2);
+    assert_eq!(partial["connection_readiness"]["complete"], false);
+    assert_eq!(partial["connection_readiness"]["checked_hosts"], 1);
+    let groups: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_run_group")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(groups, before);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
 async fn pinned_hosts_bypass_facets_but_not_exclusions_or_address_safety() -> TestResult {
     let state = common::build_test_app_state().await?;
     let pool = state.db_pool.clone();

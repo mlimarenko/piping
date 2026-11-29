@@ -31,7 +31,7 @@
 //! reviewer can confirm each role's real-world behavior at a glance and a new
 //! scenario is one row.
 
-use piping_backend::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::domain::{
     Action, Policy, PolicyDecision, PolicyEffect, ResourceType, evaluate_policies_with_metadata,
 };
 use serde_json::{Value, json};

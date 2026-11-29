@@ -95,11 +95,11 @@ describe("openSessionSocket", () => {
 
   it("passes url and protocols through to the WebSocket constructor", () => {
     openSessionSocket({
-      url: "wss://host/api/v1/ws/ssh/abc?token=x",
+      url: "wss://host/api/v1/ws/ssh/abc",
       protocols: ["guacamole"],
     });
     expect(MockWebSocket.instances).toHaveLength(1);
-    expect(MockWebSocket.instances[0]!.url).toBe("wss://host/api/v1/ws/ssh/abc?token=x");
+    expect(MockWebSocket.instances[0]!.url).toBe("wss://host/api/v1/ws/ssh/abc");
     expect(MockWebSocket.instances[0]!.protocols).toEqual(["guacamole"]);
     expect(MockWebSocket.instances[0]!.binaryType).toBe("arraybuffer");
   });

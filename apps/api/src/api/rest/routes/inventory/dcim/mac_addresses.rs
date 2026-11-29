@@ -1,3 +1,14 @@
+//! MAC addresses REST routes — typed read scope, the polymorphic assignment label
+//! and the transaction-bound mutation port.
+//!
+//! `dcim.macaddress` is a registered coarse public type: its row predicate is the
+//! identity and the `object_type` discriminator only. `assigned_object` is a
+//! polymorphic generic FK with no database constraint, so a page resolves the
+//! stored `(assigned_object_type_id, assigned_object_id)` pair through the
+//! caller's per-type predicate: an unreadable target keeps its stored token and
+//! loses only the label. `custom_fields` is projected through the canonical
+//! masked owner, never as the raw stored document.
+
 use axum::{
     Extension, Json,
     extract::State,
@@ -8,27 +19,36 @@ use uuid::Uuid;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::content_type::MAC_ASSIGNED_OBJECT_TYPES;
-use crate::contexts::inventory::domain::{MacAddress, ObjectRef};
-use crate::contexts::inventory::infrastructure::persistence::{
-    MAC_ADDRESS_COLUMNS, MacAddressFilter, MacAddressRepository, SqlxObjectRefResolver,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type::MAC_ASSIGNED_OBJECT_TYPES;
+use piping_inventory_domain::inventory::domain::{MacAddress, ObjectRef, content_type};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::mac_address_repository::MacAddressRecord;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    MAC_ADDRESS_COLUMNS, MacAddressFilter, MacAddressRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
+use super::super::association_access::resolve_association_refs;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, ObjectRefInput,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    parse_required_string, parse_uuid, push_bulk_error, require_bulk_items, resolve_object_type,
+    bump_host_config_cache_generation, parse_required_string, parse_uuid, push_bulk_error,
+    require_bulk_items, resolve_object_type,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+
+const MAC_ADDRESS_CONTENT_TYPE: &str = "dcim.macaddress";
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -69,65 +89,74 @@ pub struct MacAddressResponse {
     pub custom_fields: Option<serde_json::Value>,
 }
 
-/// Resolve the assignment pair on a `MacAddress` and project it to a response.
-async fn map_one_mac_address(
-    resolver: &SqlxObjectRefResolver,
-    item: MacAddress,
-) -> Result<MacAddressResponse, AppError> {
-    let assigned_object = match (item.assigned_object_type_id, item.assigned_object_id) {
-        (Some(type_id), Some(object_id)) => Some(resolver.resolve_one(type_id, object_id).await?),
-        _ => None,
-    };
-    Ok(MacAddressResponse {
-        id: item.id,
-        mac_address: item.mac_address,
-        assigned_object,
-        description: item.description,
-        comments: item.comments,
-        custom_fields: item.custom_fields,
-    })
+super::super::impl_inventory_custom_fields!(MacAddressResponse, "dcim.macaddress");
+
+fn map_mac_address(record: MacAddressRecord) -> MacAddressResponse {
+    MacAddressResponse {
+        id: record.id,
+        mac_address: record.mac_address,
+        assigned_object: record.assigned_object,
+        description: record.description,
+        comments: record.comments,
+        custom_fields: None,
+    }
 }
 
-/// Batch-resolve a page of MAC addresses (one resolver round-trip, no N+1).
-async fn map_mac_addresses(
-    resolver: &SqlxObjectRefResolver,
-    items: Vec<MacAddress>,
-) -> Result<Vec<MacAddressResponse>, AppError> {
-    let pairs: Vec<(Uuid, Uuid)> = items
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one MAC address read. The class is coarse, so
+/// only the identity and the `dcim.macaddress` discriminator are representable.
+fn mac_address_read_predicate(
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    // Derive facets from the registry; never invent keys.
+    let facets: Vec<Facet> = content_type::inventory_type_attribute_keys(MAC_ADDRESS_CONTENT_TYPE)
+        .unwrap_or_default()
         .iter()
-        .filter_map(
-            |item| match (item.assigned_object_type_id, item.assigned_object_id) {
-                (Some(type_id), Some(object_id)) => Some((type_id, object_id)),
-                _ => None,
-            },
-        )
+        .filter_map(|key| Facet::from_attribute_key(key))
         .collect();
-    let refs = resolver.resolve(&pairs).await?;
-    Ok(items
-        .into_iter()
-        .map(|item| {
-            let assigned_object = match (item.assigned_object_type_id, item.assigned_object_id) {
-                (Some(type_id), Some(object_id)) => Some(
-                    refs.get(&(type_id, object_id))
-                        .cloned()
-                        .unwrap_or(ObjectRef {
-                            object_type: String::new(),
-                            object_id,
-                            label: None,
-                        }),
-                ),
-                _ => None,
-            };
-            MacAddressResponse {
-                id: item.id,
-                mac_address: item.mac_address,
-                assigned_object,
-                description: item.description,
-                comments: item.comments,
-                custom_fields: item.custom_fields,
-            }
+    read_predicate(policy_context.compile(MAC_ADDRESS_CONTENT_TYPE, &facets)?)
+}
+
+/// Resolve the stored assignment pairs of one page through the caller's per-type
+/// predicate. A hidden or missing target keeps its stored identity and token and
+/// loses only the label; only an unknown content-type id falls back to the
+/// canonical empty `object_type`.
+async fn apply_assigned_object_refs(
+    state: &AppState,
+    context: &RequestContext,
+    records: &mut [MacAddressRecord],
+) -> Result<(), AppError> {
+    let pairs: Vec<(Uuid, Uuid)> = records
+        .iter()
+        .filter_map(|record| {
+            record
+                .assigned_object_type_id
+                .zip(record.assigned_object_id)
         })
-        .collect())
+        .collect();
+    let refs = resolve_association_refs(state, context, &pairs).await?;
+    for record in records {
+        let Some((type_id, object_id)) = record
+            .assigned_object_type_id
+            .zip(record.assigned_object_id)
+        else {
+            continue;
+        };
+        record.assigned_object = Some(refs.get(&(type_id, object_id)).cloned().unwrap_or(
+            ObjectRef {
+                object_type: String::new(),
+                object_id,
+                label: None,
+            },
+        ));
+    }
+    Ok(())
 }
 
 struct ParsedMacAddress {
@@ -181,8 +210,9 @@ fn build_mac_address(id: Uuid, parsed: ParsedMacAddress, payload: MacAddressPayl
     tag = "inventory",
     params(MacAddressListQuery),
     responses(
-        (status = 200, description = "MAC addresses", body = InventoryListEnvelope<MacAddressResponse>),
+        (status = 200, description = "MAC addresses; requires read access to dcim.macaddress rows. The assigned_object label is rendered only when the target is readable", body = InventoryListEnvelope<MacAddressResponse>),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Inventory read denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_mac_addresses(
@@ -193,16 +223,15 @@ pub async fn list_mac_addresses(
     Query(query): Query<MacAddressListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match mac_address_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let sort = match SortSpec::parse_columns(
@@ -226,10 +255,13 @@ pub async fn list_mac_addresses(
             Err(error) => return handle_app_error(error),
         };
     let filter = MacAddressFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         assigned_object_type_id,
         assigned_object_id,
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
     match state
         .repositories
@@ -237,20 +269,29 @@ pub async fn list_mac_addresses(
         .list_paginated(query.limit, query.offset, filter)
         .await
     {
-        Ok((items, total)) => {
-            match map_mac_addresses(&state.repositories.object_ref_resolver, items).await {
-                Ok(items) => (
-                    StatusCode::OK,
-                    Json(InventoryListEnvelope {
-                        items,
-                        total,
-                        limit: resolved_limit,
-                        offset: resolved_offset,
-                    }),
-                )
-                    .into_response(),
-                Err(error) => handle_app_error(error),
+        Ok((mut records, total)) => {
+            if let Err(error) =
+                apply_assigned_object_refs(&state, &request_context, &mut records).await
+            {
+                return handle_app_error(error);
             }
+            let mut items: Vec<MacAddressResponse> =
+                records.into_iter().map(map_mac_address).collect();
+            if let Err(error) =
+                super::super::mask_inventory_projection_page(&state, &mut items).await
+            {
+                return handle_app_error(error);
+            }
+            (
+                StatusCode::OK,
+                Json(InventoryListEnvelope {
+                    items,
+                    total,
+                    limit: resolved_limit,
+                    offset: resolved_offset,
+                }),
+            )
+                .into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -267,6 +308,7 @@ pub async fn list_mac_addresses(
     ),
     responses(
         (status = 200, description = "MAC address", body = MacAddressResponse),
+        (status = 403, description = "Inventory read denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "MAC address not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
@@ -278,26 +320,34 @@ pub async fn get_mac_address(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match mac_address_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "mac_address_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.mac_addresses.get_by_id(entity_id).await {
-        Ok(Some(item)) => {
-            match map_one_mac_address(&state.repositories.object_ref_resolver, item).await {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
+    match state
+        .repositories
+        .mac_addresses
+        .get_visible_by_id(entity_id, &visibility)
+        .await
+    {
+        Ok(Some(record)) => {
+            let mut records = [record];
+            if let Err(error) =
+                apply_assigned_object_refs(&state, &request_context, &mut records).await
+            {
+                return handle_app_error(error);
             }
+            let [record] = records;
+            super::super::masked_inventory_response(&state, StatusCode::OK, map_mac_address(record))
+                .await
         }
         Ok(None) => handle_app_error(AppError::NotFound("MAC address not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -315,6 +365,7 @@ pub async fn get_mac_address(
         (status = 201, description = "MAC address created", body = MacAddressResponse),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Inventory write denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn create_mac_address(
@@ -325,28 +376,25 @@ pub async fn create_mac_address(
     EnvelopeJson(payload): EnvelopeJson<MacAddressPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let parsed = match parse_mac_address_payload(&state, &payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let item = build_mac_address(Uuid::now_v7(), parsed, payload);
-    match state.repositories.mac_addresses.create(&item).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .mac_addresses
+        .create(&item, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(record) => {
             bump_host_config_cache_generation(&state).await;
-            match map_one_mac_address(&state.repositories.object_ref_resolver, item).await {
-                Ok(body) => (StatusCode::CREATED, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
+            super::super::masked_inventory_response(
+                &state,
+                StatusCode::CREATED,
+                map_mac_address(record),
+            )
+            .await
         }
         Err(error) => handle_app_error(error),
     }
@@ -373,10 +421,6 @@ pub async fn bulk_create_mac_addresses(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<MacAddressPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
-
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
@@ -384,6 +428,7 @@ pub async fn bulk_create_mac_addresses(
 
     let mut created = Vec::new();
     let mut errors = Vec::new();
+    let mut authorize = MutationAccess::new(&state, &request_context);
 
     for (index, payload) in items.into_iter().enumerate() {
         let parsed = match parse_mac_address_payload(&state, &payload).await {
@@ -394,9 +439,16 @@ pub async fn bulk_create_mac_addresses(
             }
         };
         let item = build_mac_address(Uuid::now_v7(), parsed, payload);
-
-        match state.repositories.mac_addresses.create(&item).await {
-            Ok(()) => created.push(item),
+        // One item, one owning transaction: its candidate decisions are replayed
+        // immediately before its own commit, and a refusal rolls that item back
+        // alone so the batch keeps its partial-success contract.
+        match state
+            .repositories
+            .mac_addresses
+            .create(&item, &mut authorize)
+            .await
+        {
+            Ok(record) => created.push(map_mac_address(record)),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
@@ -405,10 +457,9 @@ pub async fn bulk_create_mac_addresses(
         bump_host_config_cache_generation(&state).await;
     }
 
-    let created = match map_mac_addresses(&state.repositories.object_ref_resolver, created).await {
-        Ok(created) => created,
-        Err(error) => return handle_app_error(error),
-    };
+    if let Err(error) = super::super::mask_inventory_projection_page(&state, &mut created).await {
+        return handle_app_error(error);
+    }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
 }
@@ -425,6 +476,7 @@ pub async fn bulk_create_mac_addresses(
     request_body = MacAddressPayload,
     responses(
         (status = 200, description = "MAC address updated", body = MacAddressResponse),
+        (status = 403, description = "Inventory write denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "MAC address not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
@@ -439,16 +491,6 @@ pub async fn update_mac_address(
     EnvelopeJson(payload): EnvelopeJson<MacAddressPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "mac_address_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -457,24 +499,19 @@ pub async fn update_mac_address(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-
-    match state.repositories.mac_addresses.get_by_id(entity_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("MAC address not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
     let item = build_mac_address(entity_id, parsed, payload);
-    match state.repositories.mac_addresses.update(&item).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .mac_addresses
+        .update(&item, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(Some(record)) => {
             bump_host_config_cache_generation(&state).await;
-            match map_one_mac_address(&state.repositories.object_ref_resolver, item).await {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
+            super::super::masked_inventory_response(&state, StatusCode::OK, map_mac_address(record))
+                .await
         }
+        Ok(None) => handle_app_error(AppError::NotFound("MAC address not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }
@@ -490,6 +527,7 @@ pub async fn update_mac_address(
     ),
     responses(
         (status = 204, description = "MAC address deleted"),
+        (status = 403, description = "Inventory write denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
@@ -501,32 +539,24 @@ pub async fn delete_mac_address(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "mac_address_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.mac_addresses.get_by_id(entity_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("MAC address not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.mac_addresses.delete(entity_id).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .mac_addresses
+        .delete(
+            entity_id,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
+        Ok(true) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(false) => handle_app_error(AppError::NotFound("MAC address not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }

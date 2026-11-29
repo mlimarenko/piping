@@ -5,6 +5,7 @@ import { Code2, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Button } from "@/shared/ui-primitives/button";
+import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { cn } from "@/shared/lib/utils";
 import {
@@ -240,25 +241,27 @@ const WebhookConditionsEditor = ({ logic, rows, onChange }: WebhookConditionsEdi
             </>
           ) : (
             <div className="space-y-2">
-              <label htmlFor="webhook-conditions-raw" className="block text-sm font-medium text-foreground">
-                {t("webhooks.conditions.rawLabel")}
-              </label>
-              <Textarea
-                id="webhook-conditions-raw"
-                value={rawText}
-                onChange={(e) => {
-                  setRawText(e.target.value);
-                  if (rawError) setRawError(null);
-                }}
-                spellCheck={false}
-                rows={8}
-                placeholder={'{\n  "and": [\n    { "attr": "status", "op": "eq", "value": "active" }\n  ]\n}'}
-                className={cn(
-                  "font-mono text-sm leading-relaxed",
-                  rawError ? "border-status-negative/60" : "border-input/40",
-                )}
-              />
-               {rawError && <p role="alert" className="text-xs text-status-negative">{rawError}</p>}
+              <FormField
+                label={t("webhooks.conditions.rawLabel")}
+                htmlFor="webhook-conditions-raw"
+                error={rawError ?? undefined}
+              >
+                <Textarea
+                  id="webhook-conditions-raw"
+                  value={rawText}
+                  onChange={(e) => {
+                    setRawText(e.target.value);
+                    if (rawError) setRawError(null);
+                  }}
+                  spellCheck={false}
+                  rows={8}
+                  placeholder={'{\n  "and": [\n    { "attr": "status", "op": "eq", "value": "active" }\n  ]\n}'}
+                  className={cn(
+                    "font-mono text-sm leading-relaxed",
+                    rawError ? "border-status-negative/60" : "border-input/40",
+                  )}
+                />
+              </FormField>
               <div className="flex items-center justify-end gap-2">
                 <Button
                   type="button"

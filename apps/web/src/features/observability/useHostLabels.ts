@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useContext, useMemo } from "react";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 
 import {
@@ -6,13 +6,8 @@ import {
   type HostLabelEntry,
   type HostLabelsResponse,
 } from "@/features/observability/api";
-
-// `host_id` is serialised as repeated `host_id=<uuid>` query params (~44 bytes
-// each). A single GET for the whole visible set crosses the 8KB request-line
-// buffer at ~180 ids and 414s, silently dropping labels for the entire list, so
-// the ids are split into bounded batches that each stay well under the buffer.
-const HOST_LABEL_BATCH_SIZE = 50;
-const HOST_LABEL_CONCURRENCY = 2;
+import { chunkHostIds, createHostBatchQueue } from "@/features/observability/hostBatch";
+import { PermissionsContext } from "@/shared/auth/permissionsContext";
 
 export interface UseHostLabelsResult {
   /** host_id → cached list-label entry, for O(1) per-row lookup. */
@@ -22,93 +17,82 @@ export interface UseHostLabelsResult {
   stale: boolean;
 }
 
-function chunk<T>(items: T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let index = 0; index < items.length; index += size) {
-    out.push(items.slice(index, index + size));
-  }
-  return out;
-}
-
-function createHostLabelRequestQueue() {
-  let active = 0;
-  const waiting: (() => void)[] = [];
-  return (ids: string[], signal: AbortSignal): Promise<HostLabelsResponse> => new Promise((resolve, reject) => {
-    const cancel = () => {
-      const index = waiting.indexOf(start);
-      if (index !== -1) waiting.splice(index, 1);
-      reject(new DOMException("Cancelled", "AbortError"));
-    };
-    const start = () => {
-      signal.removeEventListener("abort", cancel);
-      active += 1;
-      void Promise.resolve().then(() => {
-        signal.throwIfAborted();
-        return getHostLabels(ids, signal);
-      }).then(resolve, reject).finally(() => {
-        active -= 1;
-        waiting.shift()?.();
-      });
-    };
-    if (signal.aborted) {
-      cancel();
-    } else if (active < HOST_LABEL_CONCURRENCY) {
-      start();
-    } else {
-      waiting.push(start);
-      signal.addEventListener("abort", cancel, { once: true });
-    }
-  });
-}
-
 // Scrolling swaps the visible batch set; the queries for the previous window
 // unmount, so combining only the current results blanks every row that was
 // already labelled until the next batches answer. Keep the last known entry per
 // host for the session instead, bounded, and never evict the current window.
 const HOST_LABEL_RETAIN_LIMIT = 20_000;
 
-function createHostLabelCombiner(): (results: UseQueryResult<HostLabelsResponse>[]) => UseHostLabelsResult {
+// Stable empty result for the missing-provider case, so consumers do not see a
+// fresh Map identity on every render.
+const EMPTY_HOST_LABELS: Map<string, HostLabelEntry> = new Map();
+
+// The retained map is partitioned by the client authorization scope: a changed
+// principal or capability grid must not resurrect a previous scope's host names
+// or values after the new read is denied or fails.
+function retainedKey(scopeKey: string, hostId: string): string {
+  return `${scopeKey}\u0000${hostId}`;
+}
+
+function createHostLabelCombiner(
+  scopeKey: string,
+  retainPrevious: boolean,
+): (results: UseQueryResult<HostLabelsResponse>[]) => UseHostLabelsResult {
   const retained = new Map<string, HostLabelEntry>();
   let snapshot = new Map<string, HostLabelEntry>();
   let snapshotDirty = false;
   return (results) => {
+    // A status-only view must not keep asserting reachability when its read fails.
+    const entries = retainPrevious ? retained : new Map<string, HostLabelEntry>();
     let stale = false;
     for (const result of results) {
+      if (!retainPrevious && result.isError) continue;
       for (const entry of result.data?.hosts ?? []) {
-        if (retained.get(entry.host_id) !== entry) {
-          retained.set(entry.host_id, entry);
-          snapshotDirty = true;
+        const key = retainedKey(scopeKey, entry.host_id);
+        if (entries.get(key) !== entry) {
+          entries.set(key, entry);
+          if (snapshot.get(entry.host_id) !== entry) snapshotDirty = true;
         }
         if (entry.stale) stale = true;
       }
     }
-    while (retained.size > HOST_LABEL_RETAIN_LIMIT) {
-      const oldest = retained.keys().next().value;
+    while (entries.size > HOST_LABEL_RETAIN_LIMIT) {
+      const oldest = entries.keys().next().value;
       if (oldest === undefined) break;
-      retained.delete(oldest);
+      entries.delete(oldest);
       snapshotDirty = true;
     }
-    if (snapshotDirty) {
-      snapshot = new Map(retained);
+    if (snapshotDirty || entries.size !== snapshot.size) {
+      snapshot = new Map(Array.from(entries.values(), (entry) => [entry.host_id, entry]));
       snapshotDirty = false;
     }
     return { byHost: snapshot, isLoading: results.some((result) => result.isLoading), stale };
   };
 }
 
-/** Fetch only the rendered window, with bounded requests and cancellable old windows. */
-export function useHostLabels(hostIds: string[]): UseHostLabelsResult {
-  const batches = useMemo(() => chunk(Array.from(new Set(hostIds.filter(Boolean))), HOST_LABEL_BATCH_SIZE), [hostIds]);
-  const request = useMemo(() => createHostLabelRequestQueue(), []);
-  const combine = useMemo(() => createHostLabelCombiner(), []);
-  return useQueries({
+/** Fetch the rendered and inspected hosts, with bounded requests and cancellable old windows. */
+export function useHostLabels(
+  hostIds: string[],
+  { retainPrevious = true, inspectedHostId }: { retainPrevious?: boolean; inspectedHostId?: string } = {},
+): UseHostLabelsResult {
+  // No provider means no authoritative authorization scope. Requests stay
+  // disabled instead of sharing a fallback cache namespace across principals.
+  const scopeKey = useContext(PermissionsContext)?.scopeKey ?? null;
+  const batches = useMemo(() => chunkHostIds(hostIds, inspectedHostId), [hostIds, inspectedHostId]);
+  const request = useMemo(() => createHostBatchQueue(getHostLabels), []);
+  const combine = useMemo(() => createHostLabelCombiner(scopeKey ?? "", retainPrevious), [retainPrevious, scopeKey]);
+  const result = useQueries({
     queries: batches.map((batch) => ({
-      queryKey: ["monitoring", "host-labels", batch] as const,
+      queryKey: ["monitoring", "host-labels", scopeKey ?? "", batch] as const,
       queryFn: ({ signal }: { signal: AbortSignal }) => request(batch, signal),
+      enabled: scopeKey !== null,
       refetchInterval: 30_000,
       refetchIntervalInBackground: false,
+      refetchOnWindowFocus: true,
       staleTime: 15_000,
     })),
     combine,
   });
+  if (scopeKey === null) return { byHost: EMPTY_HOST_LABELS, isLoading: false, stale: false };
+  return result;
 }

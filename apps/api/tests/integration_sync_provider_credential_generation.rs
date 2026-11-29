@@ -21,19 +21,19 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use piping_backend::contexts::secrets::application::{
-    ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
-};
-use piping_backend::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
 use piping_backend::contexts::sync::application::netbox_provider_config::{
     ProviderGenerationBinding, ProviderSecretResolver, ResolvedNetboxSource, resolve_netbox_source,
     revalidate_provider_generation,
 };
 use piping_backend::contexts::sync::domain::{
     Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
-    SYNC_PROVIDER_OWNER_SCOPE_TYPE,
 };
+use piping_inventory_domain::secrets::application::consumer_type::SYNC_PROVIDER_OWNER_SCOPE_TYPE;
 use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
+use piping_inventory_domain::secrets::application::{
+    ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
+};
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -43,9 +43,9 @@ const TOKEN_ONE: &str = "pip606-token-one-0123456789";
 const TOKEN_TWO: &str = "pip606-token-two-9876543210";
 
 fn configure_cipher() {
-    let mut settings = piping_backend::config::load_settings().expect("test settings");
+    let mut settings = piping_inventory_domain::config::load_settings().expect("test settings");
     common::configure_test_cipher(&mut settings);
-    piping_backend::contexts::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
+    piping_inventory_domain::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
         &settings.secrets.cipher.key_material_ref,
     )
     .expect("test cipher");
@@ -66,8 +66,10 @@ fn provider_config(token: Option<&str>, sync_mode: &str, base_url: &str) -> serd
 }
 
 fn new_provider(inline_token: Option<&str>) -> Provider {
+    let id = Uuid::now_v7();
     Provider {
-        id: Uuid::now_v7(),
+        id,
+        domain_id: id,
         name: format!("pip606-credential-generation-{}", Uuid::now_v7()),
         provider_type: ProviderType::Netbox,
         config: provider_config(inline_token, "bidirectional", BASE_URL),
@@ -124,8 +126,8 @@ impl ProviderSecretResolver for RepositoryResolver<'_> {
         provider_id: Uuid,
         field_key: &str,
     ) -> Result<
-        Option<piping_backend::contexts::secrets::domain::ResolvedCredential>,
-        piping_backend::errors::AppError,
+        Option<piping_inventory_domain::secrets::domain::ResolvedCredential>,
+        piping_inventory_domain::errors::AppError,
     > {
         self.0
             .resolve_consumer_credential(SYNC_PROVIDER_CONSUMER_TYPE, provider_id, field_key)

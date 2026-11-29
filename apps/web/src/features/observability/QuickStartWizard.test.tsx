@@ -5,7 +5,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import QuickStartWizard from "./QuickStartWizard";
 import { AllPermissions } from "@/test/permissions";
+import { makePermissions } from "@/test/permissionsValue";
+import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { useState } from "react";
+import { ApiError } from "@/shared/api/client";
 import type * as ApiModule from "./api";
+import type * as SecretsApi from "@/features/automation-secrets/api";
 
 const apiMocks = vi.hoisted(() => ({
   listMonitoringPresets: vi.fn(),
@@ -20,6 +25,12 @@ vi.mock("@/features/observability/api", async () => {
     monitoringQuickStart: apiMocks.monitoringQuickStart,
   };
 });
+
+const secretsMock = vi.hoisted(() => ({ listAutomationSecrets: vi.fn() }));
+vi.mock("@/features/automation-secrets/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof SecretsApi>()),
+  listAutomationSecrets: secretsMock.listAutomationSecrets,
+}));
 
 vi.mock("@/features/inventory/api", () => ({
   listAllResources: vi.fn(() => Promise.resolve([])),
@@ -50,6 +61,8 @@ describe("QuickStartWizard", () => {
     apiMocks.listMonitoringPresets.mockReset();
     apiMocks.listMonitoringPresets.mockResolvedValue({ items: [] });
     apiMocks.monitoringQuickStart.mockReset();
+    secretsMock.listAutomationSecrets.mockReset();
+    secretsMock.listAutomationSecrets.mockResolvedValue([]);
     notifyMock.mockReset();
   });
 
@@ -86,7 +99,9 @@ describe("QuickStartWizard", () => {
     const nextButton = screen.getByRole("button", { name: /Next/i });
     expect(nextButton).toBeDisabled();
     expect(screen.getByRole("textbox", { name: /^Query URL/i })).toHaveAccessibleDescription(/Use a Prometheus-compatible/);
-    expect(screen.getByRole("textbox", { name: /Bearer-token named secret ID/i })).toHaveAccessibleDescription(/UUID of an existing named secret/);
+    const picker = await screen.findByRole("combobox", { name: /named secret/i });
+    expect(picker).toHaveAccessibleDescription(/Pick the secret that holds the bearer token/);
+    expect(screen.queryByPlaceholderText("00000000-0000-0000-0000-000000000000")).toBeNull();
 
     fireEvent.change(screen.getByPlaceholderText(/victoriametrics/i), {
       target: { value: "http://vm.example/api/v1/query" },
@@ -163,6 +178,76 @@ describe("QuickStartWizard", () => {
     );
   });
 
+  it("submits the selected named secret by reference", async () => {
+    secretsMock.listAutomationSecrets.mockResolvedValue([{
+      id: "11111111-1111-4111-8111-111111111111",
+      key: "quick-token",
+      description: null,
+      has_value: true,
+      is_masked: true,
+      usage_count: 0,
+      created_at: "2026-01-01T00:00:00Z",
+    }]);
+    apiMocks.monitoringQuickStart.mockResolvedValue({
+      query_source_id: "11111111-1111-1111-1111-111111111111",
+      query_source_assignment_id: "22222222-2222-2222-2222-222222222222",
+      applied_preset: null,
+    });
+    renderWizard();
+    fireEvent.change(screen.getByRole("textbox", { name: /^Query URL/i }), {
+      target: { value: "http://vm.example/api/v1/query" },
+    });
+
+    const picker = await screen.findByRole("combobox", { name: /named secret/i });
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByText("quick-token"));
+    expect(picker).toHaveTextContent("quick-token");
+
+    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Next/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Finish/i }));
+
+    await waitFor(() => expect(apiMocks.monitoringQuickStart).toHaveBeenCalledWith(
+      expect.objectContaining({ credential_ref: "11111111-1111-4111-8111-111111111111" }),
+    ));
+    expect(document.body.textContent).not.toContain("11111111-1111-4111-8111-111111111111");
+  });
+
+  it("rejects a staged named secret when the catalog is revoked before finish", async () => {
+    secretsMock.listAutomationSecrets.mockResolvedValue([{
+      id: "11111111-1111-4111-8111-111111111111",
+      key: "quick-token",
+      description: null,
+      has_value: true,
+      is_masked: true,
+      usage_count: 0,
+      created_at: "2026-01-01T00:00:00Z",
+    }]);
+    renderWizard();
+    fireEvent.change(screen.getByPlaceholderText(/victoriametrics/i), {
+      target: { value: "http://vm.example/api/v1/query" },
+    });
+
+    const picker = await screen.findByRole("combobox", { name: /named secret/i });
+    await waitFor(() => expect(picker).not.toBeDisabled());
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByText("quick-token"));
+    expect(picker).toHaveTextContent("quick-token");
+
+    secretsMock.listAutomationSecrets.mockRejectedValue(
+      new ApiError({ status: 403, message: "revoked" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Next/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Finish/i }));
+
+    await waitFor(() =>
+      expect(notifyMock).toHaveBeenCalledWith("error", "No access to the secret catalog"),
+    );
+    expect(apiMocks.monitoringQuickStart).not.toHaveBeenCalled();
+  });
+
   it("locks scope, navigation and dismissal while pending, retaining the draft after failure", async () => {
     let reject!: (error: Error) => void;
     const pending = new Promise((_, fail) => { reject = fail; });
@@ -186,6 +271,29 @@ describe("QuickStartWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Back$/i }));
     fireEvent.click(screen.getByRole("button", { name: /^Back$/i }));
     expect(screen.getByPlaceholderText(/victoriametrics/i)).toHaveValue("http://vm.example/api/v1/query");
+  });
+
+  it("blocks Finish and writes when the required actions are revoked while open", async () => {
+    function Harness() {
+      const [granted, setGranted] = useState(true);
+      return <PermissionsContext.Provider value={makePermissions((action, resource, scope) =>
+        (action === "CREATE" || action === "UPDATE") && resource === "MONITORING" && scope === "entry" ? granted : false)}>
+        <button type="button" onClick={() => setGranted(false)}>revoke</button>
+        <QuickStartWizard open onOpenChange={vi.fn()} />
+      </PermissionsContext.Provider>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
+    fireEvent.change(screen.getByPlaceholderText(/victoriametrics/i), {
+      target: { value: "http://vm.example/api/v1/query" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Next/i }));
+    const finish = await screen.findByRole("button", { name: /Finish/i });
+    fireEvent.click(screen.getByRole("button", { name: "revoke", hidden: true }));
+    expect(finish).toBeDisabled();
+    fireEvent.click(finish);
+    expect(apiMocks.monitoringQuickStart).not.toHaveBeenCalled();
   });
 
   it("confirms cancellation of a changed draft before dismissing", async () => {

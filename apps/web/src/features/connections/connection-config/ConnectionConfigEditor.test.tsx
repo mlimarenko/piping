@@ -60,3 +60,20 @@ it("preserves route and native trust settings when saving another field", async 
     params: expect.objectContaining({ jump: [{ connconf_record_id: "a" }, { connconf_record_id: "missing" }], native_host_key_endpoints: [{ host: "inventory.example.test", port: 2222 }] }),
   })));
 });
+
+it("blocks a save with an invalid connection port before calling the API", async () => {
+  const record = { id: "self", name: "Target", description: "", protocol: "ssh", enabled: true,
+    base_record_id: null, params: { host: "127.0.0.1", port: 22 } };
+  api.listRecords.mockResolvedValue([record]);
+  api.revealRecordCredentials.mockResolvedValue({ fields: [], can_view_secrets: false });
+  api.updateRecord.mockClear();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><AllPermissions><MemoryRouter initialEntries={["/connections/config/self/edit"]}><Routes>
+    <Route path="/connections/config/:id/edit" element={<ConnectionConfigEditor />} />
+  </Routes></MemoryRouter></AllPermissions></QueryClientProvider>);
+  const port = await screen.findByRole("spinbutton", { name: "Port" });
+  fireEvent.change(port, { target: { value: "0" } });
+  fireEvent.click(screen.getByRole("button", { name: /save changes/i }));
+  expect(port).toBeInvalid();
+  expect(api.updateRecord).not.toHaveBeenCalled();
+});

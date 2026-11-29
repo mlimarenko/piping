@@ -93,4 +93,20 @@ describe("inventoryResourceOption", () => {
     expect(option.searchText).toContain("maker-a");
     expect(option.slug).toBe("core-switch");
   });
+  it("keeps equal IP addresses distinct by resolved VRF name", () => {
+    const blue = inventoryResourceOption("IP Addresses", {
+      id: "ip-blue", name: "192.0.2.10/24", type: "ip_address",
+      dnsName: "db.example", primaryIp: "192.0.2.10/24", vrf: "uuid-blue", vrfName: "vrf-blue",
+    });
+    const red = inventoryResourceOption("IP Addresses", {
+      id: "ip-red", name: "192.0.2.10/24", type: "ip_address",
+      dnsName: "db.example", primaryIp: "192.0.2.10/24", vrf: "uuid-red", vrfName: "vrf-red",
+    });
+    expect(blue.name).toBe(red.name);
+    expect(blue.subtitle).toContain("vrf-blue");
+    expect(red.subtitle).toContain("vrf-red");
+    expect(blue.subtitle).not.toBe(red.subtitle);
+    expect(blue.searchText).toContain("vrf-blue");
+    expect(red.searchText).toContain("vrf-red");
+  });
 });

@@ -23,17 +23,6 @@ use sqlx::{PgPool, migrate::Migrator};
 use uuid::Uuid;
 
 use child_database::ChildDatabase;
-use piping_backend::config::ApiTokenConfig;
-use piping_backend::contexts::access_control::application::{
-    CreateUserApiTokenInput, UserApiTokenService, user_api_token_scope_catalog_pairs,
-};
-use piping_backend::contexts::access_control::domain::vocabulary::{
-    ATTR_DEVICE_TYPE_ID, ATTR_OBJECT_TYPE,
-};
-use piping_backend::contexts::access_control::domain::{Action, ResourceType, UserApiTokenScope};
-use piping_backend::contexts::access_control::infrastructure::persistence::{
-    SqlxUserApiTokenRepository, SqlxUserRepository,
-};
 use piping_backend::contexts::sync::domain::inventory_export::{
     CaptureOutcome, EdgeCoverage, SourceAttestationIdentity,
 };
@@ -55,15 +44,44 @@ use piping_backend::contexts::sync::domain::inventory_transfer::{
 use piping_backend::contexts::sync::domain::sync_job::{SyncJob, SyncStatus};
 use piping_backend::contexts::sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, MappingConfigDocument, MappingConfigurationStatus,
-    MappingDirection, MappingRef, MappingTarget, SourceEntity, SourceIdentity, SourceRecord,
-    SourceSnapshot,
+    MappingDirection, MappingRef, MappingTarget, Provider, ProviderType, SourceEntity,
+    SourceIdentity, SourceRecord, SourceSnapshot,
 };
 use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::{
     LocalInventoryBatch, LocalInventoryCatalog, assess_preparation,
 };
-use piping_backend::errors::AppError;
+use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
+use piping_inventory_domain::access_control::application::{
+    CreateUserApiTokenInput, UserApiTokenService, user_api_token_scope_catalog_pairs,
+};
+use piping_inventory_domain::access_control::domain::vocabulary::{
+    ATTR_DEVICE_TYPE_ID, ATTR_OBJECT_TYPE,
+};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType, UserApiTokenScope};
+use piping_inventory_domain::access_control::infrastructure::persistence::{
+    SqlxUserApiTokenRepository, SqlxUserRepository,
+};
+use piping_inventory_domain::config::ApiTokenConfig;
+use piping_inventory_domain::errors::AppError;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// A transport that starts its own durable domain. The canonical write path
+/// creates the domain, its inventory_source principal and the default grant in
+/// one transaction; the fixture never writes those rows by hand.
+async fn seed_transport(pool: &PgPool, id: Uuid, name: &str) -> TestResult<Uuid> {
+    SqlxProviderRepository::new(pool.clone())
+        .create(Provider {
+            id,
+            domain_id: id,
+            name: name.to_string(),
+            provider_type: ProviderType::Netbox,
+            config: json!({}),
+            is_enabled: false,
+        })
+        .await?;
+    Ok(id)
+}
 
 struct Authorisation {
     calls: AtomicUsize,
@@ -94,7 +112,7 @@ impl InventoryCommitAuthorisation for Authorisation {
 
     // This fixture models the provider lease for the transfer writer. The
     // object-level CREATE/UPDATE decision belongs to the request authorisation
-    // above it (and to `OperatorCommitAuthorisation` in production), so this
+    // above it (and to `PrincipalCommitAuthorisation` in production), so this
     // double grants it without consuming the fence counter.
     fn ensure_mutation_access(
         &self,
@@ -190,7 +208,9 @@ impl InventoryCommitAuthorisation for FinalTagMutationDenial {
         let denied = if action == Action::Update && attributes["object_type"] == "extras.tag" {
             let mut observations = self.observations.lock().expect("tag mutation observations");
             observations.push(attributes);
-            observations.len() == 3
+            // After the write, the final check replays the preimage before
+            // authorizing the stored result.
+            observations.len() == 4
         } else {
             false
         };
@@ -231,7 +251,9 @@ async fn assert_invalid_scope_graph(
             .commit_pull(CommitPull {
                 job,
                 batch,
-                authorisation: authorisation(usize::MAX)
+                traversal: None,
+                authorisation: authorisation(usize::MAX),
+                completion_actor: None,
             })
             .await
             .is_err(),
@@ -249,14 +271,16 @@ fn fixture(provider: Uuid) -> TestResult<(MappingConfigDocument, SourceSnapshot)
     let reference = MappingRef::new(Uuid::now_v7(), 1);
     let mut config = MappingConfigDocument {
         absence_policy: Default::default(),
+        selection: None,
         reference,
         name: "synthetic transfer".into(),
         description: None,
         source_provider_id: provider,
+        source_domain_id: provider,
         target: MappingTarget::LocalInventory,
         status: MappingConfigurationStatus::Active,
         direction: MappingDirection::Pull,
-        conflict_mode: ConflictMode::NetboxWins,
+        conflict_mode: ConflictMode::SourceWins,
         created_by: None,
         created_at: Utc::now(),
         retired_at: None,
@@ -384,6 +408,7 @@ async fn descriptor(
         format_version: TRANSFER_FORMAT_VERSION,
         run_id: Uuid::now_v7(),
         provider_id: config.source_provider_id,
+        source_domain_id: config.source_domain_id,
         bundle_digest: digest.clone(),
         mapping_ref: config.reference,
         mapping_digest: digest.clone(),
@@ -460,7 +485,7 @@ async fn device_natural_keys(
         (InventoryEntity::DeviceType, "type-1", device_type),
         (InventoryEntity::Site, "site-2", other_site),
     ] {
-        sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,$3,$4,$5)")
+        sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,$3,$4,$5)")
             .bind(base.source_provider_id).bind(entity.source_key()).bind(external).bind(entity.target_key()).bind(id).execute(pool).await?;
     }
     let mut config = base.clone();
@@ -593,8 +618,7 @@ async fn device_natural_keys(
 
 async fn exercise(pool: &PgPool) -> TestResult {
     let provider = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,'pwa81 synthetic','netbox','{}',false)")
-        .bind(provider).execute(pool).await?;
+    seed_transport(pool, provider, "pwa81 synthetic").await?;
     let target = LocalInventoryCatalog::new(pool.clone());
     let (config, source) = fixture(provider)?;
     let batch = prepare(&config, &source)?;
@@ -740,7 +764,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
 
     // A second provider has different deterministic IDs; names cannot adopt rows.
     let provider2 = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,'pwa81 second','netbox','{}',false)").bind(provider2).execute(pool).await?;
+    seed_transport(pool, provider2, "pwa81 second").await?;
     let (config2, source2) = fixture(provider2)?;
     let batch2 = prepare(&config2, &source2)?;
     let first_owner = batch
@@ -767,7 +791,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
     // A dangling qualified binding is a blocker, not a recreation request.
     let mut dangling_source = source.clone();
     dangling_source.records[2].identity.external_id = "deleted-owner".into();
-    sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,'users.owners','deleted-owner',$2,$3)")
+    sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,'users.owners','deleted-owner',$2,$3)")
         .bind(provider).bind(InventoryEntity::Owner.target_key()).bind(Uuid::now_v7()).execute(pool).await?;
     let dangling = prepare(&config, &dangling_source)?;
     let assessment = target.plan_read_only(&dangling).await?;
@@ -821,7 +845,7 @@ async fn canonical_writer_atomicity_cas_replay_and_qualified_graph() -> TestResu
 
 async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
     let provider = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,'scope synthetic','netbox','{}',false)").bind(provider).execute(pool).await?;
+    seed_transport(pool, provider, "scope synthetic").await?;
     let target = LocalInventoryCatalog::new(pool.clone());
     let (mut config, mut source) = fixture(provider)?;
     map_tag_scope(&mut config)?;
@@ -832,10 +856,20 @@ async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
     set_tag_scope(&mut tag_only, Some(json!(["dcim.device"])));
     let batch = prepare(&config, &tag_only)?;
     let pinned = descriptor(&target, &batch, &config).await?;
+    let captures_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_captured_change")
+        .fetch_one(pool)
+        .await?;
     target
         .apply_transfer(batch, &pinned, authorisation(usize::MAX))
         .await?;
     assert_eq!(tag_scope_tokens(pool).await?, vec!["dcim.device"]);
+    let captures_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_captured_change")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(
+        captures_after, captures_before,
+        "a fenced transfer must not enqueue another native change"
+    );
 
     set_tag_scope(&mut tag_only, Some(json!(["dcim.site"])));
     for denied_scope in [json!(["dcim.device"]), json!(["dcim.site"])] {
@@ -884,10 +918,11 @@ async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
         .observations
         .lock()
         .expect("tag mutation observations");
-    assert_eq!(observed.len(), 3);
+    assert_eq!(observed.len(), 4);
     assert_eq!(observed[0]["object_types"], json!(["dcim.device"]));
     assert_eq!(observed[1]["object_types"], json!(["dcim.site"]));
-    assert_eq!(observed[2]["object_types"], json!(["dcim.site"]));
+    assert_eq!(observed[2]["object_types"], observed[0]["object_types"]);
+    assert_eq!(observed[3]["object_types"], observed[1]["object_types"]);
     drop(observed);
     assert_eq!(before, tag_scope_snapshot(pool).await?);
 
@@ -931,7 +966,9 @@ async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
                     .commit_pull(CommitPull {
                         job,
                         batch,
-                        authorisation: authorisation(usize::MAX)
+                        traversal: None,
+                        authorisation: authorisation(usize::MAX),
+                        completion_actor: None,
                     })
                     .await
                     .is_err(),
@@ -987,7 +1024,25 @@ async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
         .apply_transfer(batch, &pinned, authorisation(usize::MAX))
         .await?;
 
-    // Original READ of the attached Tag precedes scope assessment for Site.
+    // A new site attachment must authorize the stored tag before assessing
+    // the proposed scope. Re-sending the existing attachment needs no new READ.
+    let site = "site-with-denied-tag";
+    for row in &mut source.records {
+        let entity = row.identity.entity.as_str();
+        if entity == InventoryEntity::Site.source_key() {
+            row.identity =
+                SourceIdentity::new(config.source_provider_id, SourceEntity::new(entity)?, site)?;
+            row.fields.insert("name".into(), json!(site));
+            row.fields.insert("slug".into(), json!(site));
+        } else if entity == InventoryEntity::TaggedObject.source_key() {
+            row.identity = SourceIdentity::new(
+                config.source_provider_id,
+                SourceEntity::new(entity)?,
+                "site-with-denied-tag-membership",
+            )?;
+            row.fields.insert("object_id".into(), json!(site));
+        }
+    }
     set_tag_scope(&mut source, Some(json!(["dcim.device"])));
     let batch = prepare(&config, &source)?;
     let job = running_scope_job(pool, &config).await?;
@@ -997,16 +1052,28 @@ async fn exercise_imported_tag_scope(pool: &PgPool) -> TestResult {
         .read_denials
         .push(("extras.tag", Some(("object_types", json!([])))));
     let policy = Arc::new(policy);
-    assert!(matches!(
-        target
-            .commit_pull(CommitPull {
-                job,
-                batch,
-                authorisation: policy.clone()
-            })
-            .await,
-        Err(AppError::Forbidden(_))
-    ));
+    let outcome = target
+        .commit_pull(CommitPull {
+            job,
+            batch,
+            traversal: None,
+            authorisation: policy.clone(),
+            completion_actor: None,
+        })
+        .await;
+    assert!(
+        matches!(outcome, Err(AppError::Forbidden(_))),
+        "commit_pull must deny the original attached-tag read; error: {:?}; observed tag scopes: {:?}",
+        outcome.as_ref().err(),
+        policy
+            .reads
+            .lock()
+            .expect("read observations")
+            .iter()
+            .filter(|attributes| attributes["object_type"] == "extras.tag")
+            .map(|attributes| &attributes["object_types"])
+            .collect::<Vec<_>>()
+    );
     assert!(
         policy
             .reads
@@ -1119,13 +1186,24 @@ impl InventoryCommitAuthorisation for TemplateMutationPolicy {
 }
 
 async fn exercise_template_mutation_policy(pool: &PgPool) -> TestResult {
+    use piping_inventory_domain::access_control::domain::SYNC_DOMAIN_CONDITION_KEY;
+    use piping_inventory_domain::inventory::application::mutation_context::{
+        InternalMutationOrigin, InventoryMutationContext,
+    };
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+
     let provider = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,'mutation synthetic','netbox','{}',false)").bind(provider).execute(pool).await?;
+    seed_transport(pool, provider, "mutation synthetic").await?;
     let manufacturer = Uuid::now_v7();
     let device = Uuid::now_v7();
-    sqlx::query("INSERT INTO dcim_manufacturer(id,name,slug,description,comments,custom_field_data) VALUES ($1,'mutation-manufacturer','mutation-manufacturer','','','{}')").bind(manufacturer).execute(pool).await?;
-    sqlx::query("INSERT INTO dcim_devicetype(id,model,slug,part_number,u_height,is_full_depth,front_image,rear_image,comments,manufacturer_id,description,console_port_template_count,console_server_port_template_count,power_port_template_count,power_outlet_template_count,interface_template_count,front_port_template_count,rear_port_template_count,device_bay_template_count,module_bay_template_count,inventory_item_template_count,exclude_from_utilization,device_count,custom_field_data) VALUES ($1,'mutation-device','mutation-device','',1,true,'','','',$2,'',0,0,0,0,0,0,0,0,0,0,false,0,'{}')").bind(device).bind(manufacturer).execute(pool).await?;
-    sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)").bind(provider).bind(InventoryEntity::DeviceType.source_key()).bind(InventoryEntity::DeviceType.target_key()).bind(device).execute(pool).await?;
+    let mut seed =
+        InventoryMutationContext::internal(InternalMutationOrigin::RestoreRun(Uuid::now_v7()))?
+            .scope(write_transaction::begin(pool))
+            .await?;
+    sqlx::query("INSERT INTO dcim_manufacturer(id,name,slug,description,comments,custom_field_data) VALUES ($1,'mutation-manufacturer','mutation-manufacturer','','','{}')").bind(manufacturer).execute(&mut *seed).await?;
+    sqlx::query("INSERT INTO dcim_devicetype(id,model,slug,part_number,u_height,is_full_depth,front_image,rear_image,comments,manufacturer_id,description,console_port_template_count,console_server_port_template_count,power_port_template_count,power_outlet_template_count,interface_template_count,front_port_template_count,rear_port_template_count,device_bay_template_count,module_bay_template_count,inventory_item_template_count,exclude_from_utilization,device_count,custom_field_data) VALUES ($1,'mutation-device','mutation-device','',1,true,'','','',$2,'',0,0,0,0,0,0,0,0,0,0,false,0,'{}')").bind(device).bind(manufacturer).execute(&mut *seed).await?;
+    sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)").bind(provider).bind(InventoryEntity::DeviceType.source_key()).bind(InventoryEntity::DeviceType.target_key()).bind(device).execute(&mut *seed).await?;
+    seed.commit().await?;
     let (mut config, _) = fixture(provider)?;
     config.entity_mappings.clear();
     config.field_mappings.clear();
@@ -1179,7 +1257,13 @@ async fn exercise_template_mutation_policy(pool: &PgPool) -> TestResult {
         .fetch_one(pool)
         .await?;
     assert_eq!(count, 0);
-    let bindings: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_inventory_binding WHERE source_provider_id=$1 AND source_entity=$2").bind(provider).bind(entity.source_key()).fetch_one(pool).await?;
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sync_inventory_binding WHERE domain_id=$1 AND source_entity=$2",
+    )
+    .bind(provider)
+    .bind(entity.source_key())
+    .fetch_one(pool)
+    .await?;
     assert_eq!(bindings, 0);
     let allowed = Arc::new(TemplateMutationPolicy {
         denied_action: None,
@@ -1201,17 +1285,11 @@ async fn exercise_template_mutation_policy(pool: &PgPool) -> TestResult {
     });
     let ordinary_result = target
         .commit_pull(CommitPull {
-            job: SyncJob {
-                id: Uuid::now_v7(),
-                provider_id: provider,
-                mapping_version: config.reference.to_string(),
-                status: SyncStatus::Running,
-                started_at: Some(Utc::now()),
-                finished_at: None,
-                stats: json!({}),
-            },
+            job: running_scope_job(pool, &config).await?,
             batch: ordinary,
+            traversal: None,
             authorisation: ordinary_policy,
+            completion_actor: None,
         })
         .await;
     assert!(matches!(ordinary_result, Err(AppError::Forbidden(_))));
@@ -1250,16 +1328,33 @@ async fn exercise_template_mutation_policy(pool: &PgPool) -> TestResult {
     target
         .apply_transfer(update, &pinned, policy.clone())
         .await?;
+    let committed: String = sqlx::query_scalar("SELECT label FROM dcim_consoleporttemplate")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(committed, "new");
     let observed = policy.observed.lock().expect("policy observation");
-    assert_eq!(observed.len(), 2);
-    assert_eq!(observed[0].1["label"], "old");
-    assert_eq!(observed[1].1["label"], "new");
-    assert_eq!(observed[1].1["device_type_id"], device.to_string());
+    let labels: Vec<_> = observed
+        .iter()
+        .map(|(_, attrs)| attrs["label"].as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [Some("old"), Some("new"), Some("old"), Some("new")],
+        "admission checks the proposed change; commit rechecks the old and stored rows"
+    );
+    let device_id = device.to_string();
+    let domain_id = provider.to_string();
     assert!(
         observed
             .iter()
             .all(|(action, attrs)| *action == Action::Update
                 && attrs["object_type"] == "dcim.consoleporttemplate")
+    );
+    assert!(
+        observed
+            .iter()
+            .all(|(_, attrs)| attrs["device_type_id"] == device_id
+                && attrs[SYNC_DOMAIN_CONDITION_KEY] == domain_id)
     );
     Ok(())
 }
@@ -1542,7 +1637,7 @@ async fn coverage_refusal(
 
 async fn exercise_vlan_contact_coverage(pool: &PgPool) -> TestResult {
     let provider = Uuid::now_v7();
-    sqlx::query("INSERT INTO sync_provider(id,name,provider_type,config,is_enabled) VALUES ($1,'coverage synthetic','netbox','{}',false)").bind(provider).execute(pool).await?;
+    seed_transport(pool, provider, "coverage synthetic").await?;
     let (config, source) = vlan_contact_fixture(provider)?;
     let target = LocalInventoryCatalog::new(pool.clone());
     for token in [
@@ -1586,7 +1681,7 @@ async fn exercise_vlan_contact_coverage(pool: &PgPool) -> TestResult {
         native,
         json!({"vid":123,"vlan":true,"contact_name":"coverage-contact","email":"coverage@example.invalid","priority":"primary","target":true,"contact":true,"role":true,"custom_fields":{},"groups":2,"hierarchy":true})
     );
-    let timestamps: bool = sqlx::query_scalar("SELECT bool_and(source_created_at='2026-10-01T02:03:04Z'::timestamptz AND source_updated_at='2026-10-02T03:04:05Z'::timestamptz) FROM sync_inventory_binding WHERE source_provider_id=$1").bind(provider).fetch_one(pool).await?;
+    let timestamps: bool = sqlx::query_scalar("SELECT bool_and(source_created_at='2026-10-01T02:03:04Z'::timestamptz AND source_updated_at='2026-10-02T03:04:05Z'::timestamptz) FROM sync_inventory_binding WHERE domain_id=$1").bind(provider).fetch_one(pool).await?;
     assert!(timestamps);
     let latitude: String = sqlx::query_scalar("SELECT latitude::text FROM dcim_site")
         .fetch_one(pool)
@@ -1753,7 +1848,9 @@ async fn exercise_vlan_contact_coverage(pool: &PgPool) -> TestResult {
                         stats: json!({}),
                     },
                     batch: prepare(&config, &update)?,
+                    traversal: None,
                     authorisation: Arc::new(policy),
+                    completion_actor: None,
                 })
                 .await;
             assert!(matches!(result, Err(AppError::Forbidden(_))));
@@ -2497,14 +2594,16 @@ fn identity_mapping(provider: Uuid) -> MappingConfigDocument {
     let reference = MappingRef::new(Uuid::now_v7(), 1);
     let mut config = MappingConfigDocument {
         absence_policy: Default::default(),
+        selection: None,
         reference,
         name: "pwa81 populated identity".into(),
         description: None,
         source_provider_id: provider,
+        source_domain_id: provider,
         target: MappingTarget::LocalInventory,
         status: MappingConfigurationStatus::Active,
         direction: MappingDirection::Pull,
-        conflict_mode: ConflictMode::NetboxWins,
+        conflict_mode: ConflictMode::SourceWins,
         created_by: None,
         created_at: Utc::now(),
         retired_at: None,
@@ -2540,7 +2639,7 @@ fn identity_mapping(provider: Uuid) -> MappingConfigDocument {
 
 async fn binding_count(pool: &PgPool, provider: Uuid, entity: InventoryEntity) -> TestResult<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM sync_inventory_binding WHERE source_provider_id = $1 AND source_entity = $2 AND target_entity = $3",
+        "SELECT count(*) FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = $2 AND target_entity = $3",
     )
     .bind(provider)
     .bind(entity.source_key())
@@ -2555,7 +2654,7 @@ async fn binding_ids(
     entity: InventoryEntity,
 ) -> TestResult<Vec<Uuid>> {
     Ok(sqlx::query_scalar(
-        "SELECT local_id FROM sync_inventory_binding WHERE source_provider_id = $1 AND source_entity = $2 AND target_entity = $3 ORDER BY local_id",
+        "SELECT local_id FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = $2 AND target_entity = $3 ORDER BY local_id",
     )
     .bind(provider)
     .bind(entity.source_key())
@@ -2653,12 +2752,11 @@ fn assert_assessment(report: &PreflightReport, step: &str) {
 /// The populated values, typed edges and qualified bindings the verified
 /// transport carries, read back through the catalogue's own tables.
 async fn assert_populated_target(pool: &PgPool, provider: Uuid) -> TestResult {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM sync_inventory_binding WHERE source_provider_id = $1",
-    )
-    .bind(provider)
-    .fetch_one(pool)
-    .await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sync_inventory_binding WHERE domain_id = $1")
+            .bind(provider)
+            .fetch_one(pool)
+            .await?;
     let mut owned = 0i64;
     for entity in InventoryEntity::all() {
         let bound = binding_count(pool, provider, entity).await?;
@@ -2667,7 +2765,7 @@ async fn assert_populated_target(pool: &PgPool, provider: Uuid) -> TestResult {
         }
         let table = entity.table().ok_or("a row-producing catalogue entity")?;
         let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT count(*) FROM sync_inventory_binding b WHERE b.source_provider_id = $1 AND b.source_entity = $2 AND NOT EXISTS (SELECT 1 FROM ",
+            "SELECT count(*) FROM sync_inventory_binding b WHERE b.domain_id = $1 AND b.source_entity = $2 AND NOT EXISTS (SELECT 1 FROM ",
         );
         query.push(table).push(" t WHERE t.id = b.local_id)");
         let dangling: i64 = query
@@ -3036,10 +3134,7 @@ async fn operator_cli_roundtrip(pool: &PgPool, target_url: &str) -> TestResult {
     let provider = Uuid::parse_str(PWA81_TRANSFER_PROVIDER_ID)?;
     let operator = Uuid::parse_str(PWA81_TRANSFER_OPERATOR_ID)?;
     common::ensure_test_admin(pool, PWA81_TRANSFER_PASSWORD_PEPPER).await?;
-    sqlx::query("INSERT INTO sync_provider(id, name, provider_type, config, is_enabled) VALUES ($1, 'pwa81 populated synthetic', 'netbox', '{}', false)")
-        .bind(provider)
-        .execute(pool)
-        .await?;
+    seed_transport(pool, provider, "pwa81 populated synthetic").await?;
     let target = LocalInventoryCatalog::new(pool.clone());
     let token = issue_operator_token(pool, operator).await?;
     let mut cli = OperatorCli::new(

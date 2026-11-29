@@ -21,29 +21,31 @@ use super::super::{
     masked_custom_fields_page, parse_optional_uuid, parse_uuid,
     validate_and_split_custom_fields,
 };
+use crate::api::connection_target_visibility::resolve_ip_range_member_read_visibility;
 use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
 use crate::api::permission_helpers::{
     ensure_access_with_resource, ensure_inventory_collection_access,
 };
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
-use crate::api::rest::routes::validation::deserialize_nullable_patch;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
+use piping_contracts::nullable_patch::deserialize_nullable_patch;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::native::catalog::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::inventory::domain::native::catalog::{
     AddressGroup, AddressGroupMember, Application, ApplicationRole, DataflowGroup,
 };
-use crate::contexts::inventory::domain::native::dataflow::{
+use piping_inventory_domain::inventory::domain::native::dataflow::{
     DataflowAddressMode, DataflowEndpointInput, DataflowStatus, EndpointType,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::native::catalog_repository::{
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::catalog_repository::{
     AddressGroupChanges, AddressGroupFilter, ApplicationChanges, ApplicationFilter,
     ApplicationRoleChanges, ApplicationRoleFilter, DataflowGroupChanges, DataflowGroupFilter,
 };
-use crate::contexts::shared::list_query::{parse_csv_strings, parse_csv_uuids, search_pattern};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{parse_csv_strings, parse_csv_uuids, search_pattern};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
 // ---------------- shared responses ----------------
 
@@ -94,7 +96,7 @@ async fn split_custom_fields(
 ) -> Result<
     (
         Option<serde_json::Value>,
-        Vec<crate::contexts::custom_fields::SecretWriteIntent>,
+        Vec<piping_inventory_domain::custom_fields::SecretWriteIntent>,
     ),
     AppError,
 > {
@@ -401,7 +403,7 @@ pub struct ApplicationCreatePayload {
     pub owner_id: Option<Uuid>,
     pub tenant_id: Option<Uuid>,
     #[serde(default)]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub custom_field_data: Option<serde_json::Value>,
@@ -423,7 +425,7 @@ pub struct ApplicationUpdatePayload {
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_patch")]
     pub tenant_id: Option<Option<Uuid>>,
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     pub custom_field_data: Option<serde_json::Value>,
 }
@@ -745,7 +747,7 @@ pub struct DataflowGroupCreatePayload {
     pub owner_id: Option<Uuid>,
     pub tenant_id: Option<Uuid>,
     #[serde(default)]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub custom_field_data: Option<serde_json::Value>,
@@ -771,7 +773,7 @@ pub struct DataflowGroupUpdatePayload {
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_patch")]
     pub tenant_id: Option<Option<Uuid>>,
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     pub custom_field_data: Option<serde_json::Value>,
 }
@@ -1133,7 +1135,7 @@ pub struct AddressGroupCreatePayload {
     pub owner_id: Option<Uuid>,
     pub tenant_id: Option<Uuid>,
     #[serde(default)]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub custom_field_data: Option<serde_json::Value>,
@@ -1155,7 +1157,7 @@ pub struct AddressGroupUpdatePayload {
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_nullable_patch")]
     pub tenant_id: Option<Option<Uuid>>,
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     pub custom_field_data: Option<serde_json::Value>,
     /// Supplying members replaces the whole ordered set; `[]` is rejected.
@@ -1181,10 +1183,14 @@ pub async fn list_address_groups(
         Ok(filter) => filter,
         Err(error) => return handle_app_error(error),
     };
+    let range_read_scope = match resolve_ip_range_member_read_visibility(&state, &context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
     match state
         .repositories
         .catalog
-        .list_address_groups(&filter, query.limit, query.offset)
+        .list_address_groups(&filter, query.limit, query.offset, &range_read_scope)
         .await
     {
         Ok((mut items, total)) => {
@@ -1246,7 +1252,16 @@ pub async fn get_address_group(
     {
         return handle_app_error(error);
     }
-    match state.repositories.catalog.get_address_group(id).await {
+    let range_read_scope = match resolve_ip_range_member_read_visibility(&state, &context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .catalog
+        .get_address_group(id, &range_read_scope)
+        .await
+    {
         Ok(Some(mut item)) => match masked_entity_custom_fields(
             &state,
             ADDRESS_GROUP_CONTENT_TYPE,
@@ -1304,10 +1319,18 @@ pub async fn create_address_group(
     if let Err(error) = group.normalize() {
         return handle_app_error(error);
     }
+    let range_read_scope = match resolve_ip_range_member_read_visibility(&state, &context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
     let created = match state
         .repositories
         .catalog
-        .create_address_group(&group)
+        .create_address_group(
+            &group,
+            &range_read_scope,
+            &mut MutationAccess::new(&state, &context),
+        )
         .await
     {
         Ok(item) => item,
@@ -1380,10 +1403,19 @@ pub async fn update_address_group(
         custom_field_data,
         members: payload.members.map(members_from_payload),
     };
+    let range_read_scope = match resolve_ip_range_member_read_visibility(&state, &context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
     let updated = match state
         .repositories
         .catalog
-        .update_address_group(id, &changes)
+        .update_address_group(
+            id,
+            &changes,
+            &range_read_scope,
+            &mut MutationAccess::new(&state, &context),
+        )
         .await
     {
         Ok(Some(item)) => item,

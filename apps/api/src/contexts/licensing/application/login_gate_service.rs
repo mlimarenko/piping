@@ -3,7 +3,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::contexts::licensing::application::service::LicensingService;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct LicenseLoginGateService {

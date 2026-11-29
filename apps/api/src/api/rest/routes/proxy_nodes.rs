@@ -11,14 +11,14 @@ use uuid::Uuid;
 
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::access_control_helpers::build_policy_evaluation_service;
-use crate::api::permission_helpers::ensure_access;
+use crate::api::permission_helpers::{ensure_access, ensure_proxy_node_administration};
 use crate::api::connection_authz_attributes::connection_target_authz_attributes_for;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use crate::contexts::connection_config::ConnConfScope;
 use crate::contexts::connections::application::connection_service::{
     CreateProxyNodeAssignmentInput, CreateProxyNodeInput, CreatedProxyNode,
@@ -29,10 +29,10 @@ use crate::contexts::connections::infrastructure::{
     PROXY_NODE_ASSIGNMENT_COLUMNS, ProxyNodeAssignmentFilter, ProxyNodeFilter,
 };
 use crate::contexts::connections::infrastructure::persistence::repositories::connection_repository::PROXY_NODE_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 use crate::api::rest::routes::validation::{parse_uuid, parse_uuid_or_blank};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -320,13 +320,8 @@ pub async fn create_proxy_node(
     EnvelopeJson(payload): EnvelopeJson<CreateProxyNodeRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Create).await
     {
         return handle_app_error(error);
     }
@@ -367,13 +362,8 @@ pub async fn rotate_proxy_node_secret(
     Path(proxy_node_id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Update).await
     {
         return handle_app_error(error);
     }
@@ -415,13 +405,8 @@ pub async fn update_proxy_node(
     EnvelopeJson(payload): EnvelopeJson<UpdateProxyNodeRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Update).await
     {
         return handle_app_error(error);
     }
@@ -467,13 +452,8 @@ pub async fn delete_proxy_node(
     Path(proxy_node_id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Delete).await
     {
         return handle_app_error(error);
     }
@@ -610,13 +590,8 @@ pub async fn create_proxy_node_assignment(
     EnvelopeJson(payload): EnvelopeJson<CreateProxyNodeAssignmentRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Create).await
     {
         return handle_app_error(error);
     }
@@ -728,13 +703,8 @@ pub async fn update_proxy_node_assignment(
     EnvelopeJson(payload): EnvelopeJson<UpdateProxyNodeAssignmentRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Update).await
     {
         return handle_app_error(error);
     }
@@ -798,13 +768,8 @@ pub async fn delete_proxy_node_assignment(
     Path(assignment_id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::ProxyNode,
-    )
-    .await
+    if let Err(error) =
+        ensure_proxy_node_administration(&state, &request_context, Action::Delete).await
     {
         return handle_app_error(error);
     }
@@ -1094,6 +1059,9 @@ async fn ensure_target_access(
     action: Action,
     target_id: Uuid,
 ) -> Result<(), AppError> {
+    if action != Action::Read {
+        ensure_proxy_node_administration(state, request_context, Action::Update).await?;
+    }
     let attributes = connection_target_authz_attributes_for(state, target_id, None).await?;
     let resource_id = target_resource_id(target_id);
     build_policy_evaluation_service(state)

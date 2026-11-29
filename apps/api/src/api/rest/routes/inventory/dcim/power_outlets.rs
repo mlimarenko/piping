@@ -1,7 +1,9 @@
 //! Power outlets REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `PowerOutletRepository` on `AppState`.
+//! `PowerOutletRepository` on `AppState`. Reads are filtered by the caller's
+//! typed `dcim.poweroutlet` Inventory row predicate; writers are decided by the
+//! transaction-bound mutation port.
 
 use axum::{
     Extension, Json,
@@ -12,27 +14,29 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, InventoryReadPolicyContext, resolve_inventory_read_context,
+};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::power_outlet_repository::{
-    POWER_OUTLET_COLUMNS, PowerOutletFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::power_outlet_repository::{
+    POWER_OUTLET_COLUMNS, POWER_OUTLET_CONTENT_TYPE, PowerOutletFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkPowerOutletResult, NewPowerOutlet, PowerOutletRecord, PowerOutletRepository,
     UpdatePowerOutlet,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for power outlet listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -129,6 +133,22 @@ fn map_bulk_power_outlet_result(result: BulkPowerOutletResult) -> BulkPowerOutle
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one power-outlet read. The class is coarse,
+/// so only the identity and the `dcim.poweroutlet` discriminator are
+/// representable.
+fn power_outlet_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(POWER_OUTLET_CONTENT_TYPE, &[])?)
+}
+
 /// List power outlets.
 #[utoipa::path(
     get,
@@ -149,16 +169,14 @@ pub async fn list_power_outlets(
     Query(query): Query<PowerOutletListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match power_outlet_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(v) => v,
@@ -192,8 +210,11 @@ pub async fn list_power_outlets(
         power_port_id,
         mark_connected: parse_csv_strings(query.mark_connected.as_deref()),
         cable_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     let resolved_limit = clamp_limit(query.limit);
@@ -245,21 +266,24 @@ pub async fn get_power_outlet(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match power_outlet_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.power_outlets.get_by_id(id).await {
+    match state
+        .repositories
+        .power_outlets
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_power_outlet(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Power outlet not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -286,16 +310,6 @@ pub async fn create_power_outlet(
     EnvelopeJson(payload): EnvelopeJson<PowerOutletCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -327,7 +341,15 @@ pub async fn create_power_outlet(
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.power_outlets.create(&new_outlet).await {
+    match state
+        .repositories
+        .power_outlets
+        .create(
+            &new_outlet,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_power_outlet(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -358,16 +380,6 @@ pub async fn update_power_outlet(
     EnvelopeJson(payload): EnvelopeJson<PowerOutletUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -387,7 +399,16 @@ pub async fn update_power_outlet(
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.power_outlets.update(id, &changes).await {
+    match state
+        .repositories
+        .power_outlets
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_power_outlet(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Power outlet not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -416,21 +437,16 @@ pub async fn delete_power_outlet(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.power_outlets.delete(id).await {
+    match state
+        .repositories
+        .power_outlets
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -456,16 +472,6 @@ pub async fn bulk_create_power_outlets(
     EnvelopeJson(payload): EnvelopeJson<PowerOutletBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -507,7 +513,12 @@ pub async fn bulk_create_power_outlets(
         });
     }
 
-    match state.repositories.power_outlets.bulk_create(&items).await {
+    match state
+        .repositories
+        .power_outlets
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_power_outlet_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

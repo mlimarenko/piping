@@ -15,7 +15,7 @@ vi.mock("@/demo/env", () => ({ get IS_DEMO() { return demo.active; } }));
 vi.mock("./api", () => api);
 vi.mock("@/features/automation-secrets/api", () => ({ AUTOMATION_SECRETS_QUERY_KEY: ["automation-secrets"], listAutomationSecrets: vi.fn().mockResolvedValue([]) }));
 vi.mock("@/features/connections/connection-config/api", () => ({ listRecords: vi.fn().mockResolvedValue([]) }));
-vi.mock("./CodeEditor", () => ({ default: ({ value, onChange, readOnly, documentId }: { value: string; onChange: (value: string) => void; readOnly: boolean; documentId: string }) => <textarea aria-label="Content" data-document-id={documentId} value={value} readOnly={readOnly} onChange={(e) => onChange(e.target.value)} /> }));
+vi.mock("@/shared/ui-shared/CodeEditor", () => ({ default: ({ value, onChange, readOnly, documentId }: { value: string; onChange: (value: string) => void; readOnly: boolean; documentId: string }) => <textarea aria-label="Content" data-document-id={documentId} value={value} readOnly={readOnly} onChange={(e) => onChange(e.target.value)} /> }));
 vi.mock("@/shared/ui-shared/FormSelect", () => ({ default: ({ label, value, onValueChange, options }: { label: string; value: string; onValueChange: (value: string) => void; options: { value: string; label: string }[] }) => <label>{label}<select value={value} onChange={(e) => onValueChange(e.target.value)}><option value="">Choose</option>{options.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label> }));
 const project = { id: "p", name: "Ops", source: { kind: "editable" as const }, current_revision_id: "r1", created_at: "", updated_at: "" };
 const revision = { project_id: "p", revision_id: "r1", created_at: "", tree_sha256: "hash", entries: [{ path: "site.yml", content: { kind: "file" as const, bytes: [65], executable: true } }] };
@@ -23,7 +23,7 @@ const revision = { project_id: "p", revision_id: "r1", created_at: "", tree_sha2
 function renderPage(path = "files", deny: string[] = []) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const content = <MemoryRouter initialEntries={[`/playbooks/projects/p/${path}`]}><Routes><Route path="/playbooks/projects/:projectId/*" element={<ProjectFilesPage />} /></Routes></MemoryRouter>;
-  render(<QueryClientProvider client={client}>{deny.length ? <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action, resource) => !deny.includes(`${action}:${resource}`), canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider> : <AllPermissions>{content}</AllPermissions>}</QueryClientProvider>);
+  render(<QueryClientProvider client={client}>{deny.length ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, resource) => !deny.includes(`${action}:${resource}`), canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider> : <AllPermissions>{content}</AllPermissions>}</QueryClientProvider>);
 }
 
 /** Opens one tree row's action menu the way the keyboard does. */

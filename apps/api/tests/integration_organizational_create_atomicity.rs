@@ -405,7 +405,7 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(10))?;
     let mut redis =

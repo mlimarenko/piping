@@ -20,6 +20,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use piping_contracts::execution_image::{
+    ResolveImageRequest, ResolveImageResponse, parse_image_reference,
+};
 use piping_contracts::playbook_runner::{
     AcquireFailure, AcquireFailureCode, AcquireProjectRequest, AcquireProjectResponse, ConsoleAck,
     RUNNER_CONTRACT_VERSION, RunnerConsoleBatch, RunnerDispatchReceipt, RunnerDispatchStatus,
@@ -377,14 +380,7 @@ async fn main() -> anyhow::Result<()> {
         shutdown: watch::channel(false).0,
     });
     let callbacks = tokio::spawn(deliver_callbacks(Arc::clone(&state)));
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/jobs", post(create_job))
-        .route("/projects/acquire", post(acquire_project))
-        .route("/dispatches/{id}", get(get_dispatch))
-        .route("/dispatches/{id}/cancel", post(cancel_dispatch))
-        .layer(DefaultBodyLimit::max(96 * 1024 * 1024))
-        .with_state(Arc::clone(&state));
+    let app = router(Arc::clone(&state));
     let bind =
         std::env::var("PIPING_ANSIBLE_RUNNER__BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(bind).await?;
@@ -408,6 +404,54 @@ async fn main() -> anyhow::Result<()> {
     }
     callbacks.abort();
     result.context("serve runner HTTP")
+}
+
+fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/jobs", post(create_job))
+        .route("/projects/acquire", post(acquire_project))
+        .route("/images/resolve", post(resolve_image))
+        .route("/dispatches/{id}", get(get_dispatch))
+        .route("/dispatches/{id}/cancel", post(cancel_dispatch))
+        .layer(DefaultBodyLimit::max(96 * 1024 * 1024))
+        .with_state(state)
+}
+async fn resolve_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<ResolveImageRequest>,
+) -> Result<Json<ResolveImageResponse>, ApiError> {
+    auth(&headers, &state.secret)?;
+    if request.protocol_version != RUNNER_CONTRACT_VERSION
+        || parse_image_reference(&request.image).is_err()
+    {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid image resolution request",
+        ));
+    }
+    let permit = state.slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "runner capacity is exhausted",
+        )
+    })?;
+    // The owned task retains capacity across client disconnect and reaps timed
+    // out native CLI processes. A shorter configured client timeout may expire first.
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        state.sandbox.resolve_image(&request).await
+    })
+    .await
+    .map_err(internal)?;
+    match result {
+        Ok(response) => Ok(Json(response)),
+        Err(_) => Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "execution image resolution unavailable",
+        )),
+    }
 }
 async fn health(
     State(state): State<Arc<AppState>>,
@@ -1421,6 +1465,7 @@ mod tests {
             installation_id: "test".into(),
             task_label: None,
             network: None,
+            ca_bundle: None,
         })?;
         let store = SupervisorStore::open(&root.path().join("state"))?;
         Ok(AppState {
@@ -1433,6 +1478,77 @@ mod tests {
             slots: Arc::new(Semaphore::new(1)),
             shutdown: watch::channel(false).0,
         })
+    }
+
+    #[tokio::test]
+    async fn image_resolver_http_refusals_are_authenticated_bounded_and_safe() -> anyhow::Result<()>
+    {
+        use piping_contracts::execution_image::ImagePullPolicy;
+
+        let root = tempfile::tempdir()?;
+        let id = Uuid::new_v4();
+        let control = Arc::new(JobControl {
+            data: Mutex::new(dispatch_data()),
+            cancel: watch::channel(false).0,
+        });
+        let state = Arc::new(delivery_state(&root, id, &control)?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/images/resolve", listener.local_addr()?);
+        let app = router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let mut request = ResolveImageRequest {
+            protocol_version: RUNNER_CONTRACT_VERSION,
+            image: format!("localhost/piping-test-{}:absent", Uuid::new_v4()),
+            pull_policy: ImagePullPolicy::Never,
+        };
+        for bearer in [None, Some("wrong-secret")] {
+            let mut call = client.post(&url).json(&request);
+            if let Some(secret) = bearer {
+                call = call.bearer_auth(secret);
+            }
+            assert_eq!(call.send().await?.status(), StatusCode::UNAUTHORIZED);
+        }
+        request.protocol_version += 1;
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth("fixture")
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        request.protocol_version = RUNNER_CONTRACT_VERSION;
+        let permit = state.slots.clone().acquire_owned().await?;
+        assert_eq!(
+            client
+                .post(&url)
+                .bearer_auth("fixture")
+                .json(&request)
+                .send()
+                .await?
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(permit);
+        let response = client
+            .post(&url)
+            .bearer_auth("fixture")
+            .json(&request)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.json::<Value>().await?,
+            json!({"detail":"execution image resolution unavailable"})
+        );
+        server.abort();
+        Ok(())
     }
 
     async fn notification_control(origin: String) -> anyhow::Result<(Uuid, Arc<JobControl>)> {
@@ -1654,6 +1770,7 @@ mod tests {
             installation_id: "test".into(),
             task_label: None,
             network: None,
+            ca_bundle: None,
         })?;
         let store = SupervisorStore::open(&root.path().join("state"))?;
         let id = Uuid::new_v4();

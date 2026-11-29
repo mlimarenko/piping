@@ -102,7 +102,9 @@ impl RelayLegHealthState {
             return;
         };
         let elapsed_ms = now_ms - last_ms;
-        if elapsed_ms < crate::config::PROXY_METRICS_RATE_MIN_INTERVAL_MS || elapsed_ms <= 0 {
+        if elapsed_ms < piping_inventory_domain::config::PROXY_METRICS_RATE_MIN_INTERVAL_MS
+            || elapsed_ms <= 0
+        {
             return;
         }
 

@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ImageUp, RotateCcw, X } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
 import {
   ICON_PACK,
   isSafeIconDataUrl,
@@ -151,8 +152,8 @@ const IconField = ({
         {ICON_PACK.map((entry) => {
           const isActive = selectedPackName === entry.name && !hasCustom;
           return (
-            <button
-              key={entry.name}
+            <Hint key={entry.name} content={t(entry.labelKey, { defaultValue: entry.fallback })} disabled={disabled}>
+              <button
               type="button"
               className={cn(
                 "flex h-8 w-8 items-center justify-center rounded-md border border-input/30 bg-accent/20 text-muted-foreground transition-colors",
@@ -161,12 +162,12 @@ const IconField = ({
               )}
               aria-label={t(entry.labelKey, { defaultValue: entry.fallback })}
               aria-pressed={isActive}
-              title={t(entry.labelKey, { defaultValue: entry.fallback })}
               onClick={() => choosePackIcon(entry.name)}
               disabled={disabled}
             >
               <entry.Icon className="h-4 w-4" />
-            </button>
+              </button>
+            </Hint>
           );
         })}
       </div>

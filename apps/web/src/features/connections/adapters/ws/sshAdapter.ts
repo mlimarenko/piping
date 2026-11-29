@@ -45,8 +45,6 @@ export interface SshAdapterOptions {
   container: HTMLElement;
   /** Absolute `wss://` URL from the backend, including any existing query. */
   url: string;
-  /** Per-session token issued by `POST /api/v1/connections/sessions`. */
-  token: string;
   readOnly?: boolean;
   /** Called when the WebSocket successfully opens and the terminal is live. */
   onOpen?: () => void;
@@ -136,15 +134,8 @@ function isReconnectableSshClose(close: CloseEvent): boolean {
   return close.code === 1001 || close.code === 1006 || close.code === 1015;
 }
 
-function appendToken(url: string, token: string): string {
-  const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
-  const parsed = new URL(url, base);
-  parsed.searchParams.set("token", token);
-  return parsed.toString();
-}
-
 export function attachSshTerminal(opts: SshAdapterOptions): SshAdapter {
-  const { container, url, token, onOpen, onClose, onStatus, readOnly = false } = opts;
+  const { container, url, onOpen, onClose, onStatus, readOnly = false } = opts;
 
   let disposed = false;
   let raf1: number | undefined;
@@ -274,7 +265,7 @@ export function attachSshTerminal(opts: SshAdapterOptions): SshAdapter {
   }
 
   const socket: SessionSocket = openSessionSocket({
-    url: readOnly ? url : appendToken(url, token),
+    url,
     protocols: [SSH_SUBPROTOCOL],
     // The backend keeps the SSH session alive across a client WS drop and
     // re-attaches by session_id, replaying history. Reconnect quietly for the

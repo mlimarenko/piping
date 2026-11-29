@@ -12,10 +12,15 @@
  * Scope: every endpoint the demoed screens read. Mutations return a benign
  * echo/no-op so the UI never errors, but demo data is not persisted.
  */
-import { http, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 import { z } from "zod";
+import { parse as parseYaml } from "yaml";
 import { effectiveParameters, jobVarsSchema, parameterErrors, parseParameterValues, projectFileVarsSchema } from "@/features/playbooks/varsSchema";
 import type { components } from "@/shared/api/schema.gen";
+import { INVENTORY_ORDERING_SETTING, normalizeInventoryOrdering } from "@/shared/settings/inventoryOrdering";
+import type { OrderingKey } from "@/shared/api/ordering";
+import { parseEntityIcon } from "@/shared/entity-icon-utils";
+import { UUID_PATTERN } from "@/features/audit/lib/auditLabels";
 // Bundle the REAL OpenAPI contract into the demo build so the API reference
 // (Swagger UI) renders the actual product surface. `?raw` ships the file verbatim
 // as a string; Swagger UI parses the YAML client-side once it has a valid
@@ -26,7 +31,9 @@ import openapiYaml from "../../../api/contracts/piping.openapi.yaml?raw";
 import { cctvClipBytes, cctvFrameBytes } from "./cctv-media";
 import { demoLanguageFromLocation } from "./language";
 import { DEMO_APPLICATION_CONTENT_TYPE } from "./dataflows";
+import { provisioningHandlers } from "./zabbix-provisioning";
 import {
+  demoSourcePrincipal,
   findById,
   insert,
   isCollection,
@@ -43,11 +50,21 @@ const demoRevisions = new Map<string, components["schemas"]["ProjectRevision"]>(
 const seedRevision: components["schemas"]["ProjectRevision"] = {
   project_id: "00000000-0000-4000-8000-000000000196",
   revision_id: "00000000-0000-4000-8000-000000000199", created_at: iso(60),
-  tree_sha256: "0".repeat(64), entries: [{ path: "site.yml", content: { kind: "file", executable: false,
+  tree_sha256: "0".repeat(64),
+  entries: [{ path: "site.yml", content: { kind: "file", executable: false,
     bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } }],
 };
 demoRevisions.set(seedRevision.revision_id, seedRevision);
 
+const seedGitRevision: components["schemas"]["ProjectRevision"] = {
+  project_id: "00000000-0000-4000-8000-000000000216",
+  revision_id: "00000000-0000-4000-8000-000000000217", created_at: iso(120),
+  tree_sha256: "0".repeat(64),
+  source_commit_oid: "7c9e0b1a2d3f4e5a6b7c8d9e0f1a2b3c4d5e6f70",
+  entries: [{ path: "site.yml", content: { kind: "file", executable: false,
+    bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } }],
+};
+demoRevisions.set(seedGitRevision.revision_id, seedGitRevision);
 function validEntry(value: unknown): value is components["schemas"]["ProjectEntry"] {
   if (!value || typeof value !== "object" || !("path" in value) || typeof value.path !== "string" ||
       !value.path || value.path.startsWith("/") || value.path.split("/").some((part) => !part || part === "." || part === "..") ||
@@ -70,7 +87,7 @@ const inventorySchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("managed"), target_set_id: uuid }),
   z.object({ kind: z.literal("native"), sources: z.array(z.string()).min(1), ssh_record_id: uuid.nullish() }),
 ]);
-const jobSchema = z.object({ name: z.string().min(1), project_id: uuid, execution_environment_id: uuid, workdir: z.string(), playbook_paths: z.array(z.string().min(1)).min(1), inventory: inventorySchema,
+const jobSchema = z.object({ name: z.string().min(1), enabled: z.boolean().default(true), project_id: uuid, execution_environment_id: uuid, workdir: z.string(), playbook_paths: z.array(z.string().min(1)).min(1), inventory: inventorySchema,
   vars_schema: z.discriminatedUnion("kind", [z.object({ kind: z.literal("none") }), z.object({ kind: z.literal("inline"), schema: z.unknown() }), z.object({ kind: z.literal("project_file"), path: z.string() })]).default({ kind: "none" }),
   revision: z.discriminatedUnion("kind", [z.object({ kind: z.literal("current") }), z.object({ kind: z.literal("fixed"), revision_id: uuid })]),
   options: z.object({ argv: z.array(z.string()), env: z.record(z.string(), z.string()), extra_vars: z.unknown(), secret_refs: z.record(z.string(), z.string()), timeout_seconds: z.number().int().positive(), limit: z.string().nullish() }),
@@ -98,10 +115,34 @@ function newRevision(projectId: string, entries: components["schemas"]["ProjectE
 
 function demoList(key: string, request: Request): Response {
   const query = new URL(request.url).searchParams;
-  const filtered = rows(key).filter((row) => ["template_id", "job_template_id", "target_set_id", "scope_kind", "enabled", "quick_action_enabled"].every((field) => !query.has(field) || String(row[field]) === query.get(field)));
+  const search = (query.get("search") ?? "").trim().toLowerCase();
+  const filtered = rows(key).filter((row) => ["template_id", "job_template_id", "target_set_id", "scope_kind", "enabled", "quick_action_enabled"].every((field) => !query.has(field) || String(row[field]) === query.get(field)))
+    .filter((row) => !search || (typeof row.name === "string" && row.name.toLowerCase().includes(search)));
   const number = (field: string, fallback: number) => { const value = Number(query.get(field)); return query.has(field) && Number.isSafeInteger(value) && value >= 0 ? value : fallback; };
   const limit = number("limit", 100), offset = number("offset", 0);
   return HttpResponse.json({ items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset });
+}
+
+/**
+ * Contract-shaped rows for the read-only service-principal settings list.
+ *
+ * The projection keeps `id`, `name`, `description`, `status` and drops everything
+ * else, because that is the whole response the list owns. Search covers the same
+ * two text fields the backend predicate will use.
+ */
+function servicePrincipalList(request: Request): Response {
+  const query = new URL(request.url).searchParams;
+  const search = (query.get("search") ?? "").trim().toLowerCase();
+  const all = rows("playbooks/service-principals").filter((row) =>
+    !search || ["name", "description"].some((field) => typeof row[field] === "string" && String(row[field]).toLowerCase().includes(search)));
+  const number = (field: string, fallback: number) => { const value = Number(query.get(field)); return query.has(field) && Number.isSafeInteger(value) && value >= 0 ? value : fallback; };
+  const limit = number("limit", 100), offset = number("offset", 0);
+  return HttpResponse.json({
+    items: all.slice(offset, offset + limit).map(({ id, name, description, status }) => ({ id, name, description: description ?? null, status })),
+    total: all.length,
+    limit,
+    offset,
+  });
 }
 
 function launchDemo(id: string, body: Record<string, unknown>): Response {
@@ -111,6 +152,7 @@ function launchDemo(id: string, body: Record<string, unknown>): Response {
   const parsed = z.object({ target_ids: z.array(uuid).nullish(), metadata: z.unknown().optional(), overrides: overridesSchema.optional() }).safeParse(body);
   if (!parsed.success || !parsedJob.success) return demoError(400, "Invalid synthetic launch request");
   const template = parsedJob.data;
+  if (!template.enabled) return demoError(403, "The synthetic job is disabled");
   const requested = parsed.data.target_ids;
   if (requested && (!requested.length || new Set(requested).size !== requested.length || template.inventory.kind !== "managed")) return demoError(400, "Invalid target selection");
   const members = template.inventory.kind === "managed" ? targetMembers.get(template.inventory.target_set_id) : [];
@@ -172,6 +214,7 @@ async function automationRequest({ request }: { request: Request }): Promise<Res
     revision.source_commit_oid = "0".repeat(40);
     return HttpResponse.json(revision, { status: 201 });
   }
+  if (collection === "catalog" && method === "GET") return HttpResponse.json({ slug: id, available: false, unavailable_reason: "template_not_seeded" });
   if (collection === "target-sets" && id && action === "preview" && method === "GET") {
     if (!existing) return demoError(404, "Target set not found");
     if (existing.mode === "dynamic") return demoError(501, "Dynamic target resolution is not simulated in the demo");
@@ -201,6 +244,11 @@ async function automationRequest({ request }: { request: Request }): Promise<Res
     return HttpResponse.json({ target, items });
   }
   if (action) return demoError(501, "Unsupported synthetic demo automation operation");
+  // Service principals exist only as this read-only list: no detail, create,
+  // update, revoke or credential operation is simulated.
+  if (collection === "service-principals") {
+    return method === "GET" && !id ? servicePrincipalList(request) : demoError(501, "Unsupported synthetic demo automation operation");
+  }
   const readable = ["projects", "job-templates", "schedules", "assignments", "target-sets", "execution-environments", "run-groups", "runs"];
   if (!readable.includes(collection)) return demoError(501, "Unsupported synthetic demo automation operation");
   if (method === "GET") return id ? existing ? HttpResponse.json(existing) : demoError(404, "Resource not found") : demoList(key, request);
@@ -492,13 +540,59 @@ function auditTargetsResponse(request: Request): Response {
   for (const event of rows("audit/events")) {
     if (typeof event.target_type !== "string" || typeof event.target_id !== "string") continue;
     if (targetType && event.target_type !== targetType) continue;
-    if (search && !event.target_id.toLowerCase().includes(search)) continue;
+    const display = event.context && typeof event.context === "object"
+      ? (event.context as { display?: { target?: unknown } }).display
+      : undefined;
+    const name = display && typeof display.target === "string" && !UUID_PATTERN.test(display.target)
+      ? display.target
+      : event.target_id;
+    if (search && ![name, event.target_id].some((value) => value.toLowerCase().includes(search))) continue;
     unique.set(
       `${event.target_type}:${event.target_id}`,
-      { target_type: event.target_type, kind: event.target_type, id: event.target_id, label: event.target_id },
+      { target_type: event.target_type, kind: event.target_type, id: event.target_id, label: name },
     );
   }
   return HttpResponse.json({ items: [...unique.values()].slice(0, max), limit: max });
+}
+
+function auditActorsResponse(request: Request): Response {
+  const url = new URL(request.url);
+  const search = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+  const limit = Number(url.searchParams.get("limit") ?? 30);
+  const max = Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 50) : 30;
+  const unique = new Map<string, { id: string; label: string; secondary?: string; kinds: Set<string> }>();
+  for (const event of rows("audit/events")) {
+    if (typeof event.actor_id !== "string" || !event.actor_id) continue;
+    const display = event.context && typeof event.context === "object"
+      ? (event.context as { display?: { actor?: unknown } }).display
+      : undefined;
+    const name = display && typeof display.actor === "string" && !UUID_PATTERN.test(display.actor)
+      ? display.actor
+      : event.actor_id;
+    if (search && ![name, event.actor_id].some((value) => value.toLowerCase().includes(search))) continue;
+    const existing = unique.get(event.actor_id) ?? { id: event.actor_id, label: name, kinds: new Set<string>() };
+    if (typeof event.actor_kind === "string") existing.kinds.add(event.actor_kind);
+    unique.set(event.actor_id, existing);
+  }
+  return HttpResponse.json({
+    items: [...unique.values()].slice(0, max).map((actor) => ({
+      id: actor.id,
+      label: actor.label,
+      secondary: actor.kinds.size === 1 ? [...actor.kinds][0] : undefined,
+    })),
+    limit: max,
+  });
+}
+
+function auditEventTypesResponse(request: Request): Response {
+  const url = new URL(request.url);
+  const limit = Number(url.searchParams.get("limit") ?? 200);
+  const max = Number.isFinite(limit) ? Math.min(Math.max(limit, 1), 500) : 200;
+  const values = new Set<string>();
+  for (const event of rows("audit/events")) {
+    if (typeof event.event_type === "string" && event.event_type) values.add(event.event_type);
+  }
+  return HttpResponse.json({ items: [...values].sort().slice(0, max) });
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown>> {
@@ -856,7 +950,7 @@ interface DemoHost {
   region_name: string | null;
   role_id: string;
   role_name: string;
-  role_custom_fields: Record<string, unknown> | null;
+  role_icon: components["schemas"]["ConnectionTargetRoleIcon"] | null;
   platform_id: string | null;
   platform_name: string | null;
   device_type_id: string | null;
@@ -877,6 +971,7 @@ function device(
   tenant: { id: string; name: string },
   role: { id: string; name: string; custom_fields: Record<string, unknown> },
 ): DemoHost {
+  const icon = parseEntityIcon(role.custom_fields.piping_icon);
   return {
     id,
     name,
@@ -895,7 +990,7 @@ function device(
     region_name: null,
     role_id: role.id,
     role_name: role.name,
-    role_custom_fields: role.custom_fields,
+    role_icon: icon.name || icon.dataUrl ? { name: icon.name, data_url: icon.dataUrl } : null,
     platform_id: null,
     platform_name: null,
     device_type_id: DEVICE_TYPE.id,
@@ -962,8 +1057,101 @@ const HOSTS: DemoHost[] = [
   H_FRA_WEB, H_FRA_DB, H_FRA_LAB, H_FRA_JUMP, H_CAM_ONVIF,
 ];
 
+// Canonical ordering keys exposed by the connections list-fields projection.
+// The same keys drive `GET /connections/targets?ordering=...`, so a saved or
+// URL ordering is resolved against one definition instead of a second sort map.
+const CONNECTION_ORDERING_FIELDS = {
+  name: "name",
+  primaryIp: "address",
+  status: "status",
+  targetKind: "target_kind",
+  site: "site_name",
+  region: "region_name",
+  role: "role_name",
+  deviceType: "device_type_name",
+  tenant: "tenant_name",
+  platform: "platform_name",
+  cluster: "cluster_name",
+} as const satisfies Record<string, keyof DemoHost>;
+type ConnectionOrderingField = keyof typeof CONNECTION_ORDERING_FIELDS;
+const CONNECTION_ORDERING_CATEGORIES: Record<string, string> = {
+  site: "Sites", region: "Regions", role: "Device Roles", deviceType: "Device Types",
+  tenant: "Tenants", platform: "Platforms", cluster: "Clusters",
+};
+const CONNECTION_GROUP_DIMENSIONS = new Set([
+  "region", "site", "tenant", "role", "cluster", "deviceType", "platform", "status",
+]);
+
+function demoInventoryOrdering(context: string, defaultField: string): OrderingKey[] {
+  const preference = normalizeInventoryOrdering(effectiveSetting(INVENTORY_ORDERING_SETTING).value);
+  return preference.contexts[context] ?? [{ field: defaultField, direction: "asc" }];
+}
+
+// Prefix tree group dimensions before the user ordering, mirroring the server
+// contract: related `site.*` keys precede `site`, an existing user key keeps its
+// direction, and every remaining user key follows in its original order.
+function applyConnectionGroupOrder(ordering: readonly OrderingKey[], groups: readonly string[]): OrderingKey[] {
+  const result: OrderingKey[] = [];
+  const used = new Set<string>();
+  for (const group of groups) {
+    if (group === "site") {
+      for (const key of ordering) {
+        if (key.field.startsWith("site.") && !used.has(key.field)) {
+          used.add(key.field);
+          result.push(key);
+        }
+      }
+    }
+    if (!used.has(group)) {
+      used.add(group);
+      result.push(ordering.find((key) => key.field === group) ?? { field: group, direction: "asc" });
+    }
+  }
+  for (const key of ordering) {
+    if (!used.has(key.field)) {
+      used.add(key.field);
+      result.push(key);
+    }
+  }
+  return result;
+}
+
+function compareNullableText(left: string | null, right: string | null, direction: OrderingKey["direction"]): number {
+  // The server orders NULLS LAST in both directions.
+  if (left === null) return right === null ? 0 : 1;
+  if (right === null) return -1;
+  const comparison = left.localeCompare(right);
+  return direction === "desc" ? -comparison : comparison;
+}
+
 // The workspace sends the same flat query as the native targets endpoint.
 // Keep its demo fixture here, rather than filtering a second time in the UI.
+function demoConnectionSearchHit(host: DemoHost, query: string): components["schemas"]["InventorySearchHit"] {
+  const kind = (value: string) => value.trim().toLowerCase() === query ? "whole_field" : value.trim().toLowerCase().startsWith(query) ? "prefix" : "substring";
+  const matches: components["schemas"]["InventorySearchHit"]["matches"] = [];
+  if ([host.name, host.device_name, host.vm_name].some((value) => (value ?? "").toLowerCase().includes(query))) {
+    matches.push({ field: "name", label_key: "name", label: null, value: host.name, match_kind: kind(host.name), source: "builtin", related_object: null, observed_at: null });
+  }
+  if (host.address.toLowerCase().includes(query)) {
+    matches.push({ field: "address", label_key: "inventory.resources.fields.address", label: null, value: host.address, match_kind: kind(host.address), source: "builtin", related_object: null, observed_at: null });
+  }
+  if (host.site_name && host.site_name.toLowerCase().includes(query)) {
+    matches.push({ field: "site.name", label_key: "name", label: null, value: host.site_name, match_kind: kind(host.site_name), source: "builtin", related_object: { object_type: "dcim.site", object_id: host.site_id ?? "", label: host.site_name } });
+  }
+  return {
+    object: {
+      object_type: host.target_kind === "device" ? "dcim.device" : "virtualization.virtualmachine",
+      object_id: (host.target_kind === "device" ? host.device_id : host.vm_id) ?? host.id,
+      label: host.name,
+    },
+    path: host.site_name
+      ? [{ object_type: "dcim.site", object_id: host.site_id ?? "", label: host.site_name }]
+      : [],
+    matches: matches.slice(0, 4),
+    connection_target_id: host.id,
+  };
+}
+
 function demoConnectionTargetsResponse(request: Request): Response {
   const params = new URL(request.url).searchParams;
   const filters: Array<[string, keyof DemoHost]> = [
@@ -972,17 +1160,41 @@ function demoConnectionTargetsResponse(request: Request): Response {
     ["tenant_id", "tenant_id"], ["role_id", "role_id"],
     ["platform_id", "platform_id"], ["device_type_id", "device_type_id"],
   ];
-  const sortFields: Record<string, "name" | "status" | "target_kind" | "region_name" | "site_name" | "tenant_name" | "role_name" | "platform_name" | "device_type_name" | "address"> = {
-    name: "name", status: "status", targetKind: "target_kind", region: "region_name",
-    site: "site_name", tenant: "tenant_name", role: "role_name", platform: "platform_name",
-    deviceType: "device_type_name", primaryIp: "address",
-  };
-  const sortKey = params.get("sort") || "name";
-  const sortField = Object.hasOwn(sortFields, sortKey) ? sortFields[sortKey] : undefined;
-  const order = params.get("order") || "asc";
-  if (!sortField || (order !== "asc" && order !== "desc")) {
-    return HttpResponse.json({ message: "Invalid sort" }, { status: 400 });
+  const rawOrdering = params.get("ordering");
+  let userOrdering: OrderingKey[];
+  if (rawOrdering === null) {
+    userOrdering = demoInventoryOrdering("connections", "name");
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawOrdering);
+    } catch {
+      return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
+    }
+    if (!Array.isArray(parsed)) {
+      return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
+    }
+    userOrdering = normalizeInventoryOrdering({ contexts: { connections: parsed } }).contexts.connections ?? [];
   }
+  const rawGroupOrder = params.get("group_order");
+  // Supplying group_order (even empty) resolves the visible ordering projection:
+  // stale keys the demo fixture no longer exposes are dropped. An explicit
+  // ordering without group_order is validated strictly, like the server resolver.
+  const effectiveOrdering = userOrdering.filter((key) => Object.hasOwn(CONNECTION_ORDERING_FIELDS, key.field));
+  if (rawOrdering !== null && rawGroupOrder === null && effectiveOrdering.length !== userOrdering.length) {
+    return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
+  }
+  const groupOrder: string[] = [];
+  if (rawGroupOrder !== null && rawGroupOrder.trim() !== "") {
+    for (const part of rawGroupOrder.split(",")) {
+      const dimension = part.trim();
+      if (!CONNECTION_GROUP_DIMENSIONS.has(dimension)) {
+        return HttpResponse.json({ message: "Unsupported connection group_order dimension" }, { status: 400 });
+      }
+      if (!groupOrder.includes(dimension)) groupOrder.push(dimension);
+    }
+  }
+  const sortOrdering = applyConnectionGroupOrder(effectiveOrdering, groupOrder);
   const numberParam = (key: string, fallback: number, max: number) => {
     const raw = params.get(key);
     if (raw === null) return fallback;
@@ -1011,13 +1223,42 @@ function demoConnectionTargetsResponse(request: Request): Response {
       return values.length === 0 || typeof value === "string" && values.includes(value.toLowerCase());
     }),
   );
+  // A ranked demo search mirrors the real contract closely enough to show the
+  // workspace: exact name first, then name prefix, then name substring, then the
+  // other matched fields. Browsing without a query keeps the requested ordering.
+  const searchRank = (host: DemoHost): number => {
+    const hostName = host.name.toLowerCase();
+    if (hostName === search) return 0;
+    if (hostName.startsWith(search)) return 1;
+    if (hostName.includes(search)) return 2;
+    return 3;
+  };
   filtered.sort((left, right) => {
-    const a = left[sortField];
-    const b = right[sortField];
-    const comparison = a == null ? (b == null ? 0 : 1) : b == null ? -1 : a.localeCompare(b);
-    return (order === "desc" ? -comparison : comparison) || left.id.localeCompare(right.id);
+    if (search) {
+      const rank = searchRank(left) - searchRank(right);
+      if (rank !== 0) return rank;
+    }
+    for (const key of sortOrdering) {
+      const comparison = compareNullableText(
+        left[CONNECTION_ORDERING_FIELDS[key.field as ConnectionOrderingField]] ?? null,
+        right[CONNECTION_ORDERING_FIELDS[key.field as ConnectionOrderingField]] ?? null,
+        key.direction,
+      );
+      if (comparison !== 0) return comparison;
+    }
+    // Canonical tie break: target kind, then stable id.
+    return left.target_kind.localeCompare(right.target_kind) || left.id.localeCompare(right.id);
   });
-  return HttpResponse.json({ items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset });
+  return HttpResponse.json({
+    items: search
+      ? filtered.slice(offset, offset + limit).map((host) => ({ ...host, search_hit: demoConnectionSearchHit(host, search) }))
+      : filtered.slice(offset, offset + limit),
+    total: filtered.length,
+    limit,
+    offset,
+    // Echo the pre-group user ordering, as the server does.
+    ordering: effectiveOrdering,
+  });
 }
 
 // Opt-in public density fixture; the ordinary walkthrough stays small.
@@ -1055,6 +1296,7 @@ interface LaunchAccount {
   };
   is_default: boolean;
   requires_input: boolean;
+  username_only: boolean;
 }
 interface LaunchProtocol {
   protocol: "ssh" | "rdp" | "vnc" | "app" | "cctv";
@@ -1082,6 +1324,7 @@ function sshAccount(label: string, username: string, isDefault = false): LaunchP
         source: { scope_type: "role", record_name: `Linux Server · ${label}` },
         is_default: isDefault,
         requires_input: false,
+        username_only: false,
       },
     ],
   };
@@ -1101,6 +1344,7 @@ function rdpAccount(label: string, username?: string): LaunchProtocol {
         source: { scope_type: "site", record_name: `Jump Host · ${label}` },
         is_default: false,
         requires_input: !username,
+        username_only: false,
       },
     ],
   };
@@ -1119,6 +1363,7 @@ function vncAccount(label: string): LaunchProtocol {
         source: { scope_type: "tenant", record_name: `Lab Workstation · ${label}` },
         is_default: false,
         requires_input: true,
+        username_only: false,
       },
     ],
   };
@@ -1139,6 +1384,7 @@ function cctvAccount(label: string, recordName: string): LaunchProtocol {
         source: { scope_type: "role", record_name: recordName },
         is_default: false,
         requires_input: false,
+        username_only: false,
       },
     ],
   };
@@ -1158,6 +1404,7 @@ function appAccount(label: string, uri: string): LaunchProtocol {
         source: { record_name: `Router · ${label}` },
         is_default: false,
         requires_input: false,
+        username_only: false,
       },
     ],
   };
@@ -1166,15 +1413,44 @@ function appAccount(label: string, uri: string): LaunchProtocol {
 // Per-host launch options. Linux servers expose SSH (sometimes root + deploy),
 // the jump hosts expose RDP, the lab box VNC, the router SSH + a WEB app link.
 const LAUNCH_OPTIONS: Record<string, LaunchProtocol[]> = {
-  [H_WEB.id]: [sshAccount("root", "root", true), emptyProto("rdp"), emptyProto("vnc"), emptyProto("app")],
-  [H_DB.id]: [
+  [H_WEB.id]: [
     { protocol: "ssh", render: "auto", accounts: [
-      sshAccount("root", "root", true).accounts[0]!,
-      { entry_id: "config:connconf:ssh:deploy", kind: "shared", label: "deploy", color: "#3b82f6", username: "deploy", source: { scope_type: "role", record_name: "Linux Server · deploy" }, is_default: false, requires_input: false },
+      sshAccount("root", "root").accounts[0]!,
+      {
+        entry_id: "user:connconf:ssh:0:demo-ops",
+        kind: "personal",
+        label: "My SSH",
+        username: "ops",
+        source: { credential_set_name: "My SSH" },
+        is_default: true,
+        requires_input: false,
+        username_only: false,
+      },
     ] },
     emptyProto("rdp"), emptyProto("vnc"), emptyProto("app"),
   ],
-  [H_APP.id]: [sshAccount("deploy", "deploy", true), emptyProto("rdp"), emptyProto("vnc"), emptyProto("app")],
+  [H_DB.id]: [
+    { protocol: "ssh", render: "auto", accounts: [
+      sshAccount("root", "root", true).accounts[0]!,
+      { entry_id: "config:connconf:ssh:deploy", kind: "shared", label: "deploy", color: "#3b82f6", username: "deploy", source: { scope_type: "role", record_name: "Linux Server · deploy" }, is_default: false, requires_input: false, username_only: false },
+    ] },
+    emptyProto("rdp"), emptyProto("vnc"), emptyProto("app"),
+  ],
+  [H_APP.id]: [
+    { protocol: "ssh", render: "auto", accounts: [
+      { ...sshAccount("SSH via primary IP", "").accounts[0]!, requires_input: true, username_only: true },
+      {
+        entry_id: "user:connconf:ssh:0:demo-key",
+        kind: "personal",
+        label: "My saved key",
+        source: { credential_set_name: "My saved key" },
+        is_default: true,
+        requires_input: true,
+        username_only: true,
+      },
+    ] },
+    emptyProto("rdp"), emptyProto("vnc"), emptyProto("app"),
+  ],
   [H_JUMP.id]: [emptyProto("ssh"), rdpAccount("RDP", "Administrator"), emptyProto("vnc"), emptyProto("app")],
   [H_ROUTER.id]: [
     sshAccount("admin", "admin", true),
@@ -1337,13 +1613,15 @@ const DEMO_RESOURCE_TYPES = [
   "AUDIT_EVENT", "KEYCLOAK", "WEBHOOK", "ASSISTANT",
   "ASSISTANT_CONVERSATION", "PLAYBOOK_PROJECT_REVISION", "PLAYBOOK_ASSIGNMENT",
   "PLAYBOOK_TARGET_SET", "PLAYBOOK_RUN_GROUP", "PLAYBOOK_RUN", "PLAYBOOK_SCHEDULE",
-  "PLAYBOOK_ARTIFACT", "PLAYBOOK_SERVICE_PRINCIPAL",
+  "PLAYBOOK_ARTIFACT", "SERVICE_PRINCIPAL",
   "PLAYBOOK_EXECUTION_ENVIRONMENT", "PLAYBOOK_PROJECT", "PLAYBOOK_JOB_TEMPLATE",
   "LICENSE", "SETTINGS", "BRANDING", "PROXY_NODE", "MONITORING", "BACKUP", "CCTV",
 ] as const satisfies readonly components["schemas"]["ResourceType"][];
 const DEMO_CAPABILITIES = DEMO_RESOURCE_TYPES.flatMap((resource_type) =>
   DEMO_ACTIONS.map((action) => ({ action, resource_type })),
 );
+
+const DEMO_SESSION_TTL_MS = 8 * 60 * 60_000;
 
 const SESSION_USER = {
   user_id: "u-admin",
@@ -1354,7 +1632,13 @@ const SESSION_USER = {
   expires_at: iso(-60 * 8),
   roles: ["Platform Admin"],
   capabilities: DEMO_CAPABILITIES,
+  ui_capabilities: DEMO_CAPABILITIES,
 };
+
+const sessionUser = () => ({
+  ...SESSION_USER,
+  expires_at: new Date(Date.now() + DEMO_SESSION_TTL_MS).toISOString(),
+});
 
 const DEMO_PUBLIC_FILTER_PRESETS: Array<{
   id: string;
@@ -1393,6 +1677,45 @@ const DEMO_BRANDING: {
 const userPreferences = new Map<string, unknown>();
 const instanceSettings = new Map<string, unknown>();
 
+// SSO settings are synthetic and reset on reload. The demo signs in locally,
+// so OIDC starts disabled and enabling it does not add a login provider.
+const DEMO_SSO_SETTINGS: components["schemas"]["OidcSettingsResponse"] = {
+  can_test_connection: true,
+  enabled: false,
+  issuer_url: "https://idp.example.com/realms/piping-demo",
+  client_id: "piping-demo-web",
+  redirect_url: "https://piping.example.com/api/v1/auth/oidc/callback",
+  scopes: ["openid", "profile", "email", "groups"],
+  group_claim: "groups",
+  provisioning_mode: "jit",
+  client_secret_state: { enabled: true, has_value: true },
+};
+
+function demoOidcSettings(): components["schemas"]["OidcSettingsResponse"] {
+  return { ...DEMO_SSO_SETTINGS, scopes: [...DEMO_SSO_SETTINGS.scopes], client_secret_state: { ...DEMO_SSO_SETTINGS.client_secret_state } };
+}
+
+function saveDemoOidcSettings(body: unknown): void {
+  if (typeof body !== "object" || body === null) return;
+  const input = body as Partial<components["schemas"]["OidcSettingsInput"]>;
+  if (typeof input.enabled === "boolean") DEMO_SSO_SETTINGS.enabled = input.enabled;
+  if (typeof input.issuer_url === "string") DEMO_SSO_SETTINGS.issuer_url = input.issuer_url;
+  if (typeof input.client_id === "string") DEMO_SSO_SETTINGS.client_id = input.client_id;
+  if (typeof input.redirect_url === "string") DEMO_SSO_SETTINGS.redirect_url = input.redirect_url;
+  if (typeof input.group_claim === "string") DEMO_SSO_SETTINGS.group_claim = input.group_claim;
+  if (typeof input.provisioning_mode === "string") DEMO_SSO_SETTINGS.provisioning_mode = input.provisioning_mode;
+  if (Array.isArray(input.scopes)) {
+    DEMO_SSO_SETTINGS.scopes = input.scopes.filter((scope): scope is string => typeof scope === "string");
+  }
+  if (typeof input.client_secret_enabled === "boolean") {
+    DEMO_SSO_SETTINGS.client_secret_state.enabled = input.client_secret_enabled;
+  }
+  // Secret values are write-only; only presence is retained.
+  if (typeof input.client_secret_value === "string" && input.client_secret_value.length > 0) {
+    DEMO_SSO_SETTINGS.client_secret_state = { enabled: true, has_value: true };
+  }
+}
+
 function effectiveSetting(key: string) {
   // Demo embed contract: the embedding portal names the demo language in
   // `?lang=`. That query is the single source of truth, so the mocked settings
@@ -1427,11 +1750,45 @@ function effectiveSetting(key: string) {
   };
 }
 
-// Service Discovery preview, derived from the seeded HOSTS. Every host becomes a
-// node-exporter scrape target/group so the SD screen renders a populated preview
-// and non-zero target/group stat cards.
-function buildSdPreview() {
-  const hosts = HOSTS.map((h) => ({
+// Service Discovery preview, derived from the seeded HOSTS. Hosts that the
+// coverage view marks covered or duplicate produce node-exporter groups, so the
+// preview cannot publish a total the exclusion reasons do not add up to.
+// Pagination mirrors the server contract: `total` is the exact eligible fleet,
+// `complete` says whether one page holds all of it, and `scan_limit` is the
+// same 10 × sd_max_limit budget (capped at 100000) the server applies.
+const DEMO_SD_SCAN_LIMIT = 100_000;
+
+function demoPage(params: URLSearchParams, fallbackLimit = 50) {
+  const requestedLimit = Number(params.get("limit") ?? fallbackLimit);
+  const requestedOffset = Number(params.get("offset") ?? 0);
+  const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : fallbackLimit;
+  const offset = Number.isSafeInteger(requestedOffset) && requestedOffset > 0 ? requestedOffset : 0;
+  return { limit, offset };
+}
+
+function buildSdPreview(request: Request) {
+  const params = new URL(request.url).searchParams;
+  const { limit, offset } = demoPage(params);
+  const coverage = coverageData(new URLSearchParams());
+  const stateById = new Map(coverage.hosts.map((host) => [host.host_id, host.state] as const));
+  const eligible = HOSTS.filter((host) => {
+    const state = stateById.get(host.id);
+    return state === "covered" || state === "duplicate";
+  });
+  const reasonTotals: Record<string, number> = {
+    no_assignment: 0,
+    disabled_assignment: 0,
+    status_filtered: 0,
+    site_status_filtered: 0,
+    no_target: 0,
+    no_metrics_port: 0,
+  };
+  for (const host of coverage.hosts) {
+    if (host.reason) reasonTotals[host.reason] = (reasonTotals[host.reason] ?? 0) + 1;
+  }
+  const total = eligible.length;
+  const page = eligible.slice(offset, offset + limit);
+  const hosts = page.map((h) => ({
     host_address: h.address,
     host_id: h.id,
     host_name: h.name,
@@ -1445,17 +1802,29 @@ function buildSdPreview() {
     status: h.status,
     tenant_name: h.tenant_name,
   }));
-  const groups = hosts.map((h) => ({
+  const groups = page.map((h) => ({
     labels: {
-      __address__: `${h.host_address}:9100`,
+      __address__: `${h.address}:9100`,
       job: "node",
-      instance: h.host_name,
+      instance: h.name,
       site: h.site_name ?? "",
       role: h.role_name ?? "",
     },
-    targets: [`${h.host_address}:9100`],
+    targets: [`${h.address}:9100`],
   }));
-  return { groups, groups_count: groups.length, hosts, targets_count: groups.length };
+  return {
+    groups,
+    groups_count: groups.length,
+    hosts,
+    targets_count: groups.length,
+    total,
+    limit,
+    offset,
+    scan_limit: DEMO_SD_SCAN_LIMIT,
+    complete: offset === 0 && total <= limit,
+    matched_hosts: HOSTS.length,
+    reason_totals: reasonTotals,
+  };
 }
 
 /**
@@ -1608,7 +1977,20 @@ function coverageData(params: URLSearchParams, draft?: DemoRecord) {
 }
 
 function buildMonitoringCoverage(request: Request) {
-  return coverageData(new URL(request.url).searchParams);
+  const params = new URL(request.url).searchParams;
+  const data = coverageData(params);
+  // The state filter narrows the page and its total; `totals`, `assignments`
+  // and `duplicates` stay fleet-wide, exactly like the server response.
+  const state = params.get("state");
+  const filtered = state ? data.hosts.filter((host) => host.state === state) : data.hosts;
+  const { limit, offset } = demoPage(params);
+  return {
+    ...data,
+    hosts: filtered.slice(offset, offset + limit),
+    total: filtered.length,
+    limit,
+    offset,
+  };
 }
 
 function buildProfilePreview(id: string, request: Request): Response {
@@ -1645,6 +2027,115 @@ function buildProfilePreview(id: string, request: Request): Response {
   return HttpResponse.json({ hosts, targets_count: targets.length, groups: targets.map(target => ({ targets: [target.target], labels: target.labels })), conflicts });
 }
 
+// Static (external) target group preview: a group carries its own exporter
+// profile, scheme, path, job and labels; none of the inventory host labels are
+// added, so the number of emitted targets equals the configured addresses.
+function buildStaticTargetPreview(body: Record<string, unknown>) {
+  const groups: Array<{ labels: Record<string, string>; targets: string[] }> = [];
+  if (body.enabled === false) return { groups, targets_count: 0 };
+  const scheme = typeof body.scheme === "string" && body.scheme ? body.scheme : "http";
+  const metricsPath =
+    typeof body.metrics_path === "string" && body.metrics_path ? body.metrics_path : "/metrics";
+  const defaultPort = typeof body.default_port === "number" ? body.default_port : null;
+  const job = typeof body.job === "string" && body.job ? body.job : undefined;
+  const slug = typeof body.slug === "string" && body.slug ? body.slug : "external-targets";
+  const groupLabels =
+    body.labels && typeof body.labels === "object" && !Array.isArray(body.labels)
+      ? (body.labels as Record<string, string>)
+      : {};
+  const targets = Array.isArray(body.targets) ? body.targets : [];
+  const rendered = new Map<string, { labels: Record<string, string>; targets: string[] }>();
+
+  for (const raw of targets) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const target = raw as Record<string, unknown>;
+    if (target.enabled === false) continue;
+    const address = typeof target.address === "string" ? target.address.trim() : "";
+    if (!address) continue;
+    const targetLabels =
+      target.labels && typeof target.labels === "object" && !Array.isArray(target.labels)
+        ? (target.labels as Record<string, string>)
+        : {};
+    const labels: Record<string, string> = {
+      ...groupLabels,
+      ...targetLabels,
+      __scheme__: scheme,
+      __metrics_path__: metricsPath,
+      piping_target_group: slug,
+      piping_target_source: "static_group",
+      piping_target_address: address,
+    };
+    const effectiveJob = targetLabels.job ?? job;
+    if (effectiveJob) {
+      labels.job = effectiveJob;
+      labels.piping_job = effectiveJob;
+    }
+    const value =
+      defaultPort != null && !/:\d+$/.test(address) ? `${address}:${defaultPort}` : address;
+    const key = Object.entries(labels)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([name, label]) => `${name}=${label}`)
+      .join("|");
+    const existing = rendered.get(key);
+    if (existing) existing.targets.push(value);
+    else rendered.set(key, { labels, targets: [value] });
+  }
+
+  const renderedGroups = Array.from(rendered.values());
+  return {
+    groups: renderedGroups,
+    targets_count: renderedGroups.reduce((total, group) => total + group.targets.length, 0),
+  };
+}
+
+const STATIC_TARGET_GROUP_KEY = "monitoring/static-target-groups";
+
+interface DemoStaticTarget {
+  id: string;
+  address: string;
+  labels: Record<string, unknown>;
+  enabled: boolean;
+  sort_order: number;
+}
+
+/** Detail envelope consumed by the editor/detail pages: `{ group, targets }`. */
+function staticTargetGroupDetail(record: Record<string, unknown>) {
+  const rawTargets = Array.isArray(record.targets) ? record.targets : [];
+  const targets: DemoStaticTarget[] = rawTargets.map((raw, index) => {
+    const target = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return {
+      id: typeof target.id === "string" ? target.id : `static-target-${String(record.id)}-${index}`,
+      address: typeof target.address === "string" ? target.address : "",
+      labels:
+        target.labels && typeof target.labels === "object" && !Array.isArray(target.labels)
+          ? (target.labels as Record<string, unknown>)
+          : {},
+      enabled: target.enabled !== false,
+      sort_order: typeof target.sort_order === "number" ? target.sort_order : index,
+    };
+  });
+  const group: Record<string, unknown> = { ...record };
+  delete group.targets;
+  return { group: { ...group, targets_count: targets.length }, targets };
+}
+
+/** Fill the joined exporter fields and the target count on create/update. */
+function normalizeStaticTargetGroup(body: Record<string, unknown>): Record<string, unknown> {
+  const exporterId = typeof body.exporter_id === "string" ? body.exporter_id : "";
+  const exporter = exporterId ? findById("monitoring/exporters", exporterId) : undefined;
+  const targets = Array.isArray(body.targets) ? body.targets : [];
+  return {
+    ...body,
+    exporter_slug: exporter?.slug ?? body.exporter_slug ?? "",
+    exporter_name: exporter?.name ?? body.exporter_name ?? "",
+    labels:
+      body.labels && typeof body.labels === "object" && !Array.isArray(body.labels)
+        ? body.labels
+        : {},
+    targets_count: targets.length,
+    targets,
+  };
+}
 
 // SD label-output toggles (SdLabelSettingsResponse). Mutable in-session.
 const DEMO_SD_LABELS = {
@@ -1663,13 +2154,252 @@ const DEMO_SD_LABELS = {
   } as Record<string, unknown>,
 };
 
+// Synthetic inspector metrics for the demo host panel. Zabbix descriptors carry
+// a source freshness policy (`observed_at` + `expires_at`), Prometheus ones only
+// a query evaluation result, which is not a native measurement clock.
+const DEMO_INSPECTOR_METRICS = [
+  {
+    metric_query_id: "00000000-0000-4000-8001-0000000000c1",
+    name: "cpu.util", label: "CPU utilization",
+    query: "system.cpu.util", query_type: "zabbix_item_key", unit: "%",
+    value_type: "percent", widget_type: "stat", source_type: "zabbix",
+    category: "Compute", options: {}, show_in_list: true, list_render: "auto",
+  },
+  {
+    metric_query_id: "00000000-0000-4000-8001-0000000000c2",
+    name: "vm.memory.size[available]", label: "Available memory",
+    query: "vm.memory.size[available]", query_type: "zabbix_item_key", unit: "B",
+    value_type: "bytes", widget_type: "sparkline", source_type: "zabbix",
+    category: "Compute", options: {}, show_in_list: true, list_render: "auto",
+  },
+  {
+    metric_query_id: "00000000-0000-4000-8001-0000000000c3",
+    name: "queue.backlog", label: "Queue backlog",
+    query: "queue.backlog", query_type: "zabbix_item_key", unit: null,
+    value_type: "number", widget_type: "stat", source_type: "zabbix",
+    category: "Compute", options: {}, show_in_list: true, list_render: "auto",
+  },
+  {
+    metric_query_id: "00000000-0000-4000-8001-0000000000c4",
+    name: "agent.ping", label: "Agent ping",
+    query: "agent.ping", query_type: "zabbix_item_key", unit: null,
+    value_type: "state", widget_type: "badge", source_type: "zabbix",
+    category: "Availability", options: {}, show_in_list: true, list_render: "auto",
+  },
+  {
+    metric_query_id: "00000000-0000-4000-8001-0000000000c5",
+    name: "node_network_receive_bytes_total", label: "Network receive",
+    query: "rate(node_network_receive_bytes_total[5m])", query_type: "promql", unit: "B/s",
+    value_type: "bytes_per_second", widget_type: "sparkline", source_type: "prometheus",
+    category: "Network", options: {}, show_in_list: true, list_render: "auto",
+  },
+];
+
+type DemoHostSelection = {
+  host_id: string;
+  configured: boolean;
+  metrics: components["schemas"]["MonitoringMetricDescriptor"][];
+  resolved_source_types: string[];
+};
+
+// The inspector's `agent.ping` descriptor is the canonical availability metric.
+// The list projection keeps that semantic so the demo exercises the one
+// configured up/down pill instead of inventing a second metric.
+function withAvailabilitySemantic(
+  metric: (typeof DEMO_INSPECTOR_METRICS)[number],
+): components["schemas"]["MonitoringMetricDescriptor"] {
+  return metric.metric_query_id === "00000000-0000-4000-8001-0000000000c4"
+    ? { ...metric, semantic: "availability", label: "Agent ping" }
+    : metric;
+}
+
+function demoListMetrics(): components["schemas"]["MonitoringMetricDescriptor"][] {
+  return DEMO_INSPECTOR_METRICS.map(withAvailabilitySemantic);
+}
+
+// Twelve selected metrics on one host: the list views must keep every selected
+// value reachable without a fixed two/three-chip cap.
+const DEMO_APP_NODE_METRICS: ReadonlyArray<{
+  label: string;
+  unit: string | null;
+  value_type: "percent" | "number";
+  category: "Compute" | "Network";
+}> = [
+  { label: "CPU utilization", unit: "%", value_type: "percent", category: "Compute" },
+  { label: "HTTP API p99 request rate (5m window)", unit: "req/s", value_type: "number", category: "Network" },
+  { label: "Heap memory used", unit: "MiB", value_type: "number", category: "Compute" },
+  { label: "Network receive", unit: "Mbps", value_type: "number", category: "Network" },
+  { label: "Disk busy time", unit: "%", value_type: "percent", category: "Compute" },
+  { label: "TLS handshake p95", unit: "ms", value_type: "number", category: "Network" },
+  { label: "Worker queue depth", unit: null, value_type: "number", category: "Compute" },
+  { label: "Active TCP sockets", unit: null, value_type: "number", category: "Network" },
+  { label: "DB pool utilization", unit: "%", value_type: "percent", category: "Compute" },
+  { label: "Upstream error rate", unit: "req/s", value_type: "number", category: "Network" },
+  { label: "Open file descriptors", unit: null, value_type: "number", category: "Compute" },
+  { label: "GC pause p99", unit: "ms", value_type: "number", category: "Network" },
+];
+
+function demoManyMetrics(): components["schemas"]["MonitoringMetricDescriptor"][] {
+  return DEMO_APP_NODE_METRICS.map((spec, index) => {
+    const number = String(index + 1).padStart(2, "0");
+    const prometheus = index % 3 === 0;
+    return {
+      metric_query_id: `00000000-0000-4000-8001-0000000001${number}`,
+      name: prometheus ? `demo_metric_${number}` : `demo.item.${number}`,
+      label: spec.label,
+      query: prometheus ? `demo_metric_${number}` : `demo.item.${number}`,
+      query_type: prometheus ? "promql" : "zabbix_item_key",
+      unit: spec.unit,
+      value_type: spec.value_type,
+      widget_type: "stat",
+      source_type: prometheus ? "prometheus" : "zabbix",
+      category: spec.category,
+      options: {},
+      show_in_list: true,
+      list_render: "auto",
+    };
+  });
+}
+
+function demoHostSelection(hostId: string): DemoHostSelection {
+  const selection = (
+    descriptors: components["schemas"]["MonitoringMetricDescriptor"][],
+    resolved_source_types: string[],
+  ): DemoHostSelection => ({
+    host_id: hostId,
+    configured: true,
+    metrics: descriptors,
+    resolved_source_types,
+  });
+
+  if (hostId === H_WEB.id) {
+    // The demo's Host vitals set is the canonical selection owner: toggling or
+    // reordering it must change this response without a reload.
+    const set = rows("monitoring/metric-sets").find((row) => row.id === "ms-0000-0000-0000-000000000001");
+    const selected = ((set?.items as Array<Record<string, unknown>> | undefined) ?? [])
+      .filter((item) => item.show_in_list === true)
+      .sort((left, right) => Number(left.sort_order) - Number(right.sort_order))
+      .map((item) => DEMO_INSPECTOR_METRICS.find((metric) => metric.metric_query_id === item.metric_query_id))
+      .filter((metric): metric is (typeof DEMO_INSPECTOR_METRICS)[number] => Boolean(metric))
+      .map(withAvailabilitySemantic);
+    if (selected.length > 0) {
+      const sourceTypes = Array.from(new Set(selected.flatMap((metric) => metric.source_type ? [metric.source_type] : [])));
+      return selection(selected, sourceTypes);
+    }
+    return selection(demoListMetrics(), ["zabbix", "prometheus"]);
+  }
+  if (hostId === H_DB.id) {
+    return selection(DEMO_INSPECTOR_METRICS.slice(0, 3), ["zabbix"]);
+  }
+  if (hostId === H_APP.id) {
+    return selection(demoManyMetrics(), ["zabbix", "prometheus"]);
+  }
+  if (hostId === H_FRA_WEB.id) {
+    return selection(demoListMetrics().slice(0, 2), ["zabbix", "prometheus"]);
+  }
+  if (hostId === H_ROUTER.id) {
+    // Configured descriptor whose source cannot be resolved: the UI must fail
+    // closed and show no monitoring region rather than an unknown state.
+    return selection([DEMO_INSPECTOR_METRICS[0]!], []);
+  }
+  return { host_id: hostId, configured: false, metrics: [], resolved_source_types: [] };
+}
+
+function demoHostLabelMetrics(hostId: string): components["schemas"]["HostLabelMetric"][] {
+  if (hostId !== H_WEB.id && hostId !== H_APP.id) return [];
+  const metrics = hostId === H_APP.id ? demoManyMetrics() : demoListMetrics();
+  const latest = new Map(demoLatestMetricItems().map((item) => [item.metric_query_id, item]));
+  return metrics.map((metric, index) => {
+    const item = latest.get(metric.metric_query_id ?? "");
+    const denseValue = hostId === H_APP.id && index !== 1 ? String(index + 1) : null;
+    const value = item
+      ? item.value
+      : metric.semantic === "availability"
+        ? "1"
+        : denseValue;
+    return {
+      metric_query_id: metric.metric_query_id,
+      source_type: metric.source_type,
+      query_type: metric.query_type,
+      query: metric.query,
+      value,
+      label: metric.label,
+      unit: metric.unit,
+      value_type: metric.value_type,
+      widget_type: metric.widget_type,
+      list_render: metric.list_render,
+      options: metric.options,
+      category: metric.category,
+      semantic: metric.semantic ?? null,
+      observed_at: null,
+      expires_at: null,
+    };
+  });
+}
+
+// Timestamps are computed per request so the freshness states stay meaningful in
+// a long-lived demo session: fresh (inside the 300s policy), stale (past it), a
+// real zero, no native clock (Prometheus), and one configured metric with no
+// current value at all.
+function demoLatestMetricItems() {
+  const now = Date.now();
+  const at = (offsetSeconds: number) => new Date(now + offsetSeconds * 1_000).toISOString();
+  return [
+    {
+      metric_query_id: "00000000-0000-4000-8001-0000000000c1",
+      query: "system.cpu.util", query_type: "zabbix_item_key", executed_query: "system.cpu.util",
+      name: "cpu.util", label: "CPU utilization", unit: "%", value_type: "percent",
+      widget_type: "stat", source_type: "zabbix", status: "success",
+      value: { provider: "zabbix", value: "42.5", item: { lastvalue: "42.5", units: "%" } },
+      error: null,
+      observed_at: at(-20),
+      expires_at: at(280),
+    },
+    {
+      metric_query_id: "00000000-0000-4000-8001-0000000000c2",
+      query: "vm.memory.size[available]", query_type: "zabbix_item_key",
+      executed_query: "vm.memory.size[available]",
+      name: "vm.memory.size[available]", label: "Available memory", unit: "B",
+      value_type: "bytes", widget_type: "sparkline", source_type: "zabbix", status: "success",
+      value: { provider: "zabbix", value: "851443712", item: { lastvalue: "851443712", units: "B" } },
+      error: null,
+      observed_at: at(-420),
+      expires_at: at(-120),
+    },
+    {
+      metric_query_id: "00000000-0000-4000-8001-0000000000c3",
+      query: "queue.backlog", query_type: "zabbix_item_key", executed_query: "queue.backlog",
+      name: "queue.backlog", label: "Queue backlog", unit: null, value_type: "number",
+      widget_type: "stat", source_type: "zabbix", status: "success",
+      value: { provider: "zabbix", value: "0", item: { lastvalue: "0", units: "" } },
+      error: null,
+      observed_at: at(-60),
+      expires_at: at(240),
+    },
+    {
+      metric_query_id: "00000000-0000-4000-8001-0000000000c5",
+      query: "rate(node_network_receive_bytes_total[5m])", query_type: "promql",
+      executed_query: "rate(node_network_receive_bytes_total[5m])",
+      name: "node_network_receive_bytes_total", label: "Network receive", unit: "B/s",
+      value_type: "bytes_per_second", widget_type: "sparkline", source_type: "prometheus",
+      status: "success",
+      value: { status: "success", data: { resultType: "vector", result: [{ metric: {}, value: [Math.floor(now / 1_000), "12582912"] }] } },
+      error: null,
+      // A Prometheus instant-query result has no native measurement clock.
+      observed_at: null,
+      expires_at: null,
+    },
+  ];
+}
+
 export const handlers = [
+  ...provisioningHandlers,
   http.get("/api/v1/rum/config", () =>
     HttpResponse.json({ enabled: true, default_enabled: true })),
   http.post("/api/v1/rum/report", () => new HttpResponse(null, { status: 204 })),
-  // Auth — keep AppShell authenticated and the login screen consistent.
-  http.get("/api/v1/auth/me", () => HttpResponse.json(SESSION_USER)),
-  http.post("/api/v1/auth/login", () => HttpResponse.json(SESSION_USER)),
+  // The demo uses local sign-in and does not offer an OIDC provider.
+  http.get("/api/v1/auth/me", () => HttpResponse.json(sessionUser())),
+  http.post("/api/v1/auth/login", () => HttpResponse.json(sessionUser())),
   http.post("/api/v1/auth/logout", () => new HttpResponse(null, { status: 204 })),
   http.post("/api/v1/auth/session-refresh", () => HttpResponse.json({ status: "ok" })),
   http.get("/api/v1/auth/providers", () =>
@@ -1789,6 +2519,163 @@ export const handlers = [
   }),
 
   // Connection targets (Connections workspace tree).
+  http.get("/api/v1/inventory/list-fields", ({ request }) => {
+    const query = new URL(request.url).searchParams;
+    const context = query.get("context") ?? "connections";
+    const categories = CONNECTION_ORDERING_CATEGORIES;
+    const defaultField = context === "dcim.devicetype" ? "model" : context === "ipam.prefix" ? "prefix" : context === "ipam.ipaddress" ? "address" : "name";
+    const keys = context === "connections" ? Object.keys(CONNECTION_ORDERING_FIELDS) : [defaultField];
+    const fields = keys.map(field => ({ field, label_key: context === "connections" ? `connections.targets.${field}` : field, label: null, value_type: "text", category_entity: context === "connections" ? categories[field] ?? null : null, sortable: true, filterable: context !== "connections", searchable: context !== "connections", filter_operators: context !== "connections" ? ["eq", "neq", "contains"] : [] }));
+    const ordering = demoInventoryOrdering(context, defaultField);
+    const projection = query.get("projection");
+    const requested = query.get("ordering");
+    if (projection === "ordering" && context === "connections") {
+      let candidates = ordering;
+      if (requested !== null) {
+        try {
+          const parsed: unknown = JSON.parse(requested);
+          if (!Array.isArray(parsed)) return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
+          candidates = normalizeInventoryOrdering({ contexts: { [context]: parsed } }).contexts[context] ?? [];
+        } catch {
+          return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
+        }
+      }
+      const selected = candidates.filter(item => fields.some(field => field.field === item.field
+        && (!item.category_value_ids?.length || field.category_entity !== null)));
+      return HttpResponse.json({ context, fields: fields.filter(field => selected.some(item => item.field === field.field)), ordering: selected });
+    }
+    if (projection !== null || requested !== null) return HttpResponse.json({ message: "Unsupported list fields projection" }, { status: 400 });
+    return HttpResponse.json({ context, fields, ordering });
+  }),
+  http.get("/api/v1/search", async ({ request }) => {
+    const query = new URL(request.url).searchParams;
+    const q = (query.get("q") ?? "").trim().toLowerCase();
+    const types = query.get("types")?.split(",");
+    const requested = query.get("categories")?.split(",") ?? ["inventory", "access", "integrations", "automation", "monitoring"];
+    const canonical = ["inventory", "access", "integrations", "automation", "monitoring"] as const;
+    let filters: unknown = [];
+    try { filters = JSON.parse(query.get("filters") ?? "[]") as unknown; } catch { return HttpResponse.json({ message: "Invalid search" }, { status: 400 }); }
+    if (!Array.isArray(filters) || requested.some((category) => !canonical.some((known) => known === category))) return HttpResponse.json({ message: "Invalid search" }, { status: 400 });
+    const limit = Math.min(100, Math.max(1, Number(query.get("limit")) || 50));
+    const offset = Math.max(0, Number(query.get("offset")) || 0);
+    // Rendered-QA fixture for stale-response safety: the first query resolves
+    // late, so a superseding query must never show its row. This is demo data,
+    // not a claim about a backend dataset.
+    if (q.includes("slow")) {
+      await delay(900);
+      return HttpResponse.json({
+        categories: [{
+          category: "access",
+          status: "ok",
+          items: [{
+            category: "access",
+            identity: { kind: "record", record_type: "access.user", record_id: "demo-access-user-stale", label: "Stale result" },
+            destination: { kind: "section", section: "access.users", focus: "Stale result" },
+            matches: [{ field: "name", label_key: "", label: null, value: "Stale result", match_kind: "substring", source: "builtin" }],
+          }],
+          total: 1,
+        }],
+        limit,
+        offset,
+      });
+    }
+    const sources = [
+      ...HOSTS.map((host) => ({ type: host.target_kind === "device" ? "dcim.device" : "virtualization.virtualmachine", id: host.device_id ?? host.vm_id, label: host.name, field: "name", target: host.id, siteId: host.site_id, siteName: host.site_name })),
+      ...([ ["dcim.site", "inventory/sites", "name"], ["tenancy.tenant", "inventory/tenants", "name"], ["ipam.prefix", "inventory/prefixes", "prefix"], ["ipam.ipaddress", "inventory/ip_addresses", "address"] ] as const).flatMap(([type, collection, field]) => rows(collection).map((row) => ({ type, id: row.id, label: row[field], field, target: null, siteId: null, siteName: null })).filter((row) => typeof row.id === "string" && typeof row.label === "string")),
+    ];
+    const inventorySources: Array<{ type: string; id: string; label: string; field: string; target: string | null; siteId: string | null; siteName: string | null }> = [];
+    for (const item of sources) {
+      if (typeof item.id !== "string" || typeof item.label !== "string") continue;
+      inventorySources.push({
+        type: item.type,
+        id: item.id,
+        label: item.label,
+        field: item.field,
+        target: item.target ?? null,
+        siteId: item.siteId ?? null,
+        siteName: item.siteName ?? null,
+      });
+    }
+    const inventoryItems: components["schemas"]["SearchResult"][] = (!q && filters.length === 0 ? [] : inventorySources).filter((item) => {
+      const label = String(item.label).toLowerCase();
+      return (!types || types.includes(item.type)) && (!q || label.includes(q)) && filters.every((filter: unknown) => {
+        if (!filter || typeof filter !== "object" || !("field" in filter) || !("op" in filter) || !("value" in filter)) return false;
+        if (filter.field !== item.field || typeof filter.value !== "string") return false;
+        const value = filter.value.toLowerCase();
+        return filter.op === "eq" ? label === value : filter.op === "neq" ? label !== value : filter.op === "contains" && label.includes(value);
+      });
+    }).map((item) => ({
+      category: "inventory" as const,
+      identity: {
+        kind: "inventory" as const,
+        object: { object_type: item.type, object_id: item.id, label: item.label },
+        path: item.siteId ? [{ object_type: "dcim.site", object_id: item.siteId, label: item.siteName }] : [],
+        connection_target_id: item.target,
+      },
+      destination: { kind: "inventory_resource" as const, entity: item.type },
+      matches: [{ field: item.field, label_key: item.field === "name" ? "inventoryOrdering.fields.name" : item.field, label: null, value: item.label, match_kind: "substring", source: "builtin", observed_at: null }],
+    }));
+    // Rendered-destination fixture: a component port token resolves to the
+    // canonical read-only generic resource route. The demo store has no port
+    // record, so clicking through would 404; QA asserts the href only.
+    const consolePortHits: components["schemas"]["SearchResult"][] = q.includes("console")
+      ? [{
+        category: "inventory",
+        identity: {
+          kind: "inventory",
+          object: { object_type: "dcim.consoleport", object_id: "demo-console-port-1", label: "Console Port 1" },
+          path: [],
+          connection_target_id: null,
+        },
+        destination: { kind: "inventory_resource", entity: "dcim.consoleport" },
+        matches: [{ field: "name", label_key: "", label: null, value: "Console Port 1", match_kind: "substring", source: "builtin" }],
+      }]
+      : [];
+    const inventoryHits = [...inventoryItems, ...consolePortHits];
+    // Contract-shaped synthetic records for the non-inventory categories. The
+    // demo backend has no access/integration/automation/monitoring providers, so
+    // these rows are fixtures, not claims about a real dataset.
+    const recordRows: components["schemas"]["SearchResult"][] = [
+      { category: "access", identity: { kind: "record", record_type: "access.user", record_id: "demo-access-user-ada", label: "Ada Lovelace" }, destination: { kind: "section", section: "access.users", focus: "Ada Lovelace" }, matches: [{ field: "name", label_key: "", label: null, value: "Ada Lovelace", match_kind: "substring", source: "builtin" }] },
+      { category: "access", identity: { kind: "record", record_type: "access.group", record_id: "demo-access-group-noc", label: "Network Operators" }, destination: { kind: "section", section: "access.groups", focus: "Network Operators" }, matches: [{ field: "name", label_key: "", label: null, value: "Network Operators", match_kind: "substring", source: "builtin" }] },
+      { category: "access", identity: { kind: "record", record_type: "access.role", record_id: "demo-access-role-netadmin", label: "Net Admin" }, destination: { kind: "section", section: "access.roles", focus: "Net Admin" }, matches: [{ field: "name", label_key: "", label: null, value: "Net Admin", match_kind: "substring", source: "builtin" }] },
+      { category: "access", identity: { kind: "record", record_type: "access.policy", record_id: "demo-access-policy-noc", label: "Allow NOC inventory read" }, destination: { kind: "section", section: "access.policies", focus: "Allow NOC inventory read" }, matches: [{ field: "name", label_key: "", label: null, value: "Allow NOC inventory read", match_kind: "substring", source: "builtin" }] },
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.webhook", record_id: "demo-webhook-deploy", label: "Deploy notifier" }, destination: { kind: "section", section: "integrations.webhooks", focus: "Deploy notifier" }, matches: [{ field: "name", label_key: "", label: null, value: "Deploy notifier", match_kind: "substring", source: "builtin" }] },
+      // Named connection-config profile: the hit carries only the record's own
+      // id, so the destination opens the read-only detail that reads it by id.
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.connection_config", record_id: "cc-0000-0000-0000-000000000002", label: "Windows RDP" }, destination: { kind: "section", section: "integrations.connection-configs", focus: "Windows RDP" }, matches: [{ field: "name", label_key: "", label: null, value: "Windows RDP", match_kind: "substring", source: "builtin" }] },
+      { category: "automation", identity: { kind: "record", record_type: "automation.project", record_id: "demo-project-edge", label: "Edge rollout" }, destination: { kind: "section", section: "automation.projects", focus: "Edge rollout" }, matches: [{ field: "name", label_key: "", label: null, value: "Edge rollout", match_kind: "substring", source: "builtin" }] },
+      { category: "automation", identity: { kind: "record", record_type: "automation.target_set", record_id: "00000000-0000-4000-8000-000000000201", label: "Synthetic demo targets" }, destination: { kind: "section", section: "automation.targets", focus: "Synthetic demo targets" }, matches: [{ field: "name", label_key: "", label: null, value: "Synthetic demo targets", match_kind: "substring", source: "builtin" }] },
+      { category: "automation", identity: { kind: "record", record_type: "automation.secret", record_id: "demo-secret-ssh", label: "SSH automation key" }, destination: { kind: "section", section: "automation.secrets", focus: "SSH automation key" }, matches: [{ field: "name", label_key: "", label: null, value: "SSH automation key", match_kind: "substring", source: "builtin" }] },
+      { category: "automation", identity: { kind: "record", record_type: "automation.service_principal", record_id: "00000000-0000-4000-8000-000000000301", label: "Synthetic demo runner" }, destination: { kind: "section", section: "automation.service-principals", focus: "Synthetic demo runner" }, matches: [{ field: "name", label_key: "", label: null, value: "Synthetic demo runner", match_kind: "substring", source: "builtin" }] },
+      { category: "monitoring", identity: { kind: "record", record_type: "monitoring.profile", record_id: "demo-profile-juniper", label: "Juniper health" }, destination: { kind: "section", section: "monitoring.profiles", focus: "Juniper health" }, matches: [{ field: "name", label_key: "", label: null, value: "Juniper health", match_kind: "substring", source: "builtin" }] },
+      // Sync destinations: the provider row's label is NOT its current display
+      // name, so the seeded list filter drops the row and only the id lookup can
+      // open it; the mapping row carries the canonical `<logical>:<version>`
+      // focus and the pull-schedule row its own record id.
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.sync_provider", record_id: "7f1e1b2a-0000-4000-8000-000000000001", label: "Synthetic NetBox" }, destination: { kind: "section", section: "integrations.sync", focus: "Synthetic NetBox" }, matches: [{ field: "name", label_key: "", label: null, value: "Synthetic NetBox", match_kind: "substring", source: "builtin" }] },
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.mapping_config", record_id: "7f1e1b2a-0000-4000-8000-000000000010", label: "Synthetic inventory pull" }, destination: { kind: "section", section: "integrations.mappings", focus: "7f1e1b2a-0000-4000-8000-000000000010:3" }, matches: [{ field: "name", label_key: "", label: null, value: "Synthetic inventory pull", match_kind: "substring", source: "builtin" }] },
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.pull_schedule", record_id: "7f1e1b2a-0000-4000-8000-000000000020", label: "Synthetic hourly pull" }, destination: { kind: "section", section: "integrations.pull-schedules", focus: "0 * * * *" }, matches: [{ field: "name", label_key: "", label: null, value: "Synthetic hourly pull", match_kind: "substring", source: "builtin" }] },
+      // Custom Fields catalogs: the hit names the catalog tab and seeds that
+      // list's own filter; the label is the definition name because the demo
+      // list filter matches the name column, never an editor.
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.custom_field", record_id: "demo-cf-asset-code", label: "asset_code" }, destination: { kind: "section", section: "integrations.custom-fields", focus: "asset_code" }, matches: [{ field: "name", label_key: "", label: null, value: "asset_code", match_kind: "substring", source: "builtin" }] },
+      { category: "integrations", identity: { kind: "record", record_type: "integrations.custom_field_choice_set", record_id: "demo-cs-site-locations", label: "Site locations" }, destination: { kind: "section", section: "integrations.custom-field-choice-sets", focus: "Site locations" }, matches: [{ field: "name", label_key: "", label: null, value: "Site locations", match_kind: "substring", source: "builtin" }] },
+    ];
+    const rowsFor = (category: string) => q
+      ? recordRows.filter((row) => row.category === category && row.identity.kind === "record" && row.identity.label.toLowerCase().includes(q))
+      : [];
+    const unavailableCategory = q.includes("unavailable") ? "integrations" : null;
+    const deniedCategory = q.includes("denied") ? "access" : null;
+    const grouped = canonical.filter((category) => requested.includes(category) && category !== deniedCategory).map((category): components["schemas"]["SearchCategoryResult"] => {
+      if (category === unavailableCategory) return { category, status: "unavailable", items: [], total: 0 };
+      if (category === "inventory") return { category, status: "ok", items: inventoryHits.slice(offset, offset + limit), total: inventoryHits.length };
+      const matches = rowsFor(category);
+      return { category, status: "ok", items: matches.slice(offset, offset + limit), total: matches.length };
+    });
+    const payload: components["schemas"]["SearchResponse"] = { categories: grouped, limit, offset };
+    return HttpResponse.json(payload);
+  }),
   http.get("/api/v1/connections/targets", ({ request }) => demoConnectionTargetsResponse(request)),
   http.get("/api/v1/connections/targets/:id", ({ params }) => {
     const host = HOSTS.find((target) => target.id === String(params.id));
@@ -1808,6 +2695,19 @@ export const handlers = [
   http.get("/api/v1/connection-config/effective/:deviceId", () =>
     HttpResponse.json({ code: "NOT_IMPLEMENTED", message: "Effective configuration requires a backend-backed instance." }, { status: 501 }),
   ),
+  http.get("/api/v1/connection-config/ssh-options", () => {
+    const contract = parseYaml(openapiYaml) as {
+      paths: Record<string, { get?: { responses?: Record<string, {
+        content?: Record<string, { example?: components["schemas"]["SshOptionCatalogResponse"] }>;
+      }> } }>;
+    };
+    const catalog = contract.paths["/api/v1/connection-config/ssh-options"]?.get
+      ?.responses?.["200"]?.content?.["application/json"]?.example;
+    if (!catalog?.items?.length) {
+      return HttpResponse.json({ code: "CATALOG_UNAVAILABLE", message: "The generated SSH options catalog is missing." }, { status: 500 });
+    }
+    return HttpResponse.json(catalog);
+  }),
 
   // ── CCTV console ───────────────────────────────────────────────────────────
   // In a real install these 400 until device credentials are configured; the
@@ -2035,6 +2935,10 @@ export const handlers = [
   // Audit target lookup (server-side search for audit filter pickers).
   http.get("/api/v1/audit/targets", ({ request }) => auditTargetsResponse(request)),
   http.get("*/api/v1/audit/targets", ({ request }) => auditTargetsResponse(request)),
+  http.get("/api/v1/audit/actors", ({ request }) => auditActorsResponse(request)),
+  http.get("*/api/v1/audit/actors", ({ request }) => auditActorsResponse(request)),
+  http.get("/api/v1/audit/event-types", ({ request }) => auditEventTypesResponse(request)),
+  http.get("*/api/v1/audit/event-types", ({ request }) => auditEventTypesResponse(request)),
   http.get("*/api/v1/audit/events/:id", ({ params }) => {
     const event = findById("audit/events", String(params.id));
     return event ? HttpResponse.json(event) : new HttpResponse(null, { status: 404 });
@@ -2077,6 +2981,24 @@ export const handlers = [
     const body = await readBody(request);
     Object.assign(DEMO_BRANDING, body, { updated_at: iso(0) });
     return HttpResponse.json(DEMO_BRANDING);
+  }),
+
+  http.get("/api/v1/admin/auth/oidc/settings", () => HttpResponse.json(demoOidcSettings())),
+  http.put("/api/v1/admin/auth/oidc/settings", async ({ request }) => {
+    saveDemoOidcSettings(await readBody(request));
+    return HttpResponse.json(demoOidcSettings());
+  }),
+  http.post("/api/v1/admin/auth/oidc/test-connection", () => {
+    if (!DEMO_SSO_SETTINGS.enabled) {
+      return HttpResponse.json(
+        { code: "VALIDATION_ERROR", message: "OIDC is disabled. Enable and save settings before test." },
+        { status: 400 },
+      );
+    }
+    return HttpResponse.json({
+      ok: true,
+      message: "Demo identity provider reached (synthetic settings, no provider contacted)",
+    });
   }),
 
   // API reference (Swagger UI) — serve the REAL bundled OpenAPI contract as YAML
@@ -2128,8 +3050,6 @@ export const handlers = [
       proxy: {
         connection_id: sessionId,
         websocket_url: websocketUrl,
-        token: "demo-token",
-        token_ttl_seconds: 60,
       },
     });
   }),
@@ -2142,34 +3062,183 @@ export const handlers = [
   http.post("/api/v1/connections/sessions/:id/disconnect", () => new HttpResponse(null, { status: 204 })),
   http.post("/api/v1/connections/sessions/:id/terminate", () => new HttpResponse(null, { status: 204 })),
 
-  // Observability — the target inspector reads `data.target.metrics`; return a
-  // well-formed envelope with no configured metrics so the section renders an
-  // empty state rather than throwing on an undefined `target`.
+  // Observability — the target inspector reads `data.target.metrics` and
+  // `inspector_metrics`. The fixture covers the sample-clock states an operator
+  // must be able to tell apart: a fresh Zabbix sample, one past the source's
+  // 300s freshness policy, a real zero, a Prometheus sample with no native
+  // measurement clock, and a configured metric with no current value at all.
   http.get("/api/v1/monitoring/targets/:id", ({ params }) =>
     HttpResponse.json({
-      target: { id: String(params.id), metrics: [], inspector_metrics: [] },
+      groups: [],
+      targets_count: 1,
+      target: {
+        id: String(params.id),
+        metrics: DEMO_INSPECTOR_METRICS,
+        inspector_metrics: DEMO_INSPECTOR_METRICS,
+        metric_sources: [
+          { source_type: "zabbix", source_id: null, weight: 0 },
+          { source_type: "prometheus", source_id: null, weight: 1 },
+        ],
+        scrapes: [],
+      },
       scrape_configs: [],
     }),
   ),
-  http.get("/api/v1/monitoring/latest", () => HttpResponse.json({ items: [] })),
+  http.get("/api/v1/monitoring/latest", () =>
+    HttpResponse.json({ configured: true, items: demoLatestMetricItems() }),
+  ),
+  http.get("/api/v1/monitoring/history", ({ request }) => {
+    const url = new URL(request.url);
+    const start = Number(url.searchParams.get("start"));
+    const end = Number(url.searchParams.get("end"));
+    const step = Number(url.searchParams.get("step") ?? 60) || 60;
+    const zabbixMemory = url.searchParams.get("query") === "vm.memory.size[available]";
+    const points: Array<[number, string]> = [];
+    for (let at = start; at <= end && points.length < 60; at += step) {
+      const age = Math.max(0, end - at) / 60;
+      const value = zabbixMemory
+        ? 1_342_177_280 - Math.round(age * 8_388_608)
+        : 12_582_912 + Math.round(Math.sin(age / 3) * 2_097_152);
+      points.push([at, String(Math.max(value, 0))]);
+    }
+    return HttpResponse.json({
+      configured: true,
+      query: url.searchParams.get("query") ?? "",
+      unit: zabbixMemory ? "B" : "B/s",
+      value_type: zabbixMemory ? "bytes" : "bytes_per_second",
+      series: [{ labels: {}, points }],
+    });
+  }),
+  http.post("/api/v1/monitoring/metric-queries/zabbix-items", async ({ request }) => {
+    const body = await readBody(request);
+    const source = rows("monitoring/query-sources").find((candidate) =>
+      candidate.source_type === "zabbix" && candidate.query_url === body.query_url
+        && candidate.id === body.query_source_id,
+    );
+    const target = HOSTS.find((host) => host.id === body.target_id);
+    if (!source || !target) {
+      return HttpResponse.json({ message: "Select a Zabbix source and target." }, { status: 400 });
+    }
+    const search = typeof body.search === "string" ? body.search.trim().toLowerCase() : "";
+    if (search.length > 128) return HttpResponse.json({ message: "Search is too long." }, { status: 400 });
+    const items = [
+      { itemid: "1008401", name: "CPU utilization", key: "system.cpu.util", units: "%", value_type: "0" },
+      { itemid: "1008402", name: "Available memory", key: "vm.memory.size[available]", units: "B", value_type: "3" },
+    ].filter((item) => `${item.name} ${item.key}`.toLowerCase().includes(search));
+    return HttpResponse.json({ items, has_more: false });
+  }),
+  http.post("/api/v1/monitoring/metric-queries/test", async ({ request }) => {
+    const body = await readBody(request);
+    const source = rows("monitoring/query-sources").find((candidate) =>
+      candidate.source_type === body.source_type && candidate.query_url === body.query_url
+        && (!body.query_source_id || candidate.id === body.query_source_id),
+    );
+    if (!source) return HttpResponse.json({ message: "Select a configured query source." }, { status: 400 });
+    const target = HOSTS.find((host) => host.id === body.target_id);
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    if (!query) return HttpResponse.json({ message: "A metric query is required." }, { status: 400 });
+    if (source.source_type === "zabbix" && !target) {
+      return HttpResponse.json({ message: "target_id is required for Zabbix metric tests" }, { status: 400 });
+    }
+    const clock = Math.floor(Date.now() / 1000);
+    const value = source.source_type === "zabbix"
+      ? {
+          provider: "zabbix", host: { piping_host_id: target!.id, piping_host_name: target!.name, zabbix_hostid: "10084" },
+          item: { itemid: body.query_type === "zabbix_itemid" ? query : "1008401", hostid: "10084", name: "CPU utilization", key_: query, units: "%" },
+          value: "42", clock: String(clock),
+        }
+      : { status: "success", data: { resultType: "vector", result: [{ metric: { piping_target_id: target?.id ?? "" }, value: [clock, "42"] }] } };
+    return HttpResponse.json({
+      executed_query: query, value, source_resolved: true, error: null, suggested_unit: "%",
+    } satisfies components["schemas"]["MetricQueryTestResponse"]);
+  }),
+  // Metric-set editing in the demo persists in the in-page store, so the
+  // reorder control can be exercised end to end without a backend.
+  http.get("/api/v1/monitoring/metric-sets", ({ request }) => {
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit") ?? 1000) || 1000;
+    const offset = Number(url.searchParams.get("offset") ?? 0) || 0;
+    return HttpResponse.json(listEnvelope("monitoring/metric-sets", { limit, offset }));
+  }),
+  http.get("/api/v1/monitoring/metric-queries", ({ request }) => {
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit") ?? 1000) || 1000;
+    const offset = Number(url.searchParams.get("offset") ?? 0) || 0;
+    return HttpResponse.json(listEnvelope("monitoring/metric-queries", { limit, offset }));
+  }),
+  http.get("*/api/v1/monitoring/metric-queries", ({ request }) => {
+    const url = new URL(request.url);
+    const limit = Number(url.searchParams.get("limit") ?? 1000) || 1000;
+    const offset = Number(url.searchParams.get("offset") ?? 0) || 0;
+    return HttpResponse.json(listEnvelope("monitoring/metric-queries", { limit, offset }));
+  }),
+  http.get("/api/v1/monitoring/metric-sets/:id", ({ params }) => {
+    const record = findById("monitoring/metric-sets", String(params.id));
+    return record ? HttpResponse.json(record) : HttpResponse.json({ message: "Not found" }, { status: 404 });
+  }),
+  http.put("/api/v1/monitoring/metric-sets/:id", async ({ params, request }) => {
+    const id = String(params.id);
+    if (!findById("monitoring/metric-sets", id)) {
+      return HttpResponse.json({ message: "Not found" }, { status: 404 });
+    }
+    const body = await readBody(request);
+    return HttpResponse.json(update("monitoring/metric-sets", id, body));
+  }),
+  http.put("/api/v1/monitoring/metric-sets/:id/items/:itemId", async ({ params, request }) => {
+    const setId = String(params.id);
+    const itemId = String(params.itemId);
+    const body = await readBody(request);
+    // Read the live set after the body: two concurrent row updates must merge
+    // into the current item list instead of overwriting from the same snapshot.
+    const set = findById("monitoring/metric-sets", setId);
+    if (!set) return HttpResponse.json({ message: "Not found" }, { status: 404 });
+    let updated: DemoRecord | undefined;
+    const items = (set.items as DemoRecord[]).map((item) => {
+      if (item.id !== itemId) return item;
+      updated = { ...item, ...body };
+      return updated;
+    });
+    if (!updated) return HttpResponse.json({ message: "Not found" }, { status: 404 });
+    update("monitoring/metric-sets", setId, { items });
+    return HttpResponse.json(updated);
+  }),
+  http.get("/api/v1/monitoring/host-selections", ({ request }) =>
+    HttpResponse.json({
+      hosts: new URL(request.url).searchParams.getAll("target_id").map(demoHostSelection),
+    }),
+  ),
+  http.get("*/api/v1/monitoring/host-selections", ({ request }) =>
+    HttpResponse.json({
+      hosts: new URL(request.url).searchParams.getAll("target_id").map(demoHostSelection),
+    }),
+  ),
   http.get("/api/v1/monitoring/host-labels", ({ request }) =>
     HttpResponse.json({
-      hosts: new URL(request.url).searchParams.getAll("host_id").map(host_id => ({
-        host_id,
-        metrics: [],
-        updated_at: null,
-        stale: true,
-        alerts: [],
-        alerts_updated_at: null,
-        alerts_stale: true,
-      })),
+      hosts: new URL(request.url).searchParams.getAll("host_id").map((host_id) => {
+        const metrics = demoHostLabelMetrics(host_id);
+        const hasLabels = metrics.length > 0;
+        // The demo has no alert pipeline. Known catalogue hosts report a settled
+        // empty alert set; an unknown id keeps the real cache-miss placeholder so
+        // the existing absent-alert demo test still holds.
+        const knownHost = HOSTS.some((host) => host.id === host_id);
+        return {
+          host_id,
+          metrics,
+          updated_at: hasLabels ? iso(0) : null,
+          stale: !hasLabels,
+          alerts: [],
+          alerts_updated_at: null,
+          alerts_stale: !hasLabels && !knownHost,
+        };
+      }),
     } satisfies components["schemas"]["HostLabelsResponse"]),
   ),
   // Service Discovery preview — built from the seeded hosts so the SD screen's
-  // discovery preview + the "targets / groups" stat cards show real numbers
-  // (ServiceDiscoveryPreviewResponse: groups[], groups_count, hosts[], targets_count).
-  http.get("/api/v1/monitoring/sd/preview", () => HttpResponse.json(buildSdPreview())),
-  http.get("*/api/v1/monitoring/sd/preview", () => HttpResponse.json(buildSdPreview())),
+  // discovery preview + page counts show real numbers
+  // (ServiceDiscoveryPreviewResponse: groups[], groups_count, hosts[],
+  // targets_count plus the PIP-423 page metadata).
+  http.get("/api/v1/monitoring/sd/preview", ({ request }) => HttpResponse.json(buildSdPreview(request))),
+  http.get("*/api/v1/monitoring/sd/preview", ({ request }) => HttpResponse.json(buildSdPreview(request))),
   // Coverage view — the Monitoring section on host/role/site detail pages.
   http.get("/api/v1/monitoring/coverage", ({ request }) => HttpResponse.json(buildMonitoringCoverage(request))),
   http.get("*/api/v1/monitoring/coverage", ({ request }) => HttpResponse.json(buildMonitoringCoverage(request))),
@@ -2182,6 +3251,52 @@ export const handlers = [
       Object.assign(DEMO_SD_LABELS.groups, body.groups as Record<string, unknown>);
     }
     return HttpResponse.json(DEMO_SD_LABELS);
+  }),
+
+  // Static (external) target groups. The generic CRUD handler serves the list
+  // and delete; detail/create/update need the `{group, targets}` envelope and
+  // the preview needs the same rendering rules as the backend.
+  http.post("/api/v1/monitoring/static-target-groups/preview", async ({ request }) =>
+    HttpResponse.json(buildStaticTargetPreview(await readBody(request))),
+  ),
+  http.post("*/api/v1/monitoring/static-target-groups/preview", async ({ request }) =>
+    HttpResponse.json(buildStaticTargetPreview(await readBody(request))),
+  ),
+  http.get("/api/v1/monitoring/static-target-groups/:id", ({ params }) => {
+    const found = findById(STATIC_TARGET_GROUP_KEY, String(params.id));
+    return found
+      ? HttpResponse.json(staticTargetGroupDetail(found))
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Resource not found" }, { status: 404 });
+  }),
+  http.get("*/api/v1/monitoring/static-target-groups/:id", ({ params }) => {
+    const found = findById(STATIC_TARGET_GROUP_KEY, String(params.id));
+    return found
+      ? HttpResponse.json(staticTargetGroupDetail(found))
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Resource not found" }, { status: 404 });
+  }),
+  http.post("/api/v1/monitoring/static-target-groups", async ({ request }) => {
+    const record = insert(STATIC_TARGET_GROUP_KEY, normalizeStaticTargetGroup(await readBody(request)));
+    return HttpResponse.json(staticTargetGroupDetail(record), { status: 201 });
+  }),
+  http.post("*/api/v1/monitoring/static-target-groups", async ({ request }) => {
+    const record = insert(STATIC_TARGET_GROUP_KEY, normalizeStaticTargetGroup(await readBody(request)));
+    return HttpResponse.json(staticTargetGroupDetail(record), { status: 201 });
+  }),
+  http.put("/api/v1/monitoring/static-target-groups/:id", async ({ params, request }) => {
+    const record = update(
+      STATIC_TARGET_GROUP_KEY,
+      String(params.id),
+      normalizeStaticTargetGroup(await readBody(request)),
+    );
+    return HttpResponse.json(staticTargetGroupDetail(record));
+  }),
+  http.put("*/api/v1/monitoring/static-target-groups/:id", async ({ params, request }) => {
+    const record = update(
+      STATIC_TARGET_GROUP_KEY,
+      String(params.id),
+      normalizeStaticTargetGroup(await readBody(request)),
+    );
+    return HttpResponse.json(staticTargetGroupDetail(record));
   }),
 
   // License state (EntitlementState) — a healthy activated license so the
@@ -2212,6 +3327,9 @@ export const handlers = [
       { id: "ct-device", app_label: "dcim", model: "device", token: "dcim.device", label: "Device", supported_for_custom_fields: true },
       { id: "ct-vm", app_label: "virtualization", model: "virtualmachine", token: "virtualization.virtualmachine", label: "Virtual Machine", supported_for_custom_fields: true },
       { id: "ct-site", app_label: "dcim", model: "site", token: "dcim.site", label: "Site", supported_for_custom_fields: true },
+      { id: "00000000-0000-4000-8000-000000006182", app_label: "dcim", model: "sitetype", token: "dcim.sitetype", label: "Site Type", supported_for_custom_fields: true },
+      { id: "00000000-0000-4000-8000-000000006183", app_label: "dcim", model: "devicerole", token: "dcim.devicerole", label: "Device Role", supported_for_custom_fields: true },
+      { id: "00000000-0000-4000-8000-000000006184", app_label: "dcim", model: "devicetype", token: "dcim.devicetype", label: "Device Type", supported_for_custom_fields: true },
       { id: "ct-rack", app_label: "dcim", model: "rack", token: "dcim.rack", label: "Rack", supported_for_custom_fields: false },
       { id: "ct-interface", app_label: "dcim", model: "interface", token: "dcim.interface", label: "Interface", supported_for_custom_fields: false },
       { id: "ct-region", app_label: "dcim", model: "region", token: "dcim.region", label: "Region", supported_for_custom_fields: true },
@@ -2372,6 +3490,75 @@ export const handlers = [
   http.all("/api/v1/playbooks", automationRequest),
   http.all("/api/v1/playbooks/*", automationRequest),
 
+  // ── Sync destinations ─────────────────────────────────────────────────────
+  // Provider selection by id, the pinned mapping version read and the pull
+  // schedule detail, all over the store rows registered above. No external
+  // provider is contacted; the connection test is not modelled.
+  http.get("/api/v1/providers", ({ request }) => {
+    const url = new URL(request.url);
+    return HttpResponse.json(listEnvelope("providers", {
+      limit: Number(url.searchParams.get("limit")) || 100,
+      offset: Number(url.searchParams.get("offset")) || 0,
+      search: url.searchParams.get("search") ?? undefined,
+    }));
+  }),
+  http.get("/api/v1/providers/:id", ({ params }) => {
+    const provider = findById("providers", String(params.id));
+    return provider
+      ? HttpResponse.json(provider)
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Provider not found" }, { status: 404 });
+  }),
+  http.get("/api/v1/providers/:id/service-principal", ({ params }) => {
+    const principal = demoSourcePrincipal(String(params.id));
+    return principal
+      ? HttpResponse.json(principal)
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Source service principal not found" }, { status: 404 });
+  }),
+  http.patch("/api/v1/providers/:id/service-principal", ({ params }) =>
+    demoSourcePrincipal(String(params.id))
+      ? HttpResponse.json({ code: "FORBIDDEN", message: "Demo source identity is read-only" }, { status: 403 })
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Source service principal not found" }, { status: 404 }),
+  ),
+  http.get("/api/v1/sync/mapping-configurations", ({ request }) => {
+    const url = new URL(request.url);
+    const providerId = url.searchParams.get("provider_id");
+    return HttpResponse.json(listEnvelope("sync/mapping-configurations", {
+      limit: Number(url.searchParams.get("limit")) || 200,
+      offset: Number(url.searchParams.get("offset")) || 0,
+      search: url.searchParams.get("search") ?? undefined,
+      filter: (record) => !providerId || record.provider_id === providerId,
+    }));
+  }),
+  http.get("/api/v1/sync/mapping-configurations/:id", ({ params }) => {
+    const mapping = findById("sync/mapping-configurations", String(params.id));
+    return mapping
+      ? HttpResponse.json(mapping)
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Mapping configuration not found" }, { status: 404 });
+  }),
+  http.get("/api/v1/sync/pull-schedules/:id", ({ params }) => {
+    const schedule = findById("sync/pull-schedules", String(params.id));
+    return schedule
+      ? HttpResponse.json({ schedule, occurrences: [] })
+      : HttpResponse.json({ code: "NOT_FOUND", message: "Pull schedule not found" }, { status: 404 });
+  }),
+  http.get("/api/v1/sync/jobs/latest", () =>
+    HttpResponse.json({ code: "NOT_FOUND", message: "No sync job" }, { status: 404 }),
+  ),
+  http.get("/api/v1/sync/jobs", ({ request }) => {
+    const query = new URL(request.url).searchParams;
+    const providerId = uuid.safeParse(query.get("provider_id"));
+    const limit = Number(query.get("limit") ?? 50);
+    const offset = Number(query.get("offset") ?? 0);
+    if (!providerId.success || !Number.isSafeInteger(limit) || limit < 1 || limit > 100
+      || !Number.isSafeInteger(offset) || offset < 0 || query.get("offset") === "") {
+      return HttpResponse.json({ code: "VALIDATION_ERROR", message: "Invalid sync job query" }, { status: 400 });
+    }
+    if (!findById("providers", providerId.data.toLowerCase())) {
+      return HttpResponse.json({ code: "NOT_FOUND", message: "Provider not found" }, { status: 404 });
+    }
+    return HttpResponse.json({ items: [], total: 0, limit, offset });
+  }),
+
   // ── Generic stateful CRUD over the in-memory store ─────────────────────────
   // Registered AFTER all specific handlers above (so sessions/branding win)
   // and BEFORE the catch-all. Navigating any covered area shows seeded data and
@@ -2420,6 +3607,7 @@ function openapiResponse(): Response {
 /** Path prefixes (under /api/v1/) whose sub-resources are store-backed. */
 const CRUD_AREAS = [
   "inventory",
+  "automation-secrets",
   "custom-fields",
   "custom-field-choice-sets",
   "admin/access-control",

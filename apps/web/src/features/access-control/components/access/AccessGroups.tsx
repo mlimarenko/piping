@@ -9,13 +9,15 @@ import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { UserCheck } from "lucide-react";
 import { AccessEntityList } from "./AccessEntityList";
 import { useAccessData, type Group } from "./AccessDataContext";
+import { AccessDependencyValue } from "./AccessDependencyValue";
+import { dependentReadState } from "./accessCollectionDependency";
 import { listGroups } from "@/features/access-control/api";
 import { GROUPS_TABLE_CONFIG } from "@/features/access-control/tableConfig";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 
 const AccessGroups = () => {
   const { t } = useTranslation();
-  const { createGroup, updateGroup, deleteGroup, grants } = useAccessData();
+  const { createGroup, updateGroup, deleteGroup, grants, collections } = useAccessData();
   // View-but-not-edit: hide create/edit/delete affordances the caller can't use.
   const { can } = usePermissions();
   const canCreate = can("CREATE", "GROUP");
@@ -51,8 +53,10 @@ const AccessGroups = () => {
     }
   };
 
-  // Count role assignments for this group (from context full list)
-  const getAssignmentCount = (groupName: string) => grants.filter(g => g.subjectType === "group" && g.subject === groupName).length;
+  // Count role assignments for this group (from context full list). The count is
+  // only meaningful while role assignments are readable.
+  const getAssignmentCount = (groupId: string) => grants.filter(g => g.subjectType === "group" && g.subject === groupId).length;
+  const grantsRead = dependentReadState(collections.grants);
 
   const editor = (
     <EntityEditorHost open={dialogOpen} onOpenChange={next => { if (!submitting) setDialogOpen(next); }}
@@ -89,9 +93,13 @@ const AccessGroups = () => {
       columns={(columnMeta) => [
         { key: "name", label: t("name"), ...columnMeta("name"), render: (r: Group) => <span className="font-medium">{r.name}</span> },
         { key: "external_id", label: t("accessControl.users.externalId"), ...columnMeta("external_id"), render: (r: Group) => <span className="font-mono text-xs text-muted-foreground">{r.externalId || "—"}</span> },
-        { key: "assignments", label: t("accessControl.groups.members"), ...columnMeta("assignments"), render: (r: Group) => {
-          const count = getAssignmentCount(r.name);
-          return <span className="surface-chip px-1.5 py-0.5 rounded text-xs">{count}</span>;
+        { key: "assignments", label: t("accessControl.groups.assignments"), ...columnMeta("assignments"), render: (r: Group) => {
+          const count = getAssignmentCount(r.id);
+          return (
+            <AccessDependencyValue state={grantsRead} hint={t("accessControl.groups.assignmentsUnknown")}>
+              <span className="surface-chip px-1.5 py-0.5 rounded text-xs">{count}</span>
+            </AccessDependencyValue>
+          );
         }},
       ]}
       canCreate={canCreate}

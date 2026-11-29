@@ -1,6 +1,11 @@
-//! ContactRoles REST routes — full CRUD.
+//! ContactRoles REST routes — full CRUD + bulk through typed read scopes and the
+//! transaction-bound mutation port.
 //!
-//! Handlers never run SQL directly; all persistence goes through `ContactRoleRepository` on `AppState`.
+//! Handlers never run SQL directly; all persistence goes through
+//! `ContactRoleRepository` on `AppState`. `tenancy.contactrole` is a registered
+//! coarse type, so the row predicate carries the identity and the discriminator
+//! only. The response has no label field, so no value is rendered under a second
+//! scope.
 
 use axum::{
     Extension, Json,
@@ -11,22 +16,28 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkCreateResult, CONTACT_ROLE_COLUMNS, ContactRoleRecord, ContactRoleRepository,
-    NewContactRole, UpdateContactRole,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCreateResult, CONTACT_ROLE_COLUMNS, ContactRoleListFilter, ContactRoleRecord,
+    ContactRoleRepository, NewContactRole, UpdateContactRole,
 };
-use crate::contexts::shared::list_query::SortSpec;
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, search_pattern};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
+
+const CONTENT_TYPE_CONTACT_ROLE: &str = "tenancy.contactrole";
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ContactRoleListQuery {
@@ -90,6 +101,22 @@ fn map_bulk_contact_role_result(
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one contact-role read. The class is coarse,
+/// so only the identity and the `tenancy.contactrole` discriminator are
+/// representable.
+fn contact_role_read_predicate(
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(CONTENT_TYPE_CONTACT_ROLE, &[])?)
+}
+
 /// List contact roles.
 #[utoipa::path(
     get,
@@ -116,16 +143,14 @@ pub async fn list_contact_roles(
     Query(query): Query<ContactRoleListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match contact_role_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -137,10 +162,16 @@ pub async fn list_contact_roles(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+
+    let filter = ContactRoleListFilter {
+        search: search_pattern(query.search.as_deref()),
+        visibility: (!visibility.is_always()).then_some(visibility),
+    };
+
     match state
         .repositories
         .contact_roles
-        .list(query.search, query.limit, query.offset, sort)
+        .list(filter, query.limit, query.offset, sort)
         .await
     {
         Ok((records, total)) => {
@@ -184,21 +215,24 @@ pub async fn get_contact_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match contact_role_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.contact_roles.get_by_id(id).await {
+    match state
+        .repositories
+        .contact_roles
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_contact_role(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ContactRole not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -225,16 +259,6 @@ pub async fn create_contact_role(
     EnvelopeJson(payload): EnvelopeJson<ContactRoleCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(v) => v,
@@ -252,7 +276,15 @@ pub async fn create_contact_role(
         description: payload.description,
     };
 
-    match state.repositories.contact_roles.create(&new_role).await {
+    match state
+        .repositories
+        .contact_roles
+        .create(
+            &new_role,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_contact_role(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -283,16 +315,6 @@ pub async fn update_contact_role(
     EnvelopeJson(payload): EnvelopeJson<ContactRoleUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
@@ -304,7 +326,16 @@ pub async fn update_contact_role(
         description: payload.description,
     };
 
-    match state.repositories.contact_roles.update(id, &changes).await {
+    match state
+        .repositories
+        .contact_roles
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_contact_role(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ContactRole not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -334,21 +365,16 @@ pub async fn delete_contact_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.contact_roles.delete(id).await {
+    match state
+        .repositories
+        .contact_roles
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -374,16 +400,6 @@ pub async fn bulk_create_contact_roles(
     EnvelopeJson(payload): EnvelopeJson<ContactRoleBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -407,7 +423,12 @@ pub async fn bulk_create_contact_roles(
         });
     }
 
-    match state.repositories.contact_roles.bulk_create(&items).await {
+    match state
+        .repositories
+        .contact_roles
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_contact_role_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

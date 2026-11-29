@@ -21,7 +21,7 @@ export async function launchJobOnTargets(
     metadata: { source, target_count: targets.length },
     ...(extraVars ? { overrides: { extra_vars: extraVars } } : {}),
   }).then((created) => {
-    trackProductEvent("playbook_run_started");
+    trackProductEvent("playbook_job_created");
     return created;
   });
 }

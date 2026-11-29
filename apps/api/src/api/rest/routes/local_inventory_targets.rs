@@ -12,12 +12,13 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::{Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::sync_jobs::{load_readable_job_source, published_stats};
 use crate::api::sync_helpers::local_inventory_catalog;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::sync::domain::{LocalInventoryResource, SourceEntity, SyncJob};
-use crate::contexts::sync::infrastructure::persistence::{ProviderRepository, SyncJobRepository};
-use crate::errors::AppError;
+use crate::contexts::sync::infrastructure::persistence::SyncJobRepository;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -42,7 +43,7 @@ impl From<SyncJob> for LatestJobResponse {
             status: format!("{:?}", job.status).to_lowercase(),
             started_at: job.started_at.map(|value| value.to_rfc3339()),
             finished_at: job.finished_at.map(|value| value.to_rfc3339()),
-            stats: job.stats,
+            stats: published_stats(job.stats),
         }
     }
 }
@@ -110,18 +111,11 @@ pub async fn list_local_inventory_resources(
 
     let (latest_job, provider_enabled) = match provider_id {
         Some(provider_id) => {
-            let enabled = match state
-                .repositories
-                .sync_providers
-                .get_by_id(provider_id)
-                .await
-            {
-                Ok(Some(provider)) => Some(provider.is_enabled),
-                Ok(None) => {
-                    return handle_app_error(AppError::NotFound("Provider not found".to_string()));
-                }
-                Err(error) => return handle_app_error(error),
-            };
+            let provider =
+                match load_readable_job_source(&state, &request_context, provider_id).await {
+                    Ok(provider) => provider,
+                    Err(error) => return handle_app_error(error),
+                };
             let job = match state
                 .repositories
                 .sync_jobs
@@ -131,7 +125,7 @@ pub async fn list_local_inventory_resources(
                 Ok(job) => job,
                 Err(error) => return handle_app_error(error),
             };
-            (job.map(LatestJobResponse::from), enabled)
+            (job.map(LatestJobResponse::from), Some(provider.is_enabled))
         }
         None => (None, None),
     };

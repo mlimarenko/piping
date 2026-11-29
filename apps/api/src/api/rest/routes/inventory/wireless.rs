@@ -1,40 +1,68 @@
 //! Wireless CRUD and bulk creation use the same native permission and metadata owners.
+//!
+//! `wireless.wirelesslangroup`, `wireless.wirelesslan` and `wireless.wirelesslink`
+//! are registered coarse public types: the read predicate carries the identity and
+//! the discriminator only, and every writer decides its object and reference
+//! authority inside its own transaction rather than in a request preflight.
 
+use super::mutation_access::MutationAccess;
 use super::{
-    BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, ensure_create_inventory_access,
-    masked_custom_fields, masked_custom_fields_page, parse_uuid, push_bulk_error,
-    require_bulk_items, validate_and_split_custom_fields,
+    BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, masked_custom_fields,
+    masked_custom_fields_page, parse_uuid, push_bulk_error, require_bulk_items,
+    validate_and_split_custom_fields,
+};
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
 };
 use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
-use crate::api::permission_helpers::{
-    ensure_access_with_resource, ensure_inventory_collection_access,
-};
 use crate::api::rest::{
     envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated},
     request_context::build_request_context,
 };
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::wireless::*;
-use crate::contexts::inventory::infrastructure::persistence::repositories::wireless::{
-    WirelessKind, WirelessListFilter,
-};
-use crate::contexts::shared::{
-    list_query::{SortSpec, parse_csv_strings, parse_csv_uuids, search_pattern},
-    pagination::{clamp_limit, clamp_offset},
-    request_context::RequestContext,
-};
-use crate::errors::AppError;
 use axum::{
     Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use uuid::Uuid;
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::domain::wireless::*;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::wireless::{
+    WirelessKind, WirelessListFilter,
+};
+use piping_inventory_domain::shared::{
+    list_query::{SortSpec, parse_csv_strings, parse_csv_uuids, search_pattern},
+    pagination::{clamp_limit, clamp_offset},
+    request_context::RequestContext,
+};
 
 const WIRELESS_AUTH_TYPES: &[&str] = &["open", "wep", "wpa-personal", "wpa-enterprise"];
 const WIRELESS_AUTH_CIPHERS: &[&str] = &["auto", "tkip", "aes"];
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one Wireless read. The class is coarse, so the
+/// facets come from the canonical registry — today none is declared — and the
+/// predicate carries the identity and the `object_type` discriminator only.
+fn class_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+    token: &str,
+) -> Result<VisibilityPredicate, AppError> {
+    let facets: Vec<Facet> = content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect();
+    read_predicate(policy_context.compile(token, &facets)?)
+}
 
 macro_rules! wireless_list_query {
     ($name:ident, $kind:ident, ids { $($id:ident),* $(,)? }, strings { $($field:ident => $allowed:expr),* $(,)? }) => {
@@ -143,24 +171,6 @@ fn parse_wireless_filters(
     Ok(filter)
 }
 
-async fn authorize_references(
-    state: &AppState,
-    ctx: &RequestContext,
-    ids: Vec<Uuid>,
-) -> Result<(), AppError> {
-    for id in ids {
-        ensure_access_with_resource(
-            state,
-            ctx,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 macro_rules! wireless_routes {
     ($module:ident, $model:ident, $create:ident, $write:ident, $kind:ident, $query:ident, $content:literal,
      $collection:literal, $detail:literal, $bulk:literal,
@@ -174,13 +184,20 @@ macro_rules! wireless_routes {
                 Ok(value)
             }
 
+            /// The one read decision of this kind: the caller's compiled row
+            /// predicate, or the canonical refusal when there is no Inventory read
+            /// grant at all.
+            async fn visibility(state: &AppState, ctx: &RequestContext) -> Result<VisibilityPredicate, AppError> {
+                let policy_context = resolve_inventory_read_context(state, ctx).await?;
+                class_read_predicate(&policy_context, $content)
+            }
+
             async fn create_record(state: &AppState, ctx: &RequestContext, mut payload: $write) -> Result<$model, AppError> {
-                authorize_references(state, ctx, payload.reference_ids()).await?;
                 let outcome = validate_and_split_custom_fields(state, $content, payload.custom_fields.clone(), true).await?;
                 let intents = if let Some(outcome) = outcome { payload.custom_fields = Some(outcome.custom_field_data); outcome.secret_intents } else { Vec::new() };
                 let value = payload.create()?;
                 let inputs = state.services.custom_field_values.prepare_secret_intents(value.id, intents)?;
-                let value = state.repositories.wireless.$create_repo(value, inputs).await?;
+                let value = state.repositories.wireless.$create_repo(value, inputs, &mut MutationAccess::new(state, ctx)).await?;
                 mask(state, value).await
             }
 
@@ -188,11 +205,12 @@ macro_rules! wireless_routes {
             pub async fn list(State(state): State<AppState>, Extension(rid): Extension<RequestId>, auth: Option<Extension<AuthContext>>, headers: HeaderMap, Query(query): Query<$query>) -> Response {
                 let ctx = build_request_context(&rid, auth, &headers);
                 let result = async {
-                    ensure_inventory_collection_access(&state, &ctx, Action::Read).await?;
+                    let visibility = visibility(&state, &ctx).await?;
                     let sort = SortSpec::parse_columns(query.sort.as_deref(), query.order.as_deref(), WirelessKind::$kind.columns())?;
                     let mut filter = query.filter()?;
                     filter.search = search_pattern(query.search.as_deref());
                     filter.sort = sort;
+                    filter.visibility = (!visibility.is_always()).then_some(visibility);
                     let (mut items, total) = state.repositories.wireless.$list_repo(query.limit, query.offset, filter).await?;
                     let fields = masked_custom_fields_page(&state, $content, items.iter().map(|v| (v.id, v.custom_fields.clone())).collect()).await?;
                     for (value, fields) in items.iter_mut().zip(fields) { value.custom_fields = fields; }
@@ -206,8 +224,8 @@ macro_rules! wireless_routes {
                 let ctx = build_request_context(&rid, auth, &headers);
                 let result = async {
                     let id = parse_uuid(&id, "id")?;
-                    ensure_access_with_resource(&state, &ctx, Action::Read, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?;
-                    let value = state.repositories.wireless.$get_repo(id).await?.ok_or_else(|| AppError::NotFound("Wireless object not found".into()))?;
+                    let visibility = visibility(&state, &ctx).await?;
+                    let value = state.repositories.wireless.$get_repo(id, &visibility).await?.ok_or_else(|| AppError::NotFound("Wireless object not found".into()))?;
                     mask(&state, value).await
                 }.await;
                 match result { Ok(value) => Json(value).into_response(), Err(error) => handle_app_error(error) }
@@ -216,14 +234,12 @@ macro_rules! wireless_routes {
             #[utoipa::path(post, path=$collection, operation_id=$create_op, tag="inventory", request_body=$create, responses((status=201, description="Created", body=$model), (status="4XX", description="Rejected", body=crate::api::rest::error_mapping::ApiErrorResponse), (status="5XX", description="Failed", body=crate::api::rest::error_mapping::ApiErrorResponse)))]
             pub async fn create(State(state): State<AppState>, Extension(rid): Extension<RequestId>, RequireAuthenticated(auth): RequireAuthenticated, headers: HeaderMap, EnvelopeJson(payload): EnvelopeJson<$create>) -> Response {
                 let ctx = build_request_context(&rid, Some(auth), &headers);
-                if let Err(error) = ensure_create_inventory_access(&state, &ctx).await { return handle_app_error(error); }
                 match create_record(&state, &ctx, payload.into()).await { Ok(value) => (StatusCode::CREATED, Json(value)).into_response(), Err(error) => handle_app_error(error) }
             }
 
             #[utoipa::path(post, path=$bulk, operation_id=$bulk_op, tag="inventory", request_body=BulkCreateRequest<$create>, responses((status=200, description="Bulk result", body=BulkCreateResponse<$model>), (status="4XX", description="Rejected", body=crate::api::rest::error_mapping::ApiErrorResponse), (status="5XX", description="Failed", body=crate::api::rest::error_mapping::ApiErrorResponse)))]
             pub async fn bulk_create(State(state): State<AppState>, Extension(rid): Extension<RequestId>, RequireAuthenticated(auth): RequireAuthenticated, headers: HeaderMap, EnvelopeJson(payload): EnvelopeJson<BulkCreateRequest<$create>>) -> Response {
                 let ctx = build_request_context(&rid, Some(auth), &headers);
-                if let Err(error) = ensure_create_inventory_access(&state, &ctx).await { return handle_app_error(error); }
                 let items = match require_bulk_items(payload.items) { Ok(items) => items, Err(error) => return handle_app_error(error) };
                 let mut created = Vec::new(); let mut errors = Vec::new();
                 for (index, item) in items.into_iter().enumerate() { match create_record(&state, &ctx, item.into()).await { Ok(value) => created.push(value), Err(error) => push_bulk_error(&mut errors, index, error) } }
@@ -233,12 +249,10 @@ macro_rules! wireless_routes {
             async fn write(state: AppState, ctx: RequestContext, id: String, mut payload: $write) -> Response {
                 let result = async {
                     let id = parse_uuid(&id, "id")?;
-                    ensure_access_with_resource(&state, &ctx, Action::Update, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?;
-                    authorize_references(&state, &ctx, payload.reference_ids()).await?;
                     let outcome = validate_and_split_custom_fields(&state, $content, payload.custom_fields.clone(), false).await?;
                     let intents = if let Some(outcome) = outcome { payload.custom_fields = Some(outcome.custom_field_data); outcome.secret_intents } else { Vec::new() };
                     let inputs = state.services.custom_field_values.prepare_secret_intents(id, intents)?;
-                    let value = state.repositories.wireless.$update_repo(id, payload, inputs).await?.ok_or_else(|| AppError::NotFound("Wireless object not found".into()))?;
+                    let value = state.repositories.wireless.$update_repo(id, payload, inputs, &mut MutationAccess::new(&state, &ctx)).await?.ok_or_else(|| AppError::NotFound("Wireless object not found".into()))?;
                     mask(&state, value).await
                 }.await;
                 match result { Ok(value) => Json(value).into_response(), Err(error) => handle_app_error(error) }
@@ -253,7 +267,7 @@ macro_rules! wireless_routes {
             #[utoipa::path(delete, path=$detail, operation_id=$delete_op, tag="inventory", params(("id"=Uuid, Path)), responses((status=204, description="Deleted"), (status="4XX", description="Rejected", body=crate::api::rest::error_mapping::ApiErrorResponse), (status="5XX", description="Failed", body=crate::api::rest::error_mapping::ApiErrorResponse)))]
             pub async fn delete(State(state): State<AppState>, Extension(rid): Extension<RequestId>, RequireAuthenticated(auth): RequireAuthenticated, headers: HeaderMap, Path(id): Path<String>) -> Response {
                 let ctx = build_request_context(&rid, Some(auth), &headers);
-                let result = async { let id = parse_uuid(&id, "id")?; ensure_access_with_resource(&state, &ctx, Action::Delete, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?; state.repositories.wireless.delete(WirelessKind::$kind, id).await }.await;
+                let result = async { let id = parse_uuid(&id, "id")?; state.repositories.wireless.delete(WirelessKind::$kind, id, &mut MutationAccess::new(&state, &ctx)).await }.await;
                 match result { Ok(()) => StatusCode::NO_CONTENT.into_response(), Err(error) => handle_app_error(error) }
             }
         }

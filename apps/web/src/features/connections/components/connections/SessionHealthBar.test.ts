@@ -6,6 +6,7 @@ import {
   getHealthRouteEdgeEndpoints,
   getHealthTopology,
   getWorstHealthLeg,
+  isTerminalHealthSnapshot,
   normalizeHealthRouteMode,
   normalizeHealthState,
   projectHealthSnapshot,
@@ -310,5 +311,15 @@ describe("SessionHealthBar projection", () => {
   it("normalizes unknown route modes to direct", () => {
     expect(normalizeHealthRouteMode("proxied")).toBe("proxied");
     expect(normalizeHealthRouteMode("something-else")).toBe("direct");
+  });
+
+  it("treats only a backend end reason as a terminal snapshot", () => {
+    expect(isTerminalHealthSnapshot({ reason_code: "session_disconnected" })).toBe(true);
+    expect(isTerminalHealthSnapshot({ reason_code: "session_terminated" })).toBe(true);
+    expect(isTerminalHealthSnapshot({ reason_code: "session_failed" })).toBe(true);
+    // An unavailable dependency is not an ended session.
+    expect(isTerminalHealthSnapshot({ reason_code: "proxy_metrics_unavailable" })).toBe(false);
+    expect(isTerminalHealthSnapshot({ reason_code: null })).toBe(false);
+    expect(isTerminalHealthSnapshot(undefined)).toBe(false);
   });
 });

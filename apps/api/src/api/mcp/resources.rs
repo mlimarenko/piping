@@ -347,7 +347,7 @@ pub(super) async fn read_cctv_snapshot_resource(
         .as_deref()
         .ok_or_else(|| "CCTV snapshot resources require an API token credential".to_string())?;
     let mut redis = state.redis.clone();
-    let blob = crate::storage::cache::mcp_capture::get(&mut redis, capture_id)
+    let blob = piping_inventory_domain::cache::mcp_capture::get(&mut redis, capture_id)
         .await
         .map_err(|error| format!("Failed to read CCTV snapshot resource: {error}"))?
         .ok_or_else(|| "CCTV snapshot resource expired or does not exist".to_string())?;
@@ -441,7 +441,7 @@ pub(super) async fn read_vnc_capture_resource(
         .ok_or_else(|| "MCP capture resources require an API token credential".to_string())?;
 
     let mut redis = state.redis.clone();
-    let blob = crate::storage::cache::mcp_capture::get(&mut redis, capture_id)
+    let blob = piping_inventory_domain::cache::mcp_capture::get(&mut redis, capture_id)
         .await
         .map_err(|error| format!("Failed to read VNC capture resource: {error}"))?
         .ok_or_else(|| "VNC capture resource expired or does not exist".to_string())?;
@@ -505,7 +505,7 @@ pub(super) async fn record_mcp_resource_audit(
     resource_id: Option<&str>,
     decision: &str,
     error_code: Option<&str>,
-) -> Result<(), crate::errors::AppError> {
+) -> Result<(), piping_inventory_domain::errors::AppError> {
     let actor_id = request_context.user_id;
     let connection_target_id =
         resource_id.and_then(|value| value.strip_prefix("connection_target:"));

@@ -1,7 +1,10 @@
 //! Rack types REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `RackTypeRepository` on `AppState`.
+//! `RackTypeRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate (and the hydrated manufacturer label by the caller's
+//! Manufacturer scope); every mutation is decided by the canonical authorizer
+//! inside the repository's write transaction.
 
 use axum::{
     Extension, Json,
@@ -12,26 +15,31 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::rack_type_repository::RACK_TYPE_LIST_COLUMNS;
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkRackTypeResult, NewRackType, RackTypeFilter, RackTypeListItem, RackTypeRecord,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::manufacturer_repository::MANUFACTURER_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::rack_type_repository::{
+    RACK_TYPE_CONTENT_TYPE, RACK_TYPE_LIST_COLUMNS,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCreateResult, NewRackType, RackTypeFilter, RackTypeListItem, RackTypeRecord,
     RackTypeRepository, UpdateRackType,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for rack type listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -55,7 +63,7 @@ pub struct RackTypeCreatePayload {
     pub cooling_capability: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::cooling::deserialize_optional_cooling_capacity"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::cooling::deserialize_optional_cooling_capacity"
     )]
     pub cooling_capacity: Option<f64>,
     pub manufacturer_id: String,
@@ -81,12 +89,12 @@ pub struct RackTypeCreatePayload {
 pub struct RackTypeUpdatePayload {
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub cooling_capability: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::cooling::deserialize_cooling_capacity_patch"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::cooling::deserialize_cooling_capacity_patch"
     )]
     pub cooling_capacity: Option<Option<f64>>,
     pub manufacturer_id: Option<String>,
@@ -239,7 +247,7 @@ fn map_rack_type(record: RackTypeRecord) -> RackTypeResponse {
     }
 }
 
-fn map_bulk_rack_type_result(result: BulkRackTypeResult) -> BulkRackTypeResponse {
+fn map_bulk_rack_type_result(result: BulkCreateResult<RackTypeRecord>) -> BulkRackTypeResponse {
     BulkRackTypeResponse {
         created: result.created.into_iter().map(map_rack_type).collect(),
         errors: result.errors,
@@ -250,6 +258,38 @@ fn resolve_slug(slug: Option<String>, model: &str) -> String {
     slug.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| derive_slug(model))
+}
+
+/// The typed Inventory row scope of one rack-type read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn rack_type_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, RACK_TYPE_CONTENT_TYPE, &[]).await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The caller's typed Manufacturer row scope for the hydrated label. A caller
+/// with no Manufacturer read grant still sees the rack-type row and its
+/// structural `manufacturer_id`, but never its manufacturer name.
+async fn manufacturer_label_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, MANUFACTURER_CONTENT_TYPE, &[])
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Ok(Some(VisibilityPredicate::Never)),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
 }
 
 /// List rack types.
@@ -272,16 +312,15 @@ pub async fn list_rack_types(
     Query(query): Query<RackTypeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rack_type_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let manufacturer_visibility =
+        match manufacturer_label_visibility(&state, &request_context).await {
+            Ok(value) => value,
+            Err(error) => return handle_app_error(error),
+        };
 
     let manufacturer_id = match parse_csv_uuids(query.manufacturer_id.as_deref(), "manufacturer_id")
     {
@@ -301,9 +340,9 @@ pub async fn list_rack_types(
     match state
         .repositories
         .rack_types
-        .list(
+        .list_hydrated(
             RackTypeFilter {
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 manufacturer_id,
@@ -315,6 +354,8 @@ pub async fn list_rack_types(
             },
             query.limit,
             query.offset,
+            visibility.as_ref(),
+            manufacturer_visibility.as_ref(),
         )
         .await
     {
@@ -359,21 +400,20 @@ pub async fn get_rack_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rack_type_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rack_types.get_by_id(id).await {
+    match state
+        .repositories
+        .rack_types
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rack_type(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rack type not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -400,16 +440,6 @@ pub async fn create_rack_type(
     EnvelopeJson(payload): EnvelopeJson<RackTypeCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let manufacturer_id = match parse_uuid(&payload.manufacturer_id, "manufacturer_id") {
         Ok(value) => value,
@@ -445,7 +475,16 @@ pub async fn create_rack_type(
         owner_id: None,
     };
 
-    match state.repositories.rack_types.create(&new_type).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .rack_types
+        .create(&new_type, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_rack_type(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -476,16 +515,6 @@ pub async fn update_rack_type(
     EnvelopeJson(payload): EnvelopeJson<RackTypeUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -518,7 +547,16 @@ pub async fn update_rack_type(
         description: payload.description,
     };
 
-    match state.repositories.rack_types.update(id, &changes).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .rack_types
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rack_type(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rack type not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -535,6 +573,7 @@ pub async fn update_rack_type(
     ),
     responses(
         (status = 204, description = "Rack type deleted"),
+        (status = 404, description = "Rack type not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "4XX", description = "Rack type delete request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Rack type delete failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
@@ -547,23 +586,19 @@ pub async fn delete_rack_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rack_types.delete(id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state.repositories.rack_types.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -587,17 +622,9 @@ pub async fn bulk_create_rack_types(
     EnvelopeJson(payload): EnvelopeJson<RackTypeBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
+    // The whole request is parsed before the batch transaction starts: a
+    // malformed item is a request error, not a partial result.
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
         let manufacturer_id = match parse_uuid(&p.manufacturer_id, "manufacturer_id") {
@@ -638,7 +665,16 @@ pub async fn bulk_create_rack_types(
         });
     }
 
-    match state.repositories.rack_types.bulk_create(&items).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .rack_types
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_rack_type_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

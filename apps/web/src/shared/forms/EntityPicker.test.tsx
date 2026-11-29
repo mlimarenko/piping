@@ -13,6 +13,21 @@ const options = Array.from({ length: 12 }, (_, index) => ({
 }));
 
 describe("EntityPicker", () => {
+  it("exposes a truncated selection and preserves the create action", () => {
+    const create = vi.fn();
+    render(<EntityPicker entity="Interfaces" value="iface-1" onChange={() => {}} options={options} label="Interface" onRequestCreate={create} />);
+    const combobox = screen.getByRole("combobox", { name: "Interface" });
+    expect(combobox).not.toHaveAttribute("title");
+    const selected = screen.getByText("mgmt0");
+    Object.defineProperty(selected, "scrollWidth", { value: 200 });
+    Object.defineProperty(selected, "clientWidth", { value: 50 });
+    expect(combobox.querySelector('[tabindex="0"]')).toBeNull();
+    fireEvent.focus(combobox);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("mgmt0");
+    fireEvent.click(screen.getByRole("button", { name: /create new interface/i }));
+    expect(create).toHaveBeenCalledWith("Interfaces");
+  });
+
   it("explains the entity in the opened picker and describes its search input", () => {
     render(<EntityPicker entity="Interfaces" value="" onChange={() => {}} options={options} label="Interface" />);
     const text = en.inventory.resources.hints.entities.Interfaces;

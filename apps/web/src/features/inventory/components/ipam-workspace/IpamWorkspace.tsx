@@ -18,7 +18,9 @@ import {
   listIpAddressesForPrefix,
   listIpRangesForPrefix,
   listPrefixTree,
+  prefixOccupancy,
   previewNextAvailablePrefix,
+  type PrefixOccupancy,
   type PrefixPlanningPreview,
   type PrefixTreeNode,
 } from "@/features/inventory/api";
@@ -63,22 +65,20 @@ function sameEntityList(a: InventoryEntityKey[], b: InventoryEntityKey[]): boole
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function clampPercent(value: number): number {
-  return Math.min(100, Math.max(0, value));
+function nodeOccupancy(node: PrefixTreeNode): PrefixOccupancy {
+  return prefixOccupancy({
+    utilized: node.utilized_addresses,
+    usable: node.usable_addresses,
+    percent: node.utilization_percent,
+  });
 }
 
 function utilizationLabel(node: PrefixTreeNode, notCalculated: string): string {
-  if (node.utilization_percent === null || node.utilization_percent === undefined) {
+  const { percent } = nodeOccupancy(node);
+  if (percent === null) {
     return notCalculated;
   }
-  return `${node.utilization_percent.toFixed(1)}%`;
-}
-
-function utilizationPercent(node: PrefixTreeNode): number {
-  if (typeof node.utilization_percent === "number") {
-    return clampPercent(node.utilization_percent);
-  }
-  return node.mark_utilized ? 100 : 0;
+  return `${percent.toFixed(1)}%`;
 }
 
 function utilizationTone(node: PrefixTreeNode): {
@@ -86,8 +86,22 @@ function utilizationTone(node: PrefixTreeNode): {
   chipClassName: string;
   dotClassName: string;
 } {
-  const percent = utilizationPercent(node);
-  if (node.mark_utilized || percent >= 90) {
+  const { percent } = nodeOccupancy(node);
+  if (node.mark_utilized) {
+    return {
+      barClassName: "bg-status-negative",
+      chipClassName: "text-status-negative",
+      dotClassName: "bg-status-negative",
+    };
+  }
+  if (percent === null) {
+    return {
+      barClassName: "bg-muted-foreground/40",
+      chipClassName: "text-muted-foreground",
+      dotClassName: "bg-muted-foreground/50",
+    };
+  }
+  if (percent >= 90) {
     return {
       barClassName: "bg-status-negative",
       chipClassName: "text-status-negative",
@@ -371,8 +385,11 @@ const IpamWorkspace = () => {
       {
         key: "utilization",
         label: t("inventory.ipamWorkspace.columns.utilization"),
+        // Derived from occupancy the table does not carry as a sortable field;
+        // sorting the raw row would compare undefined for every node.
+        sortable: false,
         render: (node) => {
-          const percent = utilizationPercent(node);
+          const { percent } = nodeOccupancy(node);
           const tone = utilizationTone(node);
           const label = utilizationLabel(node, t("inventory.ipamWorkspace.labels.notCalculated"));
           return (
@@ -385,17 +402,19 @@ const IpamWorkspace = () => {
                   </span>
                 ) : null}
               </div>
-              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
-                <div
-                  className={cn("h-full rounded-full", tone.barClassName)}
-                  role="progressbar"
-                  aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: node.prefix })}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={percent}
-                  style={{ width: `${percent}%` }}
-                />
-              </div>
+              {percent !== null ? (
+                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className={cn("h-full rounded-full", tone.barClassName)}
+                    role="progressbar"
+                    aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: node.prefix })}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={percent}
+                    style={{ width: `${percent}%` }}
+                  />
+                </div>
+              ) : null}
             </div>
           );
         },
@@ -595,6 +614,8 @@ const IpamWorkspace = () => {
   const activePlanning =
     selectedNode && previewQuery.data?.parent_id === selectedNode.id ? previewQuery.data : null;
   const planningStatusTone = activePlanning ? planningTone(activePlanning.status) : "muted";
+  const selectedOccupancy = selectedNode ? nodeOccupancy(selectedNode) : null;
+  const selectedPercent = selectedOccupancy?.percent ?? null;
 
   return (
     <>
@@ -739,7 +760,7 @@ const IpamWorkspace = () => {
               {visibleNodes.map((node, index) => {
                 const hasChildren = node.child_count > 0;
                 const expanded = !collapsedIds.has(node.id);
-                const percent = utilizationPercent(node);
+                const percent = nodeOccupancy(node).percent;
                 const tone = utilizationTone(node);
                 const label = utilizationLabel(node, t("inventory.ipamWorkspace.labels.notCalculated"));
                 return (
@@ -775,7 +796,6 @@ const IpamWorkspace = () => {
                     ) : (
                       <span
                         className={cn("relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border bg-background", tone.chipClassName)}
-                        title={t("inventory.ipamWorkspace.tree.leaf")}
                         aria-hidden="true"
                       >
                         <span className={cn("h-2 w-2 rounded-full", tone.dotClassName)} />
@@ -800,17 +820,19 @@ const IpamWorkspace = () => {
                           </span>
                         ) : null}
                       </div>
-                      <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
-                        <div
-                          className={cn("h-full rounded-full", tone.barClassName)}
-                          role="progressbar"
-                          aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: node.prefix })}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={percent}
-                          style={{ width: `${percent}%` }}
-                        />
-                      </div>
+                      {percent !== null ? (
+                        <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={cn("h-full rounded-full", tone.barClassName)}
+                            role="progressbar"
+                            aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: node.prefix })}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={percent}
+                            style={{ width: `${percent}%` }}
+                          />
+                        </div>
+                      ) : null}
                     </Button>
                   </div>
                 );
@@ -954,17 +976,19 @@ const IpamWorkspace = () => {
                     {utilizationLabel(selectedNode, t("inventory.ipamWorkspace.labels.notCalculated"))}
                   </span>
                 </div>
-                <div className="h-2 overflow-hidden rounded-full bg-muted">
-                  <div
-                    className={cn("h-full rounded-full", utilizationTone(selectedNode).barClassName)}
-                    role="progressbar"
-                    aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: selectedNode.prefix })}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={utilizationPercent(selectedNode)}
-                    style={{ width: `${utilizationPercent(selectedNode)}%` }}
-                  />
-                </div>
+                {selectedPercent !== null ? (
+                  <div className="h-2 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={cn("h-full rounded-full", utilizationTone(selectedNode).barClassName)}
+                      role="progressbar"
+                      aria-label={t("inventory.ipamWorkspace.tree.utilizationBarLabel", { prefix: selectedNode.prefix })}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={selectedPercent}
+                      style={{ width: `${selectedPercent}%` }}
+                    />
+                  </div>
+                ) : null}
               </div>
 
               <dl className="grid grid-cols-2 gap-3 text-xs">

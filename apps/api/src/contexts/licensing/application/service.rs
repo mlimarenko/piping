@@ -4,7 +4,6 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-use crate::config::Settings;
 use crate::contexts::licensing::domain::state::LicenseHealthSnapshot;
 use crate::contexts::licensing::domain::state::LicenseLifecycleState;
 use crate::contexts::licensing::infrastructure::control_plane_dto::{
@@ -17,12 +16,13 @@ use crate::contexts::licensing::infrastructure::repositories::{
 use crate::contexts::licensing::license_verifier::{
     verify_entitlement_jwt, verify_stored_entitlement_jwt,
 };
-use crate::contexts::secrets::infrastructure::decrypt_secret;
-use crate::contexts::secrets::infrastructure::encrypt_secret;
-use crate::contexts::shared::domain::reason_codes;
-use crate::contexts::shared::row::col;
-use crate::errors::AppError;
-use crate::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::config::Settings;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::secrets::infrastructure::decrypt_secret;
+use piping_inventory_domain::secrets::infrastructure::encrypt_secret;
+use piping_inventory_domain::shared::domain::reason_codes;
+use piping_inventory_domain::shared::row::col;
 
 mod refresh;
 mod seats;
@@ -659,7 +659,7 @@ fn map_control_plane_error(
     payload: CommercialErrorEnvelope,
     activation: bool,
 ) -> AppError {
-    use crate::contexts::licensing::domain::issuer_refusal::IssuerRefusal;
+    use piping_contracts::license_issuer::IssuerRefusal;
     if let Some(reason) = IssuerRefusal::from_response(
         status.as_u16(),
         &payload.code,
@@ -683,7 +683,7 @@ fn datetime_from_unix(seconds: i64) -> Option<chrono::DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::decode_status_sync_metadata;
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
 
     #[test]
     fn absent_sync_metadata_remains_none_but_failed_reads_are_errors() {

@@ -52,7 +52,10 @@
 //!
 //! Array order is the only ordering authority, exactly as in the native
 //! repository: the projection emits `members` and `sources`/`destinations` in
-//! upstream array order and never invents a `position`.
+//! upstream array order and never invents a `position`. The neutral catalogue
+//! (`netbox_source_catalogue`) publishes that folded `members` field and not the
+//! raw `prefixes`/`ip_ranges`/`ip_addresses` arrays, because no record carries
+//! one: a mapping must request what the pull actually reads.
 
 #![allow(
     dead_code,
@@ -64,16 +67,19 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::contexts::inventory::domain::native::catalog::MAX_ADDRESS_GROUP_MEMBERS;
-use crate::contexts::inventory::domain::native::dataflow::{
-    DataflowAddressMode, DataflowStatus, DataflowTransport, EndpointType,
-};
 use crate::contexts::sync::domain::inventory_sync::normalize_netbox_id;
 use crate::contexts::sync::domain::{SourceEntity, SourceIdentity, SourceRecord};
-use crate::errors::AppError;
 use crate::integrations::netbox::NetboxResourceRegistry;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::native::catalog::MAX_ADDRESS_GROUP_MEMBERS;
+use piping_inventory_domain::inventory::domain::native::dataflow::{
+    DataflowAddressMode, DataflowStatus, DataflowTransport, EndpointType,
+};
 
 use super::netbox_source_projection::relation_id;
+
+/// The one field an `ObjectAlias` record carries its folded member arrays in.
+pub(crate) const MEMBERS_FIELD: &str = "members";
 
 /// One flow side allows 1..=32 selectors, the native selector bound.
 const MAX_FLOW_ENDPOINTS: usize = 32;
@@ -152,6 +158,30 @@ impl DataflowCollection {
             Self::ObjectAliases => OBJECT_ALIAS_FIELDS,
         }
     }
+
+    /// A read serializer field that survives under its own name in the projection.
+    pub(super) fn emits_source_field(self, name: &str) -> bool {
+        self.contract().iter().any(|field| {
+            field.name == name
+                && match field.shape {
+                    FieldShape::Imported
+                    | FieldShape::CustomFields
+                    | FieldShape::Relation
+                    | FieldShape::TagIds
+                    | FieldShape::StatusChoice
+                    | FieldShape::ProtocolChoice
+                    | FieldShape::Observation
+                    | FieldShape::Ports
+                    | FieldShape::Selectors => true,
+                    FieldShape::Identity
+                    | FieldShape::Derived
+                    | FieldShape::Slug
+                    | FieldShape::NotStored
+                    | FieldShape::Members(_)
+                    | FieldShape::TagRule => false,
+                }
+        })
+    }
 }
 
 /// How one upstream field is treated.
@@ -190,6 +220,10 @@ enum FieldShape {
     Selectors,
     /// One of the three `ObjectAlias` address arrays, folded into `members`.
     Members(EndpointType),
+    /// The plugin's tag-matching rule. The native model has no rule column, so
+    /// only the inert default (`primary`) is accepted; any other rule fails
+    /// closed instead of silently changing what the address group means.
+    TagRule,
 }
 
 /// One classified upstream field.
@@ -310,6 +344,11 @@ const OBJECT_ALIAS_FIELDS: &[FieldContract] = &[
     ),
     field("tags", FieldShape::TagIds, false),
     field("owner", FieldShape::Relation, true),
+    // Plugin versions that select by device/VM tags carry intent the native
+    // address group cannot hold; they are accepted only while empty.
+    field("device_tags", FieldShape::NotStored, false),
+    field("virtual_machine_tags", FieldShape::NotStored, false),
+    field("tag_matching_rule", FieldShape::TagRule, false),
 ];
 
 /// Optional namespace capability of one provider.
@@ -468,6 +507,11 @@ fn validate_contract(
             FieldShape::ProtocolChoice => {
                 require_choice(collection, field.name, property, PROTOCOL_VALUES)?;
             }
+            FieldShape::TagRule => {
+                if property.get("type").and_then(Value::as_str) != Some("object") {
+                    return Err(reject(collection, field.name, "tag_rule_shape"));
+                }
+            }
             FieldShape::TagIds
             | FieldShape::Ports
             | FieldShape::Selectors
@@ -606,6 +650,15 @@ fn project_record(
                 }
             }
             FieldShape::NotStored => require_empty(collection, field, raw)?,
+            FieldShape::TagRule => {
+                let value = raw
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| reject(collection, field.name, "tag_rule_shape"))?;
+                if value != "primary" {
+                    return Err(reject(collection, field.name, "tag_rule"));
+                }
+            }
             FieldShape::Ports => {
                 let value = ports(collection, field.name, raw)?;
                 fields.insert(field.name.to_string(), value);
@@ -625,9 +678,9 @@ fn project_record(
             // A group with no members is valid upstream; only the upper bound is
             // a projection limit.
             if members.len() > MAX_ADDRESS_GROUP_MEMBERS {
-                return Err(reject(collection, "members", "member_count"));
+                return Err(reject(collection, MEMBERS_FIELD, "member_count"));
             }
-            fields.insert("members".to_string(), Value::Array(members));
+            fields.insert(MEMBERS_FIELD.to_string(), Value::Array(members));
         }
         DataflowCollection::Dataflows => reject_ports_on_icmp(collection, &fields)?,
         _ => {}
@@ -840,126 +893,21 @@ mod tests {
 
     use super::*;
 
-    fn choice(values: Value) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "value": {"type": "string", "enum": values},
-                "label": {"type": "string"},
-            },
-        })
+    mod dataflow_schema {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/netbox/dataflow_schema.rs"
+        ));
     }
 
-    fn relation() -> Value {
-        json!({"nullable": true, "allOf": [{"type": "object"}]})
-    }
-
-    fn array() -> Value {
-        json!({"type": "array", "items": {"type": "object"}})
-    }
-
-    fn timestamp() -> Value {
-        json!({"type": "string", "format": "date-time", "nullable": true, "readOnly": true})
-    }
-
-    /// Minimal redacted read serializers, taken from the actual NetBox 4.7
-    /// `/api/plugins/data-flows/` responses.
     fn serializer(collection: DataflowCollection) -> Value {
-        match collection {
-            DataflowCollection::ApplicationRoles => json!({
-                "id": {"type": "integer", "readOnly": true},
-                "url": {"type": "string", "readOnly": true},
-                "display": {"type": "string", "readOnly": true},
-                "name": {"type": "string", "maxLength": 100},
-                "slug": {"type": "string", "maxLength": 100},
-                "description": {"type": "string", "maxLength": 200},
-                "comments": {"type": "string"},
-                "tags": array(),
-                "custom_fields": {"type": "object"},
-                "created": timestamp(),
-                "last_updated": timestamp(),
-                "owner": relation(),
-                "application_count": {"type": "integer", "readOnly": true},
-            }),
-            DataflowCollection::Applications => json!({
-                "id": {"type": "integer", "readOnly": true},
-                "url": {"type": "string", "readOnly": true},
-                "display": {"type": "string", "readOnly": true},
-                "name": {"type": "string", "maxLength": 100},
-                "role": relation(),
-                "description": {"type": "string", "maxLength": 200},
-                "comments": {"type": "string"},
-                "tags": array(),
-                "custom_fields": {"type": "object"},
-                "created": timestamp(),
-                "last_updated": timestamp(),
-                "tenant": relation(),
-                "dataflow_count": {"type": "integer", "readOnly": true},
-                "owner": relation(),
-            }),
-            DataflowCollection::DataflowGroups => json!({
-                "id": {"type": "integer", "readOnly": true},
-                "url": {"type": "string", "readOnly": true},
-                "display": {"type": "string", "readOnly": true},
-                "name": {"type": "string", "maxLength": 100},
-                "slug": {"type": "string", "maxLength": 100},
-                "parent": relation(),
-                "description": {"type": "string", "maxLength": 200},
-                "comments": {"type": "string"},
-                "status": choice(json!(["enabled", "disabled"])),
-                "inherited_status": choice(json!(["enabled", "disabled", "disabled-parent"])),
-                "tags": array(),
-                "inherited_tags": {"type": "array", "readOnly": true},
-                "created": timestamp(),
-                "last_updated": timestamp(),
-                "custom_fields": {"type": "object"},
-                "tenant": relation(),
-                "application": relation(),
-                "_depth": {"type": "integer", "readOnly": true},
-                "owner": relation(),
-            }),
-            DataflowCollection::Dataflows => json!({
-                "id": {"type": "integer", "readOnly": true},
-                "url": {"type": "string", "readOnly": true},
-                "display": {"type": "string", "readOnly": true},
-                "name": {"type": "string", "maxLength": 200},
-                "application": relation(),
-                "description": {"type": "string", "maxLength": 500},
-                "comments": {"type": "string"},
-                "status": choice(json!(["enabled", "disabled"])),
-                "inherited_status": choice(json!(["enabled", "disabled", "disabled-parent"])),
-                "group": relation(),
-                "protocol": choice(json!([
-                    "any", "icmp", "icmpv6", "tcp", "udp", "tcp+udp", "sctp"
-                ])),
-                "source_ports": {"type": "array", "nullable": true, "items": {"type": "integer"}},
-                "destination_ports": {
-                    "type": "array", "nullable": true, "items": {"type": "integer"}
-                },
-                "sources": array(),
-                "destinations": array(),
-                "tags": array(),
-                "inherited_tags": {"type": "array", "readOnly": true},
-                "created": timestamp(),
-                "last_updated": timestamp(),
-                "custom_fields": {"type": "object"},
-                "tenant": relation(),
-                "owner": relation(),
-            }),
-            DataflowCollection::ObjectAliases => json!({
-                "id": {"type": "integer", "readOnly": true},
-                "url": {"type": "string", "readOnly": true},
-                "display": {"type": "string", "readOnly": true},
-                "name": {"type": "string", "maxLength": 100},
-                "description": {"type": "string", "maxLength": 200},
-                "comments": {"type": "string"},
-                "prefixes": array(),
-                "ip_ranges": array(),
-                "ip_addresses": array(),
-                "tags": array(),
-                "owner": relation(),
-            }),
-        }
+        dataflow_schema::serializer(
+            collection
+                .key()
+                .split('.')
+                .nth(1)
+                .expect("collection suffix"),
+        )
     }
 
     /// Read serializer component the provider's `/api/schema/` publishes for the
@@ -1137,6 +1085,9 @@ mod tests {
                 "ip_addresses": [{"id": 12, "address": "10.0.0.5/24"}],
                 "tags": [],
                 "owner": null,
+                "device_tags": [],
+                "virtual_machine_tags": [],
+                "tag_matching_rule": {"value": "primary", "label": "Primary IPs"},
             }),
         }
     }
@@ -1419,6 +1370,53 @@ mod tests {
         assert!(
             oversized.contains("data-flows.objectalias.members:member_count"),
             "{oversized}"
+        );
+    }
+
+    #[test]
+    fn object_alias_does_not_project_emptiness_from_missing_or_invalid_arrays() {
+        let collection = DataflowCollection::ObjectAliases;
+        let complete = with(
+            collection,
+            json!({"prefixes": [], "ip_ranges": [], "ip_addresses": []}),
+        );
+        for name in ["prefixes", "ip_ranges", "ip_addresses"] {
+            let mut missing = complete.clone();
+            missing.as_object_mut().unwrap().remove(name);
+            let error = rejection(collection, missing);
+            assert!(
+                error.contains(&format!(".{name}:missing_upstream_field")),
+                "{error}"
+            );
+
+            let mut malformed = complete.clone();
+            malformed[name] = Value::Null;
+            let error = rejection(collection, malformed);
+            assert!(error.contains(&format!(".{name}:array_type")), "{error}");
+
+            let mut invalid_id = complete.clone();
+            invalid_id[name] = json!([{"id": 0}]);
+            let error = rejection(collection, invalid_id);
+            assert!(error.contains(&format!(".{name}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_non_primary_tag_rule_fails_closed_and_populated_tag_selectors_fail_closed() {
+        let mut rule = canonical(DataflowCollection::ObjectAliases);
+        rule["tag_matching_rule"] = json!({"value": "any", "label": "Any"});
+        let rule_rejection = rejection(DataflowCollection::ObjectAliases, rule);
+        assert!(
+            rule_rejection.contains("data-flows.objectalias.tag_matching_rule:tag_rule"),
+            "{rule_rejection}"
+        );
+
+        let mut tags = canonical(DataflowCollection::ObjectAliases);
+        tags["device_tags"] = json!([{"id": 1, "name": "edge", "slug": "edge"}]);
+        let rejection = rejection(DataflowCollection::ObjectAliases, tags);
+        assert!(
+            rejection.contains("data-flows.objectalias.device_tags"),
+            "{rejection}"
         );
     }
 

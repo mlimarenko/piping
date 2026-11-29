@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import { ArrowLeft, ChevronDown, ChevronRight, FileCode2, Folder, FolderPlus, Loader2, MoreHorizontal, Plus, Upload } from "lucide-react";
 
 import { ApiError } from "@/shared/api/client";
@@ -21,7 +22,7 @@ import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMe
 import { cn } from "@/shared/lib/utils";
 import { IS_DEMO } from "@/demo/env";
 
-import CodeEditor from "@/features/playbooks/CodeEditor";
+import CodeEditor from "@/shared/ui-shared/CodeEditor";
 import {
   addFile,
   buildFileTree,
@@ -41,11 +42,11 @@ import {
 import { changeProjectRevision, forkProject, getProject, getProjectRevision, listExecutionEnvironments, syncProject, updateProject } from "@/features/playbooks/api";
 import type { Project, ProjectRevision } from "@/features/playbooks/api";
 import { projectFormFromProject, projectIsSystemReadOnly, projectSettingsApplied, projectSource, validProjectForm, type ProjectForm } from "./projectFormModel";
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import { ProjectAuthFields } from "./ProjectAuthFields";
 import { useProjectAuthOptions } from "./useProjectAuthOptions";
 import { PLAYBOOK_TAB_ROUTES } from "@/features/playbooks/playbookNavigation";
-import { projectSectionHref } from "./projectRoutes";
+import { PROJECT_WORKSPACE_SECTIONS, projectSectionHref } from "./projectRoutes";
 
 const FILES_QUERY_KEY = projectRevisionQueryKey;
 
@@ -201,6 +202,7 @@ function ProjectFilesEditor({
   const [saveError, setSaveError] = useState<unknown>(null);
   const builtinReadOnly = projectIsSystemReadOnly(project);
   const [settings, setSettings] = useState<ProjectForm>(() => projectFormFromProject(project));
+  const settingsFieldId = useId();
   const authOptions = useProjectAuthOptions();
   const [environmentId, setEnvironmentId] = useState("");
   const [actionError, setActionError] = useState("");
@@ -383,7 +385,7 @@ function ProjectFilesEditor({
       {entry ? <ProjectFilesEntryDialog request={entry} onSubmit={submitEntry} onOpenChange={(open) => { if (!open) setEntry(null); }} /> : null}
       <AlertDialog open={deletePath !== null} onOpenChange={(open) => { if (!open) setDeletePath(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.deleteTitle", { defaultValue: "Delete project files?" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.confirmDelete", { defaultValue: "Delete {{path}} and everything inside it?", path: deletePath ?? "" })}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => { if (deletePath) onDelete(deletePath); }}>{t("delete")}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
       <AlertDialog open={reloadConfirm} onOpenChange={setReloadConfirm}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.discardReload", { defaultValue: "Discard your draft and reload the current revision?" })}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => reload.mutate()}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
-      <SectionLinks label={t("playbooks.page.projects.title")} activeValue={location.pathname.split("/").at(-1) || "files"} items={(["files", "jobs", "source", "settings"] as const).map((section) => ({ value: section, label: t(`playbooks.page.projects.workspace.${section}`, { defaultValue: section[0]!.toUpperCase() + section.slice(1) }), to: projectSectionHref(project.id, section) }))} />
+      <SectionLinks label={t("playbooks.page.projects.title")} activeValue={location.pathname.split("/").at(-1) || "files"} items={PROJECT_WORKSPACE_SECTIONS.map((definition) => ({ value: definition.section, label: t(definition.labelKey, { defaultValue: definition.section }), to: projectSectionHref(project.id, definition.section) }))} />
       {actionError && <div role="alert" className="flex items-center gap-2 text-destructive">{actionError}<Button variant="outline" onClick={() => setReloadConfirm(true)}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</Button></div>}
       {location.pathname.endsWith("/jobs") ? <div className="flex flex-col gap-3"><Button asChild variant="outline"><Link to={`/playbooks/jobs/new?project_id=${encodeURIComponent(project.id)}`}>{t("playbooks.page.projects.workspace.createJob", { defaultValue: "Create job" })}</Link></Button></div> : location.pathname.endsWith("/source") ? <div className="flex flex-col items-start gap-3">
         <p>{project.source.kind === "git" ? `${project.source.url} · ${project.source.reference}` : t("playbooks.page.projects.manualSource")}</p><p>{baseRevision ?? t("playbooks.page.projects.noRevision", { defaultValue: "No revision" })}</p>
@@ -392,11 +394,11 @@ function ProjectFilesEditor({
         {baseRevision && can("READ", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_PROJECT_REVISION") && <Button disabled={fork.isPending} onClick={() => setEntry({ kind: "fork", value: "" })}>{t("playbooks.page.projects.workspace.fork", { defaultValue: "Fork revision" })}</Button>}
       </div> : location.pathname.endsWith("/settings") ? <fieldset disabled={builtinReadOnly || !can("UPDATE", "PLAYBOOK_PROJECT")} className="grid max-w-xl gap-3">
         {builtinReadOnly && <p className="text-xs text-muted-foreground">{t("playbooks.page.projects.workspace.builtinReadOnly", { defaultValue: "This is the built-in catalog project. Its source, files and job definitions are product-owned; configure targets and the execution environment on a job instead." })}</p>}
-        <FormField label={t("name")}><Input value={settings.name} onChange={(e) => setSettings((p) => ({ ...p, name: e.target.value }))} /></FormField>
-        <FormField label={t("playbooks.page.fields.description")}><Input value={settings.description} onChange={(e) => setSettings((p) => ({ ...p, description: e.target.value }))} /></FormField>
+        <FormField label={t("name")} htmlFor={`${settingsFieldId}-name`}><Input id={`${settingsFieldId}-name`} value={settings.name} onChange={(e) => setSettings((p) => ({ ...p, name: e.target.value }))} /></FormField>
+        <FormField label={t("playbooks.page.fields.description")} htmlFor={`${settingsFieldId}-description`}><Input id={`${settingsFieldId}-description`} value={settings.description} onChange={(e) => setSettings((p) => ({ ...p, description: e.target.value }))} /></FormField>
         {settings.sourceKind === "git" && <>
-          <FormField label={t("playbooks.page.projects.scmUrl")}><Input value={settings.url} onChange={(e) => setSettings((p) => ({ ...p, url: e.target.value }))} /></FormField>
-          <FormField label={t("playbooks.page.projects.ref")}><Input value={settings.reference} onChange={(e) => setSettings((p) => ({ ...p, reference: e.target.value }))} /></FormField>
+          <FormField label={t("playbooks.page.projects.scmUrl")} htmlFor={`${settingsFieldId}-scm-url`}><Input id={`${settingsFieldId}-scm-url`} value={settings.url} onChange={(e) => setSettings((p) => ({ ...p, url: e.target.value }))} /></FormField>
+          <FormField label={t("playbooks.page.projects.ref")} htmlFor={`${settingsFieldId}-ref`}><Input id={`${settingsFieldId}-ref`} value={settings.reference} onChange={(e) => setSettings((p) => ({ ...p, reference: e.target.value }))} /></FormField>
           <ProjectAuthFields form={settings} onChange={setSettings} options={authOptions} disabled={!can("UPDATE", "PLAYBOOK_PROJECT")} />
         </>}
         {!builtinReadOnly && can("UPDATE", "PLAYBOOK_PROJECT") && <Button disabled={settingsMutation.isPending || !validProjectForm(settings)} onClick={() => settingsMutation.mutate(settings)}>{t("save")}</Button>}
@@ -419,7 +421,7 @@ function ProjectFilesEditor({
           <div className="flex min-w-0 gap-1 overflow-x-auto" aria-label={t("playbooks.page.projects.workspace.openFiles", { defaultValue: "Open files" })}>{openIds.map((id) => { const file = draft.find((item) => item.id === id); return file ? <div key={id} className="flex shrink-0 items-center"><Button type="button" size="sm" variant={id === selectedId ? "secondary" : "ghost"} onClick={() => selectFile(id)}>{file.path.split("/").at(-1)}</Button><Button type="button" size="icon-sm" variant="ghost" aria-label={t("playbooks.page.projects.workspace.closeFile", { defaultValue: "Close {{path}}", path: file.path })} onClick={() => closeTab(id)}>×</Button></div> : null; })}</div>
           {selected ? <>
             <div className="flex min-w-0 items-center gap-2 border-b border-border pb-1">
-              <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" title={selected.path}>{selected.path}</span>
+              <TooltipText className="flex-1 font-mono text-xs text-muted-foreground">{selected.path}</TooltipText>
               <DropdownMenu><DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" aria-label={t("playbooks.page.projects.workspace.fileActions", { defaultValue: "File actions" })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   {selected.symlinkTarget === undefined && <DropdownMenuItem onSelect={() => download(selected)}>{t("playbooks.page.projects.workspace.download", { defaultValue: "Download file" })}</DropdownMenuItem>}

@@ -19,16 +19,17 @@ use uuid::Uuid;
 // The attribute keys are the single source of truth in the access-control
 // vocabulary registry (so the write-time validator and the UI reference the same
 // spelling); this enforcement site builds the map from those keys.
-use crate::contexts::access_control::domain::vocabulary::{
+use piping_inventory_domain::access_control::domain::vocabulary::{
     ATTR_CLUSTER_ID, ATTR_PLATFORM_ID, ATTR_PROTOCOL, ATTR_REGION_ID, ATTR_ROLE_ID, ATTR_SITE_ID,
     ATTR_STATUS, ATTR_TENANT_ID,
 };
 
+use crate::api::connection_target_visibility::connection_target_row_facets;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{RowFacets, VisibilityPredicate};
-pub use crate::contexts::inventory::application::ConnectionTargetAuthorizationFacets as ConnectionTargetFacets;
-use crate::contexts::inventory::application::resolve_connection_target_authorization_facets;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+pub use piping_inventory_domain::inventory::application::ConnectionTargetAuthorizationFacets as ConnectionTargetFacets;
+use piping_inventory_domain::inventory::application::resolve_connection_target_authorization_facets;
 
 /// Fill `region_id` from the facets' site (one indexed PK lookup). A facets
 /// value without a site — or whose site row disappeared — keeps `region_id`
@@ -82,8 +83,8 @@ pub async fn resolve_connection_target_facets_batch(
 
 /// Evaluate one already-batched target against the compiled policy predicate.
 /// Unknown targets intentionally use empty facets, matching the historical
-/// point resolver's `unwrap_or_default()` behavior. The canonical resource id
-/// retains both canonical (`connection_target:{id}`) and bare-id policy matching.
+/// point resolver's `unwrap_or_default()` behavior. Detail and batch reads share
+/// the same bare-id row projection; the predicate owns the resource namespace.
 #[must_use]
 pub fn batch_connection_target_is_allowed(
     predicate: &VisibilityPredicate,
@@ -91,21 +92,7 @@ pub fn batch_connection_target_is_allowed(
     facets: Option<&ConnectionTargetFacets>,
 ) -> bool {
     let facets = facets.cloned().unwrap_or_default();
-    predicate.matches(&RowFacets {
-        id: format!("connection_target:{target_id}"),
-        role_id: facets.role_id.map(|value| value.to_string()),
-        site_id: facets.site_id.map(|value| value.to_string()),
-        region_id: facets.region_id.map(|value| value.to_string()),
-        tenant_id: facets.tenant_id.map(|value| value.to_string()),
-        platform_id: facets.platform_id.map(|value| value.to_string()),
-        cluster_id: facets.cluster_id.map(|value| value.to_string()),
-        status: facets
-            .status
-            .as_deref()
-            .map(str::trim)
-            .filter(|status| !status.is_empty())
-            .map(str::to_string),
-    })
+    predicate.matches(&connection_target_row_facets(target_id, &facets))
 }
 
 /// Resolve the authorization attribute map for a known target id — the common
@@ -216,8 +203,8 @@ mod tests {
     /// [`connection_target_authz_attributes`] (and populate it here).
     #[test]
     fn attribute_map_covers_every_declared_connection_target_key() {
-        use crate::contexts::access_control::domain::ResourceType;
-        use crate::contexts::access_control::domain::vocabulary::constraint_attribute_keys;
+        use piping_inventory_domain::access_control::domain::ResourceType;
+        use piping_inventory_domain::access_control::domain::vocabulary::constraint_attribute_keys;
 
         let facets = ConnectionTargetFacets {
             role_id: Some(Uuid::now_v7()),

@@ -16,7 +16,11 @@ import { projectRevisionQueryKey } from "./projectFilesModel";
 import { PLAYBOOK_TAB_ROUTES } from "./playbookNavigation";
 import { targetSetEditorNewHref } from "./playbookEditorRoutes";
 import { consumeTargetSetReturnFlow, readTargetSetReturnFlow, startTargetSetReturnFlow, TARGET_SET_RETURN_LABELS } from "./targetSetReturnFlow";
-import { useTargetSetPreview } from "./useTargetSetPreview";
+import { targetSetPreviewState } from "./useTargetSetPreview";
+import { getBuiltinInventoryJob } from "./api";
+import { ConnectionReadiness } from "./ConnectionReadiness";
+import { launchResourceFromQuery } from "./launchReadiness";
+import { useConnectionReadiness } from "./useConnectionReadiness";
 
 function JobForm({ initial, projectId, projects, targets, environments, back }: Readonly<{ initial?: JobTemplate; projectId: string; projects: Project[]; targets: PlaybookTargetSetListItem[]; environments: PlaybookExecutionEnvironment[]; back: () => void }>) {
   const { t } = useTranslation();
@@ -45,7 +49,14 @@ function JobForm({ initial, projectId, projects, targets, environments, back }: 
   const mutation = useMutation({ retry: false, mutationFn: async () => initial ? updateJobTemplate(initial.id, jobTemplateRequest(form)) : createJobTemplate(jobTemplateRequest(form)), onSuccess: () => { void client.invalidateQueries({ queryKey: ["playbooks", "job-templates"] }); back(); }, onError: () => setError(t("playbooks.jobDraft.saveFailed", { defaultValue: "Could not save the job. Check your input and permissions, then retry." })) });
   const allowed = can(initial ? "UPDATE" : "CREATE", "PLAYBOOK_JOB_TEMPLATE");
   const canReadTargetSet = can("READ", "PLAYBOOK_TARGET_SET");
-  const targetSetPreview = useTargetSetPreview(form.targetSetId, canReadTargetSet);
+  const needsBuiltinLookup = Boolean(initial && projects.find((project) => project.id === initial.project_id)?.source.kind === "system");
+  const builtin = useQuery({ queryKey: ["playbooks", "catalog", "system-auto-update-inventory"], queryFn: () => getBuiltinInventoryJob(), enabled: needsBuiltinLookup });
+  const isBuiltinInventory = Boolean(initial && builtin.data?.template_id === initial.id);
+  const connectionSelection = form.inventoryMode === "managed" && form.targetSetId ? { targetSetId: form.targetSetId } : null;
+  const connectionPreview = useConnectionReadiness(connectionSelection, canReadTargetSet);
+  const targetSetPreview = targetSetPreviewState(form.targetSetId, canReadTargetSet, connectionPreview);
+  const enableDisabled = !form.enabled && needsBuiltinLookup && (builtin.isPending || builtin.isError
+    || isBuiltinInventory && (!can("UPDATE", "SETTINGS") || connectionPreview.isPending || connectionPreview.isError));
   const returnHref = `${location.pathname}${location.search}`;
   const startReturnFlow = () => startTargetSetReturnFlow(
     returnHref,
@@ -85,6 +96,9 @@ function JobForm({ initial, projectId, projects, targets, environments, back }: 
     targetSetPreview={targetSetPreview}
     onCreateTargetSet={can("CREATE", "PLAYBOOK_TARGET_SET") ? createTargetSet : undefined}
     onBrowseTargetSets={canReadTargetSet ? openTargetSetList : undefined}
+    enableDisabled={enableDisabled}
+    enableDescription={isBuiltinInventory ? t("playbooks.connectionReadiness.explicitEnable", { defaultValue: "The built-in inventory job starts disabled. An administrator must enable it explicitly; startup and upgrades preserve that choice." }) : undefined}
+    readiness={connectionSelection && <ConnectionReadiness preview={canReadTargetSet ? launchResourceFromQuery(connectionPreview) : { status: "failed" }} pending={connectionPreview.isFetching} onRetry={() => { void connectionPreview.refetch(); }} />}
   />;
 }
 

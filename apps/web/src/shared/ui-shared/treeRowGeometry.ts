@@ -6,6 +6,17 @@ const SLOT_CENTER = 0.75;
 
 export const TREE_ROW_CONTENT_STYLE = { columnGap: "0.5rem" } satisfies CSSProperties;
 
+/**
+ * Vertical slot a tree host row reserves for its quick-action controls.
+ *
+ * Those controls mount only on row hover/focus so the scoped launch queries stay
+ * dormant until then; their box is `min-h-11` below the `md` breakpoint and on
+ * coarse pointers, `min-h-8` above it with a fine pointer. Reserving the same
+ * height in the row's name line keeps every row at its final size before,
+ * during and after the pointer visit, so a hover cannot move the following rows.
+ */
+export const TREE_ROW_ACTION_SLOT_CLASS = "min-h-11 md:min-h-8 [@media(pointer:coarse)]:min-h-11";
+
 export function treeRowStyle(depth: number): CSSProperties {
   return { ...TREE_ROW_CONTENT_STYLE, paddingLeft: `${BASE + depth * INDENT}rem` };
 }

@@ -4,6 +4,8 @@
 //! `cargo test --test integration_sync_mapping_configurations -- --ignored`
 
 mod common;
+#[path = "common/isolated_app.rs"]
+mod isolated_app;
 
 use std::sync::Arc;
 
@@ -14,27 +16,202 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use piping_backend::api::middleware::auth::AuthContext;
 use piping_backend::api::middleware::request_id::RequestId;
-use piping_backend::api::rest::envelope_extractors::Query;
+use piping_backend::api::rest::envelope_extractors::{Query, RequireAuthenticated};
 use piping_backend::api::rest::routes::mapping_specs::{
     ListSyncMappingConfigurationsQuery, list_sync_mapping_configurations,
 };
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
-use piping_backend::contexts::shared::list_query::SortSpec;
-use piping_backend::contexts::shared::request_context::{RequestAuth, RequestContext};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
 use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
 use piping_backend::contexts::sync::infrastructure::persistence::repositories::MappingConfigurationListFilters;
 use piping_backend::contexts::sync::infrastructure::persistence::repositories::mapping_configuration_repository::MappingConfigurationScope;
+use piping_backend::contexts::sync::{
+    domain::{Provider, ProviderType},
+    infrastructure::persistence::ProviderRepository,
+};
 
 use common::{
     TEST_ADMIN_USERNAME, TEST_PROVIDER_ID, build_test_db_pool, build_test_redis, ensure_test_admin,
     ensure_test_provider, ensure_test_secret,
 };
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn selective_mapping_responses_check_source_before_pagination() -> TestResult {
+    let harness = isolated_app::harness("pip486_selector_visibility", 15).await?;
+    let result = assert_selector_visibility(&harness).await;
+    let cleanup = isolated_app::shutdown(harness).await;
+    result?;
+    cleanup
+}
+
+async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResult {
+    let pool = &harness.state.db_pool;
+    let allowed_source = Uuid::now_v7();
+    let hidden_domain = Uuid::now_v7();
+    let hidden_source = Uuid::now_v7();
+    for (id, domain_id) in [
+        (allowed_source, allowed_source),
+        (hidden_domain, hidden_domain),
+        (hidden_source, hidden_domain),
+    ] {
+        harness
+            .state
+            .repositories
+            .sync_providers
+            .create(Provider {
+                id,
+                domain_id,
+                name: format!("fixture-{id}"),
+                provider_type: ProviderType::Netbox,
+                config: json!({}),
+                is_enabled: false,
+            })
+            .await?;
+    }
+
+    let allowed_rule = Uuid::now_v7();
+    let hidden_rule = Uuid::now_v7();
+    let source_kind = "virtualization.virtual-machines";
+    for (source, rule, name, external_id) in [
+        (hidden_source, hidden_rule, "PIP486 A", "hidden-external-id"),
+        (
+            allowed_source,
+            allowed_rule,
+            "PIP486 Z",
+            "allowed-external-id",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO mapping_configurations \
+                  (logical_id,version_id,name,source_provider_id,status,direction,conflict_mode,selection) \
+             VALUES ($1,1,$2,$3,'active','pull','source_wins',$4)",
+        )
+        .bind(rule)
+        .bind(name)
+        .bind(source)
+        .bind(json!({"filters": { (source_kind): {"include_ids": [external_id]} }}))
+        .execute(pool)
+        .await?;
+    }
+
+    let list = "/api/v1/sync/mapping-configurations?search=PIP486&sort=name&limit=1";
+    let allowed_detail = format!("/api/v1/sync/mapping-configurations/{allowed_rule}:1");
+    let hidden_detail = format!("/api/v1/sync/mapping-configurations/{hidden_rule}:1");
+    let allowed_by_provider =
+        format!("/api/v1/providers/{allowed_source}/mapping-configurations/{allowed_rule}/1");
+    let hidden_under_allowed_path =
+        format!("/api/v1/providers/{allowed_source}/mapping-configurations/{hidden_rule}/1");
+    let allowed_under_wrong_path =
+        format!("/api/v1/providers/{hidden_source}/mapping-configurations/{allowed_rule}/1");
+    let selector_ids =
+        |body: &Value| body["selection"]["filters"][source_kind]["include_ids"].clone();
+
+    for (index, grants) in [
+        vec![
+            json!({"effect":"allow","actions":["READ","EXECUTE","UPDATE"],"resources":["inventory:*"]}),
+            json!({
+                "effect":"deny","actions":["READ"],"resources":[format!("inventory:source:{hidden_source}")],
+                "constraints":{"sync_domain_id":hidden_domain}
+            }),
+        ],
+        vec![json!({
+            "effect":"allow","actions":["READ"],"resources":[format!("inventory:source:{allowed_source}")]
+        })],
+    ].into_iter().enumerate() {
+        let user = Uuid::now_v7();
+        let username = format!("pip486-reader-{index}");
+        sqlx::query(
+            "INSERT INTO identity_user (id,username,email,status,auth_source) \
+             VALUES($1,$2,$3,'active','local')",
+        )
+        .bind(user).bind(&username).bind(format!("{username}@test.local")).execute(pool).await?;
+        sqlx::query(
+            "INSERT INTO auth_user_credential (user_id,password_hash,password_changed_at) \
+             SELECT $1,c.password_hash,now() FROM auth_user_credential c \
+             JOIN identity_user u ON u.id=c.user_id WHERE u.username=$2",
+        )
+        .bind(user).bind(TEST_ADMIN_USERNAME).execute(pool).await?;
+
+        for (grant_index, mut grant) in grants.into_iter().enumerate() {
+            grant["name"] = json!(format!("PIP486 reader {index} policy {grant_index}"));
+            grant["resource_types"] = json!(["inventory"]);
+            grant["subjects"] = json!([format!("user:{user}")]);
+            grant["enabled"] = json!(true);
+            let payload = grant.to_string();
+            let (status, body) = common::request_with_auth(
+                &harness.app, "POST", "/api/v1/admin/access-control/policies",
+                Some(payload.as_str()), Some(harness.cookie.as_str()), None,
+            ).await?;
+            assert!(status.is_success(), "{status}: {}", String::from_utf8_lossy(&body));
+        }
+        let cookie = common::login_and_get_cookie(
+            &harness.app, &username, common::TEST_ADMIN_PASSWORD,
+        ).await.ok_or("fixture reader login failed")?;
+
+        let get = |path: &str| {
+            // The request owns its URI for the future.
+            let path = path.to_owned();
+            let cookie = cookie.as_str();
+            async move {
+                common::request_with_auth(&harness.app, "GET", &path, None, Some(cookie), None).await
+            }
+        };
+        let (status, body) = get(list).await?;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let page: Value = serde_json::from_slice(&body)?;
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(page["items"][0]["logical_id"], json!(allowed_rule));
+        assert_eq!(selector_ids(&page["items"][0]), json!(["allowed-external-id"]));
+        for (path, expected) in [
+            (allowed_detail.as_str(), StatusCode::OK),
+            (allowed_by_provider.as_str(), StatusCode::OK),
+            (hidden_detail.as_str(), StatusCode::NOT_FOUND),
+            (hidden_under_allowed_path.as_str(), StatusCode::NOT_FOUND),
+            (allowed_under_wrong_path.as_str(), StatusCode::NOT_FOUND),
+        ] {
+            let (status, body) = get(path).await?;
+            assert_eq!(status, expected, "{path}: {}", String::from_utf8_lossy(&body));
+            if status == StatusCode::OK {
+                assert_eq!(selector_ids(&serde_json::from_slice(&body)?), json!(["allowed-external-id"]));
+            } else {
+                assert!(!String::from_utf8_lossy(&body).contains("hidden-external-id"));
+            }
+        }
+        for (source, expected) in [(allowed_source, 1), (hidden_source, 0)] {
+            let (status, body) = get(&format!("/api/v1/providers/{source}/mapping-configurations")).await?;
+            assert_eq!(status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&body)?;
+            assert_eq!(page["items"].as_array().map(Vec::len), Some(expected));
+            if expected == 1 {
+                assert_eq!(selector_ids(&page["items"][0]), json!(["allowed-external-id"]));
+            }
+        }
+
+        if index == 0 {
+            let (status, body) = common::request_with_auth(
+                &harness.app, "PATCH", &hidden_detail, Some(r#"{"name":"not visible"}"#), Some(cookie.as_str()), None,
+            ).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!String::from_utf8_lossy(&body).contains("hidden-external-id"));
+
+            let (status, body) = get(&format!("/api/v1/providers/{hidden_source}/sample-record?model={source_kind}")).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(!String::from_utf8_lossy(&body).contains("hidden-external-id"));
+        }
+    }
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore] // Requires PostgreSQL and Redis; run with: cargo test --test integration_sync_mapping_configurations -- --ignored
@@ -55,6 +232,7 @@ async fn sync_mapping_list_honors_logical_id_sort_filter_and_rejects_bad_sort()
             MappingConfigurationScope {
                 provider_id: Some(provider_id),
                 logical_id: Some(logical_a()?),
+                ..Default::default()
             },
             &MappingConfigurationListFilters::default(),
             Some(&SortSpec {
@@ -150,7 +328,7 @@ async fn sync_mapping_list_honors_logical_id_sort_filter_and_rejects_bad_sort()
         );
     }
 
-    let auth_context = Some(Extension(auth));
+    let auth_context = Extension(auth);
 
     let asc = get_json(
         &state,
@@ -279,7 +457,7 @@ async fn sync_mapping_list_honors_logical_id_sort_filter_and_rejects_bad_sort()
 
 async fn get_json(
     state: &piping_backend::app::AppState,
-    auth_context: Option<Extension<AuthContext>>,
+    auth_context: Extension<AuthContext>,
     query: ListSyncMappingConfigurationsQuery,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     let (status, body) = invoke_list(state, auth_context, query)
@@ -296,13 +474,13 @@ async fn get_json(
 
 async fn invoke_list(
     state: &piping_backend::app::AppState,
-    auth_context: Option<Extension<AuthContext>>,
+    auth_context: Extension<AuthContext>,
     query: ListSyncMappingConfigurationsQuery,
 ) -> Result<(StatusCode, Vec<u8>), Box<dyn std::error::Error + Send + Sync>> {
     let response = list_sync_mapping_configurations(
         State(state.clone()),
         Extension(RequestId("test-sync-mapping-configurations".to_string())),
-        auth_context,
+        RequireAuthenticated(auth_context),
         HeaderMap::new(),
         Query(query),
     )
@@ -344,9 +522,9 @@ async fn seed_mapping_configuration_rows(
             conflict_mode,
             created_by
         ) VALUES
-            ($1, 1, 'Alpha mapping', 'smoke row v1', $3, $3, 'draft', 'pull', 'netbox_wins', NULL),
+            ($1, 1, 'Alpha mapping', 'smoke row v1', $3, $3, 'draft', 'pull', 'source_wins', NULL),
             ($1, 2, 'Beta mapping', 'smoke row v2', $3, $3, 'active', 'push', 'field_level', NULL),
-            ($2, 1, 'Gamma mapping', 'smoke row v3', $3, $3, 'active', 'bidirectional', 'piping_wins', NULL)
+            ($2, 1, 'Gamma mapping', 'smoke row v3', $3, $3, 'active', 'bidirectional', 'target_wins', NULL)
         "#,
     )
     .bind(logical_a)
@@ -392,7 +570,7 @@ async fn build_test_auth_context(
 
 async fn build_test_state_without_migrations()
 -> Result<piping_backend::app::AppState, Box<dyn std::error::Error + Send + Sync>> {
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     if settings.database.url.trim().is_empty() {
         settings.database.url = common::database_url();
     }

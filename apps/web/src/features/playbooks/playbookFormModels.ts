@@ -30,6 +30,7 @@ export type ExecutionEnvironmentForm = {
 
 export type JobTemplateForm = {
   name: string;
+  enabled: boolean;
   projectId: string;
   playbookPath: string;
   revisionPolicy: string;
@@ -67,7 +68,7 @@ export const emptyScheduleForm = (): ScheduleForm => ({
 
 export const emptyExecutionEnvironmentForm = (): ExecutionEnvironmentForm => ({
   name: "",
-  image: "piping-ansible-runner:local",
+  image: "",
   description: "",
   pullPolicy: "if_not_present",
   runnerGroup: "default",
@@ -76,6 +77,7 @@ export const emptyExecutionEnvironmentForm = (): ExecutionEnvironmentForm => ({
 
 export const emptyJobTemplateForm = (): JobTemplateForm => ({
   name: "",
+  enabled: true,
   projectId: "",
   playbookPath: "[]",
   revisionPolicy: "current",

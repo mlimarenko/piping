@@ -29,40 +29,48 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::DateTime;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
-use crate::contexts::custom_fields::domain::{
+use piping_inventory_domain::custom_fields::domain::{
     CustomFieldDefinition, CustomFieldType, FilterLogic, UiEditable, UiVisible,
     validate_definition, validate_value,
 };
-use crate::contexts::inventory::domain::ipam::service::validate_port_mappings;
-use crate::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::{
+use piping_inventory_domain::inventory::domain::ipam::service::validate_port_mappings;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::{
     lock_tag_catalog_for_definition, lock_tag_catalog_for_usage, validate_scope_registry_in_transaction,
     validate_scope_token,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::hardware_graph::{
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::hardware_graph::{
     lock_hardware_graph, prepare_explicit_hardware_replay,
 };
 use crate::contexts::sync::domain::inventory_sync::{
-    CommitPull, InventoryCommitStats, InventoryValue, LocalInventoryCatalogView,
-    LocalInventoryResource, LocalInventoryResourceField, LocalInventoryTarget,
-    MappingConfigDocument, SourceRecord, SourceSnapshot, TypedInventoryBatch, TypedInventoryRow,
+    CommitOrigin, CommitPull, InventoryCommitOperation, InventoryCommitStats, InventoryValue,
+    LocalInventoryCatalogView, LocalInventoryResource, LocalInventoryResourceField,
+    LocalInventoryTarget, MappingConfigDocument, SourcePullActor, SourceRecord, SourceSnapshot,
+    TraversalReceipt, TypedInventoryBatch, TypedInventoryRow, SelectedPullSnapshot,
+    PullSelectionStats, ConfiguredSourceEvidence,
 };
 use crate::contexts::sync::domain::inventory_target_schema::{
     Absent, FieldKind, InventoryEntity, InventoryField, PgType,
 };
-use crate::contexts::sync::domain::sync_job::{SyncJob, SyncStatus};
+use crate::contexts::sync::domain::sync_job::{SYNC_JOB_AUDIT_TARGET_TYPE, SyncJob, SyncStatus};
 use crate::contexts::sync::infrastructure::providers::immutable_inventory_source::{
     ImmutableInventorySource, VerifiedTagRelationships,
 };
 
+pub(crate) mod bound_preview;
 mod counters;
 mod custom_field_references;
 mod dataflow_selectors;
 mod interface_graph;
+pub(crate) mod live_projection;
+mod live_reconciliation;
 mod ownership;
 mod reconciliation;
+#[cfg(test)]
+mod selection_tests;
+mod selector_references;
 mod source_cache_assertions;
 mod tag_memberships;
 mod tag_scopes;
@@ -77,12 +85,28 @@ use crate::contexts::sync::domain::inventory_transfer::{
     PinnedTransferDescriptor, RetainedAbsence, TRANSFER_FORMAT_VERSION, TransferOutcome,
     TransferReceipt, TransferReceiptStats, TransferTarget,
 };
-use crate::contexts::sync::domain::{
-    EntityMapping, FieldMapping, InventoryBinding, InventoryCommitAuthorisation, InventoryIdentity,
-    SourceEntity, SyncJobStep, SyncScope, TransformDirection, evaluate_expression,
+use crate::contexts::sync::domain::live_decision::{
+    Presence, field_fingerprint, observations_equal, observe_mapped_fields,
 };
+use crate::contexts::sync::domain::transform::evaluate_forward_with_observation;
+use crate::contexts::sync::domain::{
+    EntityMapping, FieldMapping, InboundWebhookEventStatus, InventoryBinding,
+    InventoryCommitAuthorisation, InventoryIdentity, LiveApplyOutcome, LiveEventAck,
+    LiveProjection, RemoteLiveProjection, SourceEntity, SyncJobStep, SyncScope, TransformDirection,
+    evaluate_expression,
+};
+use crate::contexts::sync::infrastructure::persistence::live_state;
 use crate::contexts::sync::infrastructure::persistence::repositories::sync_job_repository;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, SYNC_DOMAIN_CONDITION_KEY};
+use piping_inventory_domain::audit::domain::{
+    AuditContext, AuditEmitter, AuditEmitterKind, AuditEvent, AuditOutcome,
+};
+use piping_inventory_domain::audit::infrastructure::persistence::insert_audit_event;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::mutation_context::{
+    InternalMutationOrigin, InventoryMutationContext,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
 
 /// A provider-scoped reference to another record, captured during `prepare` and
 /// resolved to a local id only inside the commit transaction.
@@ -172,6 +196,7 @@ pub struct PreparedRow {
     junctions: Vec<(InventoryField, Vec<ReferenceBinding>)>,
     /// Ordered typed selector rows of the optional `data-flows` namespace.
     selectors: Vec<(InventoryField, Vec<ReferenceBinding>)>,
+    observed_removal_fields: Vec<InventoryField>,
     custom_fields: Option<serde_json::Map<String, Value>>,
     /// Canonical, already-validated definition for a `CustomField` row, so the
     /// commit preflight can seed the incoming-definition cache without the raw
@@ -299,8 +324,8 @@ impl TypedInventoryRow for PreparedRow {
 /// A prepared batch of typed rows.
 #[derive(Debug, Clone, Default)]
 pub struct LocalInventoryBatch {
-    source_provider_id: Uuid,
-    source_snapshot: bool,
+    source_domain_id: Uuid,
+    scope: SyncScope,
     coverage: Option<crate::contexts::sync::domain::inventory_sync::CompletedSourceCoverage>,
     mapping_digest: String,
     generation: Option<ConfiguredGeneration>,
@@ -309,6 +334,17 @@ pub struct LocalInventoryBatch {
     tag_membership_count: u64,
     entities_extracted: BTreeMap<String, u64>,
     cable_sides: Vec<interface_graph::SideAssertion>,
+    vlan_counts: Vec<(String, i64)>,
+    selection: Option<SelectedPullPlan>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectedPullPlan {
+    mapping: crate::contexts::sync::domain::MappingRef,
+    provider_id: Uuid,
+    stats: PullSelectionStats,
+    evidence: Option<ConfiguredSourceEvidence>,
+    plan_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,10 +380,10 @@ impl LocalInventoryBatch {
         &self.mapping_digest
     }
 
-    /// The provider this batch belongs to.
+    /// The durable domain this batch belongs to.
     #[must_use]
-    pub fn source_provider_id(&self) -> Uuid {
-        self.source_provider_id
+    pub fn source_domain_id(&self) -> Uuid {
+        self.source_domain_id
     }
 }
 
@@ -506,9 +542,9 @@ impl LocalInventoryCatalog {
     ) -> Result<TransferReceipt, AppError> {
         let descriptor = pinned.descriptor();
         descriptor.validate()?;
-        if batch.source_provider_id != descriptor.provider_id {
+        if batch.source_domain_id != descriptor.source_domain_id {
             return Err(AppError::Validation(
-                "inventory_transfer:provider_mismatch".into(),
+                "inventory_transfer:domain_mismatch".into(),
             ));
         }
         if let Some(receipt) = self
@@ -570,7 +606,7 @@ impl LocalInventoryCatalog {
             .iter()
             .map(|row| (row.source_entity.clone(), row.external_id.clone()))
             .collect();
-        let bindings = load_bindings(&mut tx, batch.source_provider_id).await?;
+        let bindings = load_bindings(&mut tx, batch.source_domain_id).await?;
         let mut retained_absent = Vec::new();
         for ((source, external_id), id) in bindings.valid {
             if incoming.contains(&(source.clone(), external_id.clone())) {
@@ -598,6 +634,12 @@ impl LocalInventoryCatalog {
                 b.local_id,
             ))
         });
+        // The selector owners are locked before the planner action and reference
+        // decisions, so a row the plan creates or updates cannot change under
+        // them, and held until commit.
+        let owner_locks =
+            selector_references::lock_owners(&mut tx, &planned, descriptor.source_domain_id)
+                .await?;
         let (receipt_stats, changed) =
             transfer_change_stats(&mut tx, &planned, batch.tag_membership_count).await?;
         if (receipt_stats.created > 0 && !descriptor.scope.creates)
@@ -615,16 +657,18 @@ impl LocalInventoryCatalog {
                 "inventory_transfer:scope_mismatch".into(),
             ));
         }
-        template_validation::authorize_mutations(
+        let component_mutations = template_validation::authorize_mutations(
             &mut tx,
             &planned,
             &changed,
+            descriptor.source_domain_id,
             authorisation.as_ref(),
         )
         .await?;
-        template_validation::authorize_original_admitted_references(
+        let mut admitted_references = template_validation::authorize_original_admitted_references(
             &mut tx,
             &planned,
+            descriptor.source_domain_id,
             authorisation.as_ref(),
         )
         .await?;
@@ -632,10 +676,20 @@ impl LocalInventoryCatalog {
             &mut tx,
             &planned,
             &changed,
+            descriptor.source_domain_id,
             authorisation.as_ref(),
         )
         .await?;
         ensure_tag_scope_plan(&batch, &planned, &mut tx).await?;
+        let attached_references = selector_references::authorize_attachments(
+            &mut tx,
+            &owner_locks,
+            &planned,
+            &mut admitted_references,
+            descriptor.source_domain_id,
+            authorisation.as_ref(),
+        )
+        .await?;
         let now = chrono::Utc::now();
         let mut job = SyncJob {
             id: descriptor.run_id,
@@ -646,21 +700,35 @@ impl LocalInventoryCatalog {
             finished_at: None,
             stats: Value::Object(serde_json::Map::new()),
         };
+        // The registered transfer run is this transaction's durable operation
+        // identity: the same id is the fenced run, the job row below and the
+        // receipt. Establish the mutation provenance before the first write, as
+        // the snapshot path does for its job.
+        InventoryMutationContext::internal(InternalMutationOrigin::TransferJob(descriptor.run_id))?
+            .scope(write_transaction::initialize(&mut tx))
+            .await?;
         sqlx::query("INSERT INTO sync_job(id, provider_id, mapping_version, status, started_at, stats) VALUES ($1,$2,$3,'running',$4,'{}'::jsonb)")
             .bind(job.id).bind(job.provider_id).bind(&job.mapping_version).bind(now)
             .execute(&mut *tx).await?;
         let mut stats = InventoryCommitStats {
             extracted: batch.extracted_count(),
+            // This commit applies a pinned artifact; it proves a write, never a
+            // read of the source, so it carries no traversal receipt.
+            origin: Some(CommitOrigin::OfflineTransfer),
             ..InventoryCommitStats::default()
         };
         let counter_device_owners = counters::device_owners(&mut tx, &planned).await?;
+        let mut create_targets = admitted_mutations.create_targets();
+        create_targets.extend(component_mutations.create_targets());
         commit_planned_rows(
             &mut tx,
-            batch.source_provider_id,
+            batch.source_domain_id,
             job.id,
             &planned,
             &mut stats,
             Some(&changed),
+            &create_targets,
+            false,
         )
         .await?;
         let changed_rows: Vec<_> = planned
@@ -668,21 +736,8 @@ impl LocalInventoryCatalog {
             .filter(|row| changed.contains(&(row.entity, row.local_id)))
             .cloned()
             .collect();
+        append_planned_selectors(&mut tx, &changed_rows).await?;
         rebuild_touched_trees(&mut tx, &changed_rows).await?;
-        template_validation::validate(&mut tx, &changed_rows, authorisation.as_ref()).await?;
-        template_validation::authorize_final_admitted_references(
-            &mut tx,
-            &planned,
-            authorisation.as_ref(),
-        )
-        .await?;
-        template_validation::authorize_final_admitted_mutations(
-            &mut tx,
-            &planned,
-            admitted_mutations,
-            authorisation.as_ref(),
-        )
-        .await?;
         recompute_counts(&mut tx, &changed_rows, &counter_device_owners).await?;
         stats.tag_memberships_committed = batch.tag_membership_count;
         stats.entities_extracted = batch.entities_extracted;
@@ -730,6 +785,17 @@ impl LocalInventoryCatalog {
             pinned.descriptor_digest(),
             &value,
         )
+        .await?;
+        PendingFinalAuthorization {
+            planned: changed_rows,
+            attached: attached_references,
+            references: admitted_references,
+            component_mutations,
+            admitted_mutations,
+            removals: None,
+            source_domain_id: descriptor.source_domain_id,
+        }
+        .finalize(&mut tx, authorisation.as_ref())
         .await?;
         authorisation.ensure_owned().await?;
         descriptor.ensure_authority_current(chrono::Utc::now())?;
@@ -870,7 +936,7 @@ async fn plan_prewrite(
     batch: &LocalInventoryBatch,
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<GraphAnalysis, AppError> {
-    let bindings = load_bindings(transaction, batch.source_provider_id).await?;
+    let bindings = load_bindings(transaction, batch.source_domain_id).await?;
     let mut local_ids = merge_local_ids(batch, bindings.valid.clone());
     local_ids.retain(|key, _| !bindings.invalid_keys.contains(key));
     let mut findings = bindings.findings;
@@ -878,6 +944,17 @@ async fn plan_prewrite(
     let mut identities = Vec::new();
     for row in &batch.rows {
         let key = (row.source_entity.clone(), row.external_id.clone());
+        if batch.selection.is_some() && !bindings.valid.contains_key(&key) {
+            findings.push(prepared_finding(
+                row,
+                FindingCode::TargetBindingsInvalid,
+                Some("binding.update_only"),
+                Capability::TargetGraph,
+            ));
+            local_ids.remove(&key);
+            complete = false;
+            continue;
+        }
         if let Some(id) = local_ids.get(&key).copied() {
             // A binding is an identity claim, not permission to recreate a
             // deleted target. Conversely an unbound deterministic UUID must
@@ -1132,7 +1209,20 @@ async fn plan_prewrite(
         .await?;
         if from.is_some() && findings.len() == before {
             match plan_row(row, &local_ids, merged, &mut content_types, transaction).await {
-                Ok(plan) => tentative.push(plan),
+                Ok(mut plan) => {
+                    if batch.selection.is_some() {
+                        let mapped_columns: HashSet<_> = row
+                            .scalars
+                            .keys()
+                            .chain(row.references.iter().map(|(field, _)| field))
+                            .chain(row.cleared.iter())
+                            .map(|field| field.column())
+                            .collect();
+                        plan.columns
+                            .retain(|column| mapped_columns.contains(column.column));
+                    }
+                    tentative.push(plan)
+                }
                 Err(AppError::Validation(_)) => {
                     findings.push(prepared_finding(
                         row,
@@ -1154,6 +1244,7 @@ async fn plan_prewrite(
             complete = false;
         }
     }
+    counters::plan_cluster_scopes(transaction, &mut tentative).await?;
     assess_natural_key_conflicts(transaction, &tentative, &mut findings, &mut complete).await?;
     assess_hierarchies(batch, &local_ids, transaction, &mut findings, &mut complete).await?;
     let (cable_findings, cables_complete) =
@@ -1364,7 +1455,7 @@ fn resource_of(entity: InventoryEntity) -> Option<LocalInventoryResource> {
             .map(|field| LocalInventoryResourceField {
                 name: field.name().to_string(),
                 field_type: format!("{:?}", field.sql_type()).to_lowercase(),
-                required: !field.nullable(),
+                required: field.requires_create_mapping(),
             })
             .collect(),
     })
@@ -1387,13 +1478,22 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
         InventoryEntity::from_source_key(source_entity.as_str()).and_then(resource_of)
     }
 
+    fn project_remote_record(
+        &self,
+        config: &MappingConfigDocument,
+        record: &SourceRecord,
+        expected: &InventoryIdentity,
+    ) -> Result<RemoteLiveProjection, AppError> {
+        live_projection::project_remote(config, record, expected)
+    }
+
     fn binding_for_local(
         &self,
         entity: InventoryEntity,
         local_id: Uuid,
     ) -> futures_util::future::BoxFuture<'_, Result<Option<InventoryBinding>, AppError>> {
         Box::pin(async move {
-            let row = sqlx::query("SELECT source_provider_id, source_entity, external_id FROM sync_inventory_binding WHERE target_entity = $1 AND local_id = $2")
+            let row = sqlx::query("SELECT domain_id, source_entity, external_id FROM sync_inventory_binding WHERE target_entity = $1 AND local_id = $2")
                 .bind(entity.target_key()).bind(local_id).fetch_optional(&self.pool).await?;
             row.map(|row| {
                 let source: String = row.try_get("source_entity")?;
@@ -1404,7 +1504,7 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
                 }
                 Ok(InventoryBinding {
                     identity: InventoryIdentity {
-                        provider_id: row.try_get("source_provider_id")?,
+                        domain_id: row.try_get("domain_id")?,
                         entity,
                         external_id: row.try_get("external_id")?,
                     },
@@ -1419,49 +1519,276 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
         &'a self,
         config: &'a MappingConfigDocument,
         record: &'a SourceRecord,
+        remote_schema: &'a crate::integrations::netbox::registry::NetboxResourceDescriptor,
         authorisation: std::sync::Arc<dyn InventoryCommitAuthorisation>,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        ack: LiveEventAck,
+    ) -> futures_util::future::BoxFuture<'a, Result<LiveApplyOutcome, AppError>> {
         Box::pin(async move {
-            let snapshot = SourceSnapshot {
-                coverage: None,
-                records: vec![record.clone()],
+            if ack.source_id != config.source_provider_id {
+                return Err(AppError::Conflict(
+                    "live_event:ack_transport_mismatch".into(),
+                ));
+            }
+            if record.identity.source_domain_id != config.source_domain_id {
+                return Err(AppError::Validation("live_record:domain_mismatch".into()));
+            }
+            let entity = InventoryEntity::from_source_key(record.identity.entity.as_str())
+                .ok_or_else(|| AppError::Validation("live_record:unsupported_entity".into()))?;
+            let identity = InventoryIdentity {
+                domain_id: config.source_domain_id,
+                entity,
+                external_id: record.identity.external_id.clone(),
             };
-            let assessment = assess_live_preparation(config, &snapshot);
-            let batch = assessment.batch.ok_or_else(|| {
-                blocked_assessment_error(
-                    "inventory_preflight:preparation_blocked",
-                    &assessment.findings,
-                    assessment.analysis_complete,
-                )
-            })?;
-            let jobs =
-                crate::contexts::sync::infrastructure::persistence::SqlxSyncJobRepository::new(
-                    self.pool.clone(),
-                );
-            let job =
-                crate::contexts::sync::infrastructure::persistence::SyncJobRepository::create(
-                    &jobs,
-                    SyncJob {
-                        id: Uuid::now_v7(),
-                        provider_id: config.source_provider_id,
-                        mapping_version: config.reference.to_wire(),
-                        status: SyncStatus::Running,
-                        started_at: Some(chrono::Utc::now()),
-                        finished_at: None,
-                        stats: serde_json::json!({}),
-                    },
+            // Observation is pure and never weakens the write gates below.
+            let remote = self.project_remote_record(config, record, &identity)?;
+            let table = entity
+                .table()
+                .ok_or_else(|| AppError::Validation("live_record:not_a_row".into()))?;
+            let mut transaction =
+                begin_domain_transaction(&self.pool, config.source_domain_id).await?;
+            authorisation.ensure_owned().await?;
+            lock_live_configuration(&mut transaction, config).await?;
+            if entity == InventoryEntity::Tag {
+                lock_tag_catalog_for_definition(&mut transaction).await?;
+            } else {
+                lock_tag_catalog_for_usage(&mut transaction).await?;
+            }
+            if entity.uses_hardware_graph() {
+                lock_hardware_graph(&mut transaction).await?;
+            }
+            piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::lock_field_catalog_for_usage(&mut transaction).await?;
+            InventoryMutationContext::internal(InternalMutationOrigin::InboundEvent(ack.event_id))?
+                .scope(write_transaction::initialize(&mut transaction))
+                .await?;
+            let mut binding = find_binding(&mut transaction, &identity).await?;
+            let mut created = false;
+            let mut pending_creation: Option<PendingFinalAuthorization> = None;
+            if binding.is_none() {
+                created = true;
+                // An identity outside every binding is a live CREATE: the same
+                // prepared batch as a pull, written by the shared batch owner in
+                // this transaction so the journal ack can commit with it.
+                let snapshot = SourceSnapshot {
+                    coverage: None,
+                    records: vec![record.clone()],
+                };
+                let assessment = assess_live_preparation(config, &snapshot);
+                let batch = assessment.batch.ok_or_else(|| {
+                    blocked_assessment_error(
+                        "inventory_preflight:preparation_blocked",
+                        &assessment.findings,
+                        assessment.analysis_complete,
+                    )
+                })?;
+                let job = SyncJob {
+                    id: Uuid::now_v7(),
+                    provider_id: config.source_provider_id,
+                    mapping_version: config.reference.to_wire(),
+                    status: SyncStatus::Running,
+                    started_at: Some(chrono::Utc::now()),
+                    finished_at: None,
+                    stats: serde_json::json!({}),
+                };
+                sqlx::query("INSERT INTO sync_job(id,provider_id,mapping_version,status,started_at,stats) VALUES ($1,$2,$3,'running',$4,'{}'::jsonb)")
+                    .bind(job.id).bind(job.provider_id).bind(&job.mapping_version).bind(job.started_at).execute(&mut *transaction).await?;
+                let (_, pending) = self
+                    .commit_pull_locked(&mut transaction, job, batch, None, authorisation.as_ref())
+                    .await?;
+                pending_creation = Some(pending);
+                binding = find_binding(&mut transaction, &identity).await?;
+            }
+            // Bind the exact row this identity names; never adopt another one.
+            let local_id =
+                binding.ok_or_else(|| AppError::Conflict("live_record:binding_missing".into()))?;
+            let key = live_state::LiveKey {
+                identity: live_state::LiveIdentity {
+                    domain_id: config.source_domain_id,
+                    entity,
+                    external_id: Some(identity.external_id.clone()),
+                },
+                local_id,
+            };
+            if created {
+                // A live CREATE established the local row above. Record the
+                // synchronized field baseline in the same transaction instead of
+                // re-deciding a record that has no observation history yet.
+                let current = live_projection::project_in_transaction(
+                    &mut transaction,
+                    config,
+                    entity,
+                    local_id,
+                    remote_schema,
                 )
                 .await?;
-            let job_row = job.clone();
-            let result = self
-                .commit_pull(CommitPull {
-                    job,
-                    batch,
-                    authorisation,
+                let fingerprint = live_state::mapping_fingerprint(&key, config)?;
+                if live_state::lock_snapshot(&mut transaction, &key, config)
+                    .await?
+                    .is_none()
+                {
+                    live_state::initialize(&mut transaction, &key, config, &fingerprint).await?;
+                }
+                let snapshot = live_state::lock_snapshot(&mut transaction, &key, config)
+                    .await?
+                    .ok_or_else(|| AppError::Conflict("live_record:state_missing".into()))?;
+                let fields = observe_mapped_fields(
+                    config,
+                    entity,
+                    &current,
+                    &remote,
+                    &BTreeMap::new(),
+                    None,
+                )?
+                .into_iter()
+                .filter_map(|(source_field, field)| {
+                    if matches!(field.local, Presence::Missing)
+                        || matches!(field.remote, Presence::Missing)
+                    {
+                        return None;
+                    }
+                    Some(live_state::FieldAcknowledgement {
+                        source_field,
+                        fingerprint: field.fingerprint,
+                        local: field.local,
+                        remote: field.remote,
+                        local_observed_at: field.local_modified,
+                        remote_observed_at: field.remote_modified,
+                    })
                 })
-                .await;
-            finish_job_run(&jobs, job_row, result, "LIVE_RECORD_FAILED").await?;
-            Ok(())
+                .collect::<Vec<_>>();
+                if !fields.is_empty() {
+                    live_state::acknowledge(
+                        &mut transaction,
+                        &key,
+                        config,
+                        &fingerprint,
+                        snapshot.revision,
+                        snapshot.local_generation,
+                        &fields,
+                    )
+                    .await?;
+                }
+                authorisation.ensure_owned().await?;
+                match acknowledge_live_event(
+                    &mut transaction,
+                    ack,
+                    InboundWebhookEventStatus::Applied,
+                    None,
+                )
+                .await?
+                {
+                    AckProgress::Advanced => {}
+                    AckProgress::Terminal(status) => {
+                        transaction.rollback().await?;
+                        return Ok(LiveApplyOutcome::Terminal(status));
+                    }
+                }
+                let Some(pending) = pending_creation else {
+                    return Err(AppError::Internal(
+                        "live_record:commit_authorisation_missing".into(),
+                    ));
+                };
+                pending
+                    .finalize(&mut transaction, authorisation.as_ref())
+                    .await?;
+                authorisation.ensure_owned().await?;
+                transaction.commit().await?;
+                return Ok(LiveApplyOutcome::Applied);
+            }
+            let mut lock = QueryBuilder::<Postgres>::new("SELECT id FROM ");
+            lock.push(table)
+                .push(" WHERE id=")
+                .push_bind(local_id)
+                .push(" FOR UPDATE");
+            if lock
+                .build_query_scalar::<Uuid>()
+                .fetch_optional(&mut *transaction)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::Conflict("live_record:local_missing".into()));
+            }
+            template_validation::authorize_bound_reference(
+                &mut transaction,
+                entity,
+                local_id,
+                identity.domain_id,
+                authorisation.as_ref(),
+            )
+            .await?;
+            if let Some(conflict_id) =
+                live_state::unresolved_conflict(&mut transaction, &key).await?
+            {
+                transaction.rollback().await?;
+                return Ok(LiveApplyOutcome::Held { conflict_id });
+            }
+            let current = live_projection::project_in_transaction(
+                &mut transaction,
+                config,
+                entity,
+                local_id,
+                remote_schema,
+            )
+            .await?;
+            if current.binding.as_ref().map(|binding| &binding.identity) != Some(&identity) {
+                return Err(AppError::Conflict("live_record:stale_local_binding".into()));
+            }
+            let bound = InventoryBinding {
+                identity: identity.clone(),
+                local_id,
+            };
+            let (conflict_id, pending_authorization) = live_reconciliation::reconcile_locked(
+                self,
+                &mut transaction,
+                &self.pool,
+                config,
+                entity,
+                &bound,
+                &current,
+                &remote,
+                remote_schema,
+                record,
+                ack,
+                authorisation.as_ref(),
+            )
+            .await?;
+            authorisation.ensure_owned().await?;
+            let (status, last_error) = match conflict_id {
+                Some(conflict_id) => (
+                    InboundWebhookEventStatus::Failed,
+                    Some(format!("live_conflict_requires_resolution:{conflict_id}")),
+                ),
+                None => (InboundWebhookEventStatus::Applied, None),
+            };
+            match acknowledge_live_event(&mut transaction, ack, status, last_error.as_deref())
+                .await?
+            {
+                AckProgress::Advanced => {}
+                AckProgress::Terminal(status) => {
+                    transaction.rollback().await?;
+                    return Ok(LiveApplyOutcome::Terminal(status));
+                }
+            }
+            if let Some(pending) = pending_authorization {
+                pending
+                    .finalize(&mut transaction, authorisation.as_ref())
+                    .await?;
+            } else {
+                authorisation.lock_commit_inputs(&mut transaction).await?;
+            }
+            template_validation::authorize_bound_reference(
+                &mut transaction,
+                entity,
+                local_id,
+                identity.domain_id,
+                authorisation.as_ref(),
+            )
+            .await?;
+            authorisation.ensure_owned().await?;
+            transaction.commit().await?;
+            Ok(match conflict_id {
+                Some(conflict_id) => LiveApplyOutcome::Held { conflict_id },
+                None => LiveApplyOutcome::Applied,
+            })
         })
     }
 
@@ -1470,7 +1797,8 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
         config: &'a MappingConfigDocument,
         identity: &'a InventoryIdentity,
         authorisation: std::sync::Arc<dyn InventoryCommitAuthorisation>,
-    ) -> futures_util::future::BoxFuture<'a, Result<bool, AppError>> {
+        ack: LiveEventAck,
+    ) -> futures_util::future::BoxFuture<'a, Result<LiveApplyOutcome, AppError>> {
         Box::pin(async move {
             let Some(table) = identity.entity.table() else {
                 return Err(AppError::Validation(format!(
@@ -1478,13 +1806,205 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
                     identity.entity.source_key()
                 )));
             };
-            let mut transaction =
-                begin_provider_transaction(&self.pool, identity.provider_id).await?;
+            if ack.source_id != config.source_provider_id {
+                return Err(AppError::Conflict(
+                    "live_event:ack_transport_mismatch".into(),
+                ));
+            }
+            if identity.domain_id != config.source_domain_id {
+                return Err(AppError::Validation("live_delete:domain_mismatch".into()));
+            }
+            let job_id = Uuid::now_v7();
+            let mut transaction = begin_domain_transaction(&self.pool, identity.domain_id).await?;
             authorisation.ensure_owned().await?;
+            lock_live_configuration(&mut transaction, config).await?;
+            if identity.entity == InventoryEntity::Tag {
+                lock_tag_catalog_for_definition(&mut transaction).await?;
+            } else {
+                lock_tag_catalog_for_usage(&mut transaction).await?;
+            }
+            if identity.entity.uses_hardware_graph() {
+                lock_hardware_graph(&mut transaction).await?;
+            }
+            piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::lock_field_catalog_for_usage(&mut transaction).await?;
+            InventoryMutationContext::internal(InternalMutationOrigin::InboundEvent(ack.event_id))?
+                .scope(write_transaction::initialize(&mut transaction))
+                .await?;
             let Some(local_id) = find_binding(&mut transaction, identity).await? else {
-                return Ok(false);
+                match acknowledge_live_event(
+                    &mut transaction,
+                    ack,
+                    InboundWebhookEventStatus::Ignored,
+                    None,
+                )
+                .await?
+                {
+                    AckProgress::Advanced => {}
+                    AckProgress::Terminal(status) => {
+                        transaction.rollback().await?;
+                        return Ok(LiveApplyOutcome::Terminal(status));
+                    }
+                }
+                transaction.commit().await?;
+                return Ok(LiveApplyOutcome::Absent);
             };
-            crate::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record_in_transaction(
+            let Some(preimage) = bound_object_attributes(
+                &mut transaction,
+                identity.entity,
+                local_id,
+                identity.domain_id,
+            )
+            .await?
+            else {
+                match acknowledge_live_event(
+                    &mut transaction,
+                    ack,
+                    InboundWebhookEventStatus::Ignored,
+                    None,
+                )
+                .await?
+                {
+                    AckProgress::Advanced => {}
+                    AckProgress::Terminal(status) => {
+                        transaction.rollback().await?;
+                        return Ok(LiveApplyOutcome::Terminal(status));
+                    }
+                }
+                transaction.commit().await?;
+                return Ok(LiveApplyOutcome::Absent);
+            };
+            check_live_delete(authorisation.as_ref(), local_id, &preimage).await?;
+            let current = live_projection::project_comparison_in_transaction(
+                &mut transaction,
+                config,
+                identity.entity,
+                local_id,
+            )
+            .await?;
+            if current.binding.as_ref().map(|binding| &binding.identity) != Some(identity) {
+                return Err(AppError::Conflict("live_delete:stale_local_binding".into()));
+            }
+            let key = live_state::LiveKey {
+                identity: live_state::LiveIdentity {
+                    domain_id: identity.domain_id,
+                    entity: identity.entity,
+                    external_id: Some(identity.external_id.clone()),
+                },
+                local_id,
+            };
+            if let Some(conflict_id) =
+                live_state::unresolved_conflict(&mut transaction, &key).await?
+            {
+                transaction.rollback().await?;
+                return Ok(LiveApplyOutcome::Held { conflict_id });
+            }
+            let mut state = live_state::lock_snapshot(&mut transaction, &key, config).await?;
+            if state
+                .as_ref()
+                .is_none_or(|state| state.lifecycle == "retired")
+            {
+                // Without synchronized history there is no proof that the local
+                // row still equals its baseline, so this deletion is a hold.
+                live_state::initialize(
+                    &mut transaction,
+                    &key,
+                    config,
+                    &current.mapping_fingerprint,
+                )
+                .await?;
+                state = live_state::lock_snapshot(&mut transaction, &key, config).await?;
+            }
+            let state =
+                state.ok_or_else(|| AppError::Conflict("live_delete:state_missing".into()))?;
+            let mapping = config
+                .entity_mappings
+                .iter()
+                .find(|mapping| {
+                    mapping.enabled
+                        && mapping.source_entity == identity.entity.source_key()
+                        && mapping.target_entity == identity.entity.target_key()
+                })
+                .ok_or_else(|| AppError::Validation("live_delete:invalid_mapping".into()))?;
+            // The remote record is gone, so the local side is the evidence and
+            // its baseline is what proves whether anything local would be lost.
+            let mut diverged = state.fields.is_empty();
+            let mut fields = Vec::new();
+            for mapped in config
+                .field_mappings
+                .iter()
+                .filter(|mapped| mapped.entity_mapping_id == mapping.id)
+            {
+                let fingerprint = field_fingerprint(identity.entity, mapped)?;
+                let local = current
+                    .comparison_values
+                    .get(&mapped.target_field)
+                    .cloned()
+                    .map_or(Presence::Missing, Presence::Present);
+                match state
+                    .fields
+                    .iter()
+                    .find(|field| field.source_field == mapped.source_field)
+                {
+                    Some(baseline) if baseline.fingerprint == fingerprint => {
+                        if !observations_equal(&local, &baseline.local) {
+                            diverged = true;
+                        }
+                    }
+                    // A missing baseline or a changed mapping cannot prove the
+                    // local value is synchronized.
+                    _ => diverged = true,
+                }
+                fields.push(live_state::FieldAcknowledgement {
+                    source_field: mapped.source_field.clone(),
+                    fingerprint,
+                    local,
+                    remote: Presence::Missing,
+                    local_observed_at: state.local_modified_at,
+                    remote_observed_at: None,
+                });
+            }
+            if fields.is_empty() {
+                return Err(AppError::Validation(
+                    "live_delete:no_observed_fields".into(),
+                ));
+            }
+            if diverged {
+                let conflict_id = live_state::hold(
+                    &mut transaction,
+                    &key,
+                    config,
+                    live_state::HoldObservation {
+                        provider_id: ack.source_id,
+                        fingerprint: &state.mapping_fingerprint,
+                        revision: state.revision,
+                        generation: state.local_generation,
+                        reason: "delete_versus_update",
+                        fields: &fields,
+                    },
+                )
+                .await?;
+                authorisation.ensure_owned().await?;
+                let message = format!("live_conflict_requires_resolution:{conflict_id}");
+                match acknowledge_live_event(
+                    &mut transaction,
+                    ack,
+                    InboundWebhookEventStatus::Failed,
+                    Some(message.as_str()),
+                )
+                .await?
+                {
+                    AckProgress::Advanced => {}
+                    AckProgress::Terminal(status) => {
+                        transaction.rollback().await?;
+                        return Ok(LiveApplyOutcome::Terminal(status));
+                    }
+                }
+                authorisation.lock_commit_inputs(&mut transaction).await?;
+                check_live_delete(authorisation.as_ref(), local_id, &preimage).await?;
+                transaction.commit().await?;
+                return Ok(LiveApplyOutcome::Held { conflict_id });
+            }
+            piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record_in_transaction(
                 &mut transaction, table, local_id).await?;
             remove_binding(
                 &mut transaction,
@@ -1494,10 +2014,17 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
                 },
             )
             .await?;
+            live_state::retire_local(
+                &mut transaction,
+                identity.domain_id,
+                identity.entity,
+                local_id,
+            )
+            .await?;
             let now = chrono::Utc::now();
             let job = SyncJob {
-                id: Uuid::now_v7(),
-                provider_id: identity.provider_id,
+                id: job_id,
+                provider_id: ack.source_id,
                 mapping_version: config.reference.to_wire(),
                 status: SyncStatus::Completed,
                 started_at: Some(now),
@@ -1509,10 +2036,115 @@ impl LocalInventoryCatalogView for LocalInventoryCatalog {
                 .execute(&mut *transaction).await?;
             update_job(&mut transaction, &job).await?;
             authorisation.ensure_owned().await?;
+            match acknowledge_live_event(
+                &mut transaction,
+                ack,
+                InboundWebhookEventStatus::Applied,
+                None,
+            )
+            .await?
+            {
+                AckProgress::Advanced => {}
+                AckProgress::Terminal(status) => {
+                    transaction.rollback().await?;
+                    return Ok(LiveApplyOutcome::Terminal(status));
+                }
+            }
+            authorisation.lock_commit_inputs(&mut transaction).await?;
+            check_live_delete(authorisation.as_ref(), local_id, &preimage).await?;
             transaction.commit().await?;
-            Ok(true)
+            Ok(LiveApplyOutcome::Applied)
         })
     }
+}
+
+enum AckProgress {
+    Advanced,
+    Terminal(InboundWebhookEventStatus),
+}
+
+/// Commit the inbound-event journal state inside the transaction that owns the
+/// native effect. The row must belong to the transport that received it and must
+/// still be in the `accepted` state the dispatcher set; a terminal state stored by
+/// another handler is reported back and rolls this effect back.
+async fn acknowledge_live_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    ack: LiveEventAck,
+    status: InboundWebhookEventStatus,
+    last_error: Option<&str>,
+) -> Result<AckProgress, AppError> {
+    if ack.event_id.is_nil() || ack.source_id.is_nil() {
+        return Err(AppError::Validation(
+            "live_event:ack_identity_missing".into(),
+        ));
+    }
+    let updated = sqlx::query(
+        "UPDATE sync_webhook_event SET status=$3, processed_at=now(), last_error=$4, updated_at=now() WHERE id=$1 AND source_id=$2 AND status='accepted'",
+    )
+    .bind(ack.event_id)
+    .bind(ack.source_id)
+    .bind(status.as_str())
+    .bind(last_error)
+    .execute(&mut **transaction)
+    .await?
+    .rows_affected();
+    if updated == 1 {
+        return Ok(AckProgress::Advanced);
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT status FROM sync_webhook_event WHERE id=$1 AND source_id=$2")
+            .bind(ack.event_id)
+            .bind(ack.source_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    match stored.as_deref().and_then(InboundWebhookEventStatus::parse) {
+        Some(status) => Ok(AckProgress::Terminal(status)),
+        None => Err(AppError::Conflict("live_event:ack_not_owned".into())),
+    }
+}
+
+/// Lock and verify the transport and immutable mapping that authorise one live
+/// write. The live state itself is domain-scoped; the transport that received the
+/// event must still be enabled, writable and own that domain.
+pub(crate) async fn lock_live_configuration(
+    transaction: &mut Transaction<'_, Postgres>,
+    config: &MappingConfigDocument,
+) -> Result<crate::contexts::sync::domain::Provider, AppError> {
+    config
+        .target_sync_request()
+        .ensure_supported_for(SyncScope::LiveRecord)?;
+    let row = sqlx::query(
+        "SELECT name,provider_type,config,is_enabled,domain_id FROM sync_provider WHERE id=$1 FOR SHARE",
+    )
+    .bind(config.source_provider_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    let provider = crate::contexts::sync::domain::Provider {
+        id: config.source_provider_id,
+        domain_id: row.try_get("domain_id")?,
+        name: row.try_get("name")?,
+        provider_type: crate::contexts::sync::domain::ProviderType::Netbox,
+        config: row.try_get("config")?,
+        is_enabled: row.try_get("is_enabled")?,
+    };
+    if provider.domain_id != config.source_domain_id
+        || row.try_get::<String, _>("provider_type")? != "netbox"
+        || !provider.is_enabled
+        || !provider.allows_remote_writes()
+    {
+        return Err(AppError::Conflict(
+            "live_reconciliation:provider_unavailable".into(),
+        ));
+    }
+    let current = sqlx::query("SELECT logical_id FROM mapping_configurations WHERE logical_id=$1 AND version_id=$2 AND source_provider_id=$3 AND target_provider_id IS NULL AND status='active' AND direction=$4 AND conflict_mode=$5 FOR SHARE")
+        .bind(config.reference.logical_id).bind(config.reference.version_id).bind(config.source_provider_id)
+        .bind(config.direction.as_str()).bind(config.conflict_mode.as_str()).fetch_optional(&mut **transaction).await?;
+    if current.is_none() {
+        return Err(AppError::Conflict(
+            "live_reconciliation:mapping_not_current".into(),
+        ));
+    }
+    Ok(provider)
 }
 
 /// Persist the outcome of one live record job whose write already ran.
@@ -1543,16 +2175,16 @@ async fn finish_job_run(
     }
 }
 
-pub(crate) async fn begin_provider_transaction(
+pub(crate) async fn begin_domain_transaction(
     pool: &PgPool,
-    provider: Uuid,
+    domain_id: Uuid,
 ) -> Result<Transaction<'_, Postgres>, AppError> {
-    begin_provider_transaction_with_mode(pool, provider, false).await
+    begin_domain_transaction_with_mode(pool, domain_id, false).await
 }
 
-async fn begin_provider_transaction_with_mode(
+async fn begin_domain_transaction_with_mode(
     pool: &PgPool,
-    provider: Uuid,
+    domain_id: Uuid,
     bounded: bool,
 ) -> Result<Transaction<'_, Postgres>, AppError> {
     let mut transaction = pool.begin().await?;
@@ -1565,7 +2197,7 @@ async fn begin_provider_transaction_with_mode(
             .await?;
         let acquired: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(provider.to_string())
+                .bind(domain_id.to_string())
                 .fetch_one(&mut *transaction)
                 .await?;
         if !acquired {
@@ -1573,19 +2205,117 @@ async fn begin_provider_transaction_with_mode(
         }
     } else {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(provider.to_string())
+            .bind(domain_id.to_string())
             .execute(&mut *transaction)
             .await?;
     }
     Ok(transaction)
 }
 
+/// Only a stored binding in this transaction can scope an existing object.
+async fn with_sync_binding_scope(
+    connection: &mut PgConnection,
+    entity: InventoryEntity,
+    local_id: Uuid,
+    expected_domain: Uuid,
+    mut attributes: Value,
+) -> Result<Value, AppError> {
+    if local_id.is_nil() || expected_domain.is_nil() {
+        return Err(AppError::Validation("inventory_scope:nil_identity".into()));
+    }
+    let object = attributes
+        .as_object_mut()
+        .ok_or_else(|| AppError::Internal("inventory_scope:invalid_row".into()))?;
+    object.remove(SYNC_DOMAIN_CONDITION_KEY);
+    let has_binding = sqlx::query_scalar::<_, bool>(
+        "SELECT true FROM sync_inventory_binding \
+         WHERE target_entity=$1 AND local_id=$2 AND domain_id=$3 AND source_entity=$4 FOR SHARE",
+    )
+    .bind(entity.target_key())
+    .bind(local_id)
+    .bind(expected_domain)
+    .bind(entity.source_key())
+    .fetch_optional(connection)
+    .await?
+    .is_some();
+    if has_binding {
+        object.insert(
+            SYNC_DOMAIN_CONDITION_KEY.into(),
+            Value::String(expected_domain.to_string()),
+        );
+    }
+    Ok(attributes)
+}
+
+pub(crate) async fn bound_object_attributes(
+    transaction: &mut Transaction<'_, Postgres>,
+    entity: InventoryEntity,
+    local_id: Uuid,
+    domain_id: Uuid,
+) -> Result<Option<Value>, AppError> {
+    let table = entity
+        .table()
+        .filter(|_| entity.content_type().is_some())
+        .ok_or_else(|| AppError::Validation("inventory_scope:invalid_entity".into()))?;
+    let Some(attributes) = reconciliation::row_attributes(transaction, table, local_id).await?
+    else {
+        return Ok(None);
+    };
+    with_sync_binding_scope(
+        transaction,
+        entity,
+        local_id,
+        domain_id,
+        template_validation::mutation_policy_attributes(entity, &attributes)?,
+    )
+    .await
+    .map(Some)
+}
+
+pub(crate) async fn captured_delete_attributes(
+    transaction: &mut Transaction<'_, Postgres>,
+    binding: &InventoryBinding,
+    captured_external_id: &str,
+    preimage: &Value,
+) -> Result<Value, AppError> {
+    if binding.identity.external_id != captured_external_id
+        || find_binding(transaction, &binding.identity).await? != Some(binding.local_id)
+        || live_state::local_row_exists(transaction, binding.identity.entity, binding.local_id)
+            .await?
+    {
+        return Err(AppError::Forbidden(
+            "outbound delete no longer has its captured binding".into(),
+        ));
+    }
+    with_sync_binding_scope(
+        transaction,
+        binding.identity.entity,
+        binding.local_id,
+        binding.identity.domain_id,
+        template_validation::mutation_policy_attributes(binding.identity.entity, preimage)?,
+    )
+    .await
+}
+
+async fn check_live_delete(
+    authorisation: &dyn InventoryCommitAuthorisation,
+    local_id: Uuid,
+    preimage: &Value,
+) -> Result<(), AppError> {
+    authorisation
+        .ensure_operation_access(InventoryCommitOperation::Delete)
+        .await?;
+    authorisation
+        .ensure_mutation_access(Action::Delete, local_id, preimage.clone())
+        .await
+}
+
 pub(crate) async fn find_binding(
     transaction: &mut Transaction<'_, Postgres>,
     identity: &InventoryIdentity,
 ) -> Result<Option<Uuid>, AppError> {
-    let row = sqlx::query("SELECT local_id FROM sync_inventory_binding WHERE source_provider_id = $1 AND source_entity = $2 AND external_id = $3 AND target_entity = $4")
-        .bind(identity.provider_id).bind(identity.entity.source_key()).bind(&identity.external_id)
+    let row = sqlx::query("SELECT local_id FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = $2 AND external_id = $3 AND target_entity = $4")
+        .bind(identity.domain_id).bind(identity.entity.source_key()).bind(&identity.external_id)
         .bind(identity.entity.target_key()).fetch_optional(&mut **transaction).await?;
     row.map(|row| row.try_get("local_id").map_err(AppError::from))
         .transpose()
@@ -1600,7 +2330,7 @@ pub(crate) async fn write_binding(
     let identity = &binding.identity;
     let timestamps = source_timestamps.unwrap_or_default();
     let mut query = QueryBuilder::<Postgres>::new(
-        "INSERT INTO sync_inventory_binding (source_provider_id, source_entity, external_id, target_entity, local_id, last_seen_job_id",
+        "INSERT INTO sync_inventory_binding (domain_id, source_entity, external_id, target_entity, local_id, last_seen_job_id",
     );
     if timestamps.created.is_some() {
         query.push(", source_created_at");
@@ -1609,7 +2339,7 @@ pub(crate) async fn write_binding(
         query.push(", source_updated_at");
     }
     query.push(") VALUES (");
-    query.push_bind(identity.provider_id);
+    query.push_bind(identity.domain_id);
     query.push(", ").push_bind(identity.entity.source_key());
     query.push(", ").push_bind(&identity.external_id);
     query.push(", ").push_bind(identity.entity.target_key());
@@ -1621,7 +2351,7 @@ pub(crate) async fn write_binding(
     if let Some(value) = timestamps.updated {
         query.push(", ").push_bind(value);
     }
-    query.push(") ON CONFLICT (source_provider_id, source_entity, external_id, target_entity) DO UPDATE SET last_seen_job_id = COALESCE(EXCLUDED.last_seen_job_id, sync_inventory_binding.last_seen_job_id), updated_at = now()");
+    query.push(") ON CONFLICT (domain_id, source_entity, external_id, target_entity) DO UPDATE SET last_seen_job_id = COALESCE(EXCLUDED.last_seen_job_id, sync_inventory_binding.last_seen_job_id), updated_at = now()");
     if timestamps.created.is_some() {
         query.push(", source_created_at = EXCLUDED.source_created_at");
     }
@@ -1643,18 +2373,18 @@ pub(crate) async fn remove_binding(
     binding: &InventoryBinding,
 ) -> Result<(), AppError> {
     let identity = &binding.identity;
-    sqlx::query("DELETE FROM sync_inventory_binding WHERE source_provider_id=$1 AND source_entity=$2 AND external_id=$3 AND target_entity=$4 AND local_id=$5")
-        .bind(identity.provider_id).bind(identity.entity.source_key()).bind(&identity.external_id)
+    sqlx::query("DELETE FROM sync_inventory_binding WHERE domain_id=$1 AND source_entity=$2 AND external_id=$3 AND target_entity=$4 AND local_id=$5")
+        .bind(identity.domain_id).bind(identity.entity.source_key()).bind(&identity.external_id)
         .bind(identity.entity.target_key()).bind(binding.local_id).execute(&mut **transaction).await?;
     Ok(())
 }
 
 /// Derive the deterministic local id for one source record. The tuple is joined
 /// with U+001F (unit separator), which cannot appear in a canonical source key
-/// or a provider id, so the encoding is unambiguous.
+/// or a source domain id, so the encoding is unambiguous.
 #[must_use]
 fn derive_local_id(
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     source_entity: &str,
     external_id: &str,
     target_key: &str,
@@ -1662,7 +2392,7 @@ fn derive_local_id(
     let entity = InventoryEntity::from_source_key(source_entity).expect("checked source entity");
     debug_assert_eq!(target_key, entity.target_key());
     InventoryIdentity {
-        provider_id: source_provider_id,
+        domain_id: source_domain_id,
         entity,
         external_id: external_id.into(),
     }
@@ -1688,7 +2418,7 @@ fn scalar_to_string(value: &Value) -> Option<String> {
 
 fn tag_references(
     value: &Value,
-    provider_id: Uuid,
+    source_domain_id: Uuid,
 ) -> Result<Vec<crate::contexts::sync::domain::SourceIdentity>, AppError> {
     let items = value
         .as_array()
@@ -1705,7 +2435,7 @@ fn tag_references(
                 ));
             }
             Ok(crate::contexts::sync::domain::SourceIdentity {
-                source_provider_id: provider_id,
+                source_domain_id,
                 entity: SourceEntity::new(InventoryEntity::Tag.source_key())?,
                 external_id,
             })
@@ -1736,9 +2466,47 @@ fn wrong_shape(spec: InventoryField) -> AppError {
     ))
 }
 
+fn vlan_ranges(value: &Value) -> Result<(Vec<String>, i64), AppError> {
+    let invalid = || AppError::Validation("invalid VLAN group VID ranges".into());
+    let ranges = value.as_array().ok_or_else(invalid)?;
+    let mut vids = std::collections::BTreeSet::new();
+    let mut encoded = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let pair = range
+            .as_array()
+            .filter(|pair| pair.len() == 2)
+            .ok_or_else(invalid)?;
+        let start = pair[0].as_i64().ok_or_else(invalid)?;
+        let end = pair[1].as_i64().ok_or_else(invalid)?;
+        if !(1..=4094).contains(&start) || !(start..=4094).contains(&end) {
+            return Err(invalid());
+        }
+        vids.extend(start..=end);
+        encoded.push(format!("[{start},{end}]"));
+    }
+    Ok((encoded, vids.len() as i64))
+}
+
 fn convert_scalar(spec: InventoryField, value: &Value) -> Result<InventoryValue, AppError> {
-    use crate::contexts::inventory::domain::dcim::cooling::CoolingMeasurement;
-    use crate::contexts::inventory::domain::dcim::interface::InterfaceRfMeasurement;
+    use piping_inventory_domain::inventory::domain::dcim::cooling::CoolingMeasurement;
+    use piping_inventory_domain::inventory::domain::dcim::interface::InterfaceRfMeasurement;
+
+    if spec.entity() == InventoryEntity::Dataflow
+        && matches!(spec.name(), "source_ports" | "destination_ports")
+    {
+        let mut ports: Option<Vec<i32>> =
+            serde_json::from_value(value.clone()).map_err(|_| wrong_shape(spec))?;
+        piping_inventory_domain::inventory::domain::native::dataflow::canonical_ports(
+            &mut ports,
+            spec.name(),
+        )?;
+        return Ok(match ports {
+            Some(values) => InventoryValue::Json {
+                value: serde_json::json!(values),
+            },
+            None => InventoryValue::Null,
+        });
+    }
 
     // Inspect the original JSON token/string before as_f64 can erase a tail.
     if spec.entity().is_hardware() {
@@ -1842,6 +2610,10 @@ fn convert_scalar(spec: InventoryField, value: &Value) -> Result<InventoryValue,
                 value: serde_json::json!(strings),
             }
         }
+        PgType::IntRangeArray => {
+            vlan_ranges(&value)?;
+            InventoryValue::Json { value }
+        }
         PgType::Jsonb
         | PgType::Json
         | PgType::SmallIntArray
@@ -1868,7 +2640,7 @@ fn convert_scalar(spec: InventoryField, value: &Value) -> Result<InventoryValue,
         }
     };
     if let InventoryValue::Text { value } = &converted {
-        use crate::contexts::inventory::domain::dcim::cooling::{
+        use piping_inventory_domain::inventory::domain::dcim::cooling::{
             DIAMETER_UNITS, FLOW_RATE_UNITS, validate_cooling_method, validate_rack_cooling,
         };
         match spec.name() {
@@ -1918,6 +2690,11 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
         config: &MappingConfigDocument,
         snapshot: &SourceSnapshot,
     ) -> Result<Self::Batch, AppError> {
+        if config.selection.is_some() {
+            return Err(AppError::Validation(
+                "sync.selection_requires_selected_pull".into(),
+            ));
+        }
         let assessment = assess_preparation(config, snapshot);
         assessment.batch.ok_or_else(|| {
             blocked_assessment_error(
@@ -1928,16 +2705,267 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
         })
     }
 
+    fn prepare_selected_pull(
+        &self,
+        config: &MappingConfigDocument,
+        input: &SelectedPullSnapshot,
+    ) -> Result<Self::Batch, AppError> {
+        if !input.matches(config) {
+            return Err(AppError::Validation(
+                "sync.selection_mapping_mismatch".into(),
+            ));
+        }
+        if config.absence_policy.removes_source_owned_units() {
+            return Err(AppError::Validation(
+                "sync.selection_requires_non_destructive_policy".into(),
+            ));
+        }
+        config.target_sync_request().ensure_supported()?;
+        let assessment = assess_preparation_with_evidence(
+            config,
+            input.snapshot(),
+            None,
+            SyncScope::Snapshot,
+            true,
+        );
+        let mut batch = assessment.batch.ok_or_else(|| {
+            blocked_assessment_error(
+                "inventory_preflight:preparation_blocked",
+                &assessment.findings,
+                assessment.analysis_complete,
+            )
+        })?;
+        batch.selection = Some(SelectedPullPlan {
+            mapping: config.reference,
+            provider_id: config.source_provider_id,
+            stats: input.stats(),
+            evidence: input.source_evidence().cloned(),
+            plan_digest: None,
+        });
+        Ok(batch)
+    }
+
+    async fn preview_selected_pull(&self, batch: &mut Self::Batch) -> Result<(), AppError> {
+        let selection = batch
+            .selection
+            .as_mut()
+            .ok_or_else(|| AppError::Validation("sync.selection_required".into()))?;
+        selection.plan_digest = None;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+        let analysis = plan_prewrite(batch, &mut transaction).await?;
+        let planned = analysis.planned.ok_or_else(|| {
+            blocked_assessment_error(
+                "inventory_preflight:target_graph_blocked",
+                &analysis.findings,
+                analysis.complete,
+            )
+        })?;
+        let digest = resolved_plan_digest(batch, &planned)?;
+        transaction.rollback().await?;
+        batch
+            .selection
+            .as_mut()
+            .expect("selected batch")
+            .plan_digest = Some(digest);
+        Ok(())
+    }
+
     async fn commit_pull(&self, commit: CommitPull<Self::Batch>) -> Result<SyncJob, AppError> {
         let CommitPull {
-            mut job,
+            job,
             batch,
+            traversal,
             authorisation,
+            completion_actor,
         } = commit;
-        let mut transaction =
-            begin_provider_transaction(&self.pool, batch.source_provider_id).await?;
+        let domain_id = batch.source_domain_id;
+        let mut transaction = begin_domain_transaction(&self.pool, domain_id).await?;
+        // The public runner owns this transaction, so it also owns the mutation
+        // provenance every native write in it requires; the live siblings do the
+        // same before their first write.
+        InventoryMutationContext::internal(InternalMutationOrigin::SnapshotRun(job.id))?
+            .scope(write_transaction::initialize(&mut transaction))
+            .await?;
+        let (job, pending) = self
+            .commit_pull_locked(
+                &mut transaction,
+                job,
+                batch,
+                traversal,
+                authorisation.as_ref(),
+            )
+            .await?;
+        // Roll back the receipt with the snapshot if the final checks deny.
+        if let Some(actor) = completion_actor {
+            let receipt = pull_completed_event(&job, actor, domain_id)?;
+            insert_audit_event(&mut *transaction, &receipt).await?;
+        }
+        pending
+            .finalize(&mut transaction, authorisation.as_ref())
+            .await?;
+        authorisation.as_ref().ensure_owned().await?;
+        transaction.commit().await.map_err(|error| {
+            AppError::Database(format!("Failed to commit the sync transaction: {error}"))
+        })?;
+        Ok(job)
+    }
+}
 
+fn pull_completed_event(
+    job: &SyncJob,
+    actor: SourcePullActor,
+    domain_id: Uuid,
+) -> Result<AuditEvent, AppError> {
+    AuditEvent {
+        id: Uuid::now_v7(),
+        event_type: "sync.pull.completed".into(),
+        actor_id: Some(actor.service_principal_id),
+        actor_kind: "service_principal".into(),
+        target_type: Some(SYNC_JOB_AUDIT_TARGET_TYPE.into()),
+        target_id: Some(job.id),
+        metadata: serde_json::json!({
+            "provider_id": job.provider_id,
+            "domain_id": domain_id,
+            "mapping_version": job.mapping_version,
+        }),
+        created_at: chrono::Utc::now(),
+    }
+    .with_context(AuditContext {
+        outcome: AuditOutcome::Succeeded,
+        emitter: Some(AuditEmitter {
+            kind: AuditEmitterKind::Worker,
+            id: None,
+        }),
+        ..Default::default()
+    })
+}
+
+/// The receipts one commit prepared but must not finalize itself.
+///
+/// The caller owns the last awaits before `COMMIT` (the live journal
+/// acknowledgement, the outbound enqueue), and `ensure_owned` rechecks only the
+/// lease and generic Execute Inventory. A typed mutation or attached-reference
+/// Read grant revoked during those waits is caught only by replaying these
+/// receipts there, so the commit hands them back instead of deciding early.
+pub(super) struct PendingFinalAuthorization {
+    planned: Vec<PlannedRow>,
+    attached: selector_references::AttachedReferences,
+    references: template_validation::AdmittedReferenceReceipt,
+    component_mutations: template_validation::ComponentMutationReceipt,
+    admitted_mutations: template_validation::AdmittedMutationReceipt,
+    removals: Option<Vec<reconciliation::RemovalAuthority>>,
+    source_domain_id: Uuid,
+}
+
+impl PendingFinalAuthorization {
+    /// Replay the retained range decisions and every owned receipt once, at the
+    /// caller's last point before commit.
+    pub(super) async fn finalize(
+        self,
+        transaction: &mut Transaction<'_, Postgres>,
+        authorisation: &dyn InventoryCommitAuthorisation,
+    ) -> Result<(), AppError> {
+        authorisation.lock_commit_inputs(transaction).await?;
+        if let Some(removals) = self.removals {
+            reconciliation::recheck_authority(authorisation, &removals).await?;
+        }
+        selector_references::recheck(&mut *transaction, &self.attached, authorisation).await?;
+        template_validation::validate(
+            transaction,
+            &self.planned,
+            self.source_domain_id,
+            authorisation,
+        )
+        .await?;
+        template_validation::authorize_final_admitted_references(
+            &mut *transaction,
+            self.references,
+            self.source_domain_id,
+            authorisation,
+        )
+        .await?;
+        template_validation::authorize_final_component_mutations(
+            &mut *transaction,
+            self.component_mutations,
+            self.source_domain_id,
+            authorisation,
+        )
+        .await?;
+        template_validation::authorize_final_admitted_mutations(
+            &mut *transaction,
+            self.admitted_mutations,
+            self.source_domain_id,
+            authorisation,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl LocalInventoryCatalog {
+    /// Commit one prepared batch inside the caller's transaction. The caller owns
+    /// the commit boundary so an inbound journal acknowledgement can join the
+    /// same native effect.
+    pub(super) async fn commit_pull_locked(
+        &self,
+        mut transaction: &mut Transaction<'_, Postgres>,
+        mut job: SyncJob,
+        batch: LocalInventoryBatch,
+        traversal: Option<TraversalReceipt>,
+        authorisation: &dyn InventoryCommitAuthorisation,
+    ) -> Result<(SyncJob, PendingFinalAuthorization), AppError> {
         authorisation.ensure_owned().await?;
+        if let Some(selection) = &batch.selection {
+            if traversal.is_some()
+                || job.provider_id != selection.provider_id
+                || crate::contexts::sync::domain::MappingRef::parse(&job.mapping_version)?
+                    != selection.mapping
+            {
+                return Err(AppError::Validation("sync.selection_job_mismatch".into()));
+            }
+            match (&self.generation_authority, &selection.evidence) {
+                (Some(authority), Some(evidence)) => {
+                    if evidence.binding().provider_id != selection.provider_id {
+                        return Err(AppError::Validation(
+                            "sync.selection_source_mismatch".into(),
+                        ));
+                    }
+                    authority
+                        .revalidate(&mut transaction, evidence.binding())
+                        .await?;
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(AppError::Validation(
+                        "sync.selection_source_authority_missing".into(),
+                    ));
+                }
+                (None, None) => {}
+            }
+            let mapping = crate::contexts::sync::infrastructure::persistence::SqlxMappingConfigurationRepository::lock_document(&mut transaction, selection.mapping).await?
+                .ok_or_else(|| AppError::Conflict("sync.selection_mapping_missing".into()))?;
+            if mapping.status != crate::contexts::sync::domain::MappingConfigurationStatus::Active
+                || mapping.source_provider_id != selection.provider_id
+                || mapping.source_domain_id != batch.source_domain_id
+                || mapping.selection.is_none()
+                || mapping.content_digest() != batch.mapping_digest
+                || mapping.absence_policy.removes_source_owned_units()
+            {
+                return Err(AppError::Conflict("sync.selection_mapping_changed".into()));
+            }
+            let provider_type: String =
+                sqlx::query_scalar("SELECT provider_type FROM sync_provider WHERE id=$1")
+                    .bind(selection.provider_id)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+            if provider_type != "netbox" {
+                return Err(AppError::Validation(
+                    "sync.selection_native_netbox_only".into(),
+                ));
+            }
+        }
         if let Some(generation) = &batch.generation {
             if job.provider_id != generation.binding.provider_id
                 || crate::contexts::sync::domain::MappingRef::parse(&job.mapping_version)?
@@ -1950,6 +2978,39 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
             self.revalidate_generation(&mut transaction, generation)
                 .await?;
         }
+        if batch.selection.is_none()
+            && batch.scope == SyncScope::Snapshot
+            && traversal.is_some()
+            && batch.generation.is_none()
+        {
+            let reference = crate::contexts::sync::domain::MappingRef::parse(&job.mapping_version)?;
+            let mapping = crate::contexts::sync::infrastructure::persistence::SqlxMappingConfigurationRepository::lock_document(&mut transaction, reference).await?
+                .ok_or_else(|| AppError::Conflict("sync.pull_mapping_missing".into()))?;
+            if mapping.status != crate::contexts::sync::domain::MappingConfigurationStatus::Active
+                || mapping.source_provider_id != job.provider_id
+                || mapping.source_domain_id != batch.source_domain_id
+                || mapping.selection.is_some()
+                || mapping.content_digest() != batch.mapping_digest
+            {
+                return Err(AppError::Conflict("sync.pull_mapping_changed".into()));
+            }
+        }
+        // The job identifies a transport; only its durable domain may scope the batch.
+        let job_domain_id =
+            sqlx::query_scalar::<_, Uuid>("SELECT domain_id FROM sync_provider WHERE id=$1")
+                .bind(job.provider_id)
+                .fetch_optional(&mut **transaction)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Conflict("inventory_ownership:provider_mismatch".into())
+                })?;
+        if job_domain_id != batch.source_domain_id {
+            return Err(AppError::Conflict(
+                "inventory_ownership:provider_mismatch".into(),
+            ));
+        }
+        let source_snapshot = batch.scope == SyncScope::Snapshot && batch.selection.is_none();
+        let existing_only = batch.scope == SyncScope::ReconciledFields || batch.selection.is_some();
         if batch
             .rows
             .iter()
@@ -1963,7 +3024,7 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
         // Match native Tag -> graph -> resource ordering before either occurs;
         // retain the graph lock through commit, including omitted-side movers
         // and endpoints not yet attached to a selected Cable at observation time.
-        if batch.source_snapshot
+        if source_snapshot
             || batch
                 .rows
                 .iter()
@@ -1971,7 +3032,7 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
         {
             lock_hardware_graph(&mut transaction).await?;
         }
-        if batch.source_snapshot {
+        if source_snapshot {
             transfer_fence::lock_observation_tables(&mut transaction).await?;
             ownership::lock_proofs(&mut transaction, &batch.rows).await?;
         }
@@ -1983,7 +3044,30 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
                 analysis.complete,
             )
         })?;
-        let source_selected = if batch.source_snapshot {
+        if let Some(selection) = &batch.selection {
+            let expected = selection
+                .plan_digest
+                .as_ref()
+                .ok_or_else(|| AppError::Validation("sync.selection_preview_required".into()))?;
+            if &resolved_plan_digest(&batch, &planned)? != expected {
+                return Err(AppError::Conflict("sync.selection_plan_changed".into()));
+            }
+        }
+        if existing_only {
+            for row in &planned {
+                let identity = InventoryIdentity {
+                    domain_id: batch.source_domain_id,
+                    entity: row.entity,
+                    external_id: row.external_id.clone(),
+                };
+                if find_binding(&mut transaction, &identity).await? != Some(row.local_id) {
+                    return Err(AppError::Conflict(
+                        "live_reconciliation:binding_changed".into(),
+                    ));
+                }
+            }
+        }
+        let source_selected = if source_snapshot {
             let source_selected = planned.clone();
             ownership::retain_memberships(&mut transaction, &mut planned).await?;
             Some(source_selected)
@@ -1999,53 +3083,75 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
             })
             .cloned()
             .collect();
+        // The selector owners are locked before the planner action and reference
+        // decisions, so a row the plan creates or updates cannot change under
+        // them, and held until commit. Bindings belong to the durable domain the
+        // batch writes, never to the transport that delivered it.
+        let owner_locks =
+            selector_references::lock_owners(&mut transaction, &planned, batch.source_domain_id)
+                .await?;
         let (_, changed_mutations) =
             transfer_change_stats(&mut transaction, &mutation_rows, 0).await?;
-        template_validation::authorize_mutations(
+        let component_mutations = template_validation::authorize_mutations(
             &mut transaction,
             &planned,
             &changed_mutations,
-            authorisation.as_ref(),
+            batch.source_domain_id,
+            authorisation,
         )
         .await?;
-        template_validation::authorize_original_admitted_references(
+        let mut admitted_references = template_validation::authorize_original_admitted_references(
             &mut transaction,
             &planned,
-            authorisation.as_ref(),
+            batch.source_domain_id,
+            authorisation,
         )
         .await?;
         let admitted_mutations = template_validation::authorize_admitted_mutations(
             &mut transaction,
             &planned,
             &changed_mutations,
-            authorisation.as_ref(),
+            batch.source_domain_id,
+            authorisation,
         )
         .await?;
         ensure_tag_scope_plan(&batch, &planned, &mut transaction).await?;
-        if job.provider_id != batch.source_provider_id {
-            return Err(AppError::Conflict(
-                "inventory_ownership:provider_mismatch".into(),
-            ));
-        }
-        let ownership_context = if batch.source_snapshot {
+        let attached_references = selector_references::authorize_attachments(
+            &mut transaction,
+            &owner_locks,
+            &planned,
+            &mut admitted_references,
+            batch.source_domain_id,
+            authorisation,
+        )
+        .await?;
+        let ownership_context = if source_snapshot {
             let mapping = crate::contexts::sync::domain::MappingRef::parse(&job.mapping_version)?;
-            let observations =
-                ownership::observe(&mut transaction, batch.source_provider_id, &planned).await?;
+            let mut observations =
+                ownership::observe(&mut transaction, batch.source_domain_id, &planned).await?;
+            observations.extend(
+                ownership::observe_selectors(
+                    &mut transaction,
+                    batch.source_domain_id,
+                    source_selected.as_deref().expect("snapshot selection"),
+                )
+                .await?,
+            );
             let junctions = ownership::observe_junctions(
                 &mut transaction,
-                batch.source_provider_id,
+                batch.source_domain_id,
                 source_selected.as_deref().expect("snapshot selection"),
             )
             .await?;
             let tags = ownership::observe_tags(
                 &mut transaction,
-                batch.source_provider_id,
+                batch.source_domain_id,
                 source_selected.as_deref().expect("snapshot selection"),
             )
             .await?;
             let cables = ownership::observe_cables(
                 &mut transaction,
-                batch.source_provider_id,
+                batch.source_domain_id,
                 source_selected.as_deref().expect("snapshot selection"),
             )
             .await?;
@@ -2055,46 +3161,46 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
         };
         let mut stats = InventoryCommitStats {
             extracted: batch.extracted_count(),
+            origin: traversal.map(|receipt| CommitOrigin::LiveTraversal { receipt }),
             ..InventoryCommitStats::default()
         };
+        if let Some(selection) = &batch.selection {
+            let mut step = SyncJobStep::new(
+                job.id,
+                "selection".to_string(),
+                serde_json::json!({ "selection": selection.stats }),
+            );
+            step.complete();
+            sync_job_repository::write_step(&mut transaction, &step).await?;
+        }
 
+        let derived_clusters = if ownership_context.is_some() {
+            ownership::observe_derived_clusters(&mut transaction, batch.source_domain_id, &planned)
+                .await?
+        } else {
+            Vec::new()
+        };
         let counter_device_owners = counters::device_owners(&mut transaction, &planned).await?;
+        let mut create_targets = admitted_mutations.create_targets();
+        create_targets.extend(component_mutations.create_targets());
         commit_planned_rows(
             &mut transaction,
-            batch.source_provider_id,
+            batch.source_domain_id,
             job.id,
             &planned,
             &mut stats,
             None,
+            &create_targets,
+            existing_only,
         )
         .await?;
 
-        // Rebuild the nested-set bookkeeping of every touched MPTT table from
-        // the whole parent graph, so hierarchy filters stay valid.
-        rebuild_touched_trees(&mut transaction, &planned).await?;
-        template_validation::validate(&mut transaction, &planned, authorisation.as_ref()).await?;
-        template_validation::authorize_final_admitted_references(
-            &mut transaction,
-            &planned,
-            authorisation.as_ref(),
-        )
-        .await?;
-        template_validation::authorize_final_admitted_mutations(
-            &mut transaction,
-            &planned,
-            admitted_mutations,
-            authorisation.as_ref(),
-        )
-        .await?;
-
-        recompute_counts(&mut transaction, &planned, &counter_device_owners).await?;
-        if let Some((mapping, observations, junctions, tags, cables)) = ownership_context {
-            ownership::attest(&mut transaction, job.id, mapping, observations).await?;
-            ownership::attest_junctions(&mut transaction, job.id, mapping, junctions).await?;
-            ownership::attest_tags(&mut transaction, job.id, mapping, tags).await?;
-            ownership::attest_cables(&mut transaction, job.id, mapping, cables).await?;
+        if let Some((mapping, ..)) = &ownership_context {
+            ownership::attest_derived_clusters(&mut transaction, job.id, mapping, derived_clusters)
+                .await?;
         }
 
+        let mut deletion_authority = Vec::new();
         // Reconcile the complete observation against the units this source
         // created. A destructive pass that cannot finish safely refuses the whole
         // pull: the rollback below covers inventory, bindings, proofs, absence
@@ -2106,13 +3212,15 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
                 job_id: job.id,
                 generation: &generation.generation,
                 policy: generation.policy,
-                provider_id: batch.source_provider_id,
+                provider_id: batch.source_domain_id,
                 completed_entities: generation.coverage.completed_entities(),
                 source_selected: selected,
-                authorisation: authorisation.as_ref(),
+                source_rows: &batch.rows,
+                authorisation,
             };
             match reconciliation::reconcile(&mut transaction, &pass).await {
-                Ok(report) => {
+                Ok((report, checks)) => {
+                    deletion_authority = checks;
                     let mut step = SyncJobStep::new(
                         job.id,
                         "reconciliation".to_string(),
@@ -2127,11 +3235,8 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
                     stats.reconciliation = Some(report);
                 }
                 Err(refusal) => {
-                    transaction.rollback().await.map_err(|error| {
-                        AppError::Database(format!(
-                            "Failed to roll back a refused reconciliation: {error}"
-                        ))
-                    })?;
+                    // The caller-owned transaction is rolled back when its
+                    // owner drops it; open the report transaction separately.
                     let mut failed = job.clone();
                     failed.fail();
                     let mut failed_stats = stats.clone();
@@ -2166,6 +3271,44 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
             }
         }
 
+        // Confirmed source-owned removals precede additions; survivors retain
+        // their positions and still count towards native selector capacity.
+        let selector_creations = append_planned_selectors(&mut transaction, &planned).await?;
+        rebuild_touched_trees(&mut transaction, &planned).await?;
+        recompute_counts(&mut transaction, &planned, &counter_device_owners).await?;
+        for (external_id, expected) in &batch.vlan_counts {
+            let group = planned
+                .iter()
+                .find(|row| {
+                    row.entity == InventoryEntity::VlanGroup && &row.external_id == external_id
+                })
+                .ok_or_else(|| AppError::Validation("VLAN group count owner unavailable".into()))?;
+            let actual: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM ipam_vlan WHERE group_id=$1")
+                    .bind(group.local_id)
+                    .fetch_one(&mut **transaction)
+                    .await?;
+            if actual != *expected {
+                return Err(AppError::Validation(
+                    "VLAN group membership count mismatch".into(),
+                ));
+            }
+        }
+        if let Some((mapping, mut observations, junctions, tags, cables)) = ownership_context {
+            observations.extend(ownership::created_selectors(
+                batch.source_domain_id,
+                selector_creations,
+            )?);
+            ownership::attest(&mut transaction, job.id, mapping, observations).await?;
+            ownership::attest_junctions(&mut transaction, job.id, mapping, junctions).await?;
+            ownership::attest_tags(&mut transaction, job.id, mapping, tags).await?;
+            ownership::attest_cables(&mut transaction, job.id, mapping, cables).await?;
+        }
+        let removals = batch
+            .generation
+            .as_ref()
+            .is_some_and(|generation| generation.policy.removes_source_owned_units())
+            .then_some(deletion_authority);
         job.complete();
         stats.tag_memberships_committed = batch.tag_membership_count;
         stats.entities_extracted = batch.entities_extracted;
@@ -2187,11 +3330,20 @@ impl LocalInventoryTarget for LocalInventoryCatalog {
             self.revalidate_generation(&mut transaction, generation)
                 .await?;
         }
-        authorisation.ensure_owned().await?;
-        transaction.commit().await.map_err(|error| {
-            AppError::Database(format!("Failed to commit the sync transaction: {error}"))
-        })?;
-        Ok(updated)
+        // The typed receipts stay unconsumed until the caller's last await:
+        // nothing here decides them again.
+        Ok((
+            updated,
+            PendingFinalAuthorization {
+                planned,
+                attached: attached_references,
+                references: admitted_references,
+                component_mutations,
+                admitted_mutations,
+                removals,
+                source_domain_id: batch.source_domain_id,
+            },
+        ))
     }
 }
 
@@ -2202,7 +3354,7 @@ pub fn assess_preparation(
     config: &MappingConfigDocument,
     snapshot: &SourceSnapshot,
 ) -> PreparationAssessment<LocalInventoryBatch> {
-    assess_preparation_with_evidence(config, snapshot, None, SyncScope::Snapshot)
+    assess_preparation_with_evidence(config, snapshot, None, SyncScope::Snapshot, false)
 }
 
 /// Plan one record delivered by a provider's live event stream.
@@ -2214,7 +3366,69 @@ pub fn assess_live_preparation(
     config: &MappingConfigDocument,
     snapshot: &SourceSnapshot,
 ) -> PreparationAssessment<LocalInventoryBatch> {
-    assess_preparation_with_evidence(config, snapshot, None, SyncScope::LiveRecord)
+    assess_preparation_with_evidence(config, snapshot, None, SyncScope::LiveRecord, false)
+}
+
+/// Prepare only the fields selected by a live reconciliation decision.
+pub(super) fn assess_selected_live_preparation(
+    config: &MappingConfigDocument,
+    snapshot: &SourceSnapshot,
+    selected: &std::collections::BTreeSet<String>,
+) -> PreparationAssessment<LocalInventoryBatch> {
+    let invalid = || PreparationAssessment {
+        batch: None,
+        findings: vec![Finding::blocker(
+            FindingCode::MappingInvalid,
+            Capability::MappingValidation,
+        )],
+        analysis_complete: true,
+    };
+    let [record] = snapshot.records.as_slice() else {
+        return invalid();
+    };
+    let Some(entity) = InventoryEntity::from_source_key(record.identity.entity.as_str()) else {
+        return invalid();
+    };
+    let mappings: Vec<_> = config
+        .entity_mappings
+        .iter()
+        .filter(|mapping| {
+            mapping.enabled
+                && mapping.source_entity == entity.source_key()
+                && mapping.target_entity == entity.target_key()
+        })
+        .collect();
+    let [mapping] = mappings.as_slice() else {
+        return invalid();
+    };
+    if selected.is_empty()
+        || selected.iter().any(|source| {
+            config
+                .field_mappings
+                .iter()
+                .filter(|field| {
+                    field.entity_mapping_id == mapping.id && field.source_field == *source
+                })
+                .count()
+                != 1
+        })
+    {
+        return invalid();
+    }
+    let mut selection = config.clone();
+    selection
+        .entity_mappings
+        .retain(|entity| entity.id == mapping.id);
+    selection.field_mappings.retain(|field| {
+        field.entity_mapping_id == mapping.id && selected.contains(&field.source_field)
+    });
+    assess_preparation_with_evidence(
+        &selection,
+        snapshot,
+        None,
+        SyncScope::ReconciledFields,
+        false,
+    )
 }
 
 /// Prepare an immutable source using its verified, exact-snapshot relationship
@@ -2228,6 +3442,7 @@ pub fn assess_preparation_from_source(
         &source.snapshot(),
         source.verified_tag_relationships(),
         SyncScope::Snapshot,
+        false,
     )
 }
 
@@ -2236,9 +3451,16 @@ fn assess_preparation_with_evidence(
     snapshot: &SourceSnapshot,
     tag_evidence: Option<&VerifiedTagRelationships>,
     scope: SyncScope,
+    selected_pull: bool,
 ) -> PreparationAssessment<LocalInventoryBatch> {
     let mut findings = Vec::new();
     let mut analysis_complete = true;
+    if !selected_pull && scope == SyncScope::Snapshot && config.selection.is_some() {
+        findings.push(Finding::blocker(
+            FindingCode::RequestUnsupported,
+            Capability::MappingValidation,
+        ));
+    }
     if config
         .target_sync_request()
         .ensure_supported_for(scope)
@@ -2257,7 +3479,7 @@ fn assess_preparation_with_evidence(
     for record in &snapshot.records {
         *identity_counts
             .entry((
-                record.identity.source_provider_id,
+                record.identity.source_domain_id,
                 record.identity.entity.clone(),
                 record.identity.external_id.clone(),
             ))
@@ -2266,10 +3488,10 @@ fn assess_preparation_with_evidence(
     let mut seen = HashSet::new();
     for record in &snapshot.records {
         let before = findings.len();
-        let checked = check_record_identity(record, config.source_provider_id, &mut seen);
+        let checked = check_record_identity(record, config.source_domain_id, &mut seen);
         let identity_known = checked.is_ok()
             && identity_counts.get(&(
-                record.identity.source_provider_id,
+                record.identity.source_domain_id,
                 record.identity.entity.clone(),
                 record.identity.external_id.clone(),
             )) == Some(&1);
@@ -2281,6 +3503,13 @@ fn assess_preparation_with_evidence(
             analysis_complete = false;
             continue;
         };
+        if selected_pull && entity != InventoryEntity::VirtualMachine {
+            findings.push(
+                Finding::blocker(FindingCode::ModelUnsupported, Capability::MappingValidation)
+                    .for_record(record),
+            );
+            continue;
+        }
         if checked.is_err() {
             findings.push(
                 Finding::blocker(
@@ -2314,7 +3543,8 @@ fn assess_preparation_with_evidence(
             }
         }
         for (name, value) in &record.fields {
-            if source_value_populated(value)
+            if !selected_pull
+                && source_value_populated(value)
                 && entity.field(name).is_none()
                 && !entity
                     .source_field_disposition(name)
@@ -2367,6 +3597,32 @@ fn assess_preparation_with_evidence(
                     .copied()
             })
             .collect();
+        if selected_pull {
+            for mapping in &fields {
+                let supported = entity.field(&mapping.target_field).is_some_and(|field| {
+                    matches!(field.kind(), FieldKind::Scalar)
+                        || (field.name() == "cluster"
+                            && matches!(
+                                field.kind(),
+                                FieldKind::ForeignKey {
+                                    target: Some(InventoryEntity::Cluster)
+                                }
+                            ))
+                });
+                if !supported {
+                    let mut finding = Finding::blocker(
+                        FindingCode::FieldUnsupported,
+                        Capability::MappingValidation,
+                    )
+                    .for_record(record);
+                    finding.field_path = Some(format!(
+                        "mapping.fields.sha256:{}",
+                        digest(mapping.target_field.as_bytes())
+                    ));
+                    findings.push(finding);
+                }
+            }
+        }
         if entity == InventoryEntity::PortTemplateMapping {
             for name in [
                 "front_port_position",
@@ -2391,7 +3647,9 @@ fn assess_preparation_with_evidence(
             }
         }
         for field in entity.field_iter() {
-            if (record.fields.contains_key(field.name()) || field.absent() == Absent::Reject)
+            if !selected_pull
+                && scope != SyncScope::ReconciledFields
+                && (record.fields.contains_key(field.name()) || field.absent() == Absent::Reject)
                 && !fields
                     .iter()
                     .any(|mapping| mapping.target_field == field.name())
@@ -2405,19 +3663,23 @@ fn assess_preparation_with_evidence(
                 findings.push(finding);
             }
         }
-        let source_timestamps = match SourceTimestamps::from_record(record) {
-            Ok(timestamps) => timestamps,
-            Err(fields) => {
-                for field in fields {
-                    let mut finding = Finding::blocker(
-                        FindingCode::FieldValueInvalid,
-                        Capability::MappingValidation,
-                    )
-                    .for_record(record);
-                    finding.field_path = Some(field.into());
-                    findings.push(finding);
+        let source_timestamps = if selected_pull {
+            SourceTimestamps::default()
+        } else {
+            match SourceTimestamps::from_record(record) {
+                Ok(timestamps) => timestamps,
+                Err(fields) => {
+                    for field in fields {
+                        let mut finding = Finding::blocker(
+                            FindingCode::FieldValueInvalid,
+                            Capability::MappingValidation,
+                        )
+                        .for_record(record);
+                        finding.field_path = Some(field.into());
+                        findings.push(finding);
+                    }
+                    SourceTimestamps::default()
                 }
-                SourceTimestamps::default()
             }
         };
         let definition = if entity == InventoryEntity::CustomField {
@@ -2438,6 +3700,49 @@ fn assess_preparation_with_evidence(
         } else {
             None
         };
+        let mut bare_generic_pairs = Vec::new();
+        for spec in entity.fields() {
+            let field = entity.field(spec.name).expect("catalogue field");
+            let FieldKind::GenericReference {
+                source_type_field, ..
+            } = field.kind()
+            else {
+                continue;
+            };
+            let source_name = source_type_field
+                .strip_suffix("_type")
+                .unwrap_or(field.name());
+            let projected = record.fields.get(source_name);
+            let type_value = record.fields.get(source_type_field);
+            let raw_id = record.fields.get(&format!("{source_name}_id"));
+            let populated = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
+            let inconsistent = match projected {
+                // A bare pair is valid only if the mapped binder consumes it.
+                None => {
+                    if populated(type_value) && populated(raw_id) {
+                        bare_generic_pairs.push((
+                            field,
+                            raw_id.and_then(external_id_of),
+                            type_value.and_then(Value::as_str),
+                        ));
+                    }
+                    populated(type_value) != populated(raw_id)
+                }
+                Some(Value::Null) => populated(type_value) || populated(raw_id),
+                Some(value) => {
+                    !populated(type_value)
+                        || raw_id.is_some_and(|raw| external_id_of(raw) != external_id_of(value))
+                }
+            };
+            if inconsistent {
+                let mut finding =
+                    Finding::blocker(FindingCode::TargetRowInvalid, Capability::MappingValidation)
+                        .for_record(record);
+                finding.field_path = Some(field.name().into());
+                findings.push(finding);
+                analysis_complete = false;
+            }
+        }
         let mut columns = PreparedColumns::default();
         let sample = Value::Object(record.fields.clone());
         let mut mapped = HashSet::new();
@@ -2475,7 +3780,28 @@ fn assess_preparation_with_evidence(
                 columns.append(field_columns);
             }
         }
-        if columns.custom_fields.is_none() {
+        for (field, external_id, type_token) in bare_generic_pairs {
+            let consumed = external_id
+                .as_ref()
+                .zip(type_token)
+                .is_some_and(|(id, token)| {
+                    columns.references.iter().any(|(bound, reference)| {
+                        bound.name() == field.name()
+                            && reference.external_id == *id
+                            && reference.type_token.as_deref() == Some(token)
+                    })
+                });
+            if !consumed {
+                let mut finding =
+                    Finding::blocker(FindingCode::TargetRowInvalid, Capability::MappingValidation)
+                        .for_record(record);
+                finding.field_path = Some(field.name().into());
+                findings.push(finding);
+                analysis_complete = false;
+            }
+        }
+        if !selected_pull && scope != SyncScope::ReconciledFields && columns.custom_fields.is_none()
+        {
             match custom_fields_from_record(record) {
                 Ok(value) => columns.custom_fields = value,
                 Err(_) => {
@@ -2490,9 +3816,11 @@ fn assess_preparation_with_evidence(
             }
         }
         if identity_known {
-            facts.push(preparation_facts(
-                entity, record, &columns, &ambiguous, &failed,
-            ));
+            let mut fact = preparation_facts(entity, record, &columns, &ambiguous, &failed);
+            if (selected_pull || scope == SyncScope::ReconciledFields) && columns.tags.is_none() {
+                fact.tags_relevant = failed.contains("tags") || ambiguous.contains("tags");
+            }
+            facts.push(fact);
         } else if entity == InventoryEntity::Tag
             || record.fields.contains_key("tags")
             || columns.tags.is_some()
@@ -2510,11 +3838,16 @@ fn assess_preparation_with_evidence(
         if findings.len() == before {
             match prepared_row(
                 entity,
-                config.source_provider_id,
+                config.source_domain_id,
                 record,
                 columns,
                 definition,
                 source_timestamps,
+                if selected_pull {
+                    SyncScope::ReconciledFields
+                } else {
+                    scope
+                },
             ) {
                 Ok(row) => rows.push(row),
                 Err(_) => {
@@ -2549,24 +3882,22 @@ fn assess_preparation_with_evidence(
         }
     }
     let (cache_findings, caches_complete) =
-        source_cache_assertions::assess(snapshot, &rows, config.source_provider_id);
+        source_cache_assertions::assess(snapshot, &rows, config.source_domain_id);
     findings.extend(cache_findings);
     analysis_complete &= caches_complete;
-    let (tag_findings, tags_complete) = match tag_evidence {
-        Some(evidence) => tag_memberships::assess_with_evidence(
-            snapshot,
-            &facts,
-            config.source_provider_id,
-            Some(evidence),
-        ),
-        None => tag_memberships::assess(snapshot, &facts, config.source_provider_id),
+    let cable_sides = if selected_pull {
+        Vec::new()
+    } else {
+        let (tag_findings, tags_complete) =
+            tag_memberships::assess_with_coverage(snapshot, &facts, config, tag_evidence);
+        findings.extend(tag_findings);
+        analysis_complete &= tags_complete;
+        let (interface_findings, interfaces_complete, cable_sides) =
+            interface_graph::assess(snapshot, config.source_domain_id, &mut rows);
+        findings.extend(interface_findings);
+        analysis_complete &= interfaces_complete;
+        cable_sides
     };
-    findings.extend(tag_findings);
-    analysis_complete &= tags_complete;
-    let (interface_findings, interfaces_complete, cable_sides) =
-        interface_graph::assess(snapshot, config.source_provider_id, &mut rows);
-    findings.extend(interface_findings);
-    analysis_complete &= interfaces_complete;
     let generation = match snapshot.coverage.as_ref().and_then(|coverage| {
         coverage
             .generation_binding()
@@ -2622,8 +3953,8 @@ fn assess_preparation_with_evidence(
         .iter()
         .any(|finding| finding.severity == Severity::Blocker))
     .then(|| LocalInventoryBatch {
-        source_provider_id: config.source_provider_id,
-        source_snapshot: matches!(scope, SyncScope::Snapshot),
+        source_domain_id: config.source_domain_id,
+        scope,
         coverage: snapshot
             .coverage
             .as_ref()
@@ -2651,9 +3982,25 @@ fn assess_preparation_with_evidence(
         generation,
         rows,
         extracted_count: snapshot.records.len() as u64,
-        tag_membership_count: count_tag_memberships(snapshot, tag_evidence),
+        tag_membership_count: tag_memberships::count(snapshot, tag_evidence, config),
         entities_extracted: count_entities_extracted(snapshot),
         cable_sides,
+        vlan_counts: snapshot
+            .records
+            .iter()
+            .filter(|record| {
+                record.identity.source_domain_id == config.source_domain_id
+                    && record.identity.entity.as_str() == InventoryEntity::VlanGroup.source_key()
+            })
+            .filter_map(|record| {
+                record
+                    .fields
+                    .get("vlan_count")
+                    .and_then(Value::as_i64)
+                    .map(|count| (record.identity.external_id.clone(), count))
+            })
+            .collect(),
+        selection: None,
     });
     PreparationAssessment {
         batch,
@@ -2804,11 +4151,11 @@ fn field_mappings_by_entity(config: &MappingConfigDocument) -> HashMap<Uuid, Vec
 /// to a different provider, or an unsupported source entity blocks the pull.
 fn check_record_identity(
     record: &SourceRecord,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     seen: &mut HashSet<(Uuid, SourceEntity, String)>,
 ) -> Result<InventoryEntity, AppError> {
     if !seen.insert((
-        record.identity.source_provider_id,
+        record.identity.source_domain_id,
         record.identity.entity.clone(),
         record.identity.external_id.clone(),
     )) {
@@ -2817,7 +4164,7 @@ fn check_record_identity(
             record.identity.entity.as_str(),
         )));
     }
-    if record.identity.source_provider_id != source_provider_id {
+    if record.identity.source_domain_id != source_domain_id {
         return Err(AppError::Validation(
             "snapshot record belongs to a different source provider".to_string(),
         ));
@@ -2853,6 +4200,7 @@ fn count_entities_extracted(snapshot: &SourceSnapshot) -> BTreeMap<String, u64> 
 }
 
 /// Count preserved membership edges without inventing source entity rows.
+#[cfg(test)]
 fn count_tag_memberships(
     snapshot: &SourceSnapshot,
     evidence: Option<&VerifiedTagRelationships>,
@@ -3037,23 +4385,196 @@ async fn assess_device_name_index(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct NaturalKeyIndex {
+    columns: Vec<String>,
+    nulls_not_distinct: bool,
+    predicate: Option<String>,
+    expression: bool,
+    name: String,
+    expression_sql: Option<String>,
+    definition: String,
+    deterministic: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TrimmedNameScope {
+    Global,
+    Parent,
+    RootApplication,
+}
+
+fn trimmed_name_index(
+    entity: InventoryEntity,
+    index: &NaturalKeyIndex,
+) -> Option<TrimmedNameScope> {
+    let (name, keys, scope, predicate, nulls) = match entity {
+        InventoryEntity::ApplicationRole => (
+            "inventory_application_role_name_unique",
+            "btrim(name)",
+            TrimmedNameScope::Global,
+            None,
+            false,
+        ),
+        InventoryEntity::Application => (
+            "inventory_application_name_unique",
+            "btrim(name)",
+            TrimmedNameScope::Global,
+            None,
+            false,
+        ),
+        InventoryEntity::AddressGroup => (
+            "inventory_address_group_name_unique",
+            "btrim(name)",
+            TrimmedNameScope::Global,
+            None,
+            false,
+        ),
+        InventoryEntity::DataflowGroup
+            if index.name == "inventory_dataflow_group_child_name_unique" =>
+        {
+            (
+                "inventory_dataflow_group_child_name_unique",
+                "parent_id, btrim(name)",
+                TrimmedNameScope::Parent,
+                Some("(parent_id IS NOT NULL)"),
+                false,
+            )
+        }
+        InventoryEntity::DataflowGroup => (
+            "inventory_dataflow_group_root_name_unique",
+            "application_id, btrim(name)",
+            TrimmedNameScope::RootApplication,
+            Some("(parent_id IS NULL)"),
+            true,
+        ),
+        _ => return None,
+    };
+    let expected_columns: &[&str] = match scope {
+        TrimmedNameScope::Global => &["__expression__"],
+        TrimmedNameScope::Parent => &["parent_id", "__expression__"],
+        TrimmedNameScope::RootApplication => &["application_id", "__expression__"],
+    };
+    let table = entity.table()?;
+    let mut definition =
+        format!("CREATE UNIQUE INDEX {name} ON public.{table} USING btree ({keys})");
+    if nulls {
+        definition.push_str(" NULLS NOT DISTINCT");
+    }
+    if let Some(predicate) = predicate {
+        definition.push_str(" WHERE ");
+        definition.push_str(predicate);
+    }
+    (index.expression
+        && index.deterministic
+        && index.name == name
+        && index.nulls_not_distinct == nulls
+        && index.predicate.as_deref() == predicate
+        && index
+            .columns
+            .iter()
+            .map(String::as_str)
+            .eq(expected_columns.iter().copied())
+        && index.definition == definition)
+        .then_some(scope)
+}
+
+async fn assess_trimmed_name_index(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &PlannedRow,
+    current: Option<&Value>,
+    index: &NaturalKeyIndex,
+    scope: TrimmedNameScope,
+    incoming: &mut BTreeMap<(String, Option<Uuid>, String), (Uuid, Finding)>,
+    findings: &mut Vec<Finding>,
+    complete: &mut bool,
+) -> Result<(), AppError> {
+    let mut finding = Finding::blocker(
+        FindingCode::AnalysisDependencyUnavailable,
+        Capability::TargetGraph,
+    );
+    finding.entity = Some(row.source_entity.clone());
+    finding.record_identity_sha256 = Some(digest(row.external_id.as_bytes()));
+    finding.field_path = Some("natural_key".into());
+    let name = effective_device_index_value(row, current, "name", false);
+    let parent = effective_device_index_value(row, current, "parent_id", true);
+    let scope_column = match scope {
+        TrimmedNameScope::Global => None,
+        TrimmedNameScope::Parent => Some("parent_id"),
+        TrimmedNameScope::RootApplication => Some("application_id"),
+    };
+    let scoped =
+        scope_column.map(|column| effective_device_index_value(row, current, column, true));
+    let parsed_scope = match scoped {
+        None | Some(Some(Value::Null)) => Some(None),
+        Some(Some(Value::String(value))) => Uuid::parse_str(&value).ok().map(Some),
+        _ => None,
+    };
+    let Some((name, scope_id)) = name.as_ref().and_then(Value::as_str).zip(parsed_scope) else {
+        findings.push(finding);
+        *complete = false;
+        return Ok(());
+    };
+    match scope {
+        TrimmedNameScope::Parent if scope_id.is_none() => return Ok(()),
+        TrimmedNameScope::RootApplication => match parent {
+            Some(Value::Null) => {}
+            Some(Value::String(value)) if Uuid::parse_str(&value).is_ok() => return Ok(()),
+            _ => {
+                findings.push(finding);
+                *complete = false;
+                return Ok(());
+            }
+        },
+        _ => {}
+    }
+    let key: String = sqlx::query_scalar("SELECT btrim($1::text)")
+        .bind(name)
+        .fetch_one(&mut **tx)
+        .await?;
+    let mut query = QueryBuilder::<Postgres>::new("SELECT EXISTS(SELECT 1 FROM ");
+    query
+        .push(row.entity.table().expect("native catalogue table"))
+        .push(" t WHERE t.id <> ")
+        .push_bind(row.local_id)
+        .push(" AND btrim(t.name) = ")
+        .push_bind(&key);
+    if let Some(column) = scope_column {
+        query
+            .push(" AND t.")
+            .push(column)
+            .push(" IS NOT DISTINCT FROM ")
+            .push_bind(scope_id);
+    }
+    if matches!(scope, TrimmedNameScope::RootApplication) {
+        query.push(" AND t.parent_id IS NULL");
+    }
+    query.push(")");
+    let conflict: bool = query.build_query_scalar().fetch_one(&mut **tx).await?;
+    finding.code = FindingCode::TargetDefinitionConflict;
+    let map_key = (index.name.clone(), scope_id, key);
+    if let Some((seen_id, seen_finding)) = incoming.get(&map_key) {
+        if *seen_id != row.local_id {
+            findings.push(seen_finding.clone());
+            findings.push(finding.clone());
+        }
+    } else {
+        incoming.insert(map_key, (row.local_id, finding.clone()));
+    }
+    if conflict {
+        findings.push(finding);
+    }
+    Ok(())
+}
+
 async fn assess_natural_key_conflicts(
     transaction: &mut Transaction<'_, Postgres>,
     planned: &[PlannedRow],
     findings: &mut Vec<Finding>,
     complete: &mut bool,
 ) -> Result<(), AppError> {
-    let mut indexes: HashMap<
-        InventoryEntity,
-        Vec<(
-            Vec<String>,
-            bool,
-            Option<String>,
-            bool,
-            String,
-            Option<String>,
-        )>,
-    > = HashMap::new();
+    let mut indexes: HashMap<InventoryEntity, Vec<NaturalKeyIndex>> = HashMap::new();
+    let mut trimmed_incoming = BTreeMap::new();
     let mut incoming =
         BTreeMap::<(String, String), (Vec<&str>, Vec<(Uuid, Value, Finding, bool)>)>::new();
     let mut device_incoming = Vec::new();
@@ -3062,10 +4583,11 @@ async fn assess_natural_key_conflicts(
             continue;
         };
         if !indexes.contains_key(&row.entity) {
-            let discovered: Vec<(Vec<String>, bool, Option<String>, bool, String, Option<String>)> = sqlx::query_as(
-                "SELECT array_agg(COALESCE(a.attname::text, '__expression__') ORDER BY k.ord), i.indnullsnotdistinct, pg_get_expr(i.indpred, i.indrelid), (i.indexprs IS NOT NULL), idx.relname::text, CASE WHEN i.indexprs IS NOT NULL THEN pg_get_indexdef(i.indexrelid, 1, false) END \
+            let discovered: Vec<NaturalKeyIndex> = sqlx::query_as(
+                "SELECT array_agg(COALESCE(a.attname::text, '__expression__') ORDER BY k.ord) AS columns, i.indnullsnotdistinct AS nulls_not_distinct, pg_get_expr(i.indpred, i.indrelid) AS predicate, (i.indexprs IS NOT NULL) AS expression, idx.relname::text AS name, CASE WHEN i.indexprs IS NOT NULL THEN pg_get_indexdef(i.indexrelid, 1, false) END AS expression_sql, pg_get_indexdef(i.indexrelid) AS definition, bool_and(COALESCE(coll.collisdeterministic,true)) AS deterministic \
                  FROM pg_index i JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum,ord) ON k.ord <= i.indnkeyatts \
-                 LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum \
+                  LEFT JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.attnum \
+                  LEFT JOIN pg_collation coll ON coll.oid=i.indcollation[(k.ord-1)::integer] \
                  JOIN pg_class idx ON idx.oid=i.indexrelid \
                  WHERE i.indrelid=to_regclass($1) AND i.indisunique AND NOT i.indisprimary \
                  GROUP BY i.indexrelid, i.indnullsnotdistinct, pg_get_expr(i.indpred, i.indrelid), (i.indexprs IS NOT NULL), idx.relname"
@@ -3081,9 +4603,30 @@ async fn assess_natural_key_conflicts(
             .build_query_scalar()
             .fetch_optional(&mut **transaction)
             .await?;
-        for (names, nulls_not_distinct, predicate, expression, index_name, expression_sql) in
-            &indexes[&row.entity]
-        {
+        for index in &indexes[&row.entity] {
+            if let Some(scope) = trimmed_name_index(row.entity, index) {
+                assess_trimmed_name_index(
+                    transaction,
+                    row,
+                    current.as_ref(),
+                    index,
+                    scope,
+                    &mut trimmed_incoming,
+                    findings,
+                    complete,
+                )
+                .await?;
+                continue;
+            }
+            let NaturalKeyIndex {
+                columns: names,
+                nulls_not_distinct,
+                predicate,
+                expression,
+                name: index_name,
+                expression_sql,
+                ..
+            } = index;
             let device_index = row.entity == InventoryEntity::Device
                 && *expression
                 && !*nulls_not_distinct
@@ -3144,6 +4687,33 @@ async fn assess_natural_key_conflicts(
                 .await?;
                 continue;
             }
+            let named_account_index = row.entity == InventoryEntity::ProviderAccount
+                && !*expression
+                && !*nulls_not_distinct
+                && index.deterministic
+                && index_name == "circuits_provideraccount_unique_provider_name"
+                && names.iter().map(String::as_str).eq(["provider_id", "name"])
+                && predicate.as_deref() == Some("(NOT ((name)::text = ''::text))")
+                && index.definition
+                    == "CREATE UNIQUE INDEX circuits_provideraccount_unique_provider_name ON public.circuits_provideraccount USING btree (provider_id, name) WHERE (NOT ((name)::text = ''::text))";
+            if named_account_index {
+                match effective_device_index_value(row, current.as_ref(), "name", false) {
+                    Some(Value::String(name)) if name.is_empty() => continue,
+                    Some(Value::String(_)) => {}
+                    _ => {
+                        let mut finding = Finding::blocker(
+                            FindingCode::AnalysisDependencyUnavailable,
+                            Capability::TargetGraph,
+                        );
+                        finding.entity = Some(row.source_entity.clone());
+                        finding.record_identity_sha256 = Some(digest(row.external_id.as_bytes()));
+                        finding.field_path = Some("natural_key".into());
+                        findings.push(finding);
+                        *complete = false;
+                        continue;
+                    }
+                }
+            }
             let root_column = match (row.entity, predicate.as_deref()) {
                 (_, Some("(parent_id IS NULL)")) => Some("parent_id"),
                 (InventoryEntity::Platform, Some("(manufacturer_id IS NULL)")) => {
@@ -3153,7 +4723,8 @@ async fn assess_natural_key_conflicts(
                 _ => None,
             };
             let root_predicate = root_column.is_some();
-            let partial_or_expression = *expression || (predicate.is_some() && !root_predicate);
+            let partial_or_expression =
+                *expression || (predicate.is_some() && !root_predicate && !named_account_index);
             if root_predicate {
                 let parent = row.columns.iter().find(|column| {
                     Some(column.column) == root_column && (current.is_none() || column.updatable)
@@ -3205,19 +4776,16 @@ async fn assess_natural_key_conflicts(
             let mut columns = Vec::new();
             let mut unknown = partial_or_expression;
             for name in names {
-                // This legacy physical column is not imported. Inserts leave it
-                // NULL; updates preserve the target value.
+                // This physical key is derived from the same final scope graph
+                // that the writer stores atomically with the cluster name.
                 if row.entity == InventoryEntity::Cluster && name == "_site_id" {
                     columns.push("_site_id");
-                    if let Some(current) = &current {
-                        if let Some(value) = current.get(name) {
-                            values.push(value.clone());
-                        } else {
+                    match effective_device_index_value(row, current.as_ref(), "_site_id", true) {
+                        Some(value) => values.push(value),
+                        None => {
                             unknown = true;
                             break;
                         }
-                    } else {
-                        values.push(Value::Null);
                     }
                     continue;
                 }
@@ -3468,14 +5036,16 @@ async fn assess_tag_slug_conflicts(
 /// statistics.
 async fn commit_planned_rows(
     transaction: &mut Transaction<'_, Postgres>,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     job_id: Uuid,
     planned: &[PlannedRow],
     stats: &mut InventoryCommitStats,
     changed: Option<&HashSet<(InventoryEntity, Uuid)>>,
+    create_targets: &HashSet<(InventoryEntity, Uuid)>,
+    existing_only: bool,
 ) -> Result<(), AppError> {
     for plan in planned {
-        upsert_binding(transaction, source_provider_id, plan, job_id).await?;
+        upsert_binding(transaction, source_domain_id, plan, job_id).await?;
     }
     if let Some(changed) = changed {
         let changed_rows: Vec<_> = planned
@@ -3483,9 +5053,9 @@ async fn commit_planned_rows(
             .filter(|row| changed.contains(&(row.entity, row.local_id)))
             .cloned()
             .collect();
-        apply_planned_rows(transaction, &changed_rows).await?;
+        apply_planned_rows(transaction, &changed_rows, create_targets, existing_only).await?;
     } else {
-        apply_planned_rows(transaction, planned).await?;
+        apply_planned_rows(transaction, planned, create_targets, existing_only).await?;
     }
     refresh_scope_caches(transaction, planned).await?;
     for plan in planned {
@@ -3540,6 +5110,20 @@ async fn refresh_scope_caches(
             .push_bind(ids).push(") AND (").push(different).push(")");
         query.build().execute(&mut **transaction).await?;
     }
+    let ids_for = |entity| {
+        planned
+            .iter()
+            .filter(|row| row.entity == entity)
+            .map(|row| row.local_id)
+            .collect::<Vec<_>>()
+    };
+    counters::cluster_scopes(
+        transaction,
+        &ids_for(InventoryEntity::Cluster),
+        &ids_for(InventoryEntity::Location),
+        &ids_for(InventoryEntity::Site),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3555,6 +5139,8 @@ fn owns_bay_categories(entity: InventoryEntity) -> bool {
 async fn apply_planned_rows(
     transaction: &mut Transaction<'_, Postgres>,
     planned: &[PlannedRow],
+    create_targets: &HashSet<(InventoryEntity, Uuid)>,
+    existing_only: bool,
 ) -> Result<(), AppError> {
     // This owner is also used in transaction-level replay tests, without
     // commit_pull's boundary. Never acquire graph after a resource row lock;
@@ -3627,7 +5213,8 @@ async fn apply_planned_rows(
     // selected rows before reinserting their final states so position swaps are
     // atomic; bindings and omitted mapping rows are not removed.
     for row in planned.iter().filter(|row| {
-        row.entity == InventoryEntity::PortTemplateMapping
+        !existing_only
+            && row.entity == InventoryEntity::PortTemplateMapping
             && [
                 "front_port_id",
                 "rear_port_id",
@@ -3671,7 +5258,16 @@ async fn apply_planned_rows(
     // Selected owners and their complete final category sets precede missing
     // Module installations, once all referenced category rows exist.
     for plan in ordered {
-        upsert_row(transaction, plan).await?;
+        if existing_only {
+            update_planned_row(transaction, plan).await?;
+        } else {
+            upsert_row(
+                transaction,
+                plan,
+                create_targets.contains(&(plan.entity, plan.local_id)),
+            )
+            .await?;
+        }
         if plan.entity == InventoryEntity::Tag {
             // Scope is a complete set before dependent native memberships are
             // written. Deferred checks still allow selected existing uses to clear.
@@ -3713,7 +5309,6 @@ async fn apply_planned_rows(
         .filter(|plan| !owns_bay_categories(plan.entity) && plan.entity != InventoryEntity::Tag)
     {
         replace_junctions(transaction, plan).await?;
-        replace_selectors(transaction, plan).await?;
     }
     if planned
         .iter()
@@ -3894,6 +5489,7 @@ struct PreparedColumns {
     cleared: Vec<InventoryField>,
     junctions: Vec<(InventoryField, Vec<ReferenceBinding>)>,
     selectors: Vec<(InventoryField, Vec<ReferenceBinding>)>,
+    observed_removal_fields: Vec<InventoryField>,
     custom_fields: Option<serde_json::Map<String, Value>>,
     tags: Option<Vec<crate::contexts::sync::domain::SourceIdentity>>,
 }
@@ -3907,6 +5503,8 @@ impl PreparedColumns {
         self.cleared.append(&mut field.cleared);
         self.junctions.append(&mut field.junctions);
         self.selectors.append(&mut field.selectors);
+        self.observed_removal_fields
+            .append(&mut field.observed_removal_fields);
         if field.custom_fields.is_some() {
             self.custom_fields = field.custom_fields;
         }
@@ -4127,7 +5725,7 @@ fn bind_scalar_or_tags(
     if matches!(field.kind(), FieldKind::Tags) {
         columns.tags = Some(tag_references(
             context.value,
-            context.record.identity.source_provider_id,
+            context.record.identity.source_domain_id,
         )?);
     } else {
         columns
@@ -4275,11 +5873,14 @@ fn bind_mapping(
 ) -> Result<(), (FindingCode, AppError)> {
     let name = field_mapping.target_field.as_str();
     let source_entity = entity.source_key();
-    let value = evaluate_expression(
-        &field_mapping.forward_transform_json,
-        sample,
-        TransformDirection::Forward,
-    )
+    let field = entity.field(name);
+    let expression = &field_mapping.forward_transform_json;
+    let (value, inputs_observed) = if field.is_some_and(reconciliation::uses_source_inputs) {
+        evaluate_forward_with_observation(expression, sample)
+    } else {
+        evaluate_expression(expression, sample, TransformDirection::Forward)
+            .map(|value| (value, false))
+    }
     .map_err(|error| (FindingCode::ExpressionInvalid, error))?;
     if name == "custom_fields" {
         if let Some(mapped) = mapped_custom_fields_value(record, field_mapping, &value)
@@ -4289,7 +5890,7 @@ fn bind_mapping(
         }
         return Ok(());
     }
-    let field = entity.field(name).ok_or_else(|| {
+    let field = field.ok_or_else(|| {
         (
             FindingCode::MappingInvalid,
             AppError::Validation("inventory_preflight:target_field_invalid".into()),
@@ -4307,16 +5908,21 @@ fn bind_mapping(
     } else {
         bind_present_value(columns, field, &context)
     }
-    .map_err(|error| (FindingCode::FieldValueInvalid, error))
+    .map_err(|error| (FindingCode::FieldValueInvalid, error))?;
+    if inputs_observed {
+        columns.observed_removal_fields.push(field);
+    }
+    Ok(())
 }
 
 fn prepared_row(
     entity: InventoryEntity,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     record: &SourceRecord,
     mut columns: PreparedColumns,
     prepared_definition: Option<CustomFieldDefinition>,
     source_timestamps: SourceTimestamps,
+    scope: SyncScope,
 ) -> Result<PreparedRow, AppError> {
     if let Some(definition) = &prepared_definition {
         // Definition validation and the SQL writer must see the same mapped
@@ -4366,12 +5972,12 @@ fn prepared_row(
     }
     let source_entity = entity.source_key().to_string();
     let local_id = derive_local_id(
-        source_provider_id,
+        source_domain_id,
         &source_entity,
         &record.identity.external_id,
         &entity.target_key(),
     );
-    if columns.custom_fields.is_none() {
+    if scope != SyncScope::ReconciledFields && columns.custom_fields.is_none() {
         columns.custom_fields = custom_fields_from_record(record)?;
     }
     Ok(PreparedRow {
@@ -4385,6 +5991,7 @@ fn prepared_row(
         cleared: columns.cleared,
         junctions: columns.junctions,
         selectors: columns.selectors,
+        observed_removal_fields: columns.observed_removal_fields,
         custom_fields: columns.custom_fields,
         prepared_definition,
         tags: columns.tags,
@@ -4395,7 +6002,7 @@ fn prepared_row(
 #[cfg(test)]
 fn prepare_row(
     entity: InventoryEntity,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     record: &SourceRecord,
     fields: &[&FieldMapping],
 ) -> Result<PreparedRow, AppError> {
@@ -4413,11 +6020,12 @@ fn prepare_row(
         .map_err(|_| AppError::Validation("Invalid source timestamps".into()))?;
     prepared_row(
         entity,
-        source_provider_id,
+        source_domain_id,
         record,
         columns,
         definition,
         source_timestamps,
+        SyncScope::Snapshot,
     )
 }
 
@@ -4567,7 +6175,7 @@ fn resolved_plan_digest(
         }));
     }
     let plan = serde_json::json!({
-        "provider_id": batch.source_provider_id,
+        "domain_id": batch.source_domain_id,
         "extracted_count": batch.extracted_count,
         "tag_membership_count": batch.tag_membership_count,
         "entities_extracted": batch.entities_extracted,
@@ -4676,10 +6284,10 @@ struct BindingContext {
 
 async fn load_bindings(
     transaction: &mut Transaction<'_, Postgres>,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
 ) -> Result<BindingContext, AppError> {
-    let rows = sqlx::query("SELECT source_entity, external_id, local_id, target_entity FROM sync_inventory_binding WHERE source_provider_id=$1 ORDER BY source_entity, external_id, target_entity")
-        .bind(source_provider_id).fetch_all(&mut **transaction).await?;
+    let rows = sqlx::query("SELECT source_entity, external_id, local_id, target_entity FROM sync_inventory_binding WHERE domain_id=$1 ORDER BY source_entity, external_id, target_entity")
+        .bind(source_domain_id).fetch_all(&mut **transaction).await?;
     let mut context = BindingContext {
         valid: HashMap::new(),
         invalid_keys: HashSet::new(),
@@ -5229,6 +6837,7 @@ async fn load_custom_field_definition(
             AppError::Database(format!("custom field '{name}' has an invalid filter_logic"))
         })?,
         object_types: Vec::new(),
+        applicability: Default::default(),
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     };
@@ -5323,6 +6932,7 @@ fn validate_source_custom_field(record: &SourceRecord) -> Result<CustomFieldDefi
             .and_then(|value| FilterLogic::parse(&value))
             .unwrap_or(FilterLogic::Loose),
         object_types: Vec::new(),
+        applicability: Default::default(),
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -5350,6 +6960,23 @@ async fn plan_row(
         columns.push(PlannedColumn {
             column: field.column(),
             value: ColumnValue::Scalar(field.sql_type(), value.clone()),
+            updatable: true,
+        });
+    }
+    if row.entity == InventoryEntity::VlanGroup {
+        let field = row
+            .entity
+            .field("vid_ranges")
+            .expect("VLAN range catalogue");
+        let Some(InventoryValue::Json { value }) = row.scalars.get(&field) else {
+            return Err(AppError::Validation(
+                "VLAN group ranges are required".into(),
+            ));
+        };
+        let (_, count) = vlan_ranges(value)?;
+        columns.push(PlannedColumn {
+            column: "_total_vlan_ids",
+            value: ColumnValue::Scalar(PgType::BigInt, InventoryValue::Integer { value: count }),
             updatable: true,
         });
     }
@@ -5401,12 +7028,11 @@ async fn plan_row(
     // Native optional text has no database default on several admitted models.
     // Supply its catalogue-approved empty INSERT value without overwriting an
     // omitted UPDATE attribute. PostgreSQL checks NOT NULL before ON CONFLICT.
-    for field in row.entity.field_iter().filter(|field| {
-        matches!(field.kind(), FieldKind::Scalar)
-            && !field.nullable()
-            && field.spec().default.is_none()
-            && field.absent() == Absent::EmptyText
-    }) {
+    for field in row
+        .entity
+        .field_iter()
+        .filter(|field| field.supplies_empty_text_on_insert())
+    {
         if !columns.iter().any(|column| column.column == field.column()) {
             columns.push(PlannedColumn {
                 column: field.column(),
@@ -5629,7 +7255,7 @@ fn apply_custom_field_data(columns: &mut Vec<PlannedColumn>, merged: Option<Valu
 
 async fn upsert_binding(
     transaction: &mut Transaction<'_, Postgres>,
-    source_provider_id: Uuid,
+    source_domain_id: Uuid,
     plan: &PlannedRow,
     job_id: Uuid,
 ) -> Result<(), AppError> {
@@ -5637,7 +7263,7 @@ async fn upsert_binding(
         transaction,
         &InventoryBinding {
             identity: InventoryIdentity {
-                provider_id: source_provider_id,
+                domain_id: source_domain_id,
                 entity: plan.entity,
                 external_id: plan.external_id.clone(),
             },
@@ -5652,6 +7278,7 @@ async fn upsert_binding(
 async fn upsert_row(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &PlannedRow,
+    insert_only: bool,
 ) -> Result<(), AppError> {
     if matches!(
         plan.entity,
@@ -5667,7 +7294,7 @@ async fn upsert_row(
             "a membership resource cannot be written as a row".to_string(),
         ));
     };
-    if plan.entity == InventoryEntity::Module {
+    if plan.entity == InventoryEntity::Module && !insert_only {
         // The INSERT guard validates a new installation even on ON CONFLICT.
         // A metadata update of an existing occupant in a now-disabled bay must
         // instead take the native UPDATE path. Replay intent above acquires
@@ -5677,9 +7304,9 @@ async fn upsert_row(
                 .bind(plan.local_id)
                 .fetch_optional(&mut **transaction)
                 .await
-                .map_err(crate::errors::classify_sqlx_error_owned)?;
+                .map_err(piping_inventory_domain::errors::classify_sqlx_error_owned)?;
         if existing.is_some() {
-            return update_existing_module(transaction, plan).await;
+            return update_planned_row(transaction, plan).await;
         }
     }
     let mut builder: QueryBuilder<Postgres> = QueryBuilder::new("INSERT INTO ");
@@ -5699,7 +7326,7 @@ async fn upsert_row(
         push_column_value(&mut builder, &column.value)?;
     }
     builder.push(")");
-    if plan.entity != InventoryEntity::Module {
+    if plan.entity != InventoryEntity::Module && !insert_only {
         if updatable.is_empty() {
             builder.push(" ON CONFLICT (id) DO NOTHING");
         } else {
@@ -5731,31 +7358,57 @@ async fn upsert_row(
         .build()
         .execute(&mut **transaction)
         .await
-        .map_err(crate::errors::classify_sqlx_error_owned)?;
+        .map_err(piping_inventory_domain::errors::classify_sqlx_error_owned)?;
     Ok(())
 }
 
-async fn update_existing_module(
+async fn update_planned_row(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &PlannedRow,
 ) -> Result<(), AppError> {
-    let Some(mut builder) = module_update_query(plan)? else {
+    let table = plan.entity.table().ok_or_else(|| {
+        AppError::Internal("a membership resource cannot be written as a row".into())
+    })?;
+    if matches!(
+        plan.entity,
+        InventoryEntity::Device | InventoryEntity::Module
+    ) {
+        prepare_explicit_hardware_replay(transaction).await?;
+    }
+    let mut lock = QueryBuilder::<Postgres>::new("SELECT id FROM ");
+    lock.push(table)
+        .push(" WHERE id=")
+        .push_bind(plan.local_id)
+        .push(" FOR UPDATE");
+    if lock
+        .build_query_scalar::<Uuid>()
+        .fetch_optional(&mut **transaction)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::Conflict(
+            "planned update row no longer exists".into(),
+        ));
+    }
+    let Some(mut builder) = planned_update_query(plan, table)? else {
         return Ok(());
     };
     builder
         .build()
         .execute(&mut **transaction)
         .await
-        .map_err(crate::errors::classify_sqlx_error_owned)?;
+        .map_err(piping_inventory_domain::errors::classify_sqlx_error_owned)?;
     Ok(())
 }
 
 /// Build synchronously so borrowed column iterators and predicates cannot enter
 /// the async state that the commit and webhook owners require to be Send.
-fn module_update_query<'a>(
+fn planned_update_query<'a>(
     plan: &'a PlannedRow,
+    table: &'static str,
 ) -> Result<Option<QueryBuilder<Postgres>>, AppError> {
-    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new("UPDATE dcim_module SET ");
+    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new("UPDATE ");
+    builder.push(table).push(" SET ");
     let mut assignments = 0;
     for column in &plan.columns {
         if !column.updatable {
@@ -5803,15 +7456,37 @@ async fn replace_junctions(
     Ok(())
 }
 
-/// Replace the ordered selector rows of every `FieldKind::SelectorRows` field.
-async fn replace_selectors(
+/// Preserve existing selectors and return provenance for actual new UUIDs only.
+async fn append_planned_selectors(
+    transaction: &mut Transaction<'_, Postgres>,
+    planned: &[PlannedRow],
+) -> Result<Vec<ownership::SelectorCreation>, AppError> {
+    let mut created = Vec::new();
+    for plan in planned {
+        created.extend(append_selectors(transaction, plan).await?);
+    }
+    Ok(created)
+}
+
+async fn append_selectors(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &PlannedRow,
-) -> Result<(), AppError> {
+) -> Result<Vec<ownership::SelectorCreation>, AppError> {
+    let mut created = Vec::new();
     for selectors in &plan.selectors {
-        dataflow_selectors::replace(transaction, plan.local_id, selectors).await?;
+        for id in dataflow_selectors::append(transaction, plan.local_id, selectors).await? {
+            created.push(ownership::SelectorCreation {
+                unit: crate::contexts::sync::domain::NativeUnit::selector_row(
+                    plan.entity,
+                    selectors.field_name(plan.entity)?,
+                    id,
+                )?,
+                source_entity: plan.source_entity.clone(),
+                external_id: plan.external_id.clone(),
+            });
+        }
     }
-    Ok(())
+    Ok(created)
 }
 
 async fn junction_changed(
@@ -6243,6 +7918,10 @@ fn push_scalar<'a>(
         (PgType::TextArray, InventoryValue::Json { value }) => {
             builder.push_bind(json_string_array(value)?);
         }
+        (PgType::IntRangeArray, InventoryValue::Json { value }) => {
+            let (ranges, _) = vlan_ranges(value)?;
+            builder.push_bind(ranges).push("::text[]::int4range[]");
+        }
         (PgType::IntArray, InventoryValue::Json { value }) => {
             builder.push_bind(json_int_array(value)?);
         }
@@ -6277,6 +7956,303 @@ mod captured_hardware_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_catalog_reports_required_create_mappings() {
+        let site = resource_of(InventoryEntity::Site).expect("site resource");
+        let required: HashSet<_> = site
+            .fields
+            .iter()
+            .filter(|field| field.required)
+            .map(|field| field.name.as_str())
+            .collect();
+        assert_eq!(
+            required,
+            HashSet::from([
+                "comments",
+                "description",
+                "facility",
+                "name",
+                "physical_address",
+                "shipping_address",
+                "slug",
+                "status",
+            ])
+        );
+        for (entity, name, required) in [
+            (InventoryEntity::Site, "tags", false),
+            (InventoryEntity::Site, "region", false),
+            (InventoryEntity::DeviceType, "front_image", false),
+            (InventoryEntity::DeviceType, "manufacturer", true),
+            (InventoryEntity::Tag, "object_types", false),
+        ] {
+            let field = resource_of(entity)
+                .expect("native resource")
+                .fields
+                .into_iter()
+                .find(|field| field.name == name)
+                .expect("native field");
+            assert_eq!(field.required, required, "{entity:?}::{name}");
+        }
+    }
+
+    #[test]
+    fn dataflow_port_scalars_share_native_unconstrained_and_set_semantics() {
+        for name in ["source_ports", "destination_ports"] {
+            let field = InventoryEntity::Dataflow.field(name).expect("port field");
+            assert_eq!(
+                convert_scalar(field, &json!([])).expect("empty ports"),
+                InventoryValue::Null
+            );
+            assert_eq!(
+                convert_scalar(field, &json!([443, 80, 443])).expect("port set"),
+                InventoryValue::Json {
+                    value: json!([80, 443])
+                }
+            );
+            assert!(convert_scalar(field, &json!([0])).is_err());
+            assert!(convert_scalar(field, &json!([65536])).is_err());
+        }
+    }
+
+    #[test]
+    fn dataflow_catalog_natural_keys_reject_unknown_index_semantics() {
+        let mut index = NaturalKeyIndex {
+            columns: vec!["__expression__".into()], nulls_not_distinct:false,
+            predicate:None, expression:true, name:"inventory_application_role_name_unique".into(),
+            expression_sql:Some("btrim(name)".into()),
+            definition:"CREATE UNIQUE INDEX inventory_application_role_name_unique ON public.inventory_application_role USING btree (btrim(name))".into(),
+            deterministic:true,
+        };
+        assert!(trimmed_name_index(InventoryEntity::ApplicationRole, &index).is_some());
+        index.deterministic = false;
+        assert!(trimmed_name_index(InventoryEntity::ApplicationRole, &index).is_none());
+        index.deterministic = true;
+        index.nulls_not_distinct = true;
+        assert!(trimmed_name_index(InventoryEntity::ApplicationRole, &index).is_none());
+        index.nulls_not_distinct = false;
+        index.predicate = Some("(name IS NOT NULL)".into());
+        assert!(trimmed_name_index(InventoryEntity::ApplicationRole, &index).is_none());
+        index.predicate = None;
+        index.definition = index.definition.replace("btrim(name)", "lower(name)");
+        assert!(trimmed_name_index(InventoryEntity::ApplicationRole, &index).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL with integrated migrations"]
+    async fn dataflow_catalog_natural_keys_use_native_trim_scopes_and_nulls()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pool = PgPool::connect(&std::env::var("PIPING_DATABASE__URL")?).await?;
+        let mut tx = pool.begin().await?;
+        let suffix = Uuid::now_v7().simple().to_string();
+        let make = |entity: InventoryEntity,
+                    id: Uuid,
+                    name: String,
+                    parent: Option<Uuid>,
+                    application: Option<Uuid>| {
+            let mut columns = vec![PlannedColumn {
+                column: "name",
+                value: ColumnValue::Scalar(PgType::Text, InventoryValue::Text { value: name }),
+                updatable: true,
+            }];
+            if entity == InventoryEntity::DataflowGroup {
+                columns.push(PlannedColumn {
+                    column: "parent_id",
+                    value: ColumnValue::Uuid(parent),
+                    updatable: true,
+                });
+                columns.push(PlannedColumn {
+                    column: "application_id",
+                    value: ColumnValue::Uuid(application),
+                    updatable: true,
+                });
+            }
+            PlannedRow {
+                entity,
+                source_entity: entity.source_key().into(),
+                external_id: id.to_string(),
+                local_id: id,
+                source_timestamps: SourceTimestamps::default(),
+                columns,
+                reference_targets: HashMap::new(),
+                relations: vec![],
+                junctions: vec![],
+                selectors: vec![],
+            }
+        };
+        for entity in [
+            InventoryEntity::ApplicationRole,
+            InventoryEntity::Application,
+            InventoryEntity::AddressGroup,
+        ] {
+            let name = format!("trim-{suffix}-{}", entity.source_key());
+            let first = Uuid::now_v7();
+            let second = Uuid::now_v7();
+            let rows = vec![
+                make(entity, first, name.clone(), None, None),
+                make(entity, second, format!(" {name} "), None, None),
+            ];
+            let mut findings = Vec::new();
+            let mut complete = true;
+            assess_natural_key_conflicts(&mut tx, &rows, &mut findings, &mut complete).await?;
+            assert!(
+                complete
+                    && findings
+                        .iter()
+                        .all(|finding| finding.code == FindingCode::TargetDefinitionConflict),
+                "{findings:?}"
+            );
+            assert_eq!(findings.len(), 2);
+            let mut insert = QueryBuilder::<Postgres>::new("INSERT INTO ");
+            insert
+                .push(entity.table().expect("table"))
+                .push(" (id,name) VALUES (")
+                .push_bind(first)
+                .push(",")
+                .push_bind(&name)
+                .push(")");
+            insert.build().execute(&mut *tx).await?;
+            findings.clear();
+            complete = true;
+            assess_natural_key_conflicts(&mut tx, &rows[1..], &mut findings, &mut complete).await?;
+            assert!(complete && findings.len() == 1, "{findings:?}");
+            findings.clear();
+            assess_natural_key_conflicts(
+                &mut tx,
+                &[make(entity, first, format!(" {name} "), None, None)],
+                &mut findings,
+                &mut complete,
+            )
+            .await?;
+            assert!(
+                complete && findings.is_empty(),
+                "same-ID update: {findings:?}"
+            );
+        }
+        let provider = Uuid::now_v7();
+        let account_row = |name: &str, account: &str| {
+            let mut row = make(
+                InventoryEntity::ProviderAccount,
+                Uuid::now_v7(),
+                name.into(),
+                None,
+                None,
+            );
+            row.columns.push(PlannedColumn {
+                column: "provider_id",
+                value: ColumnValue::Uuid(Some(provider)),
+                updatable: true,
+            });
+            row.columns.push(PlannedColumn {
+                column: "account",
+                value: ColumnValue::Scalar(
+                    PgType::Text,
+                    InventoryValue::Text {
+                        value: account.into(),
+                    },
+                ),
+                updatable: true,
+            });
+            row
+        };
+        let rows = vec![account_row("", "account-a"), account_row("", "account-b")];
+        let mut findings = Vec::new();
+        let mut complete = true;
+        assess_natural_key_conflicts(&mut tx, &rows, &mut findings, &mut complete).await?;
+        assert!(
+            complete && findings.is_empty(),
+            "empty account names are outside named index: {findings:?}"
+        );
+        let rows = vec![
+            account_row("named", "account-a"),
+            account_row("named", "account-b"),
+        ];
+        assess_natural_key_conflicts(&mut tx, &rows, &mut findings, &mut complete).await?;
+        assert!(
+            complete
+                && findings.len() == 1
+                && findings[0].code == FindingCode::TargetDefinitionConflict,
+            "named account conflicts: {findings:?}"
+        );
+
+        let parent = Uuid::now_v7();
+        let other_parent = Uuid::now_v7();
+        let app = Uuid::now_v7();
+        let name = format!("groups-{suffix}");
+        let rows = vec![
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                name.clone(),
+                Some(parent),
+                None,
+            ),
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                format!(" {name} "),
+                Some(parent),
+                None,
+            ),
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                name.clone(),
+                Some(other_parent),
+                None,
+            ),
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                name.clone(),
+                None,
+                None,
+            ),
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                format!(" {name} "),
+                None,
+                None,
+            ),
+            make(
+                InventoryEntity::DataflowGroup,
+                Uuid::now_v7(),
+                name,
+                None,
+                Some(app),
+            ),
+        ];
+        let mut findings = Vec::new();
+        let mut complete = true;
+        assess_natural_key_conflicts(&mut tx, &rows, &mut findings, &mut complete).await?;
+        assert!(complete, "{findings:?}");
+        assert_eq!(findings.len(), 4, "{findings:?}");
+        sqlx::raw_sql("DROP INDEX inventory_application_role_name_unique; CREATE UNIQUE INDEX inventory_application_role_name_unique ON inventory_application_role(lower(name));").execute(&mut *tx).await?;
+        findings.clear();
+        assess_natural_key_conflicts(
+            &mut tx,
+            &[make(
+                InventoryEntity::ApplicationRole,
+                Uuid::now_v7(),
+                suffix,
+                None,
+                None,
+            )],
+            &mut findings,
+            &mut complete,
+        )
+        .await?;
+        assert!(
+            !complete
+                && findings
+                    .iter()
+                    .any(|finding| finding.code == FindingCode::AnalysisDependencyUnavailable),
+            "{findings:?}"
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires owned PostgreSQL fixture with integrated migrations"]
@@ -6518,6 +8494,7 @@ mod tests {
             cleared: vec![region],
             junctions: Vec::new(),
             selectors: Vec::new(),
+            observed_removal_fields: Vec::new(),
             custom_fields: Some(serde_json::Map::new()),
             prepared_definition: None,
             tags: Some(Vec::new()),
@@ -6742,8 +8719,8 @@ mod tests {
             junctions: vec![],
             selectors: Vec::new(),
         };
-        upsert_row(&mut tx, &plan).await?;
-        upsert_row(&mut tx, &plan).await?;
+        upsert_row(&mut tx, &plan, false).await?;
+        upsert_row(&mut tx, &plan, false).await?;
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM dcim_device WHERE id=$1),(SELECT COUNT(*) FROM dcim_modulebay WHERE device_id=$1),(SELECT COUNT(*) FROM dcim_coolingintake WHERE device_id=$1)").bind(device).fetch_one(&mut *tx).await?;
         tx.rollback().await?;
         assert_eq!(
@@ -6798,7 +8775,7 @@ mod tests {
         let entity = InventoryEntity::PortTemplateMapping;
         let row = prepare_row(
             entity,
-            source.identity.source_provider_id,
+            source.identity.source_domain_id,
             &source,
             &borrow(&mappings),
         )
@@ -7042,7 +9019,7 @@ mod tests {
         );
         let config = assessment_config(
             InventoryEntity::Site,
-            source.identity.source_provider_id,
+            source.identity.source_domain_id,
             &["name", "slug"],
         );
         let assessment = assess_preparation(
@@ -7076,7 +9053,7 @@ mod tests {
         );
         let config = assessment_config(
             InventoryEntity::Site,
-            source.identity.source_provider_id,
+            source.identity.source_domain_id,
             &["name", "slug"],
         );
         let assessment = assess_preparation(
@@ -7149,14 +9126,16 @@ mod tests {
         }
         MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical, 1),
             name: "synthetic".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: provider,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: chrono::Utc::now(),
             retired_at: None,
@@ -7180,7 +9159,7 @@ mod tests {
         fields: Value,
     ) -> SourceRecord {
         let mut record = record(entity.source_key(), id, fields);
-        record.identity.source_provider_id = provider;
+        record.identity.source_domain_id = provider;
         record
     }
 
@@ -7293,7 +9272,7 @@ mod tests {
         ];
         let result = prepare_row(
             InventoryEntity::CustomField,
-            source.identity.source_provider_id,
+            source.identity.source_domain_id,
             &source,
             &borrow(&mappings),
         );
@@ -7388,11 +9367,20 @@ mod tests {
             }
         }
         let bytes = serde_json::to_vec(&value).unwrap();
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).unwrap();
+        let source_domain = Uuid::now_v7();
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            source_domain,
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let bundle = directory.path().join("memberships");
         let anchor = capture.seal(&bundle).unwrap();
-        let source = ImmutableInventorySource::open(&bundle, &anchor, provider, 100).unwrap();
+        let source =
+            ImmutableInventorySource::open(&bundle, &anchor, provider, source_domain, 100).unwrap();
         let snapshot = source.snapshot();
         assert_eq!(snapshot.len(), 2);
         assert!(
@@ -7548,7 +9536,7 @@ mod tests {
                         == Some(digest(id.as_bytes()).as_str())
             }));
         }
-        snapshot.records[3].identity.source_provider_id = Uuid::from_u128(2);
+        snapshot.records[3].identity.source_domain_id = Uuid::from_u128(2);
         snapshot.records[1]
             .fields
             .insert("name".into(), json!(true));
@@ -7860,14 +9848,16 @@ mod tests {
         fields.push(literal("CANARY-private-field", json!("CANARY-private")));
         let config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical, 1),
             name: "synthetic".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: provider,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: chrono::Utc::now(),
             retired_at: None,
@@ -7942,7 +9932,7 @@ mod tests {
             ),
         ];
         for record in &mut records {
-            record.identity.source_provider_id = provider;
+            record.identity.source_domain_id = provider;
         }
         let mut snapshot = SourceSnapshot {
             coverage: None,
@@ -7998,7 +9988,7 @@ mod tests {
         let source = record("dcim.sites", "1", json!({}));
         let row = prepare_row(
             InventoryEntity::Site,
-            source.identity.source_provider_id,
+            source.identity.source_domain_id,
             &source,
             &borrow(&[
                 literal("name", json!("synthetic")),
@@ -8071,14 +10061,16 @@ mod tests {
         expression.forward_transform_json = json!({"op": "CANARY-private-expression", "args": []});
         let config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical, 1),
             name: "synthetic".into(),
             description: None,
+            source_domain_id: provider,
             source_provider_id: provider,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: chrono::Utc::now(),
             retired_at: None,
@@ -8096,15 +10088,15 @@ mod tests {
         let mut device = record(
             "dcim.devices",
             "1",
-            json!({"name": "CANARY-private-value", "owner": {"id": 1}, "cooling_method": "liquid"}),
+            json!({"name": "CANARY-private-value", "owner": {"id": 1}, "cooling_method": "liquid", "unrecognized": "CANARY-private-value"}),
         );
-        device.identity.source_provider_id = provider;
+        device.identity.source_domain_id = provider;
         let mut unknown = record(
             "dcim.unknown-things",
             "2",
             json!({"name": "CANARY-private-value"}),
         );
-        unknown.identity.source_provider_id = provider;
+        unknown.identity.source_domain_id = provider;
         let snapshot = SourceSnapshot {
             coverage: None,
             records: vec![device, unknown],
@@ -8123,8 +10115,17 @@ mod tests {
                 .iter()
                 .filter(|f| f.code == FindingCode::FieldUnsupported)
                 .count(),
-            2
+            1
         );
+        for name in ["owner", "cooling_method"] {
+            assert!(
+                first
+                    .findings
+                    .iter()
+                    .any(|f| f.code == FindingCode::FieldMappingMissing
+                        && f.field_path.as_deref() == Some(name))
+            );
+        }
         assert!(
             first
                 .findings
@@ -8199,7 +10200,7 @@ mod tests {
         let tag = &row.tags.as_ref().expect("tags")[0];
         assert_eq!(tag.external_id, "17");
         assert_eq!(tag.entity.as_str(), InventoryEntity::Tag.source_key());
-        assert_eq!(tag.source_provider_id, rec.identity.source_provider_id);
+        assert_eq!(tag.source_domain_id, rec.identity.source_domain_id);
         let name = InventoryEntity::Device.field("name").expect("name");
         assert_eq!(
             row.scalars.get(&name),
@@ -8221,6 +10222,48 @@ mod tests {
             .expect("role reference");
         assert_eq!(role.1.target, Some(InventoryEntity::DeviceRole));
         assert_eq!(role.1.external_id, "7");
+    }
+
+    #[test]
+    fn ip_address_role_choice_preserves_value_and_rejects_invalid_shape() {
+        let role = InventoryEntity::IpAddress.field("role").expect("role");
+        assert_eq!(
+            convert_scalar(role, &json!({"value": "loopback", "label": "Loopback"}))
+                .expect("choice"),
+            InventoryValue::Text {
+                value: "loopback".into()
+            }
+        );
+        assert!(convert_scalar(role, &json!({"label": "Loopback"})).is_err());
+        assert!(convert_scalar(role, &json!({"value": 7})).is_err());
+    }
+
+    #[test]
+    fn cluster_scope_preserves_typed_site_and_location_references() {
+        let provider = Uuid::now_v7();
+        for (token, target) in [
+            ("dcim.site", InventoryEntity::Site),
+            ("dcim.location", InventoryEntity::Location),
+        ] {
+            let rec = record("virtualization.clusters", "9", json!({"scope_type": token}));
+            let mappings = vec![literal("scope", json!({"id": 42}))];
+            let row = prepare_row(InventoryEntity::Cluster, provider, &rec, &borrow(&mappings))
+                .expect("typed scope");
+            let (_, reference) = row
+                .references
+                .iter()
+                .find(|(field, _)| field.name() == "scope")
+                .expect("scope reference");
+            assert_eq!(reference.target, Some(target));
+            assert_eq!(reference.type_token.as_deref(), Some(token));
+        }
+        let rec = record(
+            "virtualization.clusters",
+            "9",
+            json!({"scope_type": "dcim.device"}),
+        );
+        let mappings = vec![literal("scope", json!({"id": 42}))];
+        assert!(prepare_row(InventoryEntity::Cluster, provider, &rec, &borrow(&mappings)).is_err());
     }
 
     #[test]

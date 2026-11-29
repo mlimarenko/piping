@@ -37,6 +37,7 @@ type RunStreamFrame =
       event_type: string;
       message: string | null;
       payload: unknown;
+      server_verified_ingest?: boolean;
       created_at: string;
     }
   | {
@@ -118,7 +119,7 @@ export function usePlaybookRunStream(
       }
       const frame = parsed as RunStreamFrame;
       if (frame.type === "event") {
-        const mapped: PlaybookRunEvent = {
+        const mapped = {
           // Synthetic stable id — the list renders keyed on event_sequence.
           id: `${frame.run_id}:${frame.event_sequence}`,
           run_group_id: frame.run_group_id,
@@ -129,6 +130,7 @@ export function usePlaybookRunStream(
           event_type: frame.event_type,
           message: frame.message,
           payload: frame.payload,
+          server_verified_ingest: frame.server_verified_ingest === true,
           created_at: frame.created_at,
         };
         bySequence.current.set(frame.event_sequence, mapped);

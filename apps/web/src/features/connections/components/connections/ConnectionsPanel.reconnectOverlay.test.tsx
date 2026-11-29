@@ -27,11 +27,10 @@ function baseSession(overrides: Partial<LiveSession>): LiveSession {
     hostName: "spb-hv5",
     protocol: "rdp",
     status: "connected",
-    // A live session keeps its url/token after a drop (only `idle` clears them),
-    // so `isSessionWsConnectable` stays true and the "restoring" spinner does not
+    // A live session keeps its url after a drop (only `idle` clears it), so
+    // `isSessionWsConnectable` stays true and the "restoring" spinner does not
     // shadow the recovery overlay.
     websocketUrl: "/api/v1/ws/rdp/s",
-    token: "token",
     username: "alice",
     ...overrides,
   };
@@ -105,7 +104,7 @@ describe("ConnectionsPanel recovery overlay", () => {
   });
 
   it("keeps the Session ended overlay for a restored idle session of any protocol", () => {
-    renderPanel(baseSession({ id: "ssh-idle", protocol: "ssh", status: "idle", websocketUrl: "", token: "" }));
+    renderPanel(baseSession({ id: "ssh-idle", protocol: "ssh", status: "idle", websocketUrl: "" }));
     expect(screen.getByText("Session ended")).toBeInTheDocument();
     expect(screen.getByText("Reconnect session")).toBeInTheDocument();
   });

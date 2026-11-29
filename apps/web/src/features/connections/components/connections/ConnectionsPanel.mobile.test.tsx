@@ -15,7 +15,7 @@ vi.mock("@/features/playbooks/PlaybookTabViewer", () => ({ default: () => <p>Pla
 const props = () => ({
   mobile: true,
   sessions: [{ id: "ssh-1", hostId: "host-1", hostName: "mobile-host", protocol: "ssh" as const,
-    status: "connected" as const, websocketUrl: "/api/v1/ws/ssh/ssh-1", token: "fixture" }],
+    status: "connected" as const, websocketUrl: "/api/v1/ws/ssh/ssh-1" }],
   activeSessionId: "ssh-1", onSelectSession: vi.fn(), onCloseSession: vi.fn(),
   onCloseAllSessions: vi.fn(), onDetachSession: vi.fn(), onReconnectSession: vi.fn(),
   onSessionStatusChange: vi.fn(), expanded: true, onToggleExpand: vi.fn(),
@@ -70,7 +70,7 @@ describe("mobile session workspace", () => {
     expect(screen.queryByRole("menuitem", { name: "Details" })).not.toBeInTheDocument();
   });
 
-  it("switches sessions and playbooks without replacing retained viewers or drafts", () => {
+  it("switches sessions and playbooks without replacing retained viewers or drafts", async () => {
     const callbacks = props();
     const sessions = [...callbacks.sessions, { ...callbacks.sessions[0]!, id: "ssh-2", hostName: "second-host", websocketUrl: "/api/v1/ws/ssh/ssh-2" }];
     const tab: PlaybookTab = { id: "playbook-1", groupId: "group-1", playbookName: "Inventory update",
@@ -93,7 +93,7 @@ describe("mobile session workspace", () => {
     expect(terminal.closest("[inert]")).not.toBeNull();
     openMenu("Switch session or playbook");
     fireEvent.click(screen.getByRole("menuitemradio", { name: /Inventory update/ }));
-    expect(screen.getByText("Playbook output")).toBeInTheDocument();
+    expect(await screen.findByText("Playbook output")).toBeInTheDocument();
     expect(second).toHaveAttribute("data-active", "false");
     fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
     expect(callbacks.onClosePlaybookTab).toHaveBeenCalledExactlyOnceWith(tab.id);

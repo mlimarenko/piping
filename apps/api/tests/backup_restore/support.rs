@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use piping_backend::contexts::inventory::application::backup_service::FullBackupArchive;
+use piping_inventory_domain::inventory::application::backup_service::FullBackupArchive;
 use sqlx::PgPool;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;

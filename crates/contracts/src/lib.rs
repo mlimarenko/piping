@@ -7,7 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod ansible_connection;
 pub mod ansible_options;
+pub mod connection_timeout;
+pub mod execution_image;
+pub mod license_issuer;
+pub mod nullable_patch;
+pub mod ssh_forward;
+pub mod ssh_options;
 
 pub mod playbook_runner {
     //! Wire contract between the Piping backend and a playbook runner sidecar.
@@ -427,6 +434,10 @@ pub mod playbook_runner {
         /// Monotonic run-group dispatch attempt number, starting at one.
         pub dispatch_attempt: i32,
         /// Piping run-group ID; also used as the private data directory name.
+        /// The runner delivers it to the job sandbox as the reserved
+        /// `PIPING_RUN_GROUP_ID` environment value, so a system playbook can
+        /// scope an API write to this dispatch identity. A launch environment
+        /// or secret reference may not supply that name.
         pub run_group_id: Uuid,
         /// Scoped callback credentials, retained only by the supervisor.
         pub callbacks: SupervisorCallbacks,

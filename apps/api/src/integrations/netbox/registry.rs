@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FilterParam {
@@ -287,6 +287,58 @@ mod tests {
         assert!(descriptor.supports_operation("delete"));
         assert!(descriptor.ordering_supported);
         assert!(descriptor.filter_params.contains_key("name"));
+    }
+
+    #[test]
+    fn update_operations_follow_patch_at_the_correct_path() {
+        let array_operation = json!({
+            "requestBody": {"content": {"application/json": {
+                "schema": {"type": "array", "items": {"type": "object"}}
+            }}},
+            "responses": {"200": {"description": "updated"}}
+        });
+        for (list, detail, update, bulk_update) in [
+            (
+                json!({"get": {}, "put": array_operation}),
+                Some(json!({"patch": null})),
+                false,
+                false,
+            ),
+            (
+                json!({"get": {}, "patch": array_operation, "delete": {}}),
+                None,
+                false,
+                true,
+            ),
+            (
+                json!({"get": {}, "patch": array_operation}),
+                Some(json!({"patch": {"responses": {"200": {"description": "updated"}}}})),
+                true,
+                true,
+            ),
+        ] {
+            let mut paths = json!({"/api/dcim/sites/": list});
+            let list_only = detail.is_none();
+            if let Some(detail) = detail {
+                paths["/api/dcim/sites/{id}/"] = detail;
+            }
+            let registry = NetboxResourceRegistry::from_schema(json!({"paths": paths})).unwrap();
+            let descriptor = registry.get_descriptor("dcim.sites").unwrap();
+            assert_eq!(descriptor.supports_operation("update"), update);
+            assert_eq!(descriptor.supports_operation("bulk_update"), bulk_update);
+            if list_only {
+                assert!(descriptor.supports_operation("list"));
+                assert!(descriptor.supports_operation("bulk_delete"));
+                assert!(!descriptor.supports_operation("get"));
+                assert!(!descriptor.supports_operation("delete"));
+            }
+            let meta = registry.get_resource_meta("dcim.sites").unwrap();
+            assert_eq!(meta.operations.contains(&"update".to_string()), update);
+            assert_eq!(
+                meta.operations.contains(&"bulk_update".to_string()),
+                bulk_update
+            );
+        }
     }
 
     #[test]

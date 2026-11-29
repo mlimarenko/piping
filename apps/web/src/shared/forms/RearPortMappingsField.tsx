@@ -148,11 +148,11 @@ export default function RearPortMappingsField({
           variant="outline"
           size="sm"
           disabled={disabled || options.length === 0}
-          title={options.length === 0 ? t("inventory.resources.form.noRearPortTargets") : undefined}
           onClick={() => emit([...rows, { position: rows.length + 1, rearPortId: options[0]?.id ?? "", rearPortPosition: 1 }])}
         >
           <Plus className="h-4 w-4" /> {t("inventory.resources.form.addRearPortMapping")}
         </Button>
+        {options.length === 0 && <p className="text-xs text-muted-foreground">{t("inventory.resources.form.noRearPortTargets")}</p>}
       </div>
   );
 }

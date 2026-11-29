@@ -13,21 +13,24 @@ use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request
 use crate::api::rest::envelope_extractors::{Path, Query};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::audit::application::authorization::{
+use piping_inventory_domain::audit::application::authorization::{
     ensure_audit_collection_access, ensure_audit_event_access,
 };
-use crate::contexts::audit::domain::event_context::{
+use piping_inventory_domain::audit::domain::event_context::{
     serialized_lifecycle_states, serialized_values,
 };
-use crate::contexts::audit::domain::{
+use piping_inventory_domain::audit::domain::{
     AuditContext, AuditEvent, AuditOutcome,
     safe_projection::{project_context, project_metadata},
 };
-use crate::contexts::audit::infrastructure::persistence::{
-    AUDIT_EVENT_COLUMNS, AuditEventFilter, AuditObjectRef, AuditTargetOption, normalize_audit_type,
+use piping_inventory_domain::audit::infrastructure::persistence::{
+    AUDIT_EVENT_COLUMNS, AuditActorOption, AuditEventFilter, AuditObjectRef,
+    AuditSyncJobCandidates, AuditTargetOption, normalize_audit_type,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+
+mod visibility;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -89,10 +92,30 @@ pub struct AuditTargetLookupResponse {
     pub limit: u32,
 }
 
-/// Search recorded targets by identity and display name.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct AuditActorLookupQuery {
+    /// Search a recorded principal by identifier, channel or recorded display label.
+    pub search: Option<String>,
+    pub limit: Option<u32>,
+}
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AuditActorLookupResponse {
+    pub items: Vec<AuditActorOption>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AuditEventTypeListResponse {
+    pub items: Vec<String>,
+}
+
+/// Search recorded targets by identity and display name. Targets outside the
+/// caller's inventory scope are not suggested.
 #[utoipa::path(get, path = "/api/v1/audit/targets", tag = "audit", params(
     ("target_type" = Option<String>, Query), ("search" = Option<String>, Query), ("limit" = Option<u32>, Query)
-), responses((status = 200, body = AuditTargetLookupResponse), (status = 403, body = crate::api::rest::error_mapping::ApiErrorResponse)))]
+), responses(
+    (status = 200, description = "The recorded audit targets matching the search", body = AuditTargetLookupResponse),
+    (status = 403, description = "The audit collection access check refused the caller", body = crate::api::rest::error_mapping::ApiErrorResponse)
+))]
 pub async fn list_audit_targets(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -101,7 +124,9 @@ pub async fn list_audit_targets(
     Query(query): Query<AuditTargetLookupQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_audit_collection_access(&state, &request_context).await {
+    if let Err(error) =
+        ensure_audit_collection_access(&state.services.access_control, &request_context).await
+    {
         return handle_app_error(error);
     }
     let limit = query.limit.unwrap_or(25).clamp(1, 50);
@@ -109,10 +134,28 @@ pub async fn list_audit_targets(
         .and_then(|value| normalize_audit_type(Some(&value)))
         .filter(|value| value != "all");
     let search = normalize_optional_string(query.search);
+    let target_visibility = match visibility::resolve_audit_target_visibility(
+        &state,
+        &request_context,
+        AuditSyncJobCandidates::Targets {
+            target_type: target_type.as_deref(),
+            search: search.as_deref(),
+        },
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     match state
         .repositories
         .audit
-        .lookup_targets(target_type.as_deref(), search.as_deref(), limit)
+        .lookup_targets(
+            target_type.as_deref(),
+            search.as_deref(),
+            limit,
+            target_visibility.as_ref(),
+        )
         .await
     {
         Ok(items) => (
@@ -124,7 +167,99 @@ pub async fn list_audit_targets(
     }
 }
 
+/// Search the actor identities recorded on the audit rows this caller may read.
+/// Options come only from those rows; this is not a user directory and needs no
+/// separate directory read. A principal whose every visible event points at a
+/// hidden target is not suggested, and a recorded principal without a
+/// recoverable name falls back to its identifier instead of inventing one.
+#[utoipa::path(get, path = "/api/v1/audit/actors", tag = "audit", params(
+    ("search" = Option<String>, Query, description = "Search a recorded principal by identifier, channel or recorded display label"),
+    ("limit" = Option<u32>, Query)
+), responses(
+    (status = 200, description = "The recorded actors matching the search, limited to the caller's target visibility", body = AuditActorLookupResponse),
+    (status = 403, description = "The audit collection access check refused the caller", body = crate::api::rest::error_mapping::ApiErrorResponse)
+))]
+pub async fn list_audit_actors(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Query(query): Query<AuditActorLookupQuery>,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, auth_context, &headers);
+    if let Err(error) =
+        ensure_audit_collection_access(&state.services.access_control, &request_context).await
+    {
+        return handle_app_error(error);
+    }
+    let limit = query.limit.unwrap_or(25).clamp(1, 50);
+    let search = normalize_optional_string(query.search);
+    let target_visibility = match visibility::resolve_audit_target_visibility(
+        &state,
+        &request_context,
+        AuditSyncJobCandidates::Actors {
+            search: search.as_deref(),
+        },
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .audit
+        .lookup_actors(search.as_deref(), limit, target_visibility.as_ref())
+        .await
+    {
+        Ok(items) => (StatusCode::OK, Json(AuditActorLookupResponse { items })).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// List the event types recorded on the audit rows this caller may read. This is
+/// the action filter's own catalog, taken from the same visible set as the page
+/// and its total rather than a client-side list of current event names.
+#[utoipa::path(get, path = "/api/v1/audit/event-types", tag = "audit", responses(
+    (status = 200, description = "The recorded audit event types", body = AuditEventTypeListResponse),
+    (status = 403, description = "The audit collection access check refused the caller", body = crate::api::rest::error_mapping::ApiErrorResponse)
+))]
+pub async fn list_audit_event_types(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, auth_context, &headers);
+    if let Err(error) =
+        ensure_audit_collection_access(&state.services.access_control, &request_context).await
+    {
+        return handle_app_error(error);
+    }
+    let target_visibility = match visibility::resolve_audit_target_visibility(
+        &state,
+        &request_context,
+        AuditSyncJobCandidates::EventTypes,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .audit
+        .list_event_types(target_visibility.as_ref())
+        .await
+    {
+        Ok(items) => (StatusCode::OK, Json(AuditEventTypeListResponse { items })).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
 /// List audit events. Free-text search includes validated recorded display labels, not arbitrary metadata.
+/// Events whose recorded inventory target this caller may not read are excluded from the page, its total,
+/// its search matches and the target lookup; a direct read of one answers 404.
 #[utoipa::path(get, path = "/api/v1/audit/events", tag = "audit", params(
     ("q" = Option<String>, Query, description = "Search event type, target type, event/actor/target IDs and validated recorded actor/target display labels; other metadata is not searched"),
     ("event_type" = Option<String>, Query), ("actor_kind" = Option<String>, Query), ("actor_id" = Option<String>, Query),
@@ -133,7 +268,11 @@ pub async fn list_audit_targets(
     ("session_id" = Option<String>, Query), ("request_id" = Option<String>, Query), ("run_id" = Option<String>, Query), ("run_group_id" = Option<String>, Query),
     ("created_from" = Option<String>, Query), ("created_to" = Option<String>, Query), ("limit" = Option<u32>, Query), ("offset" = Option<u32>, Query),
     ("sort" = Option<String>, Query, description = "created_at, event_type, actor, target_type or outcome"), ("order" = Option<String>, Query)
-), responses((status = 200, body = AuditEventListResponse), (status = 400, body = crate::api::rest::error_mapping::ApiErrorResponse), (status = 403, body = crate::api::rest::error_mapping::ApiErrorResponse)))]
+), responses(
+    (status = 200, description = "Audit events matching the filter and the caller's target visibility", body = AuditEventListResponse),
+    (status = 400, description = "The audit filter is invalid", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    (status = 403, description = "The audit collection access check refused the caller", body = crate::api::rest::error_mapping::ApiErrorResponse)
+))]
 pub async fn list_audit_events(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -142,10 +281,22 @@ pub async fn list_audit_events(
     Query(query): Query<AuditEventListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_audit_collection_access(&state, &request_context).await {
+    if let Err(error) =
+        ensure_audit_collection_access(&state.services.access_control, &request_context).await
+    {
         return handle_app_error(error);
     }
-    let filter = match map_filter(&query) {
+    let mut filter = match map_filter(&query) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    filter.target_visibility = match visibility::resolve_audit_target_visibility(
+        &state,
+        &request_context,
+        AuditSyncJobCandidates::Events(&filter),
+    )
+    .await
+    {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -185,9 +336,12 @@ pub async fn list_audit_events(
         .into_response()
 }
 
-/// Read one event, authorized against its own ID before lookup.
+/// Read one event, authorized against its own ID before lookup. An event whose
+/// recorded inventory target this caller may not read is reported as missing.
 #[utoipa::path(get, path = "/api/v1/audit/events/{id}", tag = "audit", params(("id" = Uuid, Path)), responses(
-    (status = 200, body = AuditEventResponse), (status = 403, body = crate::api::rest::error_mapping::ApiErrorResponse), (status = 404, body = crate::api::rest::error_mapping::ApiErrorResponse)
+    (status = 200, description = "One audit event with its projected context and metadata", body = AuditEventResponse),
+    (status = 403, description = "Access to this audit event was refused", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    (status = 404, description = "The audit event does not exist or is not visible", body = crate::api::rest::error_mapping::ApiErrorResponse)
 ))]
 pub async fn get_audit_event(
     State(state): State<AppState>,
@@ -197,10 +351,27 @@ pub async fn get_audit_event(
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_audit_event_access(&state, &request_context, id).await {
+    if let Err(error) =
+        ensure_audit_event_access(&state.services.policy_evaluation, &request_context, id).await
+    {
         return handle_app_error(error);
     }
-    match state.services.audit_query.get_event(id).await {
+    let target_visibility = match visibility::resolve_audit_target_visibility(
+        &state,
+        &request_context,
+        AuditSyncJobCandidates::Event(id),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .services
+        .audit_query
+        .get_event(id, target_visibility.as_ref())
+        .await
+    {
         Ok(Some(event)) => {
             let labels = match state
                 .repositories
@@ -306,6 +477,7 @@ fn map_filter(query: &AuditEventListQuery) -> Result<AuditEventFilter, AppError>
             query.order.as_deref(),
             AUDIT_EVENT_COLUMNS,
         )?,
+        target_visibility: None,
     })
 }
 fn parse_optional_datetime(

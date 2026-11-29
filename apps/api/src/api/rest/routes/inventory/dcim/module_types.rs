@@ -6,32 +6,46 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::{
-    ensure_access_with_resource, ensure_inventory_collection_access,
-};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ModuleType;
-use crate::contexts::inventory::domain::dcim::module_type::UpdateModuleType;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::ModuleType;
+use piping_inventory_domain::inventory::domain::dcim::module_type::UpdateModuleType;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_type_repository::MODULE_TYPE_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     MODULE_TYPE_COLUMNS, ModuleTypeRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
     bump_host_config_cache_generation, parse_required_string, parse_uuid, push_bulk_error,
     require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 super::super::impl_inventory_custom_fields!(ModuleType, "dcim.moduletype");
+
+/// The typed Inventory row scope of one module type read. The class is coarse,
+/// so only the identity and the `dcim.moduletype` discriminator are
+/// representable.
+fn module_type_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    match policy_context.compile(MODULE_TYPE_CONTENT_TYPE, &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -56,7 +70,7 @@ pub struct ModuleTypePayload {
     pub model: String,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub module_bay_types: Option<Option<Vec<Uuid>>>,
 }
@@ -81,11 +95,14 @@ pub async fn list_module_types(
     Query(query): Query<ModuleTypeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_type_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let manufacturer_ids =
         match parse_csv_uuids(query.manufacturer_id.as_deref(), "manufacturer_id") {
             Ok(value) => value,
@@ -106,10 +123,11 @@ pub async fn list_module_types(
         .module_types
         .list_paginated(
             &manufacturer_ids,
-            crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            piping_inventory_domain::shared::list_query::search_pattern(query.search.as_deref()),
             query.limit,
             query.offset,
             sort,
+            &visibility,
         )
         .await
     {
@@ -157,25 +175,22 @@ pub async fn get_module_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_type_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let module_type_id = match parse_uuid(&id, "module_type_id") {
         Ok(id) => id,
         Err(e) => return handle_app_error(e),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{module_type_id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     match state
         .repositories
         .module_types
-        .get_by_id(module_type_id)
+        .get_visible_by_id(module_type_id, &visibility)
         .await
     {
         Ok(Some(item)) => {
@@ -206,11 +221,6 @@ pub async fn create_module_type(
     EnvelopeJson(payload): EnvelopeJson<ModuleTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
     let manufacturer_id_raw =
         match parse_required_string(&payload.manufacturer_id, "manufacturer_id") {
             Ok(value) => value,
@@ -243,26 +253,18 @@ pub async fn create_module_type(
         },
         ..Default::default()
     };
-    if let Err(error) = authorize_profile(&state, &request_context, module_type.profile_id).await {
-        return handle_app_error(error);
-    }
-    match state.repositories.module_types.create(&module_type).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .module_types
+        .create(
+            &module_type,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
+        Ok(item) => {
             bump_host_config_cache_generation(&state).await;
-            match state
-                .repositories
-                .module_types
-                .get_by_id(module_type.id)
-                .await
-            {
-                Ok(Some(item)) => {
-                    super::super::masked_inventory_response(&state, StatusCode::CREATED, item).await
-                }
-                Ok(None) => handle_app_error(AppError::NotFound(
-                    "Module type not found after create".into(),
-                )),
-                Err(error) => handle_app_error(error),
-            }
+            super::super::masked_inventory_response(&state, StatusCode::CREATED, item).await
         }
         Err(error) => handle_app_error(error),
     }
@@ -288,19 +290,15 @@ pub async fn bulk_create_module_types(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<ModuleTypePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
     };
 
-    let mut created = Vec::new();
     let mut errors = Vec::new();
+    let mut prepared = Vec::new();
+    let mut indices = Vec::new();
 
     for (index, payload) in items.into_iter().enumerate() {
         let manufacturer_id_raw =
@@ -347,28 +345,27 @@ pub async fn bulk_create_module_types(
             },
             ..Default::default()
         };
+        prepared.push(module_type);
+        indices.push(index);
+    }
 
-        if let Err(error) =
-            authorize_profile(&state, &request_context, module_type.profile_id).await
-        {
-            push_bulk_error(&mut errors, index, error);
-            continue;
-        }
-        match state.repositories.module_types.create(&module_type).await {
-            Ok(()) => match state
-                .repositories
-                .module_types
-                .get_by_id(module_type.id)
-                .await
-            {
-                Ok(Some(item)) => created.push(item),
-                Ok(None) => push_bulk_error(
-                    &mut errors,
-                    index,
-                    AppError::NotFound("Module type not found after create".into()),
-                ),
-                Err(error) => push_bulk_error(&mut errors, index, error),
-            },
+    let results = match state
+        .repositories
+        .module_types
+        .bulk_create(
+            &prepared,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
+        Ok(results) => results,
+        Err(error) => return handle_app_error(error),
+    };
+
+    let mut created = Vec::new();
+    for (index, result) in indices.into_iter().zip(results) {
+        match result {
+            Ok(item) => created.push(item),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
@@ -409,25 +406,9 @@ pub async fn update_module_type(
         Ok(id) => id,
         Err(e) => return handle_app_error(e),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{module_type_id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    if let Err(error) =
-        authorize_profile(&state, &request_context, payload.profile_id.flatten()).await
-    {
-        return handle_app_error(error);
-    }
     let outcome = match super::super::validate_and_split_custom_fields(
         &state,
-        "dcim.moduletype",
+        MODULE_TYPE_CONTENT_TYPE,
         payload.custom_fields.take(),
         false,
     )
@@ -447,7 +428,12 @@ pub async fn update_module_type(
     match state
         .repositories
         .module_types
-        .update(module_type_id, &payload, inputs)
+        .update(
+            module_type_id,
+            &payload,
+            inputs,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
         Ok(Some(module_type)) => {
@@ -457,24 +443,6 @@ pub async fn update_module_type(
         Ok(None) => handle_app_error(AppError::NotFound("Module type not found".into())),
         Err(error) => handle_app_error(error),
     }
-}
-
-async fn authorize_profile(
-    state: &AppState,
-    context: &crate::contexts::shared::request_context::RequestContext,
-    profile_id: Option<Uuid>,
-) -> Result<(), AppError> {
-    if let Some(id) = profile_id {
-        ensure_access_with_resource(
-            state,
-            context,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-    }
-    Ok(())
 }
 
 /// Delete a module type.
@@ -504,30 +472,15 @@ pub async fn delete_module_type(
         Ok(id) => id,
         Err(e) => return handle_app_error(e),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{module_type_id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     match state
         .repositories
         .module_types
-        .get_by_id(module_type_id)
+        .delete(
+            module_type_id,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Module type not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.module_types.delete(module_type_id).await {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()

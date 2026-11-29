@@ -4,7 +4,6 @@
 //! Handlers here never run SQL directly; all persistence goes through the
 //! `InterfaceRepository` and `IpAddressRepository` traits on `AppState`.
 
-use super::super::ipam::vlan_translation_policies::authorize_vlan_translation_policy;
 use axum::{
     Extension, Json,
     extract::State,
@@ -14,30 +13,88 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::{ensure_access_with_resource, ensure_inventory_collection_access};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
-use crate::api::rest::routes::inventory::association_access::{ensure_association_target_access, resolve_association_refs};
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::resolve_association_refs;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::{ObjectRef, object_ref::ObjectRefInput};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::interface_repository::InterfaceListFilter;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, RowFacets, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::{ObjectRef, object_ref::ObjectRefInput};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::interface_repository::InterfaceListFilter;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkInterfaceResult, INTERFACE_COLUMNS, IP_ADDRESS_COLUMNS, InterfaceRecord,
     InterfaceRepository, IpAddressListFilter, IpAddressRecord, IpAddressRepository, NewInterface,
     NewIpAddress, UpdateInterface, UpdateIpAddress, normalize_cidr,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
+
+const CONTENT_TYPE_IP_ADDRESS: &str = "ipam.ipaddress";
+const CONTENT_TYPE_INTERFACE: &str = "dcim.interface";
+const CONTENT_TYPE_INTERFACE_DEVICE: &str = "dcim.device";
+
+/// IP address rows persist tenant and status. A constraint naming another facet
+/// is not representable by this projection and folds to "no row".
+const IP_ADDRESS_READ_FACETS: &[Facet] = &[Facet::TenantId, Facet::Status];
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one interface read. The class is coarse, so
+/// only the identity and the `dcim.interface` discriminator are representable.
+fn interface_read_predicate(
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(CONTENT_TYPE_INTERFACE, &[])?)
+}
+
+/// The Device label scope of one interface read: the canonical association
+/// helper compiles Device `Read × Inventory` and ANDs in the
+/// `Read × CONNECTION_TARGET` ceiling the host lists apply. A caller with no
+/// Device read keeps `Never`, withholding the label only.
+async fn interface_device_label_scope(
+    state: &AppState,
+    context: &RequestContext,
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let mut host_visibility = HostVisibility::default();
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        policy_context,
+        &mut host_visibility,
+        CONTENT_TYPE_INTERFACE_DEVICE,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
+}
+
+fn ip_address_row_facets(record: &IpAddressRecord) -> RowFacets {
+    RowFacets {
+        id: record.id.to_string(),
+        tenant_id: record.tenant_id.map(|value| value.to_string()),
+        status: Some(record.status.clone()),
+        object_type: Some(CONTENT_TYPE_IP_ADDRESS.to_string()),
+        ..RowFacets::default()
+    }
+}
 
 /// Query parameters for IP address listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -103,18 +160,29 @@ pub struct IpAddressUpdatePayload {
     pub address: Option<String>,
     pub status: Option<String>,
     /// Omitted preserves the current target; null detaches the address.
-    #[serde(default, deserialize_with = "deserialize_assignment_change")]
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
     pub assigned_object: Option<Option<ObjectRefInput>>,
     pub dns_name: Option<String>,
     pub description: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
     pub tenant_id: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
     pub vrf_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct InterfaceCreatePayload {
     #[serde(flatten)]
-    pub networking: crate::contexts::inventory::domain::InterfaceNetworking,
+    pub networking: piping_inventory_domain::inventory::domain::InterfaceNetworking,
     pub device_id: String,
     pub name: String,
     #[serde(rename = "type")]
@@ -131,7 +199,7 @@ pub struct InterfaceCreatePayload {
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct InterfaceUpdatePayload {
     #[serde(flatten)]
-    pub networking: crate::contexts::inventory::domain::InterfaceNetworkingPatch,
+    pub networking: piping_inventory_domain::inventory::domain::InterfaceNetworkingPatch,
     pub name: Option<String>,
     #[serde(rename = "type")]
     pub type_: Option<String>,
@@ -141,7 +209,7 @@ pub struct InterfaceUpdatePayload {
     pub mgmt_only: Option<bool>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub wireless_link_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "super::owners::present")]
@@ -205,8 +273,10 @@ pub struct IpAddressResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct InterfaceResponse {
+    pub collected_presence:
+        Option<piping_inventory_domain::inventory::domain::collected_presence::CollectedPresence>,
     #[serde(flatten)]
-    pub networking: crate::contexts::inventory::domain::InterfaceNetworking,
+    pub networking: piping_inventory_domain::inventory::domain::InterfaceNetworking,
     pub id: Uuid,
     pub custom_fields: Option<serde_json::Value>,
     pub device_id: Option<Uuid>,
@@ -246,15 +316,6 @@ fn map_ip(record: IpAddressRecord, assigned_object: Option<ObjectRef>) -> IpAddr
         vrf_id: record.vrf_id,
         vrf_name: record.vrf_name,
     }
-}
-
-fn deserialize_assignment_change<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<ObjectRefInput>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<ObjectRefInput>::deserialize(deserializer).map(Some)
 }
 
 async fn map_ips(
@@ -299,6 +360,7 @@ async fn ip_response(
 
 fn map_interface(record: InterfaceRecord) -> InterfaceResponse {
     InterfaceResponse {
+        collected_presence: record.collected_presence,
         networking: record.networking,
         id: record.id,
         custom_fields: None,
@@ -331,8 +393,9 @@ fn map_bulk_interface_result(result: BulkInterfaceResult) -> BulkInterfaceRespon
     tag = "inventory",
     params(IpAddressListQuery),
     responses(
-        (status = 200, description = "IP addresses", body = InventoryListEnvelope<IpAddressResponse>),
+        (status = 200, description = "IP addresses; requires read access to ipam.ipaddress rows. Assigned-object labels are withheld unless the referenced object is also visible", body = InventoryListEnvelope<IpAddressResponse>),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "No applicable Inventory read grant", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_ip_addresses(
@@ -343,11 +406,19 @@ pub async fn list_ip_addresses(
     Query(query): Query<IpAddressListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_IP_ADDRESS, IP_ADDRESS_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_optional_uuid(query.device_id.clone(), "device_id") {
         Ok(value) => value,
@@ -422,6 +493,7 @@ pub async fn list_ip_addresses(
                 assigned_object_type_id,
                 tenant_id,
                 vrf_id,
+                visibility: (!visibility.is_always()).then_some(visibility),
             },
             query.limit,
             query.offset,
@@ -463,8 +535,9 @@ pub async fn list_ip_addresses(
         ("id" = String, Path, description = "IP address ID"),
     ),
     responses(
-        (status = 200, description = "IP address", body = IpAddressResponse),
+        (status = 200, description = "IP address; requires read access to the ipam.ipaddress row. A row outside the caller's predicate is reported as not found", body = IpAddressResponse),
         (status = 404, description = "IP address not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "No applicable Inventory read grant", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn get_ip_address(
@@ -474,24 +547,33 @@ pub async fn get_ip_address(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, auth_context, &headers);
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_IP_ADDRESS, IP_ADDRESS_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     match state.repositories.ip_addresses.get_by_id(id).await {
-        Ok(Some(record)) => ip_response(&state, &request_context, StatusCode::OK, record).await,
+        Ok(Some(record)) => {
+            if !visibility.matches(&ip_address_row_facets(&record)) {
+                // A row outside the caller's predicate is indistinguishable from
+                // a missing row.
+                return handle_app_error(AppError::NotFound("IP address not found".to_string()));
+            }
+            ip_response(&state, &request_context, StatusCode::OK, record).await
+        }
         Ok(None) => handle_app_error(AppError::NotFound("IP address not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -519,12 +601,6 @@ pub async fn create_ip_address(
     EnvelopeJson(payload): EnvelopeJson<IpAddressCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
-
     let normalized_address = match normalize_cidr(&payload.address) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -545,20 +621,6 @@ pub async fn create_ip_address(
         .unwrap_or("active")
         .to_string();
 
-    if let Some(target) = &payload.assigned_object {
-        if let Err(error) = ensure_association_target_access(
-            &state,
-            &request_context,
-            Action::Update,
-            &target.object_type,
-            target.object_id,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
-    }
-
     let new_ip = NewIpAddress {
         id: Uuid::now_v7(),
         address: normalized_address,
@@ -570,7 +632,12 @@ pub async fn create_ip_address(
         vrf_id,
     };
 
-    match state.repositories.ip_addresses.create(&new_ip).await {
+    match state
+        .repositories
+        .ip_addresses
+        .create(&new_ip, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(record) => ip_response(&state, &request_context, StatusCode::CREATED, record).await,
         Err(error) => handle_app_error(error),
     }
@@ -607,18 +674,6 @@ pub async fn update_ip_address(
         Err(error) => return handle_app_error(error),
     };
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-
     let address = match payload.address.as_deref() {
         Some(value) => match normalize_cidr(value) {
             Ok(normalized) => Some(normalized),
@@ -635,47 +690,14 @@ pub async fn update_ip_address(
         Err(error) => return handle_app_error(error),
     };
 
-    // Omitted references retain the persisted assignment and must not evade
-    // target authorization on an otherwise unrelated update.
+    // Omitted references retain the persisted assignment. The repository
+    // re-locks the row and authorizes both the persisted and effective target on
+    // its own transaction; this read only snapshots the compare precondition.
     let existing = match state.repositories.ip_addresses.get_by_id(id).await {
         Ok(Some(record)) => record,
         Ok(None) => return handle_app_error(AppError::NotFound("IP address not found".into())),
         Err(error) => return handle_app_error(error),
     };
-    let effective_target = match &payload.assigned_object {
-        Some(target) => target.clone(),
-        None => match existing
-            .assigned_object_type_id
-            .zip(existing.assigned_object_id)
-        {
-            Some((type_id, target_id)) => match state
-                .repositories
-                .object_ref_resolver
-                .resolve_one(type_id, target_id)
-                .await
-            {
-                Ok(target) => Some(ObjectRefInput {
-                    object_type: target.object_type,
-                    object_id: target.object_id,
-                }),
-                Err(error) => return handle_app_error(error),
-            },
-            None => None,
-        },
-    };
-    if let Some(target) = effective_target {
-        if let Err(error) = ensure_association_target_access(
-            &state,
-            &request_context,
-            Action::Update,
-            &target.object_type,
-            target.object_id,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
-    }
 
     let changes = UpdateIpAddress {
         expected_assigned_object: (
@@ -691,7 +713,16 @@ pub async fn update_ip_address(
         vrf_id,
     };
 
-    match state.repositories.ip_addresses.update(id, &changes).await {
+    match state
+        .repositories
+        .ip_addresses
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => ip_response(&state, &request_context, StatusCode::OK, record).await,
         Ok(None) => handle_app_error(AppError::NotFound("IP address not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -718,7 +749,7 @@ pub async fn update_ip_address(
 pub async fn delete_ip_address(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -726,21 +757,17 @@ pub async fn delete_ip_address(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    match state
+        .repositories
+        .ip_addresses
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.ip_addresses.delete(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -765,16 +792,19 @@ pub async fn list_interfaces(
     Query(query): Query<InterfaceListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match interface_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let device_label =
+        match interface_device_label_scope(&state, &request_context, &read_context).await {
+            Ok(value) => value,
+            Err(error) => return handle_app_error(error),
+        };
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -822,13 +852,15 @@ pub async fn list_interfaces(
                     ("rf_role", parse_csv_strings(query.rf_role.as_deref())),
                     ("cable_end", parse_csv_strings(query.cable_end.as_deref())),
                 ],
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 device_id,
                 type_: parse_csv_strings(query.type_.as_deref()),
                 enabled,
                 mgmt_only,
+                visibility: (!visibility.is_always()).then_some(visibility),
+                device_label,
             },
             query.limit,
             query.offset,
@@ -880,21 +912,29 @@ pub async fn get_interface(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match interface_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let device_label =
+        match interface_device_label_scope(&state, &request_context, &read_context).await {
+            Ok(value) => value,
+            Err(error) => return handle_app_error(error),
+        };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.interfaces.get_by_id(id).await {
+    match state
+        .repositories
+        .interfaces
+        .get_visible_by_id(id, &visibility, device_label.as_ref())
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(&state, StatusCode::OK, map_interface(record))
                 .await
@@ -927,16 +967,6 @@ pub async fn create_interface(
     EnvelopeJson(payload): EnvelopeJson<InterfaceCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let device_id = match parse_uuid(&payload.device_id, "device_id") {
         Ok(value) => value,
@@ -954,25 +984,6 @@ pub async fn create_interface(
         .unwrap_or("virtual")
         .to_string();
 
-    if let Err(error) = authorize_vlan_translation_policy(
-        &state,
-        &request_context,
-        payload.networking.vlan_translation_policy_id,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    if let Err(error) = authorize_interface_wireless_references(
-        &state,
-        &request_context,
-        payload.wireless_link_id,
-        &payload.wireless_lans,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let new_interface = NewInterface {
         networking: payload.networking,
         id: Uuid::now_v7(),
@@ -987,7 +998,15 @@ pub async fn create_interface(
         wireless_lans: payload.wireless_lans,
     };
 
-    match state.repositories.interfaces.create(&new_interface).await {
+    match state
+        .repositories
+        .interfaces
+        .create(
+            &new_interface,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => {
             super::super::masked_inventory_response(
                 &state,
@@ -1032,36 +1051,6 @@ pub async fn update_interface(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    if let Err(error) = authorize_vlan_translation_policy(
-        &state,
-        &request_context,
-        payload.networking.vlan_translation_policy_id.flatten(),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    if let Err(error) = authorize_interface_wireless_references(
-        &state,
-        &request_context,
-        payload.wireless_link_id.flatten(),
-        payload.wireless_lans.as_deref().unwrap_or_default(),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let changes = UpdateInterface {
         networking: payload.networking,
         name: payload.name,
@@ -1073,7 +1062,16 @@ pub async fn update_interface(
         wireless_link_id: payload.wireless_link_id,
         wireless_lans: payload.wireless_lans,
     };
-    match state.repositories.interfaces.update(id, &changes).await {
+    match state
+        .repositories
+        .interfaces
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(&state, StatusCode::OK, map_interface(record))
                 .await
@@ -1108,21 +1106,16 @@ pub async fn delete_interface(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.interfaces.delete(id).await {
+    match state
+        .repositories
+        .interfaces
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -1148,16 +1141,6 @@ pub async fn bulk_create_interfaces(
     EnvelopeJson(payload): EnvelopeJson<InterfaceBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -1180,25 +1163,6 @@ pub async fn bulk_create_interfaces(
             .filter(|s| !s.is_empty())
             .unwrap_or("virtual")
             .to_string();
-        if let Err(error) = authorize_vlan_translation_policy(
-            &state,
-            &request_context,
-            p.networking.vlan_translation_policy_id,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
-        if let Err(error) = authorize_interface_wireless_references(
-            &state,
-            &request_context,
-            p.wireless_link_id,
-            &p.wireless_lans,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
         items.push(NewInterface {
             networking: p.networking,
             id: Uuid::now_v7(),
@@ -1214,7 +1178,12 @@ pub async fn bulk_create_interfaces(
         });
     }
 
-    match state.repositories.interfaces.bulk_create(&items).await {
+    match state
+        .repositories
+        .interfaces
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => {
             let mut body = map_bulk_interface_result(result);
             match super::super::mask_inventory_projection_page(&state, &mut body.created).await {
@@ -1226,28 +1195,25 @@ pub async fn bulk_create_interfaces(
     }
 }
 
-async fn authorize_interface_wireless_references(
-    state: &AppState,
-    ctx: &RequestContext,
-    link: Option<Uuid>,
-    lans: &[Uuid],
-) -> Result<(), AppError> {
-    for id in link.into_iter().chain(lans.iter().copied()) {
-        ensure_access_with_resource(
-            state,
-            ctx,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod assignment_payload_tests {
     use super::{IpAddressCreatePayload, IpAddressUpdatePayload};
+
+    #[test]
+    fn tenant_and_vrf_updates_distinguish_omission_null_and_uuid() {
+        let omitted: IpAddressUpdatePayload = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.tenant_id, None);
+        assert_eq!(omitted.vrf_id, None);
+        let cleared: IpAddressUpdatePayload =
+            serde_json::from_str(r#"{"tenant_id":null,"vrf_id":null}"#).unwrap();
+        assert_eq!(cleared.tenant_id, Some(None));
+        assert_eq!(cleared.vrf_id, Some(None));
+        let id = "00000000-0000-0000-0000-000000000092";
+        let assigned: IpAddressUpdatePayload =
+            serde_json::from_value(serde_json::json!({"tenant_id":id,"vrf_id":id})).unwrap();
+        assert_eq!(assigned.tenant_id, Some(Some(id.to_owned())));
+        assert_eq!(assigned.vrf_id, Some(Some(id.to_owned())));
+    }
 
     #[test]
     fn assignment_update_distinguishes_omission_null_and_target() {

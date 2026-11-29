@@ -223,8 +223,22 @@ register("inventory/interfaces", [{
   id: "a0000000-0000-4000-8000-000000000003", name: "ether1", type: "1000base-t", enabled: true,
   device_id: "00000000-0000-4000-8001-000000000005", device_name: "edge-router-01",
 }], "Interfaces");
-register("custom-fields", []);
-register("custom-field-choice-sets", []);
+register("custom-fields", [{
+  id: "demo-cf-asset-code", name: "asset_code", label: "Asset code", field_type: "text",
+  description: "", group_name: "Assets", required: false, enforce_unique: false,
+  is_secret: false, default_value: null, weight: 100,
+  validation_minimum: null, validation_maximum: null, validation_regex: "",
+  validation_schema: null, choice_set_id: null, related_object_type_id: null,
+  related_object_filter: null, ui_visible: "always", ui_editable: "yes",
+  is_cloneable: true, search_weight: 0, filter_logic: "loose",
+  object_types: [], applicability: {}, created_at: iso(100), updated_at: iso(10),
+}]);
+register("custom-field-choice-sets", [{
+  id: "demo-cs-site-locations", name: "Site locations", description: "Physical site picker",
+  extra_choices: [{ value: "ams", label: "Amsterdam Edge" }],
+  order_alphabetically: false, choice_colors: {},
+  created_at: iso(100), updated_at: iso(10),
+}]);
 
 // ── Inventory ────────────────────────────────────────────────────────────────
 const OWNER_GROUP_ID = "a0000000-0000-4000-8000-000000000001";
@@ -260,6 +274,11 @@ register("inventory/site_groups", [
   { id: "sg-0000-0000-0000-000000000001", name: "Edge Sites", slug: "edge", status: "active" },
   { id: "sg-0000-0000-0000-000000000002", name: "Core Datacenters", slug: "core-dc", status: "active" },
 ]);
+
+register("inventory/site_types", [
+  { id: "00000000-0000-4000-8000-000000006180", name: "Datacenter", slug: "datacenter", description: "Dedicated equipment site", custom_fields: {} },
+  { id: "00000000-0000-4000-8000-000000006181", name: "Office", slug: "office", description: "Workplace site", custom_fields: {} },
+], "Site Types");
 
 const CORE_TAG_ID = "00000000-0000-4000-8000-000000009401";
 const CAMPUS_TAG_ID = "00000000-0000-4000-8000-000000009402";
@@ -527,22 +546,65 @@ register("admin/proxy-nodes", [
 register("monitoring/exporters", [
   { id: "exp-process-0000-0000-0000-000000000004", name: "Process Exporter", slug: "process", exporter_type: "prometheus", default_job: "process", default_metrics_path: "/metrics", default_port: 9256, default_scheme: "http", default_target_source: "primary_ip", enabled: true, labels: {}, created_at: iso(60 * 24 * 20), updated_at: iso(60) },
   { id: "exp-node-0000-0000-0000-000000000001", name: "Node Exporter", slug: "node", exporter_type: "node", default_job: "node", default_metrics_path: "/metrics", default_port: 9100, default_scheme: "http", default_target_source: "primary_ip", description: "Host CPU / memory / disk / network metrics", enabled: true, labels: {}, created_at: iso(60 * 24 * 20), updated_at: iso(60 * 24 * 2) },
-  { id: "exp-bbox-0000-0000-0000-000000000002", name: "Blackbox Exporter", slug: "blackbox", exporter_type: "blackbox", default_job: "blackbox", default_metrics_path: "/probe", default_port: 9115, default_scheme: "http", default_target_source: "primary_ip", description: "ICMP / TCP / HTTP probes", enabled: true, labels: {}, created_at: iso(60 * 24 * 18), updated_at: iso(60 * 24) },
   { id: "exp-snmp-0000-0000-0000-000000000003", name: "SNMP Exporter", slug: "snmp", exporter_type: "snmp", default_job: "snmp", default_metrics_path: "/snmp", default_port: 9116, default_scheme: "http", default_target_source: "primary_ip", description: "Network device metrics over SNMP", enabled: false, labels: {}, created_at: iso(60 * 24 * 10), updated_at: iso(60 * 24 * 3) },
+  { id: "exp-istio-0000-0000-0000-000000000004", name: "Istio metrics", slug: "istio", exporter_type: "istio", default_job: "istio", default_metrics_path: "/metrics", default_port: null, default_scheme: "http", default_target_source: "host_address", description: "Istio control-plane and proxy metrics, scraped from external endpoints", enabled: true, labels: {}, created_at: iso(60 * 24 * 8), updated_at: iso(60 * 12) },
 ]);
 
 register("monitoring/profiles", [
   { id: "profile-node", name: "Node Exporter — Linux servers", slug: "node", exporter_id: "exp-node-0000-0000-0000-000000000001" },
-  { id: "profile-blackbox", name: "Blackbox ICMP — all hosts", slug: "blackbox", exporter_id: "exp-bbox-0000-0000-0000-000000000002" },
   { id: "profile-snmp", name: "SNMP — routers", slug: "snmp", exporter_id: "exp-snmp-0000-0000-0000-000000000003" },
-].map(({ exporter_id, ...profile }) => ({ ...profile, enabled: true, description: null, metric_set_id: null, query_source_id: null, alert_source_id: null, created_at: iso(60 * 24 * 5), updated_at: iso(120), items: [{ id: `${profile.id}-item`, profile_id: profile.id, exporter_id, enabled: true, sort_order: 0, labels: {}, job: profile.slug === "blackbox" ? "blackbox-icmp" : null }] })));
+].map(({ exporter_id, ...profile }) => ({ ...profile, enabled: true, description: null, metric_set_id: null, query_source_id: null, alert_source_id: null, created_at: iso(60 * 24 * 5), updated_at: iso(120), items: [{ id: `${profile.id}-item`, profile_id: profile.id, exporter_id, enabled: true, sort_order: 0, labels: {}, job: null }] })));
 
 register("monitoring/profile-assignments", [
   { id: "ea-0000-0000-0000-000000000001", profile_id: "profile-node", scope_id: "role-srv-0000-0000-0000-000000000001", scope_type: "role", enabled: true, weight: 100 },
-  { id: "ea-0000-0000-0000-000000000002", profile_id: "profile-blackbox", scope_id: null, scope_type: "global", enabled: true, weight: 50 },
   { id: "ea-0000-0000-0000-000000000003", profile_id: "profile-snmp", scope_id: "role-rtr-0000-0000-0000-000000000004", scope_type: "role", enabled: false, weight: 80 },
   { id: "ea-0000-0000-0000-000000000004", profile_id: "profile-node", scope_id: "site-fra-0000-0000-0000-000000000002", scope_type: "site", enabled: true, weight: 60 },
 ].map(assignment => ({ ...assignment, target: null, created_at: iso(60 * 24 * 5), updated_at: iso(120) })));
+
+register("automation-secrets", [{
+  id: "00000000-0000-4000-8000-000000000218",
+  key: "Demo Zabbix API", description: "Synthetic credential reference; no token is stored.",
+  created_at: iso(60 * 24 * 12), has_value: true, is_masked: true, usage_count: 1,
+}, {
+  id: "00000000-0000-4000-8000-000000000222",
+  key: "Demo Zabbix writer", description: "Synthetic write credential reference; no token is stored.",
+  created_at: iso(60 * 24), has_value: true, is_masked: true, usage_count: 0,
+}] satisfies components["schemas"]["AutomationSecretResponse"][]);
+
+// External endpoints are NOT inventory hosts: one Istio group carries the
+// eight EU/RU endpoints with per-target job and cluster labels, plus a second
+// group for an external PostgreSQL exporter. Nothing here resolves to a host.
+register("monitoring/static-target-groups", [
+  {
+    id: "stg-0000-0000-0000-000000000001", name: "Istio metrics endpoints", slug: "istio-metrics",
+    exporter_id: "exp-istio-0000-0000-0000-000000000004", exporter_slug: "istio", exporter_name: "Istio metrics",
+    description: "EU ClusterIP endpoints and RU NodePorts for the four Istio scrape pools", owner: "Monitoring",
+    scheme: "http", default_port: null, metrics_path: "/metrics", job: null, labels: { source: "istio" },
+    enabled: true, targets_count: 8,
+    targets: [
+      { address: "10.233.10.11:15014", labels: { cluster: "piping-eu", component: "istiod", job: "istio-istiod" }, enabled: true, sort_order: 0 },
+      { address: "10.233.10.12:15020", labels: { cluster: "piping-eu", component: "proxy", job: "istio-proxy" }, enabled: true, sort_order: 1 },
+      { address: "10.233.10.13:15090", labels: { cluster: "piping-eu", component: "envoy", job: "istio-envoy" }, enabled: true, sort_order: 2 },
+      { address: "10.233.10.14:15000", labels: { cluster: "piping-eu", component: "pilot", job: "istio-pilot" }, enabled: true, sort_order: 3 },
+      { address: "91.218.112.33:30982", labels: { cluster: "piping-ru", component: "istiod", job: "istio-istiod" }, enabled: true, sort_order: 4 },
+      { address: "91.218.112.33:30983", labels: { cluster: "piping-ru", component: "proxy", job: "istio-proxy" }, enabled: true, sort_order: 5 },
+      { address: "91.218.112.33:30984", labels: { cluster: "piping-ru", component: "envoy", job: "istio-envoy" }, enabled: true, sort_order: 6 },
+      { address: "91.218.112.33:30985", labels: { cluster: "piping-ru", component: "pilot", job: "istio-pilot" }, enabled: true, sort_order: 7 },
+    ],
+    created_at: iso(60 * 24 * 4), updated_at: iso(45),
+  },
+  {
+    id: "stg-0000-0000-0000-000000000002", name: "External PostgreSQL exporter", slug: "external-postgres",
+    exporter_id: "exp-node-0000-0000-0000-000000000001", exporter_slug: "node", exporter_name: "Node Exporter",
+    description: "postgres_exporter next to the managed database", owner: "Database team",
+    scheme: "https", default_port: 9187, metrics_path: "/metrics", job: "external-postgres", labels: { env: "production" },
+    enabled: true, targets_count: 1,
+    targets: [
+      { address: "pg-metrics.example.internal", labels: { cluster: "external", component: "postgres" }, enabled: true, sort_order: 0 },
+    ],
+    created_at: iso(60 * 24 * 2), updated_at: iso(90),
+  },
+]);
 
 register("monitoring/query-sources", [
   {
@@ -551,27 +613,89 @@ register("monitoring/query-sources", [
     credential_ref: null, options: {}, enabled: true,
     created_at: iso(60 * 24 * 12), updated_at: iso(60 * 24),
   },
+  {
+    id: "00000000-0000-4000-8000-000000000219", name: "Zabbix (demo)", slug: "zabbix-demo",
+    source_type: "zabbix", query_url: "https://zabbix.demo/api_jsonrpc.php", timeout_ms: 5000,
+    credential_ref: "00000000-0000-4000-8000-000000000218",
+    options: { host_match: "host_name", monitored_only: true, max_age_seconds: 300, auth_mode: "bearer" },
+    enabled: true, created_at: iso(60 * 24 * 12), updated_at: iso(60),
+  },
 ] satisfies components["schemas"]["QuerySourceItem"][]);
 
 register("monitoring/query-source-assignments", [
   { id: "qsa-0000-0000-0000-000000000001", enabled: true, query_source_id: "qs-0000-0000-0000-000000000001", query_source_name: "Prometheus (primary)", scope_type: "global", scope_id: null, weight: 100, created_at: iso(60 * 24 * 6), updated_at: iso(60 * 24) },
+  { id: "00000000-0000-4000-8000-000000000221", enabled: true, query_source_id: "00000000-0000-4000-8000-000000000219", query_source_name: "Zabbix (demo)", scope_type: "global", scope_id: null, weight: 100, created_at: iso(60 * 24 * 6), updated_at: iso(60) },
 ]);
+
+register("monitoring/zabbix/provisioning/catalogs", [{
+  id: "00000000-0000-4000-8000-000000000219",
+  query_source_id: "00000000-0000-4000-8000-000000000219",
+  api_version: "7.0.32", fetched_at: new Date().toISOString(),
+  groups: [{ id: "2", name: "Piping lab" }],
+  templates: [{ id: "10001", name: "Linux by Zabbix agent" }],
+  proxies: [{ id: "10601", name: "Lab proxy" }], proxy_groups: [],
+}]);
+register("monitoring/zabbix/provisioning/writers", [{
+  id: "00000000-0000-4000-8000-000000000219", secret_id: null,
+}]);
+register("monitoring/zabbix/provisioning/policies", [{
+  id: "00000000-0000-4000-8000-000000000223",
+  query_source_id: "00000000-0000-4000-8000-000000000219",
+  scope_type: "global", scope_id: null, name: "Linux hosts (demo)",
+  enabled: true, writer_enabled: false, revision: 1,
+  spec: {
+    display_name_template: "{name}", host_enabled: true, template_removal: "keep",
+    collector: { kind: "server" },
+    groups: { add: ["2"], remove: [] }, templates: { add: ["10001"], remove: [] },
+    interfaces: [{ role: "agent", use_ip: true, port: 10050 }],
+    tag_remove: [], macro_remove: [], inventory_remove: [],
+  },
+  created_at: iso(60 * 24), updated_at: iso(60),
+}]);
+register("monitoring/zabbix/provisioning/bindings", [{
+  id: "00000000-0000-4000-8000-000000000224",
+  query_source_id: "00000000-0000-4000-8000-000000000219",
+  source_name: "Zabbix (demo)", object_kind: "device",
+  object_id: "00000000-0000-4000-8001-000000000001", object_name: "web-prod-01",
+  zabbix_hostid: "10084", state: "paused", managed: true, revision: 1, applied_revision: 1,
+  desired_hash: null, remote_name: "web-prod-01", last_error: null,
+  last_synced_at: iso(60), retired_at: null, updated_at: iso(60),
+}]);
+register("monitoring/zabbix/provisioning/journal", [{
+  id: "00000000-0000-4000-8000-000000000225",
+  binding_id: "00000000-0000-4000-8000-000000000224",
+  action: "pause", outcome: "paused", revision: 1,
+  summary: "Synthetic demo binding. No external Zabbix requests are made.",
+  error_code: null, details: { hostid: "10084" }, created_at: iso(60),
+}]);
 
 register("monitoring/metric-sets", [
   {
     id: "ms-0000-0000-0000-000000000001", name: "Host vitals", slug: "host-vitals",
-    description: "CPU and memory", enabled: true,
+    description: "CPU, memory and network", enabled: true,
     items: [
       {
         id: "msi-0000-0000-0000-000000000001", metric_set_id: "ms-0000-0000-0000-000000000001",
-        metric_query_id: "mq-0000-0000-0000-000000000001", metric_query_name: "CPU busy %", metric_query_slug: "cpu-busy",
+        metric_query_id: "00000000-0000-4000-8001-0000000000c1", metric_query_name: "CPU utilization", metric_query_slug: "cpu-utilization",
         show_in_inspector: true, show_in_list: true, show_in_hover: true, list_render: "auto", sort_order: 0,
         label_override: null, unit_override: null, created_at: iso(60 * 24 * 9), updated_at: iso(60 * 24),
       },
       {
         id: "msi-0000-0000-0000-000000000002", metric_set_id: "ms-0000-0000-0000-000000000001",
-        metric_query_id: "mq-0000-0000-0000-000000000002", metric_query_name: "Memory used %", metric_query_slug: "memory-used",
+        metric_query_id: "00000000-0000-4000-8001-0000000000c2", metric_query_name: "Available memory", metric_query_slug: "available-memory",
         show_in_inspector: true, show_in_list: true, show_in_hover: true, list_render: "auto", sort_order: 1,
+        label_override: null, unit_override: null, created_at: iso(60 * 24 * 9), updated_at: iso(60 * 24),
+      },
+      {
+        id: "msi-0000-0000-0000-000000000003", metric_set_id: "ms-0000-0000-0000-000000000001",
+        metric_query_id: "00000000-0000-4000-8001-0000000000c5", metric_query_name: "Network receive", metric_query_slug: "network-receive",
+        show_in_inspector: true, show_in_list: true, show_in_hover: true, list_render: "auto", sort_order: 2,
+        label_override: null, unit_override: null, created_at: iso(60 * 24 * 9), updated_at: iso(60 * 24),
+      },
+      {
+        id: "msi-0000-0000-0000-000000000004", metric_set_id: "ms-0000-0000-0000-000000000001",
+        metric_query_id: "00000000-0000-4000-8001-0000000000c4", metric_query_name: "Agent ping", metric_query_slug: "agent-ping",
+        show_in_inspector: true, show_in_list: true, show_in_hover: false, list_render: "auto", sort_order: 3,
         label_override: null, unit_override: null, created_at: iso(60 * 24 * 9), updated_at: iso(60 * 24),
       },
     ],
@@ -594,6 +718,13 @@ register("monitoring/metric-queries", [
     default_show_in_inspector: true, default_show_in_list: true, sort_order: 1, options: {}, enabled: true,
     created_at: iso(60 * 24 * 9), updated_at: iso(60 * 24),
   },
+  {
+    id: "00000000-0000-4000-8000-000000000220", name: "Zabbix CPU utilization", slug: "zabbix-cpu", label: null,
+    query: "system.cpu.util", unit: "%", source_type: "zabbix", query_type: "zabbix_item_key",
+    value_type: "percent", widget_type: "gauge", default_show_in_inspector: true,
+    default_show_in_list: true, sort_order: 2, options: {}, enabled: true,
+    created_at: iso(60 * 24 * 9), updated_at: iso(60),
+  },
 ] satisfies components["schemas"]["MetricQueryItem"][]);
 
 register("monitoring/metric-set-assignments", [
@@ -605,10 +736,15 @@ register("playbooks/projects", [{
   id: "00000000-0000-4000-8000-000000000196", name: "Synthetic demo project",
   description: "Example files for the demo; no real hosts are contacted.", source: { kind: "editable" },
   current_revision_id: "00000000-0000-4000-8000-000000000199", created_at: iso(1440), updated_at: iso(60),
+}, {
+  id: "00000000-0000-4000-8000-000000000216", name: "Synthetic Git project",
+  description: "Synthetic Git source for the demo; no Git repository is contacted.",
+  source: { kind: "git", url: "https://git.example.test/ops.git", reference: "main", auth: { kind: "anonymous" } },
+  current_revision_id: "00000000-0000-4000-8000-000000000217", created_at: iso(2880), updated_at: iso(120),
 }] satisfies components["schemas"]["Project"][]);
 
 register("playbooks/job-templates", [{
-  id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo check",
+  id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo check", enabled: true,
   project_id: "00000000-0000-4000-8000-000000000196", playbook_paths: ["site.yml"], workdir: ".",
   execution_environment_id: "00000000-0000-4000-8000-000000000205", revision: { kind: "current" },
   inventory: { kind: "native", sources: ["inventory.ini"] },
@@ -620,11 +756,17 @@ register("playbooks/job-templates", [{
     labels: { type: "object", title: "Labels", default: {} },
   }, required: ["message"], additionalProperties: false } },
   options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 },
+}, {
+  id: "00000000-0000-4000-8000-000000000218", name: "Synthetic Git check", enabled: true,
+  project_id: "00000000-0000-4000-8000-000000000216", playbook_paths: ["site.yml"], workdir: ".",
+  execution_environment_id: "00000000-0000-4000-8000-000000000205", revision: { kind: "current" },
+  inventory: { kind: "native", sources: ["inventory.ini"] },
+  options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 },
 }] satisfies components["schemas"]["JobTemplate"][]);
 
 register("playbooks/run-groups", [{
-  id: "00000000-0000-4000-8000-000000000198", template_id: "00000000-0000-4000-8000-000000000197", status: "succeeded", trigger_kind: "manual",
-  launch_spec: { template_id: "00000000-0000-4000-8000-000000000197", project_id: "00000000-0000-4000-8000-000000000196", revision_id: "00000000-0000-4000-8000-000000000199", tree_sha256: "0".repeat(64), execution_environment_id: "00000000-0000-4000-8000-000000000205", image: "synthetic-demo", image_digest: "synthetic-demo", inventory: { kind: "native", sources: ["inventory.ini"] }, options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 }, playbook_paths: ["site.yml"], targets: [], workdir: "." },
+  id: "00000000-0000-4000-8000-000000000198", template_id: "00000000-0000-4000-8000-000000000218", status: "succeeded", trigger_kind: "manual",
+  launch_spec: { template_id: "00000000-0000-4000-8000-000000000218", project_id: "00000000-0000-4000-8000-000000000216", revision_id: "00000000-0000-4000-8000-000000000217", tree_sha256: "0".repeat(64), execution_environment_id: "00000000-0000-4000-8000-000000000205", image: "synthetic-demo", image_digest: "synthetic-demo", inventory: { kind: "native", sources: ["inventory.ini"] }, options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 }, playbook_paths: ["site.yml"], targets: [], workdir: "." },
   total_runs: 1, succeeded_runs: 1, failed_runs: 0, canceled_runs: 0, timeout_runs: 0, unreported_runs: 0, dispatch_attempt: 1,
   metadata: { synthetic: true }, created_at: iso(60), updated_at: iso(58), started_at: iso(59), finished_at: iso(58),
 }] satisfies components["schemas"]["PlaybookRunGroup"][]);
@@ -647,6 +789,13 @@ register("playbooks/schedules", [{
 }] satisfies components["schemas"]["PlaybookSchedule"][]);
 
 register("playbooks/assignments", []);
+// Public identity only: the settings list never reads metadata, slug,
+// revocation fields or actor ids, so the demo rows carry nothing else.
+register("playbooks/service-principals", [
+  { id: "00000000-0000-4000-8000-000000000301", name: "Synthetic demo runner", description: "Runs scheduled inventory jobs in the demo.", status: "active" },
+  { id: "00000000-0000-4000-8000-000000000302", name: "Nightly inventory sync", description: "Synthetic nightly sync identity.", status: "disabled" },
+  { id: "00000000-0000-4000-8000-000000000303", name: "Legacy backup identity", description: null, status: "revoked" },
+]);
 register("playbooks/target-sets", [
   { id: "00000000-0000-4000-8000-000000000201", name: "Synthetic demo targets", mode: "static", entity_kind: "connection_target", selector: {}, created_at: iso(1440), updated_at: iso(60), resolved_count: 2, usage: { job_templates: [{ id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo job" }], assignments: [], schedules: [{ id: "00000000-0000-4000-8000-000000000200", name: "Synthetic demo schedule" }] }, created_by_username: "demo", updated_by_username: "demo" },
   { id: "00000000-0000-4000-8000-000000000206", name: "Active hosts with an address", mode: "dynamic", entity_kind: "connection_target", selector: { status: ["active"], address_bound: true }, created_at: iso(2880), updated_at: iso(120), resolved_count: 0, usage: { job_templates: [], assignments: [], schedules: [] }, created_by_username: "demo", updated_by_username: "demo" },
@@ -661,6 +810,67 @@ register("playbooks/target-sets", [
 register("playbooks/execution-environments", [
   { id: "00000000-0000-4000-8000-000000000205", name: "Synthetic demo environment", description: "Demo only; no runner is started.", image: "piping-ansible-runner:local", pull_policy: "if_not_present", runner_group: "default", enabled: true, env: {}, settings: {}, metadata: {}, created_at: iso(60 * 24 * 30), updated_at: iso(60 * 24 * 2) },
 ]);
+
+// ── Sync providers, mapping versions and pull schedules ──────────────────────
+// The GlobalSearch destination for integrations.sync selects the provider by
+// its record id, the mapping opens the pinned version read-only, and the pull
+// schedule detail reads its own id. The provider's display name deliberately
+// does not contain the search fixture's label: the list filter therefore drops
+// the row and only the id lookup can still open it.
+const DEMO_SYNC_PROVIDER_ID = "7f1e1b2a-0000-4000-8000-000000000001";
+export function demoSourcePrincipal(id: string): components["schemas"]["SourceServicePrincipalResponse"] | undefined {
+  if (id !== DEMO_SYNC_PROVIDER_ID || !findById("providers", id)) return undefined;
+  return {
+    service_principal_id: "7f1e1b2a-0000-4000-8000-000000000030",
+    domain_id: "7f1e1b2a-0000-4000-8000-000000000031",
+    status: "active",
+    can_update: false,
+  };
+}
+const DEMO_SYNC_MAPPING_LOGICAL = "7f1e1b2a-0000-4000-8000-000000000010";
+const DEMO_SYNC_PULL_SCHEDULE_ID = "7f1e1b2a-0000-4000-8000-000000000020";
+
+register("providers", [{
+  id: DEMO_SYNC_PROVIDER_ID,
+  provider_type: "netbox",
+  name: "NetBox production",
+  config: { base_url: "https://netbox.demo.invalid" },
+  is_enabled: true,
+  secret_fields: [{ field_key: "api_token", has_value: true, enabled: true }],
+}] satisfies components["schemas"]["SourceResponse"][]);
+
+register("sync/mapping-configurations", [{
+  id: `${DEMO_SYNC_MAPPING_LOGICAL}:3`,
+  version_id: 3,
+  logical_id: DEMO_SYNC_MAPPING_LOGICAL,
+  name: "Synthetic inventory pull",
+  version: 3,
+  is_latest: true,
+  provider_id: DEMO_SYNC_PROVIDER_ID,
+  source_provider_id: DEMO_SYNC_PROVIDER_ID,
+  target: { kind: "local_inventory" },
+  status: "active",
+  direction: "pull",
+  conflict_mode: "netbox_wins",
+  absence_policy: "retain_and_report",
+  entity_mappings: [],
+  created_at: iso(120),
+  created_by: "demo",
+  in_flight_job_count: 0,
+}] satisfies components["schemas"]["SyncMappingConfigurationResponse"][]);
+
+register("sync/pull-schedules", [{
+  id: DEMO_SYNC_PULL_SCHEDULE_ID,
+  provider_id: DEMO_SYNC_PROVIDER_ID,
+  mapping_version: `${DEMO_SYNC_MAPPING_LOGICAL}:3`,
+  cron_expression: "0 * * * *",
+  timezone: "Europe/Amsterdam",
+  enabled: true,
+  next_run_at: iso(-35),
+  last_run_at: iso(25),
+  principal_method: "service_principal",
+  cancelled_at: null,
+}] satisfies components["schemas"]["PullScheduleResponse"][]);
 
 // ── Audit events ─────────────────────────────────────────────────────────────
 register("audit/events", [

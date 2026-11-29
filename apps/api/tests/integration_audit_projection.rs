@@ -3,7 +3,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, login_and_get_cookie, request};
-use piping_backend::contexts::audit::{
+use piping_inventory_domain::audit::{
     domain::{
         AuditAutomationState, AuditContext, AuditEvent, AuditLifecycleState, AuditOutcome,
         AuditSessionState, AuditTransportState,
@@ -36,7 +36,7 @@ async fn audit_repository_records_system_events_on_migrated_schema() -> TestResu
     let stored = state
         .repositories
         .audit
-        .get_event(event.id)
+        .get_event(event.id, None)
         .await?
         .ok_or("recorded system event")?;
     assert_eq!(stored.actor_id, None);

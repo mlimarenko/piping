@@ -114,16 +114,18 @@ type PreviewBackupImportInput = FullBackupImportInput & { requestKey: string };
 const BackupPage = () => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  // View-but-not-edit: export reads data (route already reached), but restoring a
-  // backup mutates everything — hide the restore control without UPDATE on BACKUP.
+  // Entry-level decisions: exporting reads data (READ), restoring mutates
+  // everything (UPDATE), and secrets ride along only with SECRET.
   const { can } = usePermissions();
-  const canRestoreBackup = can("UPDATE", "BACKUP");
+  const canExportBackup = can("READ", "BACKUP", "entry");
+  const canRestoreBackup = can("UPDATE", "BACKUP", "entry");
+  const canExportSecrets = can("SECRET", "SECRET_VARIABLE", "entry");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileRevision = useRef(0);
   const [selectionRevision, setSelectionRevision] = useState(0);
   const currentPreviewKey = useRef<string | null>(null);
   useEffect(() => () => { fileRevision.current += 1; currentPreviewKey.current = null; }, []);
-  const [tab, setTab] = useState("export");
+  const [tab, setTab] = useState<string | null>(null);
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [exportSections, setExportSections] = useState<FullBackupSection[]>([...defaultExportSections]);
   const [file, setFile] = useState<File | null>(null);
@@ -217,6 +219,19 @@ const BackupPage = () => {
     !previewMutation.isPending &&
     !importMutation.isPending;
 
+  // Restore-only entry must land on the workflow it can actually run.
+  const availableTabs = [
+    ...(canExportBackup
+      ? [{ value: "export", label: t("backup.exportTab"), icon: Download }]
+      : []),
+    ...(canRestoreBackup
+      ? [{ value: "import", label: t("backup.importTab"), icon: Upload }]
+      : []),
+  ];
+  const activeTab = tab && availableTabs.some((item) => item.value === tab)
+    ? tab
+    : availableTabs[0]?.value;
+
   const previewTableColumns = useMemo<Column<FullBackupTablePlan>[]>(
     () => [
       {
@@ -242,14 +257,14 @@ const BackupPage = () => {
     <div className="flex min-w-0 flex-col gap-6">
       <PageChrome title={t("backup.title")} description={t("backup.description")} />
 
-      <Tabs value={tab} onValueChange={next => { if (!importMutation.isPending) setTab(next); }}>
-        <SectionTabs
-          items={[
-            { value: "export", label: t("backup.exportTab"), icon: Download },
-            { value: "import", label: t("backup.importTab"), icon: Upload },
-          ]}
-        />
+      <Tabs value={activeTab} onValueChange={next => {
+        if (importMutation.isPending) return;
+        if (!availableTabs.some((item) => item.value === next)) return;
+        setTab(next);
+      }}>
+        <SectionTabs items={availableTabs} />
 
+        {canExportBackup && (
         <TabsContent value="export" className="space-y-4 mt-4">
           <FormSection>
             <div className="flex items-start gap-3">
@@ -289,8 +304,9 @@ const BackupPage = () => {
 
             <label className="mt-4 flex items-start gap-3 rounded-md border border-border/60 bg-card p-3">
               <Checkbox
-                checked={includeSecrets}
-                onCheckedChange={(value) => setIncludeSecrets(!!value)}
+                checked={canExportSecrets && includeSecrets}
+                disabled={!canExportSecrets}
+                onCheckedChange={(value) => { if (canExportSecrets) setIncludeSecrets(!!value); }}
                 className="mt-0.5"
               />
               <span className="min-w-0">
@@ -301,6 +317,11 @@ const BackupPage = () => {
                 <span className="mt-1 block text-sm text-muted-foreground">
                   {t("backup.includeSecretsHint")}
                 </span>
+                {!canExportSecrets && (
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    {t("backup.includeSecretsDenied")}
+                  </span>
+                )}
               </span>
             </label>
 
@@ -309,7 +330,8 @@ const BackupPage = () => {
                 disabled={exportMutation.isPending || exportSections.length === 0}
                 onClick={() =>
                   exportMutation.mutate({
-                    includeSecrets,
+                    // Re-check at submit: the right can be revoked while the form is open.
+                    includeSecrets: canExportSecrets && includeSecrets,
                     selection: { sections: exportSections },
                   })
                 }
@@ -325,7 +347,9 @@ const BackupPage = () => {
             </div>
           </FormSection>
         </TabsContent>
+        )}
 
+        {canRestoreBackup && (
         <TabsContent value="import" className="space-y-4 mt-4">
           <FormSection>
             <input
@@ -588,6 +612,7 @@ const BackupPage = () => {
             </div>
           )}
         </TabsContent>
+        )}
       </Tabs>
     </div>
   );

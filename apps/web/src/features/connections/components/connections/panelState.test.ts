@@ -11,7 +11,7 @@ describe("connections panel persisted state", () => {
   it("persists only allowlisted layout metadata under the existing panel preference", () => {
     const paneLayout = splitSessionPane(defaultSessionPaneLayout("session-1"), "vertical");
     expect(normalizeConnectionsPanelState({ paneLayout }, false).paneLayout).toEqual(paneLayout);
-    expect(normalizeConnectionsPanelState({ paneLayout: { ...paneLayout, token: "rejected-fixture" } }, false).paneLayout).toBeNull();
+    expect(normalizeConnectionsPanelState({ paneLayout: { ...paneLayout, stolen: "leak" } }, false).paneLayout).toBeNull();
     expect(normalizeConnectionsPanelState({ paneLayout }, true).paneLayout).toEqual(paneLayout);
   });
   it("normalizes saved dock, collapsed state, active tab and per-dock sizes", () => {

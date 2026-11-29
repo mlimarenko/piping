@@ -36,9 +36,9 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::contexts::playbooks::domain::workspace::{
-    ProjectEntry, ProjectEntryContent, validate_project_entry,
+    JobTemplate, ProjectEntry, ProjectEntryContent, RevisionSelection, validate_project_entry,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// JSON Schema `format` value that marks a parameter as a secret reference.
 pub const SECRET_REFERENCE_FORMAT: &str = "secret-reference";
@@ -226,6 +226,46 @@ pub fn validate_parameter_declarations(
         validate_values(&extra_vars_schema(&schema.schema), &effective, true)?;
     }
     Ok(())
+}
+
+/// Reject a candidate project revision that a job template pinned to
+/// [`RevisionSelection::Current`] can no longer resolve its parameters against.
+///
+/// The candidate entries are the snapshot that would become current, so callers
+/// run this before the promotion becomes visible and keep the stored revision
+/// and the job's own values untouched. A template pinned to a fixed revision is
+/// skipped: it never reads the current revision. The failure keeps the reason
+/// from the shared parameter validator and names the job it breaks.
+pub fn validate_current_templates(
+    templates: &[JobTemplate],
+    entries: &[ProjectEntry],
+) -> Result<(), AppError> {
+    let overrides = empty_object();
+    for template in templates
+        .iter()
+        .filter(|template| matches!(template.revision, RevisionSelection::Current))
+    {
+        let schema = resolve_vars_schema(&template.vars_schema, entries)
+            .map_err(|error| incompatible_template(template, error))?;
+        validate_parameter_declarations(
+            schema.as_ref(),
+            &template.options.extra_vars,
+            &overrides,
+            &template.options.secret_refs,
+        )
+        .map_err(|error| incompatible_template(template, error))?;
+    }
+    Ok(())
+}
+
+fn incompatible_template(template: &JobTemplate, error: AppError) -> AppError {
+    match error {
+        AppError::Validation(reason) => AppError::Validation(format!(
+            "job template `{}` cannot use the fetched revision: {reason}",
+            template.name
+        )),
+        other => other,
+    }
 }
 
 /// Resolve the extra-vars layers. Secret-reference declarations are reference
@@ -465,7 +505,8 @@ fn schema_revision(schema: &Value) -> Result<String, AppError> {
     Ok(hex::encode(sha256(&bytes)))
 }
 
-fn canonical_json(value: &Value) -> Value {
+/// Recursively sort JSON object keys so the encoding is canonical for hashing.
+pub(crate) fn canonical_json(value: &Value) -> Value {
     match value {
         Value::Object(object) => {
             let mut entries: Vec<(&String, &Value)> = object.iter().collect();
@@ -485,6 +526,7 @@ fn canonical_json(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contexts::playbooks::domain::workspace::{InventorySelection, LaunchOptions};
     use serde_json::json;
 
     fn schema() -> ResolvedVarsSchema {
@@ -725,5 +767,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn pinned_template(revision: RevisionSelection, values: Value) -> JobTemplate {
+        JobTemplate {
+            enabled: true,
+            id: Uuid::now_v7(),
+            name: "nightly-deploy".into(),
+            project_id: Uuid::now_v7(),
+            workdir: ".".into(),
+            playbook_paths: vec!["site.yml".into()],
+            revision,
+            inventory: InventorySelection::Native {
+                sources: vec!["inventory.yml".into()],
+                ssh_record_id: None,
+            },
+            vars_schema: VarsSchemaSource::ProjectFile {
+                path: "vars/site.json".into(),
+            },
+            options: LaunchOptions {
+                argv: Vec::new(),
+                extra_vars: values,
+                limit: None,
+                env: BTreeMap::new(),
+                secret_refs: BTreeMap::new(),
+                timeout_seconds: 300,
+            },
+            execution_environment_id: Uuid::now_v7(),
+        }
+    }
+
+    fn schema_file(document: &str) -> ProjectEntry {
+        ProjectEntry {
+            path: "vars/site.json".into(),
+            content: ProjectEntryContent::File {
+                bytes: document.as_bytes().to_vec(),
+                executable: false,
+            },
+        }
+    }
+
+    #[test]
+    fn candidate_revision_must_still_satisfy_current_pinned_templates() {
+        let integer_port = r#"{"type":"object","properties":{"server_port":{"type":"integer"}},"required":["server_port"]}"#;
+        let template = pinned_template(RevisionSelection::Current, json!({"server_port": 8080}));
+        validate_current_templates(&[template.clone()], &[schema_file(integer_port)]).unwrap();
+
+        let retyped_port = r#"{"type":"object","properties":{"server_port":{"type":"string"}},"required":["server_port"]}"#;
+        let error = validate_current_templates(&[template.clone()], &[schema_file(retyped_port)])
+            .expect_err("a retyped parameter must reject the candidate revision");
+        assert!(matches!(error, AppError::Validation(_)));
+        assert!(
+            error.to_string().contains("nightly-deploy"),
+            "the refusal must name the job it breaks: {error}"
+        );
+
+        let missing_schema =
+            validate_current_templates(&[template.clone()], &[]).expect_err("missing schema file");
+        assert!(missing_schema.to_string().contains("nightly-deploy"));
+
+        let fixed = pinned_template(
+            RevisionSelection::Fixed {
+                revision_id: Uuid::now_v7(),
+            },
+            json!({"server_port": 8080}),
+        );
+        validate_current_templates(&[fixed], &[schema_file(retyped_port)])
+            .expect("a fixed pin does not read the candidate revision");
     }
 }

@@ -17,14 +17,17 @@ import { notify } from "@/shared/lib/notifications";
 import { logout as apiLogout, me } from "@/features/auth/api";
 import { useSetting, normalizeLanguageSetting } from "@/shared/settings";
 import { useTheme } from "@/shared/hooks/theme-context";
-import { changeAppLanguage } from "@/shared/i18n";
 import { resetSessionCache } from "@/features/auth/resetSessionCache";
 
 const UserMenu = () => {
   const { t, i18n } = useTranslation();
   const { resolvedTheme, setTheme } = useTheme();
+  // The menu only writes the preference; it renders the language from i18n.
+  // Reading the setting here would open a second request for the same key
+  // before `useLanguagePreference` becomes the single reader.
   const { setValue: setLanguage } = useSetting(
-    "app.language", { lng: "en" }, { normalize: normalizeLanguageSetting },
+    "app.language", { lng: "en" },
+    { normalize: normalizeLanguageSetting, enabled: false },
   );
   const languageWriteSequence = useRef(0);
   const isDark = resolvedTheme === "dark";
@@ -106,8 +109,11 @@ const UserMenu = () => {
               if (!saved && writeSequence === languageWriteSequence.current) {
                 notify("error", t("userSettings.updateFailed"));
               }
+            }).catch(() => {
+              if (writeSequence === languageWriteSequence.current) {
+                notify("error", t("userSettings.updateFailed"));
+              }
             });
-            void changeAppLanguage(nextLanguage);
           }}
         >
           <Languages aria-hidden="true" />

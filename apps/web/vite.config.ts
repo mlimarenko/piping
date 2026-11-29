@@ -4,14 +4,37 @@ import fs from "fs";
 import path from "path";
 import { visualizer } from "rollup-plugin-visualizer";
 import checker from "vite-plugin-checker";
+import { createHash } from "node:crypto";
 
 const BACKEND_TARGET = process.env.PIPING_DEV_BACKEND_URL ?? "http://127.0.0.1:7000";
 const appVersion = process.env.VITE_APP_VERSION?.trim() ?? "";
 const analyzeBundle = process.env.PIPING_BUNDLE_ANALYZE === "1" || process.env.ANALYZE === "1";
-// Source maps are a private release artifact: the normal product build ships
-// none, and the dedicated CI job opts in with `hidden` maps that are moved out
-// of `dist` before upload.
-const emitSourceMaps = process.env.PIPING_SOURCE_MAPS === "1";
+function telemetryManifest(): Plugin {
+  return {
+    name: "piping-telemetry-manifest",
+    apply: "build",
+    writeBundle(options, bundle) {
+      if (options.dir === undefined) throw new Error("Telemetry manifest requires a build directory");
+      const output = path.resolve(options.dir);
+      const assets = Object.values(bundle)
+        .filter((entry) => entry.type === "chunk" && entry.fileName.startsWith("assets/"))
+        .map((entry) => {
+          if (entry.type !== "chunk") throw new Error("Expected a JavaScript chunk");
+          return {
+            path: `/${entry.fileName}`,
+            sha256: createHash("sha256")
+              .update(fs.readFileSync(path.join(output, entry.fileName)))
+              .digest("hex"),
+          };
+        })
+        .sort((a, b) => a.path.localeCompare(b.path));
+      fs.writeFileSync(
+        path.join(output, "telemetry-manifest.json"),
+        `${JSON.stringify({ release: appVersion, assets })}\n`,
+      );
+    },
+  };
+}
 
 // Demo mode (`--mode demo`): the SAME single-page app, but it boots against MSW
 // mocks (no backend) from its own html entry (`index.demo.html` →
@@ -69,8 +92,9 @@ export default defineConfig(({ command, mode }) => {
   },
   plugins: isDemo
     ? [react(), serveDemoEntry()]
-    : [
+      : [
         react(),
+        telemetryManifest(),
         ...(command === "serve"
           ? [
               checker({
@@ -93,7 +117,7 @@ export default defineConfig(({ command, mode }) => {
   build: {
     target: "es2022",
     outDir: isDemo ? "dist-demo" : "dist",
-    sourcemap: emitSourceMaps ? "hidden" : false,
+    sourcemap: false,
     rollupOptions: {
       input: isDemo
         ? path.resolve(__dirname, "index.demo.html")

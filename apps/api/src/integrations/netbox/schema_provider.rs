@@ -4,12 +4,12 @@ use redis::aio::ConnectionManager;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::config::NetboxConfig;
-use crate::config::constants::LONG_CACHE_TTL_SECONDS;
-use crate::errors::AppError;
 use crate::integrations::netbox::NetboxClient;
-use crate::observability::{instrument_span, operation_span};
-use crate::storage::cache::redis::cache;
+use piping_inventory_domain::cache::redis::cache;
+use piping_inventory_domain::config::NetboxConfig;
+use piping_inventory_domain::config::constants::LONG_CACHE_TTL_SECONDS;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{instrument_span, operation_span};
 
 const SCHEMA_CACHE_KEY_PREFIX: &str = "netbox:schema";
 
@@ -48,10 +48,10 @@ impl NetboxSchemaProvider {
             if let Some(cache) = &self.cache
                 && let Some(schema) = self.get_cached_schema(cache).await?
             {
-                crate::observability::log_event(
-                    crate::observability::LogLevel::Info,
+                piping_inventory_domain::observability::log_event(
+                    piping_inventory_domain::observability::LogLevel::Info,
                     "integration.netbox.schema.cache_hit",
-                    crate::observability::EventFields::default()
+                    piping_inventory_domain::observability::EventFields::default()
                         .with_operation("netbox.schema.get")
                         .with_resource("integration_call", "netbox.schema")
                         .with_context("provider", "netbox")
@@ -66,11 +66,11 @@ impl NetboxSchemaProvider {
             if let Some(cache) = &self.cache
                 && let Err(error) = self.set_cached_schema(cache, &schema).await
             {
-                crate::observability::log_error_event(
+                piping_inventory_domain::observability::log_error_event(
                     "integration.netbox.schema.cache_write.failed",
                     "cache_write_error",
                     error.to_string(),
-                    crate::observability::EventFields::default()
+                    piping_inventory_domain::observability::EventFields::default()
                         .with_operation("netbox.schema.cache_write")
                         .with_resource("integration_call", "netbox.schema")
                         .with_context("provider", "netbox")
@@ -99,11 +99,11 @@ impl NetboxSchemaProvider {
             if let Some(cache) = &self.cache
                 && let Err(error) = self.set_cached_schema(cache, &schema).await
             {
-                crate::observability::log_error_event(
+                piping_inventory_domain::observability::log_error_event(
                     "integration.netbox.schema.cache_write.failed",
                     "cache_write_error",
                     error.to_string(),
-                    crate::observability::EventFields::default()
+                    piping_inventory_domain::observability::EventFields::default()
                         .with_operation("netbox.schema.cache_write")
                         .with_resource("integration_call", "netbox.schema")
                         .with_context("provider", "netbox")
@@ -141,11 +141,11 @@ impl NetboxSchemaProvider {
             Some(raw) => match serde_json::from_str(&raw) {
                 Ok(parsed) => Ok(Some(parsed)),
                 Err(error) => {
-                    crate::observability::log_error_event(
+                    piping_inventory_domain::observability::log_error_event(
                         "integration.netbox.schema.cache_payload.invalid",
                         "cache_payload_error",
                         error.to_string(),
-                        crate::observability::EventFields::default()
+                        piping_inventory_domain::observability::EventFields::default()
                             .with_operation("netbox.schema.cache_read")
                             .with_resource("integration_call", "netbox.schema")
                             .with_context("provider", "netbox")

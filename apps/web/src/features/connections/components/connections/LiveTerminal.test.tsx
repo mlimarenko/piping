@@ -51,7 +51,7 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-const props = { websocketUrl: "wss://host/api/v1/ws/ssh/session-1", token: "tok", isActive: true };
+const props = { websocketUrl: "wss://host/api/v1/ws/ssh/session-1", isActive: true };
 
 function commandInput(): HTMLInputElement {
   return screen.getByRole("textbox", { name: "connections.terminal.commandInput", hidden: true });
@@ -63,7 +63,7 @@ function keyboardButton(): HTMLElement {
 describe("SSH mobile terminal input", () => {
   it("read-only observation exposes no input controller or touch controls", () => {
     const controller = vi.fn();
-    const { unmount } = render(<LiveTerminal {...props} token="" readOnly onControllerChange={controller} />);
+    const { unmount } = render(<LiveTerminal {...props} readOnly onControllerChange={controller} />);
     expect(mocks.attach).toHaveBeenCalledWith(expect.objectContaining({readOnly: true}));
     expect(screen.queryByRole("toolbar")).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
@@ -74,7 +74,7 @@ describe("SSH mobile terminal input", () => {
   });
 
   it("scrolls an observed terminal without clipping the operator's rows or columns", () => {
-    render(<LiveTerminal {...props} token="" readOnly />);
+    render(<LiveTerminal {...props} readOnly />);
     const terminal = screen.getByTestId("live-terminal");
     // The backend pins this viewer to the operator's cols/rows and the adapter
     // never fits it, so the pane owns scrolling for the full grid.
@@ -170,26 +170,48 @@ describe("SSH mobile terminal input", () => {
     }
   });
 
-  it("cannot focus an inactive or non-live retained terminal from its keyboard button", () => {
+  it("requests blur and disables the keyboard when a retained terminal becomes inactive", () => {
     const { rerender } = render(<LiveTerminal {...props} />);
     const button = keyboardButton();
     fireEvent.click(button);
     const input = commandInput();
     fireEvent.change(input, { target: { value: "retained" } });
+    const blur = vi.spyOn(input, "blur");
     rerender(<LiveTerminal {...props} isActive={false} />);
     mocks.focus.mockClear();
     fireEvent.click(button);
     expect(button).toBeDisabled();
-    expect(document.activeElement).not.toBe(input);
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(blur).toHaveBeenCalledOnce();
+    expect(mocks.blur).toHaveBeenCalledOnce();
     expect(mocks.focus).not.toHaveBeenCalled();
     rerender(<LiveTerminal {...props} />);
+    expect(commandInput()).toBe(input);
+    expect(input).toHaveValue("retained");
+    expect(mocks.attach).toHaveBeenCalledOnce();
+    expect(mocks.dispose).not.toHaveBeenCalled();
+  });
+
+  it("does not focus from the keyboard when the adapter is non-live despite live status", () => {
+    render(<><button>Outside</button><LiveTerminal {...props} /></>);
+    const button = keyboardButton();
+    const input = commandInput();
+    fireEvent.change(input, { target: { value: "retained" } });
+    const focus = vi.spyOn(input, "focus");
+    const outside = screen.getByRole("button", { name: "Outside" });
+    act(() => outside.focus());
+    expect(outside).toHaveFocus();
     mocks.isLive.mockReturnValue(false);
     fireEvent.click(button);
-    expect(document.activeElement).not.toBe(input);
+    expect(outside).toHaveFocus();
+    expect(focus).not.toHaveBeenCalled();
     expect(mocks.focus).not.toHaveBeenCalled();
+    expect(commandInput()).toBe(input);
+    expect(input).toHaveValue("retained");
     mocks.isLive.mockReturnValue(true);
     fireEvent.click(button);
-    expect(commandInput()).toHaveValue("retained");
+    expect(input).toHaveFocus();
+    expect(focus).toHaveBeenCalledOnce();
     expect(mocks.attach).toHaveBeenCalledOnce();
     expect(mocks.dispose).not.toHaveBeenCalled();
   });
@@ -278,7 +300,7 @@ describe("SSH mobile terminal input", () => {
     fireEvent.click(screen.getByRole("button", { name: "Ctrl" }));
     const old = mocks.attach.mock.calls[0]?.[0] as SshAdapterOptions;
     act(() => { old.onStatus?.("reconnecting-visible"); old.onClose?.(1006, "closed"); });
-    rerender(<LiveTerminal {...props} websocketUrl="wss://host/api/v1/ws/ssh/session-2" token="other" />);
+    rerender(<LiveTerminal {...props} websocketUrl="wss://host/api/v1/ws/ssh/session-2" />);
     expect(mocks.attach).toHaveBeenCalledTimes(2);
     expect(mocks.dispose).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "connections.terminal.moreControls" })).toBeEnabled();
@@ -540,13 +562,16 @@ describe("SSH mobile terminal input", () => {
     expect(mocks.sendText).not.toHaveBeenCalled();
   });
 
-  it("blurs both input owners when returning to targets without reconnecting", () => {
+  it("requests command and adapter blur when returning to targets without reconnecting", () => {
     const { rerender } = render(<LiveTerminal {...props} />);
     fireEvent.click(keyboardButton());
-    expect(document.activeElement).toBe(commandInput());
+    const input = commandInput();
+    expect(document.activeElement).toBe(input);
+    const blur = vi.spyOn(input, "blur");
     rerender(<LiveTerminal {...props} isActive={false} />);
-    expect(document.activeElement).not.toBe(commandInput());
+    expect(blur).toHaveBeenCalledOnce();
     expect(mocks.blur).toHaveBeenCalledOnce();
+    expect(commandInput()).toBe(input);
     expect(mocks.attach).toHaveBeenCalledOnce();
     expect(mocks.dispose).not.toHaveBeenCalled();
   });

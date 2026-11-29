@@ -1,10 +1,10 @@
 use super::CallbackTokenAuth;
 use super::callback_tx::authorize_group_console_callback_tx;
-use crate::errors::{AppError, classify_sqlx_error_owned};
 use piping_contracts::playbook_runner::{
     ConsoleAck, ConsoleChunk, ConsolePage, ConsoleStream, MAX_CONSOLE_BATCH_BYTES,
     MAX_CONSOLE_BATCH_CHUNKS, RunnerConsoleBatch, validate_console_batch,
 };
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use sqlx::{PgPool, Postgres, Row};
 use std::collections::HashMap;
 use uuid::Uuid;

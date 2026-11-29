@@ -15,7 +15,9 @@
 use axum::{
     Extension,
     extract::{
-        FromRef, FromRequest, FromRequestParts, Json, Path as AxumPath, Query as AxumQuery, Request,
+        FromRef, FromRequest, FromRequestParts, Json, Path as AxumPath, Query as AxumQuery,
+        Request,
+        rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
     },
     http::request::Parts,
     response::Response,
@@ -24,7 +26,7 @@ use serde::de::DeserializeOwned;
 
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// JSON body extractor whose rejection is the standard API error envelope.
 pub struct EnvelopeJson<T>(pub T);
@@ -52,7 +54,7 @@ where
             .map_err(|error| handle_app_error(AppError::Validation(error.body_text())))?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| handle_app_error(AppError::Validation(error.to_string())))?;
-        crate::contexts::inventory::application::tag_authorization::retain_supplied_memberships(
+        piping_inventory_domain::inventory::application::tag_authorization::retain_supplied_memberships(
             &value,
         )
         .map_err(handle_app_error)?;
@@ -67,9 +69,24 @@ async fn extract_json<S: Send + Sync, T: DeserializeOwned>(
 ) -> Result<EnvelopeJson<T>, Response> {
     match Json::<T>::from_request(req, state).await {
         Ok(Json(value)) => Ok(EnvelopeJson(value)),
-        Err(rejection) => Err(handle_app_error(AppError::Validation(
-            rejection.body_text(),
-        ))),
+        Err(rejection) => Err(handle_app_error(map_json_rejection(rejection))),
+    }
+}
+
+/// Maps a body-buffering rejection in the JSON extractor chain.
+///
+/// A body over the route's limit is an oversized payload (`413`), not a
+/// malformed field (`400`). Reporting it as a validation error would tell a
+/// caller their JSON was wrong when the handler in fact never ran, so no
+/// credential check and no audit write happened for that request.
+fn map_json_rejection(rejection: JsonRejection) -> AppError {
+    match rejection {
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_),
+        )) => AppError::PayloadTooLarge(
+            "Request body is larger than this endpoint accepts".to_string(),
+        ),
+        other => AppError::Validation(other.body_text()),
     }
 }
 
@@ -136,6 +153,28 @@ where
     }
 }
 
+/// Auth method of a local or OIDC browser session. These are the only two
+/// values [`account_session_allowed`] accepts.
+pub(crate) const AUTH_METHOD_SESSION: &str = "session";
+pub(crate) const AUTH_METHOD_OIDC: &str = "oidc";
+
+/// Canonical auth-method vocabulary for the account-credential plane.
+///
+/// True only for an interactive browser session (`session` or `oidc`). Network
+/// credentials — `api_token` and `playbook_job_token` — are excluded even when
+/// they carry a `user_id` and even when the user's live rights would allow the
+/// operation. The account plane (personal API-token management, own credential
+/// sets, own password) is reachable only by the human in front of the browser;
+/// a token minted there must never edit the plane that can mint or revoke it.
+///
+/// One predicate owns this vocabulary so every consumer (the
+/// [`RequireAccountSession`] extractor and the secret-field owner check) agrees
+/// on which auth methods are account sessions.
+#[must_use]
+pub(crate) fn account_session_allowed(auth_method: &str) -> bool {
+    matches!(auth_method, AUTH_METHOD_SESSION | AUTH_METHOD_OIDC)
+}
+
 /// Authentication gate that rejects anonymous callers with the standard 403
 /// envelope during extraction, before any body/query extractor that follows it
 /// in the handler signature. Fine-grained per-target RBAC still runs in the
@@ -197,6 +236,50 @@ where
     }
 }
 
+/// Authentication gate for the account-credential plane: admits only an
+/// interactive browser session.
+///
+/// Runs during extraction, before any body/query/path extractor and before the
+/// handler can read or write account metadata, issue a token or revoke one.
+/// Denial does not evaluate RBAC: a personal API token or playbook job token is
+/// refused even when its user would otherwise be entitled, because minting,
+/// listing, revoking and self-service credential changes must stay on the human
+/// session path.
+///
+/// Status choice: an unauthenticated caller gets `401` (who are you?), while a
+/// recognised network credential gets `403` (this credential class may not use
+/// this endpoint). The latter is what makes a narrow PAT unable to mint a
+/// broader one.
+pub struct RequireAccountSession(pub Extension<AuthContext>);
+
+impl<S> FromRequestParts<S> for RequireAccountSession
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<AuthContext>() {
+            Some(context)
+                if context.user_id.is_some()
+                    && context.api_token_id.is_none()
+                    && account_session_allowed(context.auth_method.as_str()) =>
+            {
+                Ok(Self(Extension(context.clone())))
+            }
+            Some(context) if context.user_id.is_some() || context.api_token_id.is_some() => {
+                Err(handle_app_error(AppError::Forbidden(
+                    "ACCOUNT_SESSION_REQUIRED: this endpoint accepts only an interactive account session"
+                        .to_string(),
+                )))
+            }
+            _ => Err(handle_app_error(AppError::Auth(
+                "Authentication required".to_string(),
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
@@ -207,7 +290,7 @@ mod tests {
     use serde::Deserialize;
     use serde_json::Value;
 
-    use super::{EnvelopeJson, Query, RequireAuthenticated, extract_json};
+    use super::{EnvelopeJson, Query, RequireAccountSession, RequireAuthenticated, extract_json};
     use crate::api::middleware::auth::AuthContext;
 
     #[derive(Debug, Deserialize)]
@@ -373,5 +456,76 @@ mod tests {
         RequireAuthenticated::from_request_parts(&mut parts, &())
             .await
             .expect("an authenticated machine principal (job token) must be admitted");
+    }
+
+    #[test]
+    fn account_session_predicate_accepts_only_browser_sessions() {
+        assert!(super::account_session_allowed("session"));
+        assert!(super::account_session_allowed("oidc"));
+        assert!(!super::account_session_allowed("api_token"));
+        assert!(!super::account_session_allowed("playbook_job_token"));
+        assert!(!super::account_session_allowed("none"));
+    }
+
+    #[tokio::test]
+    async fn require_account_session_rejects_absent_and_anonymous_contexts() {
+        for context in [None, Some(AuthContext::anonymous())] {
+            let mut parts = parts_with(context);
+            let rejection = RequireAccountSession::from_request_parts(&mut parts, &())
+                .await
+                .err()
+                .expect("an unauthenticated caller must be rejected");
+            assert_eq!(rejection.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn require_account_session_rejects_personal_api_token_with_full_user_rights() {
+        // The security boundary: a valid PAT carries a real user id and would
+        // pass every RBAC check the issuer passed. It must still not reach the
+        // account plane.
+        let context = AuthContext {
+            user_id: Some(uuid::Uuid::nil()),
+            auth_method: "api_token".to_string(),
+            api_token_id: Some("token-1".to_string()),
+            ..AuthContext::anonymous()
+        };
+        let mut parts = parts_with(Some(context));
+        let rejection = RequireAccountSession::from_request_parts(&mut parts, &())
+            .await
+            .err()
+            .expect("a personal API token must be refused");
+        assert_eq!(rejection.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn require_account_session_rejects_playbook_job_token() {
+        let context = AuthContext {
+            user_id: None,
+            auth_method: "playbook_job_token".to_string(),
+            api_token_id: Some("job-token-1".to_string()),
+            ..AuthContext::anonymous()
+        };
+        let mut parts = parts_with(Some(context));
+        let rejection = RequireAccountSession::from_request_parts(&mut parts, &())
+            .await
+            .err()
+            .expect("a playbook job token must be refused");
+        assert_eq!(rejection.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn require_account_session_admits_local_and_oidc_sessions() {
+        for method in ["session", "oidc"] {
+            let context = AuthContext {
+                user_id: Some(uuid::Uuid::nil()),
+                auth_method: method.to_string(),
+                ..AuthContext::anonymous()
+            };
+            let mut parts = parts_with(Some(context));
+            RequireAccountSession::from_request_parts(&mut parts, &())
+                .await
+                .unwrap_or_else(|_| panic!("a {method} browser session must be admitted"));
+        }
     }
 }

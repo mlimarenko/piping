@@ -27,10 +27,14 @@ use uuid::Uuid;
 
 use super::inventory_export::{SourceAttestationIdentity, digest, valid_digest};
 use super::inventory_sync::{MappingRef, SourceEntity};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Bumped only with a wire-incompatible descriptor change.
-pub const TRANSFER_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 adds the required durable `source_domain_id`. A previously pinned
+/// version-1 descriptor is rejected explicitly by the version check instead of
+/// being silently reinterpreted with a transport id as domain evidence.
+pub const TRANSFER_FORMAT_VERSION: u32 = 2;
 
 fn invalid(code: &'static str) -> AppError {
     AppError::Validation(format!("inventory_transfer:{code}"))
@@ -125,7 +129,11 @@ pub struct TransferTarget {
 pub struct TransferDescriptor {
     pub format_version: u32,
     pub run_id: Uuid,
+    /// Transport that produced the artifact. Never domain evidence on its own.
     pub provider_id: Uuid,
+    /// Durable domain identity the run pins. The offline bundle cannot establish
+    /// it; the mapping must declare it and the transport must still own it.
+    pub source_domain_id: Uuid,
     /// External seal of the exact `manifest.json` bytes.
     pub bundle_digest: String,
     pub mapping_ref: MappingRef,
@@ -162,6 +170,9 @@ impl TransferDescriptor {
         }
         if self.run_id.is_nil() || self.provider_id.is_nil() {
             return Err(invalid("descriptor_identity"));
+        }
+        if self.source_domain_id.is_nil() {
+            return Err(invalid("descriptor_domain"));
         }
         if self.operator.user_id.is_nil() {
             return Err(invalid("descriptor_operator"));
@@ -468,6 +479,7 @@ mod tests {
             format_version: TRANSFER_FORMAT_VERSION,
             run_id: Uuid::from_u128(1),
             provider_id: Uuid::from_u128(2),
+            source_domain_id: Uuid::from_u128(2),
             bundle_digest: "a".repeat(64),
             mapping_ref: MappingRef::new(Uuid::from_u128(3), 1),
             mapping_digest: "c".repeat(64),

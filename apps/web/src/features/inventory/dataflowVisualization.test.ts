@@ -1,271 +1,259 @@
 import { describe, expect, it } from "vitest";
-import { buildDataflowOverview, buildDataflowVisualization, dataflowRelations, fitDataflowGraph, layoutDataflowTopology } from "./dataflowVisualization";
-import { dataflowEndpointKey } from "./dataflowEndpoints";
-import type { Dataflow } from "./dataflows-api";
+import { buildDataflowGraph, dataflowObjectKey, dataflowRelations, layoutDataflowTopology, MIN_NODE_HEIGHT, NEIGHBOR_PAGE_SIZE, type DataflowRelations } from "./dataflowVisualization";
+import type { Dataflow, DataflowEndpointResponse } from "./dataflows-api";
 
-const a: Dataflow["sources"][number] = { object_type: "dcim.device", object_id: "a", label: "Same", address_mode: "selected", ipaddresses: ["b", "a"] };
-const b: Dataflow["sources"][number] = { ...a, object_id: "b" };
-const flow: Dataflow = {
-  id: "first", name: "First", description: "", status: "active", effective_status: "active", blocked_by_group_id: null,
+const endpoint = (object_id: string, label: string, change: Partial<DataflowEndpointResponse> = {}): DataflowEndpointResponse => ({
+  object_type: "dcim.device", object_id, label, address_mode: "default", ipaddresses: [], ...change,
+});
+
+const base = (id: string, sources: DataflowEndpointResponse[], destinations: DataflowEndpointResponse[], change: Partial<Dataflow> = {}): Dataflow => ({
+  id, name: id, description: "", status: "active", effective_status: "active", blocked_by_group_id: null,
   transport: "tcp", destination_ports: [443], source_ports: null, icmp_types: null, allow_cross_vrf: false,
-  sources: [a], destinations: [b], application_id: null, group_id: null, comments: "", owner_id: null, tenant_id: null,
-  tags: [], inherited_tags: [], effective_tags: [], custom_field_data: {},
-};
-const withFlow = (change: Partial<Dataflow>): Dataflow => ({ ...flow, ...change });
+  sources, destinations, application_id: null, group_id: null, comments: "", owner_id: null, tenant_id: null,
+  tags: [], inherited_tags: [], effective_tags: [], custom_field_data: {}, ...change,
+});
 
-describe("dataflow overview aggregation", () => {
-  it("groups directed relationships by endpoint type and conserves every original flow", () => {
-    const service = { ...b, object_type: "ipam.service" as const, label: "API" };
-    const site = { ...a, object_type: "dcim.site" as const, label: "Amsterdam" };
+describe("object-identity graph", () => {
+  it("keeps one node per object when flows reach it through different address selectors", () => {
     const flows = [
-      flow,
-      withFlow({ id: "second", sources: [site], destinations: [service] }),
-      withFlow({ id: "third", sources: [{ ...a, object_id: "c" }], destinations: [service] }),
-      withFlow({ id: "reverse", sources: [service], destinations: [a] }),
-      withFlow({ id: "self", destinations: [a] }),
+      base("f1", [endpoint("host-1", "Host", { address_mode: "selected", ipaddresses: ["ip-2", "ip-1"] })], [endpoint("host-2", "Database")]),
+      base("f2", [endpoint("host-1", "Host", { address_mode: "all" })], [endpoint("host-2", "Database", { address_mode: "selected", ipaddresses: ["ip-9"] })]),
     ];
-    const model = buildDataflowOverview(flows);
-    expect(model.totalFlows).toBe(5);
-    expect(model.totalRelationships).toBe(4);
-    expect(model.relationships.map(item => item.flows.length)).toEqual([2, 1, 1, 1]);
-    const devicesToServices = model.relationships.find(item => item.sourceType === "dcim.device" && item.destinationType === "ipam.service");
-    expect(devicesToServices?.flows.map(item => item.id)).toEqual(["third"]);
-    const devicesToDevices = model.relationships.find(item => item.sourceType === "dcim.device" && item.destinationType === "dcim.device");
-    expect(devicesToDevices?.flows.map(item => item.id)).toEqual(["first", "self"]);
-    expect(model.relationships.flatMap(item => item.flows)).toHaveLength(flows.length);
-    expect(new Set(model.relationships.flatMap(item => item.flows)).size).toBe(flows.length);
+    const graph = buildDataflowGraph(flows);
+    expect(graph.nodes).toHaveLength(2);
+    expect(graph.nodes.map(node => node.key)).toContain(dataflowObjectKey(flows[0]!.sources[0]!));
+    expect(graph.nodes.find(node => node.endpoint.object_id === "host-1")?.endpoint.label).toBe("Host");
+    expect(graph.edges).toHaveLength(1);
+    expect(graph.edges[0]!.flows.map(flow => flow.id)).toEqual(["f1", "f2"]);
+    expect(graph.edges[0]!.flows[0]!.sources[0]!.address_mode).toBe("selected");
   });
 
-  it("counts a multi-endpoint flow once per relationship and once per object", () => {
-    const model = buildDataflowOverview([withFlow({ sources: [{ ...a, object_id: "a1" }, { ...a, object_id: "a2" }], destinations: [b] })]);
-    expect(model.totalFlows).toBe(1);
-    expect(model.relationships).toHaveLength(1);
-    expect(model.relationships[0]!.flows).toHaveLength(1);
-    const totals = new Map(model.objects.map(item => [item.node.endpoint.object_id, item]));
-    expect(totals.get("a1")?.outgoing).toBe(1);
-    expect(totals.get("a2")?.outgoing).toBe(1);
-    expect(totals.get("b")?.incoming).toBe(1);
+  it("never merges distinct objects that share a type and label", () => {
+    const flows = Array.from({ length: 186 }, (_, index) => base(
+      `flow-${index}`,
+      [endpoint(`host-${index}`, "Shared host")],
+      [endpoint("database", "Database")],
+    ));
+    const graph = buildDataflowGraph(flows);
+    expect(graph.nodes).toHaveLength(187);
+    expect(graph.edges).toHaveLength(186);
+    expect(new Set(graph.nodes.map(node => node.key)).size).toBe(187);
   });
 
-  it("ranks every connected object with directional counts and a visible denominator", () => {
-    const service = { ...b, object_type: "ipam.service" as const, label: "API" };
-    const flows = Array.from({ length: 6 }, (_, index) => withFlow({ id: `hub-${index}`, sources: [{ ...a, object_id: "hub", label: "Hub" }], destinations: [service] }));
-    const model = buildDataflowOverview([...flows, flow]);
-    expect(model.totalObjects).toBe(4);
-    const hub = model.objects.find(item => item.node.endpoint.object_id === "hub")!;
-    expect(hub.node.endpoint.label).toBe("Hub");
-    expect(hub.outgoing).toBe(6);
-    expect(hub.incoming).toBe(0);
-    expect(hub.total).toBe(6);
-    expect(model.objects.map(item => item.total).reduce((sum, value) => sum + value, 0)).toBe(14);
-    expect(model.objects.find(item => item.node.key === dataflowEndpointKey(b))?.incoming).toBe(1);
+  it("keeps tag scopes apart and internet or any-object endpoints as single nodes", () => {
+    const flows = [
+      base("device-tag", [endpoint("tag-1", "Role", { object_type: "extras.tag", tag_object_type: "dcim.device" })], [endpoint("any", "Any", { object_type: "all", object_id: null })]),
+      base("vm-tag", [endpoint("tag-1", "Role", { object_type: "extras.tag", tag_object_type: "virtualization.virtualmachine" })], [endpoint("web", "Internet", { object_type: "internet", object_id: null })]),
+      base("duplicate-internet", [endpoint("tag-1", "Role", { object_type: "extras.tag", tag_object_type: "dcim.device" })], [endpoint("web", "Internet", { object_type: "internet", object_id: null })]),
+    ];
+    const graph = buildDataflowGraph(flows);
+    const types = graph.nodes.map(node => node.endpoint.object_type).sort();
+    expect(types).toEqual(["all", "extras.tag", "extras.tag", "internet"]);
+    expect(graph.nodes.filter(node => node.endpoint.object_type === "internet")).toHaveLength(1);
+  });
+
+  it("materializes every source and destination pair while counting a flow once per pair", () => {
+    const graph = buildDataflowGraph([base(
+      "fan-out",
+      [endpoint("s1", "Source 1"), endpoint("s2", "Source 2")],
+      [endpoint("d1", "Destination 1"), endpoint("d2", "Destination 2")],
+    )]);
+    expect(graph.nodes).toHaveLength(4);
+    expect(graph.edges).toHaveLength(4);
+    expect(graph.edges.every(edge => edge.flows.length === 1)).toBe(true);
+  });
+
+  it("keeps every original flow in a bucket exactly once", () => {
+    const flows = Array.from({ length: 1000 }, (_, index) => base(
+      `flow-${index}`,
+      [endpoint("hub", "Hub")],
+      [endpoint("database", "Database")],
+      { destination_ports: Array.from({ length: 256 }, (_, port) => 10000 + port) },
+    ));
+    const before = JSON.stringify(flows);
+    const graph = buildDataflowGraph(flows);
+    expect(graph.edges).toHaveLength(1);
+    expect(graph.edges[0]!.flows).toHaveLength(1000);
+    expect(new Set(graph.edges[0]!.flows.map(flow => flow.id)).size).toBe(1000);
+    expect(JSON.stringify(flows)).toBe(before);
   });
 });
 
-describe("selected-object topology relations", () => {
-  it("pages every unique neighbor and keeps the selected object's full flow list", () => {
-    const neighbors = Array.from({ length: 12 }, (_, index) => ({ ...a, object_id: `host-${index}`, label: `Host ${index}` }));
-    const flows = neighbors.map((source, index) => withFlow({ id: `out-${index}`, sources: [b], destinations: [source] }));
-    const graph = buildDataflowVisualization(flows).exact;
-    const first = dataflowRelations(graph, dataflowEndpointKey(b), 0);
-    expect(first.center?.key).toBe(dataflowEndpointKey(b));
-    expect(first.incoming).toHaveLength(0);
-    expect(first.outgoing).toHaveLength(5);
-    expect(first.pages).toBe(3);
-    expect(first.incidentFlows).toHaveLength(12);
-    const reached = new Set<string>();
-    for (let page = 0; page < first.pages; page++) {
-      const current = dataflowRelations(graph, dataflowEndpointKey(b), page);
-      expect(current.outgoing.length).toBeLessThanOrEqual(5);
-      current.outgoing.forEach(item => reached.add(item.node.key));
-      expect(current.incidentFlows).toHaveLength(12);
-    }
-    expect(reached.size).toBe(12);
-    for (const node of graph.nodes) expect(dataflowRelations(graph, node.key, 0).center?.key).toBe(node.key);
-  });
+describe("selected-object relations", () => {
+  const hub = endpoint("hub", "Hub");
+  const peers = Array.from({ length: 18 }, (_, index) => endpoint(`peer-${index}`, `Peer ${index}`));
 
-  it("keeps reciprocal directions distinct and self links independent of paging", () => {
-    const flows = [
-      flow,
-      withFlow({ id: "reverse", sources: [b], destinations: [a] }),
-      withFlow({ id: "self", sources: [a], destinations: [a] }),
-      withFlow({ id: "parallel", sources: [b], destinations: [a] }),
-    ];
-    const graph = buildDataflowVisualization(flows).exact;
-    const relations = dataflowRelations(graph, dataflowEndpointKey(a), 0);
-    expect(relations.incoming.map(item => item.edge.key)).toHaveLength(1);
-    expect(relations.incoming[0]!.edge.flows.map(item => item.id)).toEqual(["reverse", "parallel"]);
-    expect(relations.outgoing.map(item => item.edge.key)).toHaveLength(1);
-    expect(relations.incoming.map(item => item.key)).not.toEqual(relations.outgoing.map(item => item.key));
-    expect(relations.selfEdges.flatMap(edge => edge.flows).map(item => item.id)).toEqual(["self"]);
-    expect(relations.incidentFlows.map(item => item.id).sort()).toEqual(["first", "parallel", "reverse", "self"]);
-  });
-
-  it("pages a hub with 18 neighbours and 44 flows without dropping off-page incident flows", () => {
-    const hub = { ...a, object_id: "hub", label: "Hub" };
-    const peers = Array.from({ length: 18 }, (_, index) => ({ ...b, object_id: `peer-${index}`, label: `Peer ${index}` }));
-    const flows = Array.from({ length: 44 }, (_, index) => {
-      const peer = peers[index % peers.length]!;
-      if (index % 11 === 0) return withFlow({ id: `self-${index}`, sources: [hub], destinations: [hub] });
-      if (index % 3 === 0) return withFlow({ id: `in-${index}`, sources: [peer], destinations: [hub] });
-      return withFlow({ id: `out-${index}`, sources: [hub], destinations: [peer] });
-    });
-    const graph = buildDataflowVisualization(flows).exact;
-    const first = dataflowRelations(graph, dataflowEndpointKey(hub), 0);
+  it("pages unique neighbours with truthful totals and keeps all incident flows", () => {
+    const flows = peers.map((peer, index) => base(`flow-${index}`, [hub], [peer]));
+    const graph = buildDataflowGraph(flows);
+    const first = dataflowRelations(graph, dataflowObjectKey(hub), 0);
     expect(first.neighbors).toBe(18);
-    expect(first.pages).toBe(4);
-    expect(first.incidentFlows).toHaveLength(44);
-    expect(first.selfEdges.flatMap(edge => edge.flows)).toHaveLength(4);
+    expect(first.shownNeighbors).toBe(NEIGHBOR_PAGE_SIZE);
+    expect(first.outgoing).toHaveLength(NEIGHBOR_PAGE_SIZE);
+    expect(first.pages).toBe(3);
+    expect(first.incidentFlows).toHaveLength(18);
+    expect(first.outgoing.map(item => item.node.endpoint.label)).toEqual(["Peer 0", "Peer 1", "Peer 10", "Peer 11", "Peer 12", "Peer 13"]);
+
     const reached = new Set<string>();
     for (let page = 0; page < first.pages; page++) {
-      const current = dataflowRelations(graph, dataflowEndpointKey(hub), page);
-      for (const item of [...current.incoming, ...current.outgoing]) reached.add(item.node.key);
-      expect(current.incidentFlows).toHaveLength(44);
+      const current = dataflowRelations(graph, dataflowObjectKey(hub), page);
+      expect(current.incidentFlows).toHaveLength(18);
+      expect(current.shownNeighbors).toBeLessThanOrEqual(NEIGHBOR_PAGE_SIZE);
+      for (const item of current.outgoing) reached.add(item.node.key);
     }
     expect(reached.size).toBe(18);
+    expect(dataflowRelations(graph, dataflowObjectKey(hub), 99).page).toBe(2);
   });
 
-  it("defaults to the most connected object deterministically", () => {
-    const flows = Array.from({ length: 4 }, (_, index) => withFlow({ id: `hub-${index}`, sources: [{ ...a, object_id: "hub" }], destinations: [{ ...b, object_id: `leaf-${index}` }] }));
-    const graph = buildDataflowVisualization([...flows, flow]).exact;
-    const relations = dataflowRelations(graph, null, 0);
-    expect(relations.center?.endpoint.label).toBe("Same");
-    expect(relations.center?.endpoint.object_id).toBe("hub");
+  it("keeps reciprocal directions distinct while counting the neighbour once", () => {
+    const flows = [
+      base("first", [hub], [peers[0]!]),
+      base("reverse", [peers[0]!], [hub]),
+      base("parallel", [peers[0]!], [hub]),
+      base("self", [hub], [hub]),
+    ];
+    const relations = dataflowRelations(buildDataflowGraph(flows), dataflowObjectKey(hub), 0);
+    expect(relations.neighbors).toBe(1);
+    expect(relations.incoming).toHaveLength(1);
+    expect(relations.outgoing).toHaveLength(1);
+    expect(relations.incoming[0]!.edge.flows.map(flow => flow.id)).toEqual(["parallel", "reverse"]);
+    expect(relations.outgoing[0]!.edge.flows.map(flow => flow.id)).toEqual(["first"]);
+    expect(relations.selfEdges.flatMap(edge => edge.flows).map(flow => flow.id)).toEqual(["self"]);
+    expect(relations.incidentFlows.map(flow => flow.id)).toEqual(["first", "parallel", "reverse", "self"]);
+  });
+
+  it("centres the most connected object with a deterministic tie-break", () => {
+    const alpha = endpoint("alpha", "Alpha");
+    const zulu = endpoint("zulu", "Zulu");
+    const flows = [
+      ...Array.from({ length: 4 }, (_, index) => base(`a-${index}`, [alpha], [endpoint(`leaf-a-${index}`, `Leaf A ${index}`)])),
+      ...Array.from({ length: 4 }, (_, index) => base(`z-${index}`, [zulu], [endpoint(`leaf-z-${index}`, `Leaf Z ${index}`)])),
+      base("small", [endpoint("small", "Small")], [endpoint("tiny", "Tiny")]),
+    ];
+    const graph = buildDataflowGraph(flows);
+    expect(dataflowRelations(graph, null, 0).center?.endpoint.label).toBe("Alpha");
+    expect(dataflowRelations(graph, "missing", 0).center?.endpoint.label).toBe("Alpha");
   });
 });
 
-describe("readable topology geometry", () => {
-  const hubs = (incomingCount: number, outgoingCount: number) => {
-    const inputs = Array.from({ length: incomingCount }, (_, index) => ({ ...b, object_id: `in-${index}`, label: `Input ${index}` }));
-    const outputs = Array.from({ length: outgoingCount }, (_, index) => ({ ...b, object_id: `out-${index}`, label: `Output ${index}` }));
-    const flows = [...inputs.map((source, index) => withFlow({ id: `i-${index}`, sources: [source], destinations: [a] })), ...outputs.map((destination, index) => withFlow({ id: `o-${index}`, sources: [a], destinations: [destination] }))];
-    return dataflowRelations(buildDataflowVisualization(flows).exact, dataflowEndpointKey(a), 0);
-  };
+describe("readable lane geometry", () => {
+  const hub = endpoint("hub", "Hub");
   const reciprocal = (count: number) => {
-    const peers = Array.from({ length: count }, (_, index) => ({ ...b, object_id: `peer-${index}`, label: `Peer ${index}` }));
+    const peers = Array.from({ length: count }, (_, index) => endpoint(`peer-${index}`, `Peer ${index}`));
     const flows = peers.flatMap((peer, index) => [
-      withFlow({ id: `in-${index}`, sources: [peer], destinations: [a] }),
-      withFlow({ id: `out-${index}`, sources: [a], destinations: [peer] }),
+      base(`in-${index}`, [peer], [hub]),
+      base(`out-${index}`, [hub], [peer]),
     ]);
-    return dataflowRelations(buildDataflowVisualization(flows).exact, dataflowEndpointKey(a), 0);
+    return dataflowRelations(buildDataflowGraph(flows), dataflowObjectKey(hub), 0);
+  };
+  const sized = (relations: DataflowRelations, height: number | ((key: string) => number)) => {
+    const keys = [...relations.incoming, ...relations.outgoing].map(item => item.key);
+    if (relations.center) keys.push(relations.center.key);
+    return new Map(keys.map(key => [key, typeof height === "number" ? height : height(key)]));
   };
 
-  it.each([1129, 1609])("uses the full available width without the old fixed grid cap at %i", width => {
-    const relations = reciprocal(5);
-    const layout = layoutDataflowTopology(relations, width, 72);
+  it("fits six readable rows into a desktop canvas", () => {
+    const relations = reciprocal(NEIGHBOR_PAGE_SIZE);
+    const layout = layoutDataflowTopology(relations, 1129, sized(relations, MIN_NODE_HEIGHT));
     expect(layout.mode).toBe("lanes");
-    expect(layout.width).toBe(width);
-    expect(layout.center?.x).toBe(width / 2);
-    const items = [...layout.incoming, ...layout.outgoing];
-    expect(items).toHaveLength(10);
-    for (const item of items) {
-      expect(item.x - item.width / 2).toBeGreaterThanOrEqual(0);
-      expect(item.x + item.width / 2).toBeLessThanOrEqual(layout.width);
-      expect(item.y - item.height / 2).toBeGreaterThanOrEqual(0);
-      expect(item.y + item.height / 2).toBeLessThanOrEqual(layout.height);
-      for (const other of items) if (other !== item) {
-        expect(Math.abs(item.x - other.x) >= item.width || Math.abs(item.y - other.y) >= item.height).toBe(true);
+    expect(layout.incoming).toHaveLength(NEIGHBOR_PAGE_SIZE);
+    expect(layout.outgoing).toHaveLength(NEIGHBOR_PAGE_SIZE);
+    expect(layout.height).toBeLessThanOrEqual(640);
+    expect(layout.width).toBe(1129);
+    expect(layout.center?.x).toBe(1129 / 2);
+  });
+
+  it("widens lane cards and caps the inter-lane gaps", () => {
+    const relations = reciprocal(2);
+    const heights = sized(relations, 96);
+    const cases: [number, number][] = [[700, 200], [774, 200], [1146, 307], [1609, 440]];
+    for (const [width, nodeWidth] of cases) {
+      const layout = layoutDataflowTopology(relations, width, heights);
+      expect(layout.mode).toBe("lanes");
+      expect(layout.nodeWidth).toBe(nodeWidth);
+      const card = layout.incoming[0]!;
+      expect(card.x - card.width / 2).toBeGreaterThanOrEqual(16);
+      expect(layout.center!.x - card.x - card.width).toBeLessThanOrEqual(96);
+    }
+  });
+
+  it("does not reserve a blank lane for a direction without connections", () => {
+    const peer = endpoint("peer", "Peer");
+    const graph = buildDataflowGraph([base("out", [hub], [peer])]);
+    const outgoing = layoutDataflowTopology(dataflowRelations(graph, dataflowObjectKey(hub), 0), 1146);
+    expect(outgoing.center!.x).toBeLessThan(outgoing.width / 2);
+    expect(outgoing.outgoing[0]!.x).toBeGreaterThan(outgoing.width / 2);
+    expect(outgoing.nodeWidth).toBeGreaterThan(400);
+    const incoming = layoutDataflowTopology(dataflowRelations(graph, dataflowObjectKey(peer), 0), 1146);
+    expect(incoming.center!.x).toBeGreaterThan(incoming.width / 2);
+    expect(incoming.incoming[0]!.x).toBeLessThan(incoming.width / 2);
+  });
+
+  it("keeps every card inside the canvas and off its neighbours", () => {
+    for (const width of [700, 774, 1129, 1609]) {
+      const relations = reciprocal(4);
+      const layout = layoutDataflowTopology(relations, width, sized(relations, 96));
+      const items = [...layout.incoming, ...layout.outgoing];
+      expect(items).toHaveLength(8);
+      for (const item of items) {
+        expect(item.x - item.width / 2).toBeGreaterThanOrEqual(0);
+        expect(item.x + item.width / 2).toBeLessThanOrEqual(layout.width);
+        expect(item.y - item.height / 2).toBeGreaterThanOrEqual(0);
+        expect(item.y + item.height / 2).toBeLessThanOrEqual(layout.height);
+        for (const other of items) if (other !== item) {
+          expect(Math.abs(item.x - other.x) >= item.width || Math.abs(item.y - other.y) >= item.height).toBe(true);
+        }
       }
     }
   });
 
-  it("keeps long measured cards on separate rows and points arrows at the correct card edge", () => {
-    const relations = hubs(5, 0);
-    const layout = layoutDataflowTopology(relations, 1609, 264);
-    expect(layout.nodeHeight).toBe(264);
-    expect(layout.incoming).toHaveLength(5);
+  it("separates incoming and outgoing lanes and points arrows at the correct edges", () => {
+    const relations = reciprocal(2);
+    const layout = layoutDataflowTopology(relations, 1129, sized(relations, 96));
     const center = layout.center!;
-    const first = layout.incoming[0]!;
-    expect(first.path.endsWith(`${center.x - center.width / 2} ${center.y}`)).toBe(true);
-    for (let index = 0; index < layout.incoming.length; index++) for (const other of layout.incoming.slice(index + 1)) {
-      expect(Math.abs(layout.incoming[index]!.y - other.y)).toBeGreaterThanOrEqual(layout.nodeHeight);
-    }
-  });
-
-  it("separates incoming and outgoing lanes around the selected object", () => {
-    const layout = layoutDataflowTopology(hubs(2, 2), 1129, 72);
-    expect(layout.incoming.every(item => item.x < layout.center!.x)).toBe(true);
-    expect(layout.outgoing.every(item => item.x > layout.center!.x)).toBe(true);
+    expect(layout.incoming.every(item => item.x < center.x)).toBe(true);
+    expect(layout.outgoing.every(item => item.x > center.x)).toBe(true);
     expect(layout.headers.incoming.x).toBeLessThan(layout.headers.outgoing.x);
+    expect(layout.incoming[0]!.path.endsWith(`${center.x - center.width / 2} ${center.y}`)).toBe(true);
+    expect(layout.outgoing[0]!.path.startsWith(`M ${center.x + center.width / 2} ${center.y}`)).toBe(true);
     expect(layout.outgoing[0]!.path.endsWith(`${layout.outgoing[0]!.x - layout.nodeWidth / 2} ${layout.outgoing[0]!.y}`)).toBe(true);
   });
 
-  it("keeps the single-row internal-flow control inside the fitted graph bounds", () => {
-    const graph = buildDataflowVisualization([withFlow({ id: "self", sources: [a], destinations: [a] })]).exact;
-    const relations = dataflowRelations(graph, dataflowEndpointKey(a), 0);
-    const layout = layoutDataflowTopology(relations, 1129, 72);
-    expect(layout.self).not.toBeNull();
-    expect(layout.self!.height).toBeGreaterThanOrEqual(40);
-    expect(layout.self!.y + layout.self!.height / 2).toBeLessThanOrEqual(layout.height);
-    expect(layout.self!.x - layout.self!.width / 2).toBeGreaterThanOrEqual(0);
-    expect(layout.self!.x + layout.self!.width / 2).toBeLessThanOrEqual(layout.width);
-    expect(fitDataflowGraph(layout, { width: 1129, height: 560 }).zoom).toBe(1);
+  it("sizes each card and the centre independently and routes arrows to their centres", () => {
+    const relations = reciprocal(2);
+    const firstKey = relations.incoming[0]!.key;
+    const heights = sized(relations, key => key === relations.center!.key ? 200 : key === firstKey ? 120 : 80);
+    const layout = layoutDataflowTopology(relations, 1129, heights);
+    const center = layout.center!;
+    expect(center.height).toBe(200);
+    expect(layout.incoming[0]!.neighbor.node.key).toBe(layout.outgoing[0]!.neighbor.node.key);
+    expect(layout.incoming[0]!.height).toBe(120);
+    expect(layout.outgoing[0]!.height).toBe(80);
+    expect(layout.incoming[1]!.height).toBe(80);
+    expect(layout.incoming[1]!.y - layout.incoming[0]!.y).toBe(116);
+    expect(layout.incoming[0]!.path.endsWith(`${center.x - center.width / 2} ${center.y}`)).toBe(true);
+    expect(layout.outgoing[0]!.path.startsWith(`M ${center.x + center.width / 2} ${center.y}`)).toBe(true);
+    expect(layout.height).toBeGreaterThanOrEqual(center.y + center.height / 2);
   });
 
-  it("switches to a single readable column below the lane threshold", () => {
-    const layout = layoutDataflowTopology(hubs(5, 5), 390, 72);
-    expect(layout.mode).toBe("stack");
-    expect(layout.nodeWidth).toBeLessThanOrEqual(240);
-    expect(layout.nodeWidth).toBeGreaterThanOrEqual(200);
-    expect(layout.incoming).toHaveLength(0);
-    expect(fitDataflowGraph(layout, { width: 390, height: 560 })).toEqual({ zoom: 1, left: 0, top: 0 });
-  });
-
-  it("fits normal lanes at 100 percent and never shrinks readable text below the floor", () => {
-    const normal = layoutDataflowTopology(hubs(5, 5), 1609, 72);
-    expect(fitDataflowGraph(normal, { width: 1609, height: 560 })).toEqual({ zoom: 1, left: 0, top: 0 });
-    const tall = { width: 1609, height: 1400, mode: "lanes" as const };
-    const fit = fitDataflowGraph(tall, { width: 1609, height: 560 });
-    expect(fit.zoom).toBe(0.85);
-    expect(fit.top).toBeGreaterThan(0);
-    expect(tall.width * fit.zoom).toBeLessThanOrEqual(1609);
-  });
-});
-
-describe("dataflow visualization conservation", () => {
-  it.each([0, 1, 521, 1000])("keeps every one of %i originals in every graph and every edge bucket unique", count => {
-    const flows = Array.from({ length: count }, (_, index) => withFlow({
-      id: String(index), sources: [{ ...a, object_id: `host-${index}` }],
-      destination_ports: Array.from({ length: 256 }, (_, port) => 10000 + port),
-    }));
-    const before = JSON.stringify(flows);
-    const model = buildDataflowVisualization(flows);
-    for (const graph of [model.exact, model.matrix]) {
-      const originals = graph.edges.flatMap(edge => edge.flows);
-      expect(new Set(originals.map(item => item.id)).size).toBe(count);
-      for (const edge of graph.edges) expect(new Set(edge.flows.map(item => item.id)).size).toBe(edge.flows.length);
-      for (const item of originals) expect(flows).toContain(item);
+  it("keeps long measured cards on separate rows", () => {
+    const relations = reciprocal(4);
+    const layout = layoutDataflowTopology(relations, 1609, sized(relations, 264));
+    expect(layout.incoming.every(item => item.height === 264)).toBe(true);
+    for (let index = 0; index < layout.incoming.length; index++) for (const other of layout.incoming.slice(index + 1)) {
+      expect(Math.abs(layout.incoming[index]!.y - other.y)).toBeGreaterThanOrEqual(264);
     }
-    expect(JSON.stringify(flows)).toBe(before);
   });
 
-  it("materializes the full source times destination combinations and deduplicates flow buckets", () => {
-    const sources = [{ ...a, object_id: "s1" }, { ...a, object_id: "s2" }];
-    const destinations = [{ ...b, object_id: "d1" }, { ...b, object_id: "d2" }];
-    const graph = buildDataflowVisualization([withFlow({ sources, destinations })]).exact;
-    expect(graph.nodes).toHaveLength(4);
-    expect(graph.edges).toHaveLength(4);
-    expect(graph.edges.every(edge => edge.flows.length === 1)).toBe(true);
-    expect(graph.edges.flatMap(edge => edge.flows)).toHaveLength(4);
-  });
-
-  it("preserves directed, self, parallel and selector-identity buckets independently of duplicate labels", () => {
-    const flows: Dataflow[] = [
-      flow,
-      withFlow({ id: "parallel", status: "disabled", sources: [{ ...a, label: "Rename", ipaddresses: ["a", "b", "b"] }] }),
-      withFlow({ id: "reverse", sources: [b], destinations: [a] }),
-      withFlow({ id: "self", destinations: [a] }),
-      withFlow({ id: "other-intent", sources: [{ ...a, address_mode: "all" }] }),
-      withFlow({ id: "other-type", sources: [{ ...a, object_type: "virtualization.virtualmachine" }] }),
-      withFlow({ id: "tag-scope", sources: [{ ...a, object_type: "extras.tag", object_id: "tag", tag_object_type: "dcim.device" }] }),
-    ];
-    const model = buildDataflowVisualization(flows);
-    expect(model.exact.nodes).toHaveLength(5);
-    expect(model.exact.edges).toHaveLength(6);
-    const parallel = model.exact.edges.find(edge => edge.source === dataflowEndpointKey(a) && edge.destination === dataflowEndpointKey(b));
-    expect(parallel?.flows.map(item => item.id)).toEqual(["first", "parallel"]);
-    expect(parallel?.flows.map(item => item.status)).toEqual(["active", "disabled"]);
-    expect(model.exact.edges.some(edge => edge.source === edge.destination)).toBe(true);
-    expect(model.matrix.nodes).toHaveLength(3);
+  it("switches to a readable stacked column below the lane threshold", () => {
+    const relations = reciprocal(4);
+    const layout = layoutDataflowTopology(relations, 699, sized(relations, 96));
+    expect(layout.mode).toBe("stack");
+    expect(layout.nodeWidth).toBeGreaterThanOrEqual(200);
+    expect(layout.nodeWidth).toBeLessThanOrEqual(360);
+    expect(layout.incoming).toHaveLength(0);
+    expect(layout.center).toBeNull();
+    const threshold = reciprocal(1);
+    expect(layoutDataflowTopology(threshold, 700, sized(threshold, 96)).mode).toBe("lanes");
   });
 });

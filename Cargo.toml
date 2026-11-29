@@ -4,6 +4,8 @@ members = [
     "apps/api",
     "apps/ansible-runner",
     "crates/contracts",
+    "crates/inventory-domain",
+    "crates/monitoring",
 ]
 
 [workspace.package]
@@ -25,6 +27,23 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 chrono = { version = "0.4.45", features = ["serde", "clock"] }
 uuid = { version = "1.29.0", features = ["v4", "v5", "v7", "serde"] }
 regex = "1.13.1"
+jsonschema = { version = "0.60.2", default-features = false }
+minijinja = { version = "2", default-features = false, features = ["builtins", "fuel", "json", "loop_controls", "macros", "multi_template", "serde", "std_collections"] }
+redis = { version = "1.8.1", features = ["tokio-comp", "connection-manager"] }
+config = "0.15.27"
+strum = { version = "0.28", features = ["derive"] }
+url = "2.5.8"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+futures-util = "0.3.34"
+openssl = "0.10.82"
+once_cell = "1.21.4"
+openidconnect = { version = "4.1.0", features = ["reqwest", "rustls-tls"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "chrono"] }
+argon2 = { version = "0.6.0", features = ["getrandom"] }
+sha2 = "0.11.1"
+hex = "0.4.3"
+tempfile = "3.27.0"
 # Constant-time equality for secret comparison. Already in the lock file as a
 # transitive dependency of the hashing crates, so this costs no new supply chain.
 subtle = "2.6.1"
@@ -90,12 +109,36 @@ print_stdout = "warn"
 print_stderr = "warn"
 
 [profile.release]
-opt-level = 3
-# ThinLTO + codegen-units=16, not `lto = true` / `codegen-units = 1`: the
-# 8 GB CI runner cannot hold the opt-level=3 codegen of the whole backend in one
-# unit and rustc is OOM-killed. 16 units keep the peak under the limit and
-# ThinLTO recovers cross-unit optimization at link; for this I/O-bound
-# axum/sqlx server binary the runtime delta is within noise. Both keys are sized
-# for that runner.
-lto = "thin"
+opt-level = 1
+# Disable LTO to reduce release compiler memory pressure.
+lto = "off"
+codegen-units = 8
+
+[profile.release.package.piping-backend]
+# The monolithic backend exhausted the 12 GiB builder during LLVM optimization
+# and with codegen-units=256 (duplicating monomorphizations/LLVM modules).
+# Keep dependency optimizations while bounding this crate's code-generation peak.
+opt-level = 0
+codegen-units = 16
+
+[profile.release.package.piping-monitoring]
+# Same effective release settings as the backend so the moved monitoring modules
+# keep their original codegen shape after the crate split.
+opt-level = 0
+codegen-units = 16
+
+[profile.release.package.piping-inventory-domain]
+# Bound codegen-units so LLVM module/monomorphization memory stays well below 12 GiB.
+opt-level = 0
+codegen-units = 16
+
+[profile.dev.package.piping-backend]
+# Match the release codegen-units bound in dev/test builds (including backend:contracts)
+# so Cargo's default 256 CGUs do not duplicate LLVM modules and OOM 12 GiB runners.
+codegen-units = 16
+
+[profile.dev.package.piping-monitoring]
+codegen-units = 16
+
+[profile.dev.package.piping-inventory-domain]
 codegen-units = 16

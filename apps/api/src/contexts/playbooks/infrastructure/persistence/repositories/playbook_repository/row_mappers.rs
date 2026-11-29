@@ -1,11 +1,11 @@
 use crate::contexts::playbooks::domain::{
     LaunchSpec, PlaybookAssignment, PlaybookExecutionEnvironment, PlaybookRun, PlaybookRunGroup,
-    PlaybookSchedule, PlaybookServicePrincipal, PlaybookTargetPreviewItem, PlaybookTargetSet,
-    PlaybookTargetSetMember, ScheduleTargets, parse_assignment_scope_kind, parse_cancel_outcome,
-    parse_run_status, parse_run_trigger_kind, parse_schedule_concurrency_policy,
-    parse_schedule_misfire_policy, parse_service_principal_status, parse_target_set_mode,
+    PlaybookSchedule, PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem,
+    PlaybookTargetSet, PlaybookTargetSetMember, ScheduleTargets, parse_assignment_scope_kind,
+    parse_cancel_outcome, parse_run_status, parse_run_trigger_kind,
+    parse_schedule_concurrency_policy, parse_schedule_misfire_policy, parse_target_set_mode,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row};
 
@@ -123,12 +123,20 @@ pub(super) fn schedule_from_row(row: &PgRow) -> Result<PlaybookSchedule, AppErro
     let misfire_policy: String = read(row, "misfire_policy")?;
     let concurrency_policy: String = read(row, "concurrency_policy")?;
     let targets: ScheduleTargets = serde_json::from_value(read(row, "targets")?)?;
+    let owner_user_id: Option<uuid::Uuid> = read(row, "owner_user_id")?;
+    let service_principal_id: Option<uuid::Uuid> = read(row, "service_principal_id")?;
+    if owner_user_id.is_some() == service_principal_id.is_some() {
+        return Err(AppError::Database(
+            "Schedule must have exactly one owner".to_string(),
+        ));
+    }
     Ok(PlaybookSchedule {
         id: read(row, "id")?,
         template_id: read(row, "template_id")?,
         targets,
         overrides: serde_json::from_value(read(row, "overrides")?)?,
-        owner_user_id: read(row, "owner_user_id")?,
+        owner_user_id,
+        service_principal_id,
         name: read(row, "name")?,
         cron_expression: read(row, "cron_expression")?,
         timezone: read(row, "timezone")?,
@@ -145,24 +153,15 @@ pub(super) fn schedule_from_row(row: &PgRow) -> Result<PlaybookSchedule, AppErro
     })
 }
 
-pub(super) fn service_principal_from_row(
+pub(super) fn service_principal_summary_from_row(
     row: &PgRow,
-) -> Result<PlaybookServicePrincipal, AppError> {
+) -> Result<PlaybookServicePrincipalSummary, AppError> {
     let status: String = read(row, "status")?;
-    Ok(PlaybookServicePrincipal {
+    Ok(PlaybookServicePrincipalSummary {
         id: read(row, "id")?,
         name: read(row, "name")?,
-        slug: read(row, "slug")?,
         description: read(row, "description")?,
-        status: parse_service_principal_status(&status)?,
-        created_by_user_id: read(row, "created_by_user_id")?,
-        updated_by_user_id: read(row, "updated_by_user_id")?,
-        created_at: read(row, "created_at")?,
-        updated_at: read(row, "updated_at")?,
-        revoked_at: read(row, "revoked_at")?,
-        revoked_by_user_id: read(row, "revoked_by_user_id")?,
-        revocation_reason: read(row, "revocation_reason")?,
-        metadata: read(row, "metadata")?,
+        status: status.parse()?,
     })
 }
 

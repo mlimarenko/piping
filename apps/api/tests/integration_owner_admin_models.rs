@@ -471,6 +471,40 @@ async fn call(
     }
 }
 
+async fn set_fixture_device_owner(
+    state: &piping_backend::app::AppState,
+    actor: Uuid,
+    device: Uuid,
+    owner: Option<Uuid>,
+) -> TestResult {
+    use piping_inventory_domain::inventory::application::mutation_context::InventoryMutationContext;
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+    use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
+
+    let request = RequestContext::new(
+        Some(actor),
+        "session".to_string(),
+        None,
+        Uuid::now_v7().to_string(),
+        RequestAuth::default(),
+    );
+    let mut tx = InventoryMutationContext::native_request(
+        state.services.policy_evaluation.clone(),
+        state.services.user_api_tokens.clone(),
+        request,
+    )
+    .scope(write_transaction::begin(&state.db_pool))
+    .await?;
+    let result = sqlx::query("UPDATE dcim_device SET owner_id=$1 WHERE id=$2")
+        .bind(owner)
+        .bind(device)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(result.rows_affected(), 1);
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn owner_delete_blocker_read_ceilings(
     app: &axum::Router,
     cookie: &str,
@@ -666,7 +700,7 @@ async fn admin_models_reject_custom_field_scopes() -> TestResult {
         .await?;
         assert_eq!(stored["object_types"], json!([]));
         assert_eq!(stored["label"], "Plain scope");
-        let reader=piping_backend::contexts::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository::new(pool.clone());
+        let reader=piping_inventory_domain::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository::new(pool.clone());
         assert!(
             reader
                 .read_page(&format!("users.{model}"), &[])
@@ -689,11 +723,8 @@ async fn assert_read_only_owner_routes(
         let (status, _) =
             common::request_with_auth(app, "GET", entity, None, None, Some(read_token)).await?;
         assert_eq!(status, StatusCode::OK);
-        let target = if entity == owners {
-            format!("{entity}/{owner_id}")
-        } else {
-            format!("{entity}/{group_id}")
-        };
+        let id = if entity == owners { owner_id } else { group_id };
+        let target = format!("{entity}/{id}");
         for (method, uri, body) in [
             (
                 "POST",
@@ -706,19 +737,11 @@ async fn assert_read_only_owner_routes(
                 target.clone(),
                 Some(json!({"description":"forbidden"})),
             ),
-            ("DELETE", target, None),
+            ("DELETE", target.clone(), None),
             (
                 "POST",
                 format!("{entity}/bulk"),
                 Some(json!({"items":[{"name":"forbidden"}]})),
-            ),
-            (
-                "POST",
-                format!(
-                    "/api/v1/inventory/resources/{}/bulk",
-                    entity.rsplit('/').next().ok_or("entity key")?
-                ),
-                Some(json!({"operation":"delete","items":[{"id":owner_id}]})),
             ),
         ] {
             let body = body.map(|b| b.to_string());
@@ -733,6 +756,35 @@ async fn assert_read_only_owner_routes(
             .await?;
             assert_eq!(status, StatusCode::FORBIDDEN, "read-only {method} {uri}");
         }
+        let before =
+            common::request_with_auth(app, "GET", &target, None, None, Some(read_token)).await?;
+        assert_eq!(before.0, StatusCode::OK);
+        let uri = format!(
+            "/api/v1/inventory/resources/{}/bulk",
+            entity.rsplit('/').next().ok_or("entity key")?
+        );
+        let body = json!({"operation":"delete","items":[{"id":id}]}).to_string();
+        let (status, body) =
+            common::request_with_auth(app, "POST", &uri, Some(&body), None, Some(read_token))
+                .await?;
+        assert_eq!(status, StatusCode::OK);
+        let result: Value = serde_json::from_slice(&body)?;
+        assert_eq!(result["success_count"], 0);
+        assert_eq!(result["failure_count"], 1);
+        assert_eq!(result["results"][0]["id"], id);
+        assert_eq!(result["results"][0]["success"], false);
+        assert_eq!(
+            result["results"][0]["error"],
+            "Forbidden: TOKEN_SCOPE_DENIED:token scope does not permit this action"
+        );
+        let after =
+            common::request_with_auth(app, "GET", &target, None, None, Some(read_token)).await?;
+        assert_eq!(after.0, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&after.1)?,
+            serde_json::from_slice::<Value>(&before.1)?,
+            "a denied bulk delete must preserve the row"
+        );
     }
     Ok(())
 }
@@ -772,7 +824,7 @@ async fn assert_rejected_null_updates_preserve_state(
 async fn owner_crud_bulk_associations_and_lossless_updates() -> TestResult {
     let state = build_test_app_state().await?;
     let pool = state.db_pool.clone();
-    let app = piping_backend::app::build_router(state);
+    let app = piping_backend::app::build_router(state.clone());
     let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
         .await
         .ok_or("admin login")?;
@@ -997,11 +1049,7 @@ async fn owner_crud_bulk_associations_and_lossless_updates() -> TestResult {
     assert_eq!(intact["description"], "kept owner");
     assert_eq!(intact["users"], json!([uid]));
     let (device_id, _) = common::seed_device(&pool, &format!("owner-protect-{suffix}")).await?;
-    sqlx::query("UPDATE dcim_device SET owner_id=$1 WHERE id=$2")
-        .bind(Uuid::parse_str(oid)?)
-        .bind(device_id)
-        .execute(&pool)
-        .await?;
+    set_fixture_device_owner(&state, uid, device_id, Some(Uuid::parse_str(oid)?)).await?;
     let blocked = call(&app, &cookie, "DELETE", &path, None, StatusCode::CONFLICT).await?;
     assert_eq!(blocked["code"], "DELETE_BLOCKED");
     owner_delete_blocker_read_ceilings(
@@ -1012,10 +1060,7 @@ async fn owner_crud_bulk_associations_and_lossless_updates() -> TestResult {
         "dcim_device",
     )
     .await?;
-    sqlx::query("UPDATE dcim_device SET owner_id=NULL WHERE id=$1")
-        .bind(device_id)
-        .execute(&pool)
-        .await?;
+    set_fixture_device_owner(&state, uid, device_id, None).await?;
     for entity in [owners, groups] {
         call(
             &app,
@@ -1171,7 +1216,7 @@ async fn owner_crud_bulk_associations_and_lossless_updates() -> TestResult {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn owner_sqlx_concurrent_updates_and_identity_cascades() -> TestResult {
-    use piping_backend::contexts::inventory::{
+    use piping_inventory_domain::inventory::{
         domain::Owner,
         infrastructure::persistence::{OwnerChanges, OwnerRepository, SqlxOwnerRepository},
     };

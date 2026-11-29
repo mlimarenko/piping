@@ -1,20 +1,43 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type PropsWithChildren, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import { getHostLabels } from "./api";
 import { useHostLabels } from "./useHostLabels";
 
 vi.mock("./api", () => ({ getHostLabels: vi.fn() }));
 
+const TEST_PERMISSIONS = {
+  roles: [],
+  isAdmin: false,
+  can: () => false,
+  canAny: () => false,
+  hasRole: () => false,
+  userId: "test-user",
+  scopeKey: "test:host-labels",
+};
+
 const clients: QueryClient[] = [];
+function createClient(): QueryClient {
+  const created = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  clients.push(created);
+  return created;
+}
+
 function Wrapper({ children }: PropsWithChildren) {
-  const [client] = useState(() => {
-    const created = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-    clients.push(created);
-    return created;
-  });
+  const [client] = useState(createClient);
+  return (
+    <PermissionsContext.Provider value={TEST_PERMISSIONS}>
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </PermissionsContext.Provider>
+  );
+}
+
+/** Query client only — deliberately no permission provider. */
+function ClientOnlyWrapper({ children }: PropsWithChildren) {
+  const [client] = useState(createClient);
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
@@ -28,6 +51,105 @@ afterEach(() => {
 });
 
 describe("useHostLabels request budget", () => {
+  it("keeps the inspected host and a stable snapshot while the next rendered window is pending", async () => {
+    let resolveWindow!: (value: ReturnType<typeof response>) => void;
+    vi.mocked(getHostLabels).mockImplementation((ids) => ids.includes("next")
+      ? new Promise((resolve) => { resolveWindow = resolve; })
+      : Promise.resolve(response(ids)));
+    const { result, rerender } = renderHook(
+      ({ ids }) => useHostLabels(ids, { retainPrevious: false, inspectedHostId: "inspected" }),
+      { wrapper: Wrapper, initialProps: { ids: ["inspected"] } },
+    );
+    await waitFor(() => expect(result.current.byHost.has("inspected")).toBe(true));
+    const before = result.current.byHost;
+    rerender({ ids: ["next"] });
+    await waitFor(() => expect(getHostLabels).toHaveBeenCalledTimes(2));
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.byHost).toBe(before);
+    act(() => resolveWindow(response(["next"])));
+    await waitFor(() => expect(result.current.byHost.has("next")).toBe(true));
+    expect(result.current.byHost.get("inspected")).toBe(before.get("inspected"));
+    expect(vi.mocked(getHostLabels).mock.calls.map(([ids]) => ids)).toEqual([["inspected"], ["next"]]);
+  });
+
+  it("drops a previously displayed host after a failed refresh in the status-only view", async () => {
+    vi.mocked(getHostLabels)
+      .mockResolvedValueOnce(response(["host-1"]))
+      .mockRejectedValueOnce(new Error("label refresh unavailable"));
+    const { result } = renderHook(() => useHostLabels(["host-1"], { retainPrevious: false }), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.byHost.has("host-1")).toBe(true));
+    await act(async () => { await clients[0]!.invalidateQueries({ queryKey: ["monitoring", "host-labels"] }); });
+    await waitFor(() => expect(result.current.byHost.has("host-1")).toBe(false));
+    expect(getHostLabels).toHaveBeenCalledTimes(2);
+  });
+
+  it("catches up stale visible labels on focus without fetching fresh or empty windows", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    let visibility: DocumentVisibilityState = "visible";
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0, refetchOnWindowFocus: false } },
+    });
+    clients.push(client);
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <PermissionsContext.Provider value={TEST_PERMISSIONS}>
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      </PermissionsContext.Provider>
+    );
+    vi.mocked(getHostLabels)
+      .mockResolvedValueOnce(response(["host-1"]))
+      .mockResolvedValueOnce({ hosts: response(["host-1"]).hosts.map((entry) => ({ ...entry, stale: true })) });
+    const setVisibility = async (next: DocumentVisibilityState) => {
+      visibility = next;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+        await vi.advanceTimersByTimeAsync(1);
+      });
+    };
+    try {
+      const { result, rerender, unmount } = renderHook(({ ids }) => useHostLabels(ids), {
+        wrapper, initialProps: { ids: ["host-1"] },
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(result.current.byHost.get("host-1")?.stale).toBe(false);
+      await setVisibility("hidden");
+      await setVisibility("visible");
+      expect(getHostLabels).toHaveBeenCalledTimes(1);
+      await setVisibility("hidden");
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      await setVisibility("visible");
+      expect(getHostLabels).toHaveBeenCalledTimes(2);
+      expect(result.current.byHost.get("host-1")?.stale).toBe(true);
+      rerender({ ids: [] });
+      await setVisibility("hidden");
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      await setVisibility("visible");
+      expect(getHostLabels).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      if (originalVisibility) Object.defineProperty(document, "visibilityState", originalVisibility);
+      else Reflect.deleteProperty(document, "visibilityState");
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts no request and reports an empty non-stale result without a permission scope", () => {
+    const { result } = renderHook(() => useHostLabels(["host-1"]), { wrapper: ClientOnlyWrapper });
+
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      focusManager.setFocused(undefined);
+    });
+    expect(getHostLabels).not.toHaveBeenCalled();
+    expect(result.current.byHost.size).toBe(0);
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.stale).toBe(false);
+  });
+
   it("keeps successful batches when one batch fails and releases its request slot", async () => {
     vi.mocked(getHostLabels).mockImplementation((ids) =>
       ids[0] === "host-0" ? Promise.reject(new Error("Labels unavailable")) : Promise.resolve(response(ids)),

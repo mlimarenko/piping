@@ -31,19 +31,7 @@
 use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
-use crate::errors::AppError;
-
-/// Preserve omission versus explicit null on a nullable update field.
-/// Use with `serde(default)` so only a present key calls this adapter.
-pub(crate) fn deserialize_nullable_patch<'de, D, T>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
+use piping_inventory_domain::errors::AppError;
 
 /// Reject an empty required collection on a batch/bulk write request.
 ///
@@ -166,22 +154,5 @@ mod tests {
             None
         );
         assert_eq!(parse_uuid_or_blank(None, "x").unwrap(), None);
-    }
-
-    #[test]
-    fn nullable_updates_distinguish_omission_null_and_value() -> Result<(), serde_json::Error> {
-        #[derive(Deserialize)]
-        struct Update {
-            #[serde(default, deserialize_with = "deserialize_nullable_patch")]
-            association: Option<Option<Uuid>>,
-        }
-        let absent: Update = serde_json::from_value(serde_json::json!({}))?;
-        let clear: Update = serde_json::from_value(serde_json::json!({"association":null}))?;
-        let id = Uuid::now_v7();
-        let assign: Update = serde_json::from_value(serde_json::json!({"association":id}))?;
-        assert_eq!(absent.association, None);
-        assert_eq!(clear.association, Some(None));
-        assert_eq!(assign.association, Some(Some(id)));
-        Ok(())
     }
 }

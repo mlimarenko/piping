@@ -49,6 +49,7 @@ import {
 import {
   ACTIVE_CONNECTIONS_TABLE_CONFIG,
 } from "@/features/connections/activeConnectionsTableConfig";
+import { ACTIVE_CONNECTION_VIEWS, activeConnectionView } from "@/features/connections/activeConnectionsViews";
 
 // ── Component ─────────────────────────────────────────────
 
@@ -57,7 +58,7 @@ const ActiveConnections = () => {
   const locale = i18n.resolvedLanguage ?? "en";
   const qc = useQueryClient();
   const [params] = useSearchParams();
-  const view = params.get("view") === "history" ? "history" : "active";
+  const view = activeConnectionView(params.get("view"));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [observing, setObserving] = useState(false);
   const [inspectorLayout, setInspectorLayout] = useState(loadSessionInspectorLayout);
@@ -337,7 +338,6 @@ const ActiveConnections = () => {
           sessionId={selectedSession.id}
           protocol={selectedSession.protocol}
           websocketUrl={observationUrl}
-          token=""
           hostId={selectedSession.hostId}
           isActive
           readOnly
@@ -374,7 +374,7 @@ const ActiveConnections = () => {
             </Button>
           }
         />
-        <SectionLinks label={t("activeConnections.title")} activeValue={view} items={(["active", "history"] as const).map(value => ({ value, label: t(`activeConnections.views.${value}`), to: { search: `?${new URLSearchParams({ ...Object.fromEntries(params), view: value })}` } }))} onNavigate={() => { setPage(0); setSelectedId(null); }} />
+        <SectionLinks label={t("activeConnections.title")} activeValue={view} items={ACTIVE_CONNECTION_VIEWS.map(item => ({ value: item.view, label: t(item.labelKey), to: { search: `?${new URLSearchParams({ ...Object.fromEntries(params), view: item.view })}` } }))} onNavigate={() => { setPage(0); setSelectedId(null); }} />
         <DataTable
           tableId="connections.active"
           className="min-h-0 flex-1"

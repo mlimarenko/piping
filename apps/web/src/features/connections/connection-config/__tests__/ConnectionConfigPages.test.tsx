@@ -13,7 +13,7 @@ import ConnectionConfig from "../ConnectionConfig";
 import ConnectionConfigDetail from "../ConnectionConfigDetail";
 import ConnectionConfigEditor from "../ConnectionConfigEditor";
 
-const api = vi.hoisted(() => ({ listRecords: vi.fn(), createRecord: vi.fn(), updateRecord: vi.fn(), deleteRecord: vi.fn(), revealRecordCredentials: vi.fn() }));
+const api = vi.hoisted(() => ({ listRecords: vi.fn(), getRecord: vi.fn(), listSshOptions: vi.fn(), createRecord: vi.fn(), updateRecord: vi.fn(), deleteRecord: vi.fn(), revealRecordCredentials: vi.fn() }));
 const notifyMock = vi.hoisted(() => vi.fn());
 vi.mock("../api", async original => ({ ...await original<typeof ConnectionApi>(), ...api }));
 vi.mock("@/shared/lib/notifications", () => ({ notify: notifyMock }));
@@ -35,7 +35,7 @@ function renderPages(path: string, readOnly = false) {
     </Routes><Location />
   </MemoryRouter>;
   render(<QueryClientProvider client={client}>{readOnly
-    ? <PermissionsContext.Provider value={{roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false}}>{pages}</PermissionsContext.Provider>
+    ? <PermissionsContext.Provider value={{roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false, userId: null, scopeKey: "test:read-only"}}>{pages}</PermissionsContext.Provider>
     : <AllPermissions>{pages}</AllPermissions>}
   </QueryClientProvider>);
 }
@@ -43,6 +43,11 @@ beforeEach(() => {
   vi.clearAllMocks();
   let records = [fixture];
   api.listRecords.mockImplementation(() => Promise.resolve(records));
+  api.getRecord.mockImplementation((id: string) => {
+    const found = records.find(record => record.id === id);
+    return found ? Promise.resolve(found) : Promise.reject(new Error("Record not found"));
+  });
+  api.listSshOptions.mockResolvedValue([]);
   api.revealRecordCredentials.mockResolvedValue({ can_view_secrets: false, fields: [] });
   api.createRecord.mockImplementation(body => { const created = {...fixture, ...body, id: "created"}; records = [...records, created]; return Promise.resolve(created); });
   api.updateRecord.mockImplementation((id, body) => { const saved = {...fixture, ...body, id}; records = records.map(r => r.id === id ? saved : r); return Promise.resolve(saved); });
@@ -182,10 +187,30 @@ describe("connection configuration pages", () => {
   });
 
   it("offers retry after a load error", async () => {
-    api.listRecords.mockRejectedValueOnce(new Error("Unavailable"));
+    api.getRecord.mockRejectedValueOnce(new Error("Unavailable"));
     renderPages("/connections/config/linux");
     fireEvent.click(await screen.findByRole("button", {name: "Retry"}));
     expect(await screen.findByRole("heading", {name: "Linux SSH"})).toBeInTheDocument();
+  });
+
+  it("shows the localized list failure instead of a raw backend message", async () => {
+    api.listRecords.mockRejectedValueOnce(new Error("private backend detail"));
+    renderPages("/connections/config");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Failed to load connection configurations");
+    expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
+    expect(screen.queryByText(/0 records/)).not.toBeInTheDocument();
+  });
+
+  it("keeps secondary identity instead of a raw UUID for an unresolved base record and owner", async () => {
+    const baseRecord = "11111111-1111-4111-8111-111111111111";
+    const owner = "22222222-2222-4222-8222-222222222222";
+    api.listRecords.mockResolvedValue([{ ...fixture, base_record_id: baseRecord, owner_user_id: owner }]);
+    renderPages("/connections/config");
+    expect(await screen.findByText("11111111…")).toBeInTheDocument();
+    expect(screen.getByText("22222222…")).toBeInTheDocument();
+    expect(screen.queryByText(baseRecord)).not.toBeInTheDocument();
+    expect(screen.queryByText(owner)).not.toBeInTheDocument();
   });
 
   it.each(["new", "linux/edit"])("denies direct editor access without mutation permissions: %s", async path => {

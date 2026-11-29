@@ -84,7 +84,7 @@ fn env(name: &str) -> Result<String, std::env::VarError> {
 
 #[tokio::test]
 #[ignore = "requires the ssh-target compose profile"]
-async fn live_linux_user_lifecycle() -> Result<(), std::env::VarError> {
+async fn requires_external_runtime_live_linux_user_lifecycle() -> Result<(), std::env::VarError> {
     let password = env("PIPING_LIVE_LINUX_PASSWORD")?;
     let ssh = Arc::new(LiveSsh {
         host: env("PIPING_LIVE_LINUX_HOST")?,

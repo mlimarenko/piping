@@ -19,6 +19,7 @@ use common::{
 use serde_json::json;
 
 const PASSWORD_PATH: &str = "/api/v1/user/settings/password";
+const ME_PATH: &str = "/api/v1/auth/me";
 
 async fn login(
     app: &axum::Router,
@@ -233,6 +234,140 @@ async fn new_password_must_satisfy_the_configured_policy()
         login(&app, &username, &password).await?,
         StatusCode::OK,
         "a rejected change must leave the credential untouched"
+    );
+
+    let _ = request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/access-control/users/{user_id}"),
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    Ok(())
+}
+
+/// A successful self-service change must end every session the account had,
+/// including the one that made the request: otherwise a session opened with the
+/// previous password keeps working after that password is gone.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn change_own_password_revokes_the_session_that_changed_it()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let state = build_test_app_state().await?;
+    let app = piping_backend::app::build_router(state);
+    let admin_cookie = common::login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("admin login")?;
+    let (user_id, username, password) = seed_local_user(&app, &admin_cookie).await?;
+    let user_cookie = common::login_and_get_cookie(&app, &username, &password)
+        .await
+        .ok_or("user login")?;
+
+    // A second session stands in for another device the user left signed in.
+    let other_cookie = common::login_and_get_cookie(&app, &username, &password)
+        .await
+        .ok_or("second user login")?;
+
+    let updated_password = format!("Changed-{}-1!", unique_suffix());
+    let body = json!({
+        "current_password": password,
+        "new_password": updated_password,
+    })
+    .to_string();
+    let (status, response) = request_with_auth(
+        &app,
+        "PUT",
+        PASSWORD_PATH,
+        Some(&body),
+        Some(&user_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "change must succeed: {}",
+        String::from_utf8_lossy(&response)
+    );
+
+    for (label, cookie) in [("changing", &user_cookie), ("other", &other_cookie)] {
+        let (me_status, _) =
+            request_with_auth(&app, "GET", ME_PATH, None, Some(cookie), None).await?;
+        assert_eq!(
+            me_status,
+            StatusCode::UNAUTHORIZED,
+            "the {label} session must not survive the password change"
+        );
+    }
+
+    assert_eq!(
+        login(&app, &username, &updated_password).await?,
+        StatusCode::OK,
+        "the new password must open a fresh session"
+    );
+
+    let _ = request(
+        &app,
+        "DELETE",
+        &format!("/api/v1/admin/access-control/users/{user_id}"),
+        None,
+        Some(&admin_cookie),
+    )
+    .await;
+    Ok(())
+}
+
+/// An administrator resetting a user's password must end that user's sessions,
+/// not just replace the hash.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn an_admin_password_reset_revokes_the_user_sessions()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let state = build_test_app_state().await?;
+    let app = piping_backend::app::build_router(state);
+    let admin_cookie = common::login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("admin login")?;
+    let (user_id, username, password) = seed_local_user(&app, &admin_cookie).await?;
+    let user_cookie = common::login_and_get_cookie(&app, &username, &password)
+        .await
+        .ok_or("user login")?;
+
+    let reset_password = format!("Reset-{}-1!", unique_suffix());
+    let body = json!({ "mode": "manual", "password": reset_password }).to_string();
+    let (status, response) = request_with_auth(
+        &app,
+        "PUT",
+        &format!("/api/v1/admin/access-control/users/{user_id}/password"),
+        Some(&body),
+        Some(&admin_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "admin reset must succeed: {}",
+        String::from_utf8_lossy(&response)
+    );
+
+    let (me_status, _) =
+        request_with_auth(&app, "GET", ME_PATH, None, Some(&user_cookie), None).await?;
+    assert_eq!(
+        me_status,
+        StatusCode::UNAUTHORIZED,
+        "a reset password must not leave the user's previous session usable"
+    );
+    assert_eq!(
+        login(&app, &username, &password).await?,
+        StatusCode::UNAUTHORIZED,
+        "the replaced password must stop working"
+    );
+    assert_eq!(
+        login(&app, &username, &reset_password).await?,
+        StatusCode::OK,
+        "the reset password must work"
     );
 
     let _ = request(

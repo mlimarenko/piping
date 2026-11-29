@@ -136,32 +136,6 @@ fn ssh_output_schema_properties(descriptions: SshOutputSchemaDescriptions) -> Ma
     properties
 }
 
-pub(super) fn generic_rest_call_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "method": {
-                "type": "string",
-                "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]
-            },
-            "path": {
-                "type": "string",
-                "description": "Absolute REST path under /api/v1, for example /api/v1/inventory/devices. Query strings are not accepted here; use the query object."
-            },
-            "query": {
-                "type": "object",
-                "description": "Optional REST query parameters.",
-                "additionalProperties": true
-            },
-            "body": {
-                "description": "Optional JSON request body."
-            }
-        },
-        "required": ["method", "path"],
-        "additionalProperties": false
-    })
-}
-
 pub(super) fn scoped_rest_list_endpoints_schema() -> Value {
     json!({
         "type": "object",
@@ -191,6 +165,7 @@ pub(super) fn scoped_rest_list_endpoints_schema() -> Value {
                         "resource_type",
                         "static_resource_id",
                         "resource_id_source",
+                        "authority",
                         "input_schema"
                     ]
                 },

@@ -1,9 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundWebhookEventStatus {
     Accepted,
@@ -13,12 +12,36 @@ pub enum InboundWebhookEventStatus {
     Failed,
 }
 
+impl InboundWebhookEventStatus {
+    /// Parse the canonical journal spelling. Unknown values are never guessed.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "accepted" => Some(Self::Accepted),
+            "deduplicated" => Some(Self::Deduplicated),
+            "applied" => Some(Self::Applied),
+            "ignored" => Some(Self::Ignored),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Deduplicated => "deduplicated",
+            Self::Applied => "applied",
+            Self::Ignored => "ignored",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// An inbound NetBox webhook event.
 ///
-/// `payload` is an **in-memory-only** field populated during the current
-/// request so that `apply_event` can act on the data. It is NEVER persisted
-/// to the database; only `payload_hash` (SHA-256 hex of the raw HTTP body) is
-/// stored. When a record is loaded from the database `payload` is `Value::Null`.
+/// The journal retains the hash of the signed bytes, not the request context
+/// or the NetBox object's data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundWebhookEvent {
     pub id: Uuid,
@@ -30,10 +53,10 @@ pub struct InboundWebhookEvent {
     pub status: InboundWebhookEventStatus,
     /// SHA-256 hex digest of the raw HTTP request body. Persisted. Never empty.
     pub payload_hash: String,
-    /// Parsed payload — populated in-memory only; never written to the DB.
-    /// Callers that load events from the DB will find `Value::Null` here.
-    #[serde(skip_serializing_if = "Value::is_null", default)]
-    pub payload: Value,
+    /// Canonical positive NetBox ID from this signed delivery, never a slug.
+    /// The journal stores no payload to replay.
+    #[serde(skip)]
+    pub(crate) external_id: Option<String>,
     pub received_at: DateTime<Utc>,
     pub processed_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,

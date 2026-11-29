@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import type { ResourceWithRaw } from "@/features/inventory/api";
-import type { InventoryEntityKey, Resource } from "@/shared/api/types";
+import type { InventoryEntityKey } from "@/shared/api/types";
 import { UUID_RE } from "@/shared/lib/ids";
 import IdentitySelection from "@/features/access-control/components/access/IdentitySelection";
 import { inventoryResourceDetailHref } from "@/features/inventory/resourceLinks";
@@ -65,7 +65,7 @@ function relationContent(label: string | undefined, saved: unknown, id: string |
 /** Full saved-field projection, not the compact inspector's omit set. */
 export function useInventoryDetailFields(entity: InventoryEntityKey, { resource, raw }: ResourceWithRaw) {
   const { t } = useTranslation();
-  const consumed = new Set([...CUSTOM_CARRIERS, "local_context_data", "localContextData", "name"]);
+  const consumed = new Set([...CUSTOM_CARRIERS, "local_context_data", "localContextData", "name", "collected_host_fields"]);
   const fields: { label: string; value: ReactNode }[] = [{ label: "ID", value: resource.id }];
   consumed.add("id");
 

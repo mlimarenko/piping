@@ -1,7 +1,21 @@
 import type { DataTableSortState } from "./DataTable";
+import { TABLE_PAGE_SIZE_OPTIONS } from "@/shared/settings/registry";
 
 export type DataTableFilterParamValue = string | string[];
 export type DataTableSortKeyMap = Record<string, string>;
+
+/**
+ * Page-size options that also expose a server-clamped page size.
+ *
+ * A backend may cap `limit` below the shared preference (for example a lowered
+ * discovery limit). The selector must then offer the size in use, otherwise it
+ * reports a page size the table is not showing.
+ */
+export function tablePageSizeOptions(serverLimit: number): readonly number[] {
+  const options: readonly number[] = TABLE_PAGE_SIZE_OPTIONS;
+  if (options.includes(serverLimit)) return options;
+  return [...options, serverLimit].sort((left, right) => left - right);
+}
 
 export interface DataTableFilterParamConfig {
   colKey: string;

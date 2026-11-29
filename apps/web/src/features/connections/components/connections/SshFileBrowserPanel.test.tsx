@@ -33,7 +33,6 @@ const session: LiveSession = {
   protocol: "ssh",
   status: "connected",
   websocketUrl: "",
-  token: "",
 };
 
 function deferred<T>() {

@@ -7,34 +7,295 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::super::list_fields::prepare_inventory_ordering;
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
-use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::DeviceType;
-use crate::contexts::inventory::infrastructure::persistence::{
-    DEVICE_TYPE_COLUMNS, SortSpec, parse_csv_uuids,
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
 };
-use crate::errors::AppError;
+use crate::app::AppState;
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::DeviceType;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    parse_csv_uuids, DEVICE_TYPE_COLUMNS,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::device_type_repository::{
+    COOLING_INTAKE_TEMPLATE_CONTENT_TYPE, COOLING_OUTFLOW_TEMPLATE_CONTENT_TYPE,
+    DEVICE_TYPE_CONTENT_TYPE,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::manufacturer_repository::MANUFACTURER_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::repository::{
+    DeviceTypeChanges, DeviceTypeReadScope,
+};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, DeviceTypeListRowResponse, DeviceTypePayload,
-    InventoryListEnvelope, bump_host_config_cache_generation, ensure_access,
-    ensure_create_inventory_access, parse_required_string, parse_uuid, push_bulk_error,
-    require_bulk_items,
+    InventoryListEnvelope, bump_host_config_cache_generation, masked_custom_fields,
+    masked_custom_fields_page, parse_required_string, parse_uuid, push_bulk_error,
+    require_bulk_items, validate_subject_custom_fields,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+
+async fn mask(state: &AppState, mut item: DeviceType) -> Result<DeviceType, AppError> {
+    let raw = item
+        .custom_fields
+        .take()
+        .unwrap_or_else(|| serde_json::json!({}));
+    item.custom_fields =
+        Some(masked_custom_fields(state, DEVICE_TYPE_CONTENT_TYPE, item.id, &raw).await?);
+    Ok(item)
+}
+
+/// The typed Inventory row scope of one device-type read. No applicable read
+/// grant is refused like the native collections; a hidden row reads as missing.
+async fn row_scope(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, DEVICE_TYPE_CONTENT_TYPE, &[])
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// Scope of one class this read renders beside the device-type row: the joined
+/// manufacturer label or one attached cooling-template count. A class the
+/// caller may not read is the constant `Never` — no label and zero children —
+/// never a widened projection and never a refused device-type read.
+async fn attached_class_scope(
+    state: &AppState,
+    context: &RequestContext,
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+    host_visibility: &mut HostVisibility,
+    token: &str,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        policy_context,
+        host_visibility,
+        token,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
+}
+
+/// The complete read scope of a device-type list or detail response.
+async fn read_scope(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<DeviceTypeReadScope, AppError> {
+    let rows = row_scope(state, context).await?;
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let manufacturer_label = attached_class_scope(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        MANUFACTURER_CONTENT_TYPE,
+    )
+    .await?;
+    let intake_templates = attached_class_scope(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        COOLING_INTAKE_TEMPLATE_CONTENT_TYPE,
+    )
+    .await?;
+    let outflow_templates = attached_class_scope(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        COOLING_OUTFLOW_TEMPLATE_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(DeviceTypeReadScope {
+        rows,
+        manufacturer_label,
+        intake_templates,
+        outflow_templates,
+    })
+}
+
+/// The merge base of one device-type custom-field write: the stored map the
+/// canonical service validates and merges into. This is a deliberate metadata
+/// read without a row policy — the write itself is decided inside its
+/// transaction on the locked row.
+async fn stored_custom_fields(state: &AppState, id: Uuid) -> Result<serde_json::Value, AppError> {
+    Ok(state
+        .services
+        .inventory_admin
+        .get_device_type(id, &DeviceTypeReadScope::default())
+        .await?
+        .and_then(|device_type| device_type.custom_fields)
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// The count scopes of a mutation response. The row scope is deliberately absent:
+/// authority over the stored row was decided inside the writer's transaction, so
+/// the response needs no second row predicate. The two child classes keep the
+/// caller's actual visibility — no child read renders zero, not every child.
+async fn mutation_count_scope(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<DeviceTypeReadScope, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let intake_templates = attached_class_scope(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        COOLING_INTAKE_TEMPLATE_CONTENT_TYPE,
+    )
+    .await?;
+    let outflow_templates = attached_class_scope(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        COOLING_OUTFLOW_TEMPLATE_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(DeviceTypeReadScope {
+        rows: None,
+        manufacturer_label: None,
+        intake_templates,
+        outflow_templates,
+    })
+}
+
+async fn create_type(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: DeviceTypePayload,
+) -> Result<DeviceType, AppError> {
+    let manufacturer_id = parse_uuid(
+        &parse_required_string(&payload.manufacturer_id, "manufacturer_id")?,
+        "manufacturer_id",
+    )?;
+    let model = parse_required_string(&payload.model, "model")?;
+    let slug = parse_required_string(&payload.slug, "slug")?;
+    let outcome = validate_subject_custom_fields(
+        state,
+        DEVICE_TYPE_CONTENT_TYPE,
+        payload.custom_fields,
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            require_complete: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let device_type = DeviceType {
+        id: Uuid::now_v7(),
+        manufacturer_id,
+        model,
+        slug,
+        // Create has no stored value to keep: an omitted or explicitly null
+        // nested value is simply unset on the new row.
+        cooling_method: payload.cooling_method.flatten(),
+        end_of_life: payload.end_of_life.flatten(),
+        description: payload.description,
+        comments: payload.comments,
+        custom_fields: Some(outcome.custom_field_data),
+        ..DeviceType::default()
+    };
+    let inputs = state
+        .services
+        .custom_field_values
+        .prepare_secret_intents(device_type.id, outcome.secret_intents)?;
+    let scope = mutation_count_scope(state, request_context).await?;
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        state,
+        request_context,
+    );
+    state
+        .services
+        .inventory_admin
+        .create_device_type(device_type, inputs, &scope, &mut access)
+        .await
+}
+
+async fn update_type(
+    state: &AppState,
+    request_context: &RequestContext,
+    device_type_id: Uuid,
+    payload: DeviceTypePayload,
+) -> Result<DeviceType, AppError> {
+    let manufacturer_id = parse_uuid(
+        &parse_required_string(&payload.manufacturer_id, "manufacturer_id")?,
+        "manufacturer_id",
+    )?;
+    let model = parse_required_string(&payload.model, "model")?;
+    let slug = parse_required_string(&payload.slug, "slug")?;
+    // The payload's custom fields are merged into the stored map before the
+    // write, so the merge base is captured here and re-checked under the row
+    // lock: a concurrent custom-field or secret-reference write must not be
+    // overwritten by this snapshot.
+    let custom_fields_base = stored_custom_fields(state, device_type_id).await?;
+    let writes_custom_fields = payload.custom_fields.is_some();
+    let outcome = validate_subject_custom_fields(
+        state,
+        DEVICE_TYPE_CONTENT_TYPE,
+        payload.custom_fields,
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            existing_values: custom_fields_base.clone(),
+            entity_id: Some(device_type_id),
+            require_complete: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let changes = DeviceTypeChanges {
+        manufacturer_id,
+        model,
+        slug,
+        cooling_method: payload.cooling_method,
+        end_of_life: payload.end_of_life,
+        description: payload.description,
+        comments: payload.comments,
+        // A payload that carries no custom fields leaves the stored column
+        // untouched; only an explicit payload merges and writes it back.
+        custom_fields: writes_custom_fields.then_some(outcome.custom_field_data),
+        custom_fields_base: writes_custom_fields.then_some(custom_fields_base),
+    };
+    let inputs = state
+        .services
+        .custom_field_values
+        .prepare_secret_intents(device_type_id, outcome.secret_intents)?;
+    let scope = mutation_count_scope(state, request_context).await?;
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        state,
+        request_context,
+    );
+    state
+        .services
+        .inventory_admin
+        .update_device_type(device_type_id, &changes, inputs, &scope, &mut access)
+        .await
+}
 
 /// Query parameters for device-type listing — pagination, free-text search, and
 /// allowlisted sorting.
 ///
-/// `sort` is a stable logical column key (e.g. `model`, `manufacturer`);
-/// `order` is `asc` (default) or `desc`. An unknown sort key or invalid order
-/// is rejected with 400.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct DeviceTypeListQuery {
     /// Comma-separated manufacturer ids; matches any (`IN`).
@@ -43,10 +304,7 @@ pub struct DeviceTypeListQuery {
     pub offset: Option<u32>,
     /// Case-insensitive substring search on device-type model.
     pub search: Option<String>,
-    /// Logical sort column key (allowlisted; unknown keys are rejected).
-    pub sort: Option<String>,
-    /// Sort direction: `asc` (default) or `desc`.
-    pub order: Option<String>,
+    pub ordering: Option<String>,
 }
 
 /// List device types.
@@ -69,21 +327,19 @@ pub async fn list_device_types(
     Query(query): Query<DeviceTypeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let scope = match read_scope(&state, &request_context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
+    let ordering = match prepare_inventory_ordering(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        DEVICE_TYPE_CONTENT_TYPE,
+        query.ordering.as_deref(),
+        DEVICE_TYPE_COLUMNS,
     )
     .await
     {
-        return handle_app_error(error);
-    }
-    let sort = match SortSpec::parse_columns(
-        query.sort.as_deref(),
-        query.order.as_deref(),
-        DEVICE_TYPE_COLUMNS,
-    ) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -103,20 +359,40 @@ pub async fn list_device_types(
     let service = state.services.inventory_admin.clone();
     match service
         .list_device_types_hydrated(
-            crate::contexts::inventory::application::InventoryListQuery::new(
+            piping_inventory_domain::inventory::application::InventoryListQuery::new(
                 query.limit,
                 query.offset,
                 search,
             )
             .with_manufacturer_id(manufacturer_id)
-            .with_sort(sort),
+            .with_ordering(ordering),
+            &scope,
         )
         .await
     {
         Ok((rows, total)) => {
+            let values = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.record.id,
+                        row.record
+                            .custom_fields
+                            .clone()
+                            .unwrap_or_else(|| serde_json::json!({})),
+                    )
+                })
+                .collect();
+            let masked =
+                match masked_custom_fields_page(&state, DEVICE_TYPE_CONTENT_TYPE, values).await {
+                    Ok(values) => values,
+                    Err(error) => return handle_app_error(error),
+                };
             let items: Vec<DeviceTypeListRowResponse> = rows
                 .into_iter()
-                .map(|row| DeviceTypeListRowResponse {
+                .zip(masked)
+                .map(|(row, custom_fields)| DeviceTypeListRowResponse {
+                    custom_fields: Some(custom_fields),
                     cooling_method: row.record.cooling_method,
                     end_of_life: row.record.end_of_life,
                     cooling_intake_template_count: row.record.cooling_intake_template_count,
@@ -179,23 +455,20 @@ pub async fn get_device_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let scope = match read_scope(&state, &request_context).await {
+        Ok(scope) => scope,
+        Err(error) => return handle_app_error(error),
+    };
     let device_type_id = match parse_uuid(&id, "device_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
-    match service.get_device_type(device_type_id).await {
-        Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
+    match service.get_device_type(device_type_id, &scope).await {
+        Ok(Some(item)) => match mask(&state, item).await {
+            Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Ok(None) => handle_app_error(AppError::NotFound("Device type not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -221,51 +494,13 @@ pub async fn create_device_type(
     EnvelopeJson(payload): EnvelopeJson<DeviceTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    let manufacturer_id_raw =
-        match parse_required_string(&payload.manufacturer_id, "manufacturer_id") {
-            Ok(value) => value,
-            Err(error) => return handle_app_error(error),
-        };
-    let manufacturer_id = match parse_uuid(&manufacturer_id_raw, "manufacturer_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let model = match parse_required_string(&payload.model, "model") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let slug = match parse_required_string(&payload.slug, "slug") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let device_type = DeviceType {
-        id: Uuid::now_v7(),
-        cooling_method: payload.cooling_method.flatten(),
-        end_of_life: payload.end_of_life.flatten(),
-        external_id: None,
-        manufacturer_id,
-        model,
-        slug,
-        description: payload.description,
-        comments: payload.comments,
-        piping_synced_at: None,
-        ..Default::default()
-    };
-    let service = state.services.inventory_admin.clone();
-    match service.create_device_type(device_type.clone()).await {
-        Ok(()) => {
+    match create_type(&state, &request_context, payload).await {
+        Ok(item) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(device_type)).into_response()
+            match mask(&state, item).await {
+                Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+                Err(error) => handle_app_error(error),
+            }
         }
         Err(error) => handle_app_error(error),
     }
@@ -291,71 +526,50 @@ pub async fn bulk_create_device_types(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<DeviceTypePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
     };
 
-    let service = state.services.inventory_admin.clone();
     let mut created = Vec::new();
     let mut errors = Vec::new();
-
     for (index, payload) in items.into_iter().enumerate() {
-        let manufacturer_id_raw =
-            match parse_required_string(&payload.manufacturer_id, "manufacturer_id") {
-                Ok(value) => value,
-                Err(error) => {
-                    push_bulk_error(&mut errors, index, error);
-                    continue;
-                }
-            };
-        let manufacturer_id = match parse_uuid(&manufacturer_id_raw, "manufacturer_id") {
-            Ok(value) => value,
-            Err(error) => {
-                push_bulk_error(&mut errors, index, error);
-                continue;
-            }
-        };
-        let model = match parse_required_string(&payload.model, "model") {
-            Ok(value) => value,
-            Err(error) => {
-                push_bulk_error(&mut errors, index, error);
-                continue;
-            }
-        };
-        let slug = match parse_required_string(&payload.slug, "slug") {
-            Ok(value) => value,
-            Err(error) => {
-                push_bulk_error(&mut errors, index, error);
-                continue;
-            }
-        };
-        let device_type = DeviceType {
-            cooling_method: payload.cooling_method.flatten(),
-            end_of_life: payload.end_of_life.flatten(),
-            id: Uuid::now_v7(),
-            external_id: None,
-            manufacturer_id,
-            model,
-            slug,
-            description: payload.description,
-            comments: payload.comments,
-            piping_synced_at: None,
-            ..Default::default()
-        };
-
-        match service.create_device_type(device_type.clone()).await {
-            Ok(()) => created.push(device_type),
+        // Every item goes through the same canonical writer and its own
+        // transaction, so a refused candidate reports its own outcome and leaves
+        // no row behind.
+        match create_type(&state, &request_context, payload).await {
+            Ok(item) => created.push(item),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
-
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+    }
+    let values = created
+        .iter()
+        .map(|item| {
+            (
+                item.id,
+                item.custom_fields
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            )
+        })
+        .collect();
+    let masked = match masked_custom_fields_page(&state, DEVICE_TYPE_CONTENT_TYPE, values).await {
+        Ok(values) => values,
+        Err(error) => {
+            tracing::error!(%error, "Device type bulk projection failed after writes");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({
+            "error": "Custom-field projection failed after bulk writes; created_ids are committed",
+            "created_ids": created.iter().map(|item| item.id).collect::<Vec<_>>(),
+            "errors": errors,
+        }))).into_response();
+        }
+    };
+    for (item, value) in created.iter_mut().zip(masked) {
+        item.custom_fields = Some(value);
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -386,63 +600,17 @@ pub async fn update_device_type(
     EnvelopeJson(payload): EnvelopeJson<DeviceTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let device_type_id = match parse_uuid(&id, "device_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let manufacturer_id_raw =
-        match parse_required_string(&payload.manufacturer_id, "manufacturer_id") {
-            Ok(value) => value,
-            Err(error) => return handle_app_error(error),
-        };
-    let manufacturer_id = match parse_uuid(&manufacturer_id_raw, "manufacturer_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let model = match parse_required_string(&payload.model, "model") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let slug = match parse_required_string(&payload.slug, "slug") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-
-    let service = state.services.inventory_admin.clone();
-    let existing = match service.get_device_type(device_type_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Device type not found".to_string()));
-        }
-        Ok(Some(record)) => record,
-        Err(error) => return handle_app_error(error),
-    };
-
-    let device_type = DeviceType {
-        id: device_type_id,
-        cooling_method: payload.cooling_method.unwrap_or(existing.cooling_method),
-        end_of_life: payload.end_of_life.unwrap_or(existing.end_of_life),
-        manufacturer_id,
-        model,
-        slug,
-        description: payload.description,
-        comments: payload.comments,
-        ..existing
-    };
-
-    match service.update_device_type(device_type.clone()).await {
-        Ok(()) => {
+    match update_type(&state, &request_context, device_type_id, payload).await {
+        Ok(item) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(device_type)).into_response()
+            match mask(&state, item).await {
+                Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+                Err(error) => handle_app_error(error),
+            }
         }
         Err(error) => handle_app_error(error),
     }
@@ -471,33 +639,25 @@ pub async fn delete_device_type(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let device_type_id = match parse_uuid(&id, "device_type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
-    match service.get_device_type(device_type_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Device type not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match service.delete_device_type(device_type_id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match service
+        .delete_device_type(device_type_id, &mut access)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use piping_backend::config::ProxyConfig;
 use piping_backend::proxy::{ProxyState, build_proxy_router};
+use piping_inventory_domain::config::ProxyConfig;
 use tower::ServiceExt;
 
 #[tokio::test]

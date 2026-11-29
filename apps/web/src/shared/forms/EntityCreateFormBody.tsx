@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import EntityFormBody from "./EntityFormBody";
 import FormSection from "@/shared/ui-shared/FormSection";
 import { customFieldEntityKind } from "@/features/inventory/api";
-import { customFieldContentTypeTokenFor } from "@/features/inventory/tableConfig";
+import { customFieldSubject } from "@/features/inventory/customFieldSubject";
 import EntityCustomFieldsSection, {
   type EntityCustomFieldsHandle,
 } from "@/features/inventory/components/custom-fields/EntityCustomFieldsSection";
@@ -26,7 +26,8 @@ export default function EntityCreateFormBody({ customFields, onCustomFields, onR
           <EntityCustomFieldsSection
             entityKind={kind}
             customFields={undefined}
-            creationScopeToken={customFieldContentTypeTokenFor(props.entity) ?? ""}
+            subject={customFieldSubject(props.entity, props.draft)}
+            creating
             draftState={customFields}
             onDraftChange={onCustomFields}
             onRegister={onRegisterCustomFields}

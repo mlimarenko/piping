@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue};
 use futures_util::{SinkExt, StreamExt};
-use piping_backend::config::ProxyConfig;
 use piping_backend::integrations::proxy::{
     ProxySharedSecretProvider, StaticProxySharedSecretProvider, create_proxy_ws_token,
 };
 use piping_backend::proxy::{ProxyState, build_proxy_router, handle_create_connection};
+use piping_inventory_domain::config::ProxyConfig;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

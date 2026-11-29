@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import type { Paginated } from "@/shared/api/types";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import type { DataTableSortState } from "./DataTable";
 import {
@@ -116,6 +117,14 @@ export function useServerTable<TItem, TParams extends ServerTableListParams>(
   const pageSize = pageSizeDefault === undefined ? persistedPageSize.value : fixedPageSize;
 
   const debouncedSearch = useDebouncedValue(search);
+
+  // A GlobalSearch hit navigates here with the canonical `?search=` seed; the
+  // URL is read, never written, so the list's other parameters survive and
+  // typing stays local. A new seed re-applies the filter and returns to page 0.
+  useSearchSeed((term) => {
+    setSearchState(term);
+    setPageState(0);
+  });
 
   const sanitizedSortState = useMemo(
     () => sanitizeDataTableSortState(sortState, sortKeys),

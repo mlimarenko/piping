@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -27,13 +27,14 @@ it("resolves saved membership to catalog labels while retaining the UUID detail 
   cleanup();
 });
 
-it.each(["denied", "missing"])("keeps an unavailable reference visible without making up a label (%s)", async outcome => {
+it.each(["denied", "missing"])("keeps an unavailable reference visible without making up a label (%s)", async () => {
   api.getResource.mockRejectedValue(new Error("private diagnostic"));
   const { client, cleanup } = mount();
   await waitFor(() => expect(client.getQueryState(["inventory", "resource", "Tags", id])?.status).toBe("error"));
   const link = await screen.findByRole("link", { name: /00000000/ });
   expect(link).toHaveAttribute("href", `/inventory/resources/Tags/${id}`);
-  expect(link.querySelector(`[title="${id}"]`)).not.toBeNull();
+  fireEvent.focus(screen.getByText("00000000…").parentElement!);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(id);
   expect(screen.queryByText("private diagnostic")).not.toBeInTheDocument();
   cleanup();
 });

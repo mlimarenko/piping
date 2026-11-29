@@ -4,6 +4,10 @@ import "@/shared/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import ExporterPresetApplyDialog from "./ExporterPresetApplyDialog";
+import { AllPermissions } from "@/test/permissions";
+import { makePermissions } from "@/test/permissionsValue";
+import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { useState } from "react";
 import type * as ApiModule from "./api";
 import type { ExporterPresetCatalogItem, QuerySourceItem } from "./api";
 import type { ScopeEntities } from "./useScopeEntities";
@@ -57,7 +61,7 @@ function makeSource(over: Partial<QuerySourceItem> = {}): QuerySourceItem {
 }
 
 const stubEntities: ScopeEntities = {
-  optionsByScope: { site: [], tenant: [], role: [], connection_target: [] },
+  optionsByScope: { site: [], tenant: [], role: [], connection_target: [], ip_address: [] },
   resolveName: () => "—",
   isPending: false,
 };
@@ -70,12 +74,14 @@ function renderDialog(props: Partial<React.ComponentProps<typeof ExporterPresetA
     client,
     ...render(
       <QueryClientProvider client={client}>
-        <ExporterPresetApplyDialog
-          open
-          onOpenChange={onOpenChange}
-          sources={props.sources ?? [makeSource()]}
-          entities={props.entities ?? stubEntities}
-        />
+        <AllPermissions>
+          <ExporterPresetApplyDialog
+            open
+            onOpenChange={onOpenChange}
+            sources={props.sources ?? [makeSource()]}
+            entities={props.entities ?? stubEntities}
+          />
+        </AllPermissions>
       </QueryClientProvider>,
     ),
   };
@@ -130,6 +136,14 @@ describe("ExporterPresetApplyDialog", () => {
     expect(picker).toHaveAccessibleDescription(/Add a data source first/i);
   });
 
+  it("reports a failed preset catalog instead of claiming it has no entries", async () => {
+    apiMocks.listMonitoringPresets.mockRejectedValue(new Error("synthetic catalog failure"));
+    renderDialog();
+    const picker = screen.getByRole("combobox", { name: /^Exporter preset/i });
+    await waitFor(() => expect(picker).toHaveAccessibleDescription(/Failed to load/i));
+    expect(screen.queryByText(/No exporter catalog entries available/i)).not.toBeInTheDocument();
+  });
+
   it("calls applyExporterPreset with the selected exporter slug, source, and scope", async () => {
     apiMocks.listMonitoringPresets.mockResolvedValue({ items: [makePreset()] });
     apiMocks.applyExporterPreset.mockResolvedValue({
@@ -174,6 +188,32 @@ describe("ExporterPresetApplyDialog", () => {
       }),
     );
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+  });
+
+  it("disables Apply and writes nothing when Create is revoked while open", async () => {
+    apiMocks.listMonitoringPresets.mockResolvedValue({ items: [makePreset()] });
+    function Harness() {
+      const [granted, setGranted] = useState(true);
+      return <PermissionsContext.Provider value={makePermissions((action, resource, scope) =>
+        action === "CREATE" && resource === "MONITORING" && scope === "entry" ? granted : false)}>
+        <button type="button" onClick={() => setGranted(false)}>revoke</button>
+        <ExporterPresetApplyDialog open onOpenChange={vi.fn()} sources={[makeSource()]} entities={stubEntities} />
+      </PermissionsContext.Provider>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>);
+    await waitFor(() => expect(apiMocks.listMonitoringPresets).toHaveBeenCalled());
+    const comboboxes = await screen.findAllByRole("combobox");
+    fireEvent.click(comboboxes[0]!);
+    fireEvent.click(await screen.findByText(/Node exporter/i));
+    fireEvent.click(comboboxes[1]!);
+    fireEvent.click(await screen.findByText(/VictoriaMetrics/i));
+    const applyButtons = screen.getAllByRole("button", { name: /Apply preset/i });
+    const apply = applyButtons[applyButtons.length - 1]!;
+    fireEvent.click(screen.getByRole("button", { name: "revoke", hidden: true }));
+    expect(apply).toBeDisabled();
+    fireEvent.click(apply);
+    expect(apiMocks.applyExporterPreset).not.toHaveBeenCalled();
   });
 
   it("omits the scrape assignment when the operator unchecks it", async () => {

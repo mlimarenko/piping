@@ -51,6 +51,9 @@ export interface EntityDetailProps {
   actions: EntityDetailAction[];
   /** Surfaced as an `role="alert"` line between the header and the field grid. */
   error?: ReactNode;
+  navigation?: ReactNode;
+  /** A child section owns its own surfaces (for example a DataTable). */
+  section?: ReactNode;
   children?: ReactNode;
 }
 
@@ -72,6 +75,8 @@ const EntityDetail = ({
   fields,
   actions,
   error,
+  navigation,
+  section,
   children,
 }: EntityDetailProps) => {
   const { t } = useTranslation();
@@ -140,15 +145,19 @@ const EntityDetail = ({
           </>
         }
       />
+      {navigation}
       {error && (
         <p role="alert" className="text-destructive">
           {error}
         </p>
       )}
-      <SurfaceCard className="p-4">
-        <DefinitionGrid fields={gridFields} />
-        {children}
-      </SurfaceCard>
+      {(gridFields.length > 0 || children) && (
+        <SurfaceCard className="p-4">
+          <DefinitionGrid fields={gridFields} />
+          {children}
+        </SurfaceCard>
+      )}
+      {section}
       <ConfirmDeleteDialog
         open={confirming !== null}
         onOpenChange={(open) => {

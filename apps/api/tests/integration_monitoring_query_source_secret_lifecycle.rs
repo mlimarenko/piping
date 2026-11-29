@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 const QUERY_SOURCE_CREDENTIAL_CONSUMER_TYPE: &str = "monitoring_query_source";
 const QUERY_SOURCE_CREDENTIAL_FIELD_KEY: &str = "bearer_token";
+const PROVISIONING_ROOT: &str = "/api/v1/monitoring/zabbix/provisioning";
 /// Query endpoint the PWA-10 runtime migration repoints a source to. The
 /// deployment URL lives in `apps/api/migrations/README.md`; the test uses a
 /// loopback name from `/etc/hosts` so it never depends on the runner's DNS.
@@ -57,6 +58,216 @@ fn query_source_payload(suffix: &str, credential_ref: Option<Uuid>) -> Value {
         "options": {},
         "enabled": true,
     })
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn zabbix_provisioning_requires_secret_authority_before_persistence_or_rpc()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    require_pwa10_disposable_database()?;
+    let state = build_test_app_state().await?;
+    let db = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let admin = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("admin login failed")?;
+    let suffix = unique_suffix();
+    let secret = create_named_secret(&app, &admin, &format!("pip638-reader-{suffix}")).await?;
+    let writer = create_named_secret(&app, &admin, &format!("pip638-writer-{suffix}")).await?;
+    let mut source = query_source_payload(&suffix, Some(secret));
+    source["source_type"] = serde_json::json!("zabbix");
+    source["query_url"] = serde_json::json!("https://zabbix.example.test/api_jsonrpc.php");
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/monitoring/query-sources",
+        Some(&source.to_string()),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let source_id: Uuid = serde_json::from_slice::<Value>(&body)?["id"]
+        .as_str()
+        .ok_or("source id missing")?
+        .parse()?;
+    let username = format!("pip638-restricted-{suffix}");
+    let user = create_local_user(&app, &admin, &username).await?;
+    create_policy_for_subject(
+        &app,
+        &admin,
+        PolicyRule {
+            name: format!("pip638-monitoring-{suffix}"),
+            effect: "allow",
+            actions: &["READ", "CREATE", "UPDATE", "DELETE"],
+            resource_types: &["MONITORING"],
+        },
+        &format!("user:{user}"),
+        &["*".to_owned()],
+    )
+    .await?;
+    let restricted = login_and_get_cookie(&app, &username, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("restricted login failed")?;
+    let policy = serde_json::json!({
+        "query_source_id": source_id, "scope_type": "global", "scope_id": null,
+        "name": format!("pip638-policy-{suffix}"), "enabled": true, "spec": {}
+    });
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("{PROVISIONING_ROOT}/policies"),
+        Some(&policy.to_string()),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let stored: Value = serde_json::from_slice(&body)?;
+    let policy_id = stored["id"].as_str().ok_or("policy id missing")?;
+    let specs = [
+        serde_json::json!({"macros":[{"key":"{$AUTHZ}","secret_ref":secret}]}),
+        serde_json::json!({"interfaces":[{"role":"snmp","use_ip":true,"port":161,
+            "snmp":{"version":"2","community_secret_ref":secret}}]}),
+        serde_json::json!({"interfaces":[{"role":"snmp","use_ip":true,"port":161,
+            "snmp":{"version":"3","security_name":"user","security_level":1,
+                "auth_protocol":0,"auth_passphrase_secret_ref":secret}}]}),
+        serde_json::json!({"interfaces":[{"role":"snmp","use_ip":true,"port":161,
+            "snmp":{"version":"3","security_name":"user","security_level":2,
+                "priv_protocol":0,"priv_passphrase_secret_ref":secret}}]}),
+        serde_json::json!({"tls":{"connect":2,"psk_identity":"test","psk_secret_ref":secret}}),
+    ];
+    for spec in &specs {
+        let mut payload = policy.clone();
+        payload["spec"] = spec.clone();
+        for (method, path) in [
+            ("POST", format!("{PROVISIONING_ROOT}/policies")),
+            ("PUT", format!("{PROVISIONING_ROOT}/policies/{policy_id}")),
+        ] {
+            let (status, _) = request(
+                &app,
+                method,
+                &path,
+                Some(&payload.to_string()),
+                Some(&restricted),
+            )
+            .await?;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "secret use must precede policy persistence"
+            );
+        }
+    }
+    let (status, _) = request(
+        &app,
+        "PUT",
+        &format!("{PROVISIONING_ROOT}/sources/{source_id}/writer-credential"),
+        Some(&serde_json::json!({"secret_id": writer}).to_string()),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let object = Uuid::new_v4();
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("{PROVISIONING_ROOT}/sources/{source_id}/catalog/refresh"),
+            None,
+        ),
+        (
+            "GET",
+            format!(
+                "{PROVISIONING_ROOT}/sources/{source_id}/preview?object_kind=device&object_id={object}"
+            ),
+            None,
+        ),
+        (
+            "POST",
+            format!("{PROVISIONING_ROOT}/bindings/adopt"),
+            Some(serde_json::json!({
+                "query_source_id":source_id, "object_kind":"device", "object_id":object, "hostid":"123", "confirm":true
+            })),
+        ),
+        (
+            "POST",
+            format!("{PROVISIONING_ROOT}/policies/{policy_id}/activate"),
+            Some(serde_json::json!({
+                "preview_revision":stored["revision"], "confirm":true
+            })),
+        ),
+    ] {
+        let encoded = body.map(|value| value.to_string());
+        let (status, _) =
+            request(&app, method, &path, encoded.as_deref(), Some(&restricted)).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "an indirect source id cannot grant secret use"
+        );
+    }
+    let mut redirected = source.clone();
+    redirected["credential_ref"] = Value::Null;
+    redirected["query_url"] = serde_json::json!("https://different.example.test/api_jsonrpc.php");
+    let (status, _) = request(
+        &app,
+        "PUT",
+        &format!("/api/v1/monitoring/query-sources/{source_id}"),
+        Some(&redirected.to_string()),
+        Some(&restricted),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "endpoint edits cannot redirect a bound writer"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM monitoring_provisioning_policy WHERE query_source_id = $1",
+    )
+    .bind(source_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(count, 1);
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM monitoring_provisioning_policy WHERE id = $1")
+            .bind(policy_id.parse::<Uuid>()?)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(Some(revision), stored["revision"].as_i64());
+    let mut permitted = policy.clone();
+    permitted["spec"] = specs[0].clone();
+    let (status, _) = request(
+        &app,
+        "PUT",
+        &format!("{PROVISIONING_ROOT}/policies/{policy_id}"),
+        Some(&permitted.to_string()),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an authorized named secret remains configurable"
+    );
+    sqlx::query("UPDATE secrets_variable SET is_protected = true WHERE id = $1")
+        .bind(secret)
+        .execute(&db)
+        .await?;
+    let mut protected = policy.clone();
+    protected["spec"] = specs[0].clone();
+    let (status, _) = request(
+        &app,
+        "POST",
+        &format!("{PROVISIONING_ROOT}/policies"),
+        Some(&protected.to_string()),
+        Some(&admin),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "protected secrets cannot be exported even by an admin"
+    );
+    Ok(())
 }
 
 /// PWA-10 regressions that create access-control state must run only against a

@@ -1,0 +1,55 @@
+x-stock-site: &stock-site
+  profiles: [netbox-stock-site]
+  restart: "no"
+  pull_policy: never
+  labels:
+    io.piping.fixture: ${NETBOX_STOCK_OWNER:?Use the isolated NetBox test target}
+
+x-stock-netbox-image: &stock-netbox-image netboxcommunity/netbox@sha256:59e3e5954d0243d8648f2fa7ba82cf7c7770aaeef392026cca8b21cd67411e74
+
+services:
+  backend:
+    <<: *stock-site
+    build:
+      labels:
+        io.piping.fixture: ${NETBOX_STOCK_OWNER:?Use the isolated NetBox test target}
+        io.piping.fixture.project: ${NETBOX_STOCK_PROJECT:?Use the isolated NetBox test target}
+    environment:
+      PIPING_SYNC_RUNTIME__CALLBACK_BASE_URL: http://backend.stock-netbox.test:7000
+      PIPING_MONITORING__METRICS_TOKEN: ${NETBOX_STOCK_METRICS_TOKEN:?Use the isolated NetBox test target}
+    networks:
+      piping:
+        aliases: [backend.stock-netbox.test]
+  postgres:
+    <<: *stock-site
+    ports: !reset []
+    volumes: !reset []
+    tmpfs: [/var/lib/postgresql]
+  redis:
+    <<: *stock-site
+    ports: !reset []
+    volumes: !reset []
+    tmpfs: [/data]
+  netbox:
+    <<: *stock-site
+    image: *stock-netbox-image
+    ports: !reset []
+    volumes: !reset []
+    tmpfs: [/opt/netbox/netbox/media:mode=1777]
+  netbox-worker:
+    <<: *stock-site
+    image: *stock-netbox-image
+  netbox-postgres:
+    <<: *stock-site
+    volumes: !reset []
+    tmpfs: [/var/lib/postgresql]
+  netbox-redis:
+    <<: *stock-site
+    volumes: !reset []
+    tmpfs: [/data]
+
+networks:
+  piping:
+    internal: true
+    labels:
+      io.piping.fixture: ${NETBOX_STOCK_OWNER:?Use the isolated NetBox test target}

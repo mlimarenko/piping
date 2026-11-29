@@ -15,8 +15,10 @@ export interface FieldLabelProps extends ComponentPropsWithoutRef<typeof Label> 
  * styling) and, when `required`, appends a red asterisk (`*`) plus a
  * localized screen-reader-only required hint.
  *
- * The label row accommodates the shared 32px help action even when no action
- * is present, so adjacent controls align. Longer labels wrap without clipping.
+ * The minimum height accommodates the shared 32px help action. Longer labels
+ * wrap without clipping; `FormGrid` shares their row height across neighbours.
+ * The row itself, including label-row actions, belongs to `FormField`
+ * (`labelAccessory`); do not hand-roll a label row around this component.
  */
 function FieldLabel({
   required,
@@ -27,7 +29,7 @@ function FieldLabel({
   const { t } = useTranslation();
 
   return (
-    <Label className={cn("inline-flex min-h-8 min-w-0 items-center gap-1 leading-5 [overflow-wrap:anywhere]", className)} {...rest}>
+    <Label className={cn("inline-flex min-h-8 min-w-0 items-start gap-1 py-1.5 leading-5 [overflow-wrap:anywhere]", className)} {...rest}>
       {children}
       {required && (
         <>

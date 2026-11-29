@@ -24,7 +24,7 @@ use super::sql_strings::TARGET_PREVIEW_BASE_SQL;
 use crate::contexts::playbooks::domain::{
     PlaybookTargetSet, PlaybookTargetSetMode, PlaybookTargetSetUsage, PlaybookTargetSetUsageRef,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 
 /// How long a resolved count may be reused for an unchanged set.
 const COUNT_CACHE_TTL: Duration = Duration::from_secs(30);

@@ -17,7 +17,7 @@ const AuthRedirect = () => {
   useEffect(() => {
     if (errorCode) return undefined;
     const timer = setTimeout(() => {
-      void navigate("/connections");
+      void navigate("/");
     }, 1500);
     return () => clearTimeout(timer);
   }, [errorCode, navigate]);

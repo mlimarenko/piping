@@ -1,14 +1,103 @@
 use super::*;
-use piping_backend::contexts::inventory::infrastructure::persistence::{
+use futures_util::future::BoxFuture;
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     IpAddressRepository, ServiceRepository, UpdateIpAddress, UpdateService,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const GROUPS: &str = "/api/v1/inventory/fhrp-groups";
 const MEMBERS: &str = "/api/v1/inventory/fhrp-group-assignments";
 const IPS: &str = "/api/v1/inventory/ip-addresses";
 const SERVICES: &str = "/api/v1/inventory/services";
 const POLICIES: &str = "/api/v1/admin/access-control/policies";
+
+/// Narrow test-only authorizer for the direct repository stale-assignment
+/// regression. It checks the canonical IP attributes and action; it is not a
+/// product authorization proof.
+struct RecordingIpAuthorizer {
+    decisions: Vec<(Action, String)>,
+}
+
+impl InventoryMutationAuthorizer for RecordingIpAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        action: Action,
+        _id: Uuid,
+        attributes: Value,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            assert_eq!(action, Action::Update);
+            let object_type = attributes["object_type"]
+                .as_str()
+                .expect("authorized row carries object_type");
+            assert!(
+                matches!(
+                    object_type,
+                    "ipam.ipaddress"
+                        | "ipam.fhrpgroup"
+                        | "dcim.interface"
+                        | "virtualization.vminterface"
+                ),
+                "unexpected authorized type {object_type}"
+            );
+            if object_type == "ipam.ipaddress" {
+                assert!(attributes.get("tenant_id").is_some());
+                assert!(attributes.get("status").is_some());
+            }
+            self.decisions.push((action, object_type.to_string()));
+            Ok(())
+        })
+    }
+}
+
+/// Test-local permitting authorizer for the direct `services.update` caller.
+///
+/// It permits `Update` on `ipam.service` and the reference `Read` decisions the
+/// repository performs, and asserts the coarse closed projection of the service
+/// object. It is not a product authorization proof.
+struct PermitServiceAuthorizer;
+
+impl InventoryMutationAuthorizer for PermitServiceAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        action: Action,
+        _id: Uuid,
+        attributes: Value,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let object_type = attributes["object_type"]
+                .as_str()
+                .expect("authorized row carries object_type");
+            if action == Action::Update {
+                assert_eq!(object_type, "ipam.service");
+                assert_eq!(
+                    attributes.as_object().map(serde_json::Map::len),
+                    Some(1),
+                    "the coarse service projection carries only object_type"
+                );
+            } else {
+                assert_eq!(action, Action::Read);
+                assert!(
+                    matches!(
+                        object_type,
+                        "ipam.fhrpgroup"
+                            | "ipam.ipaddress"
+                            | "dcim.device"
+                            | "virtualization.virtualmachine"
+                    ),
+                    "unexpected reference type {object_type}"
+                );
+            }
+            Ok(())
+        })
+    }
+}
 
 async fn http(
     app: &Router,
@@ -462,6 +551,9 @@ async fn fhrp_ip_update_rejects_stale_authorized_assignment_including_null_trans
             StatusCode::OK,
         )
         .await;
+        let mut authorizer = RecordingIpAuthorizer {
+            decisions: Vec::new(),
+        };
         for assignment in [None, Some(None)] {
             let result = f
                 .state
@@ -475,11 +567,12 @@ async fn fhrp_ip_update_rejects_stale_authorized_assignment_including_null_trans
                         description: Some("stale unauthorized mutation".into()),
                         ..Default::default()
                     },
+                    &mut authorizer,
                 )
                 .await;
             assert!(matches!(
                 result,
-                Err(piping_backend::errors::AppError::Conflict(_))
+                Err(piping_inventory_domain::errors::AppError::Conflict(_))
             ));
             let after = http(
                 &f.app,
@@ -493,6 +586,10 @@ async fn fhrp_ip_update_rejects_stale_authorized_assignment_including_null_trans
             assert_eq!(after["description"], newer["description"]);
             assert_eq!(after["assigned_object"], newer["assigned_object"]);
         }
+        assert!(
+            authorizer.decisions.is_empty(),
+            "a stale assignment must conflict before any authorization decision"
+        );
         // Explicit null remains a supported mutation when its compare snapshot
         // is current, including when both stored columns are already NULL.
         let current = f
@@ -503,6 +600,7 @@ async fn fhrp_ip_update_rejects_stale_authorized_assignment_including_null_trans
             .await
             .expect("current query")
             .expect("current");
+        let had_target = current.assigned_object_type_id.is_some();
         let cleared = f
             .state
             .repositories
@@ -517,10 +615,33 @@ async fn fhrp_ip_update_rejects_stale_authorized_assignment_including_null_trans
                     assigned_object: Some(None),
                     ..Default::default()
                 },
+                &mut authorizer,
             )
             .await
             .expect("fresh explicit detach")
             .expect("updated IP");
+        let ip_decisions = authorizer
+            .decisions
+            .iter()
+            .filter(|(_, object_type)| object_type.as_str() == "ipam.ipaddress")
+            .count();
+        let target_decisions = authorizer.decisions.len() - ip_decisions;
+        assert_eq!(
+            ip_decisions, 4,
+            "IP preimage/postimage decisions run before the write and in the final replay"
+        );
+        assert_eq!(
+            target_decisions,
+            2 * usize::from(had_target),
+            "the persisted target is decided before the write and in the final replay"
+        );
+        assert!(
+            authorizer
+                .decisions
+                .iter()
+                .all(|(action, _)| action == &Action::Update),
+            "all replayed decisions are UPDATE"
+        );
         assert!(cleared.assigned_object_type_id.is_none());
         assert!(cleared.assigned_object_id.is_none());
     }
@@ -584,7 +705,7 @@ async fn fhrp_service_update_rejects_stale_authorized_parent_and_binding_snapsho
             .state
             .repositories
             .services
-            .get_by_id(id)
+            .get_by_id(id, None)
             .await
             .expect("snapshot query")
             .expect("snapshot");
@@ -605,8 +726,6 @@ async fn fhrp_service_update_rejects_stale_authorized_parent_and_binding_snapsho
         )
         .await;
         let stale = UpdateService {
-            authorized_parent_object,
-            authorized_ipaddresses: authorized_ipaddresses.clone(),
             name: None,
             port_mappings: None,
             parent_object_type_id: None,
@@ -614,11 +733,21 @@ async fn fhrp_service_update_rejects_stale_authorized_parent_and_binding_snapsho
             description: Some("stale unauthorized mutation".into()),
             ipaddresses: None,
         };
-        let result = f.state.repositories.services.update(id, &stale).await;
-        assert!(matches!(
-            result,
-            Err(piping_backend::errors::AppError::Conflict(_))
-        ));
+        let updated = f
+            .state
+            .repositories
+            .services
+            .update(id, &stale, &mut PermitServiceAuthorizer)
+            .await
+            .expect("stale snapshots no longer gate the write")
+            .expect("service");
+        // The locked preimage decides which references the payload changes: the
+        // description-only update keeps the concurrent writer's newer parent and
+        // bindings instead of rejecting the request.
+        assert_eq!(
+            updated.record.description.as_deref(),
+            Some("stale unauthorized mutation")
+        );
         let after = http(
             &f.app,
             &f.admin,
@@ -628,12 +757,12 @@ async fn fhrp_service_update_rejects_stale_authorized_parent_and_binding_snapsho
             StatusCode::OK,
         )
         .await;
-        assert_eq!(after["description"], newer["description"]);
+        assert_eq!(after["description"], json!("stale unauthorized mutation"));
         assert_eq!(after["parent_object"], newer["parent_object"]);
         assert_eq!(after["ipaddresses"], newer["ipaddresses"]);
 
         // Explicit authorized values may replace the competing writer's values;
-        // the locked snapshot must not substitute retained newer associations.
+        // the locked preimage must not substitute retained newer associations.
         let explicit = UpdateService {
             parent_object_type_id: Some(authorized_parent_object.0),
             parent_object_id: Some(authorized_parent_object.1),
@@ -645,15 +774,18 @@ async fn fhrp_service_update_rejects_stale_authorized_parent_and_binding_snapsho
             .state
             .repositories
             .services
-            .update(id, &explicit)
+            .update(id, &explicit, &mut PermitServiceAuthorizer)
             .await
             .expect("explicit authorized associations")
             .expect("service");
         assert_eq!(
-            (updated.parent_object_type_id, updated.parent_object_id),
+            (
+                updated.record.parent_object_type_id,
+                updated.record.parent_object_id
+            ),
             authorized_parent_object
         );
-        assert_eq!(updated.ipaddresses, authorized_ipaddresses);
+        assert_eq!(updated.record.ipaddresses, authorized_ipaddresses);
     }
     f.remove_deny(&denied_ip).await;
     f.remove_deny(&denied_group).await;
@@ -976,6 +1108,432 @@ async fn fhrp_association_token_scope_must_include_effective_targets_not_only_so
                 "{}/revoke",
                 path("/api/v1/user/settings/api-tokens", &token)
             ),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    }
+}
+
+/// A typed `object_type`/`protocol` deny must reach every native FHRP group
+/// consumer that resolves a stored row: the collection rows and count, the item
+/// read, update, credential reveal and delete. The collection gate stays a
+/// collection-wide gate, so an object-pinned token still cannot browse the list.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL and Redis; run the integration_rest fhrp_association_authorization_tests filter"]
+async fn fhrp_typed_attribute_deny_governs_list_read_delete_and_credentials() {
+    let state = build_test_app_state().await.expect("app state");
+    let app = piping_backend::app::build_router(state);
+    let admin = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .expect("admin login");
+    let name = format!("typed-deny-{}", unique_suffix());
+    let denied = http(
+        &app,
+        &admin,
+        "POST",
+        GROUPS,
+        Some(json!({"name": format!("{name}-denied"), "group_id": 93, "protocol": "vrrp3"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let permitted = http(
+        &app,
+        &admin,
+        "POST",
+        GROUPS,
+        Some(json!({"name": format!("{name}-permitted"), "group_id": 93, "protocol": "vrrp2"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let denied_path = path(GROUPS, &denied);
+    let permitted_path = path(GROUPS, &permitted);
+
+    let username = format!("{name}-user");
+    let user = http(
+        &app,
+        &admin,
+        "POST",
+        "/api/v1/admin/access-control/users",
+        Some(json!({
+            "username": username, "email": format!("{username}@test.local"), "status": "active",
+            "auth_source": "local",
+            "credential": {"mode": "manual", "password": REST_TEST_LOCAL_PASSWORD}
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let subject = format!("user:{}", user["id"].as_str().expect("user id"));
+    let allow_policy = http(
+        &app,
+        &admin,
+        "POST",
+        POLICIES,
+        Some(json!({
+            "name": format!("{name}-allow"), "effect": "allow",
+            "actions": ["READ", "CREATE", "UPDATE", "DELETE", "SECRET"],
+            "resource_types": ["INVENTORY"], "subjects": [subject.clone()],
+            "resources": ["inventory:*"], "enabled": true
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let deny_policy = http(
+        &app,
+        &admin,
+        "POST",
+        POLICIES,
+        Some(json!({
+            "name": format!("{name}-deny"), "effect": "deny",
+            "actions": ["READ", "CREATE", "UPDATE", "DELETE"],
+            "resource_types": ["INVENTORY"], "subjects": [subject],
+            "resources": ["inventory:*"],
+            "constraints": {"attributes": {
+                "object_type": "ipam.fhrpgroup", "protocol": "vrrp3"
+            }},
+            "enabled": true
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    let cookie = login_and_get_cookie(&app, &username, REST_TEST_LOCAL_PASSWORD)
+        .await
+        .expect("policy user login");
+
+    let creation_name = format!("typed-create-{}", unique_suffix());
+    http(
+        &app,
+        &cookie,
+        "POST",
+        GROUPS,
+        Some(json!({
+            "name": format!("{creation_name}-denied"), "group_id": 94, "protocol": "vrrp3"
+        })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let created = http(
+        &app,
+        &cookie,
+        "POST",
+        GROUPS,
+        Some(json!({
+            "name": format!("{creation_name}-permitted"), "group_id": 94, "protocol": "vrrp2"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created["protocol"], "vrrp2");
+    let bulk = http(
+        &app,
+        &cookie,
+        "POST",
+        &format!("{GROUPS}/bulk"),
+        Some(json!({"items": [
+            {"name": format!("{creation_name}-bulk-denied"), "group_id": 94, "protocol": "vrrp3"},
+            {"name": format!("{creation_name}-bulk-permitted"), "group_id": 94, "protocol": "vrrp2"}
+        ]})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(bulk["created"].as_array().expect("created").len(), 1);
+    assert_eq!(bulk["created"][0]["protocol"], "vrrp2");
+    assert_eq!(bulk["errors"].as_array().expect("errors").len(), 1);
+    let denied_creations = http(
+        &app,
+        &admin,
+        "GET",
+        &format!("{GROUPS}?search={creation_name}&protocol=vrrp3"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied_creations["total"], 0);
+    http(
+        &app,
+        &cookie,
+        "PUT",
+        &permitted_path,
+        Some(json!({
+            "name": format!("{name}-permitted"), "group_id": 93, "protocol": "vrrp3"
+        })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        http(&app, &admin, "GET", &permitted_path, None, StatusCode::OK).await["protocol"],
+        "vrrp2"
+    );
+    http(
+        &app,
+        &cookie,
+        "PUT",
+        &permitted_path,
+        Some(json!({
+            "name": format!("{name}-permitted"), "group_id": 93, "protocol": "vrrp2"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+
+    // Collection rows and the count follow the same stored-row decision as GET.
+    let list = http(
+        &app,
+        &cookie,
+        "GET",
+        &format!("{GROUPS}?search={name}&sort=name&order=asc"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        list["total"], 1,
+        "a typed deny must remove the denied row from the collection count"
+    );
+    assert_eq!(
+        list["items"][0]["id"], permitted["id"],
+        "the denied group must not appear in the collection"
+    );
+    let beyond = http(
+        &app,
+        &cookie,
+        "GET",
+        &format!("{GROUPS}?search={name}&sort=name&order=asc&limit=1&offset=1"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(beyond["total"], 1, "pagination counts only visible rows");
+    assert_eq!(beyond["items"], json!([]));
+
+    http(
+        &app,
+        &cookie,
+        "GET",
+        &denied_path,
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        http(&app, &cookie, "GET", &permitted_path, None, StatusCode::OK).await["id"],
+        permitted["id"]
+    );
+    for (group_path, expected) in [
+        // A row the caller's typed read hides is reported exactly like a missing
+        // entity, so a direct reveal cannot confirm the id exists.
+        (&denied_path, StatusCode::NOT_FOUND),
+        (&permitted_path, StatusCode::OK),
+    ] {
+        http(
+            &app,
+            &cookie,
+            "POST",
+            &format!("{group_path}/custom-fields/reveal"),
+            None,
+            expected,
+        )
+        .await;
+    }
+    http(
+        &app,
+        &cookie,
+        "POST",
+        &format!("{permitted_path}/auth-key/reveal"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+
+    // Update and credential reveal already decide on the stored snapshot; keep
+    // both pinned so the shared stored-attribute helper cannot regress them.
+    http(
+        &app,
+        &cookie,
+        "PUT",
+        &denied_path,
+        Some(json!({
+            "group_id": 93, "name": format!("{name}-denied-updated"), "protocol": "vrrp2"
+        })),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    http(
+        &app,
+        &cookie,
+        "POST",
+        &format!("{denied_path}/auth-key/reveal"),
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        http(&app, &admin, "GET", &denied_path, None, StatusCode::OK).await["protocol"],
+        "vrrp3",
+        "a denied update must not change the stored group"
+    );
+
+    http(
+        &app,
+        &cookie,
+        "DELETE",
+        &denied_path,
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(
+        http(&app, &admin, "GET", &denied_path, None, StatusCode::OK).await["id"],
+        denied["id"],
+        "a denied delete must leave the group in place"
+    );
+
+    // Anonymous callers never resolve a stored row: read gates answer 403 and
+    // the authenticated-write extractors answer 401 before the handler runs.
+    for (method, target, expected) in [
+        ("GET", GROUPS.to_string(), StatusCode::FORBIDDEN),
+        ("GET", denied_path.clone(), StatusCode::FORBIDDEN),
+        (
+            "POST",
+            format!("{denied_path}/custom-fields/reveal"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "POST",
+            format!("{GROUPS}/{}/custom-fields/reveal", Uuid::now_v7()),
+            StatusCode::FORBIDDEN,
+        ),
+        ("DELETE", denied_path.clone(), StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _) = request(&app, method, &target, None, None)
+            .await
+            .expect("anonymous request");
+        assert_eq!(status, expected, "anonymous {method} {target}");
+    }
+
+    // A PAT only narrows: a read-wide token still hides the denied row, and a
+    // token pinned to one object cannot browse the collection.
+    let read_all = http(
+        &app,
+        &cookie,
+        "POST",
+        "/api/v1/user/settings/api-tokens",
+        Some(json!({
+            "name": format!("{name}-read-all"),
+            "scopes": [{"action": "read", "resource_type": "inventory",
+                "resource_pattern": "*"}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let bearer = read_all["token_value"].as_str().expect("token value");
+    let (status, body) = request_with_auth(
+        &app,
+        "GET",
+        &format!("{GROUPS}?search={name}"),
+        None,
+        None,
+        Some(bearer),
+    )
+    .await
+    .expect("token list");
+    assert_eq!(status, StatusCode::OK);
+    let token_list: Value = serde_json::from_slice(&body).expect("token list JSON");
+    assert_eq!(token_list["total"], 1);
+    assert_eq!(token_list["items"][0]["id"], permitted["id"]);
+    let (status, _) = request_with_auth(&app, "GET", &denied_path, None, None, Some(bearer))
+        .await
+        .expect("token denied read");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let pinned = http(
+        &app,
+        &cookie,
+        "POST",
+        "/api/v1/user/settings/api-tokens",
+        Some(json!({
+            "name": format!("{name}-pinned"),
+            "scopes": [{"action": "read", "resource_type": "inventory",
+                "resource_pattern": format!("inventory:{}", permitted["id"].as_str().expect("permitted id"))}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let pinned_bearer = pinned["token_value"].as_str().expect("token value");
+    let (status, _) = request_with_auth(
+        &app,
+        "GET",
+        &format!("{GROUPS}?search={name}"),
+        None,
+        None,
+        Some(pinned_bearer),
+    )
+    .await
+    .expect("pinned token list");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an object-scoped token cannot browse the collection"
+    );
+    let (status, _) = request_with_auth(
+        &app,
+        "GET",
+        &permitted_path,
+        None,
+        None,
+        Some(pinned_bearer),
+    )
+    .await
+    .expect("pinned token read");
+    assert_eq!(status, StatusCode::OK);
+
+    let secret_deny = http(
+        &app,
+        &admin,
+        "POST",
+        POLICIES,
+        Some(json!({
+            "name": format!("{name}-secret-deny"), "effect": "deny",
+            "actions": ["SECRET"], "resource_types": ["INVENTORY"],
+            "subjects": [format!("user:{}", user["id"].as_str().expect("user id"))],
+            "resources": ["inventory:*"],
+            "constraints": {"attributes": {
+                "object_type": "ipam.fhrpgroup", "protocol": "vrrp2"
+            }},
+            "enabled": true
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    http(
+        &app,
+        &cookie,
+        "POST",
+        &format!("{permitted_path}/custom-fields/reveal"),
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    http(
+        &app,
+        &cookie,
+        "DELETE",
+        &permitted_path,
+        None,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    for (base, item) in [
+        (POLICIES, &allow_policy),
+        (POLICIES, &deny_policy),
+        (POLICIES, &secret_deny),
+        ("/api/v1/admin/access-control/users", &user),
+    ] {
+        http(
+            &app,
+            &admin,
+            "DELETE",
+            &path(base, item),
             None,
             StatusCode::OK,
         )

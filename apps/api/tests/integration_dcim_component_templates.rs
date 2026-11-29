@@ -2447,8 +2447,8 @@ async fn component_template_attribute_policies_gate_parent_and_object_type() -> 
     let caller = Credential::Cookie(&cookie);
     let device = Parent::Device(f.seed.device_type);
 
-    // The collection gates need unconstrained grants; the canonical attribute
-    // denies then narrow one parent and one object class.
+    // A broad grant narrowed by attribute denies must protect each parent and
+    // object class on reads and mutations.
     for actions in [json!(["READ"]), json!(["CREATE"]), json!(["UPDATE"])] {
         create_policy(&f, policy_payload("allow", actions, None, role)).await?;
     }
@@ -2537,7 +2537,7 @@ async fn component_template_attribute_policies_gate_parent_and_object_type() -> 
         .await?;
     let foreign_path = item_path(Kind::ConsolePort, &foreign)?;
     let foreign_before = f.admin("GET", &foreign_path, None, StatusCode::OK).await?;
-    f.call("GET", &foreign_path, None, caller, StatusCode::FORBIDDEN)
+    f.call("GET", &foreign_path, None, caller, StatusCode::NOT_FOUND)
         .await?;
     f.call(
         "PUT",
@@ -2554,7 +2554,8 @@ async fn component_template_attribute_policies_gate_parent_and_object_type() -> 
     );
 
     // object_type discrimination: the unconstrained allow would serve this
-    // power port template, so only the class-scoped deny can explain the 403.
+    // power port template, so the class-scoped deny hides its read (404) and
+    // refuses its mutation (403).
     let port = f
         .create(
             Kind::PowerPort,
@@ -2564,7 +2565,7 @@ async fn component_template_attribute_policies_gate_parent_and_object_type() -> 
         .await?;
     let port_path = item_path(Kind::PowerPort, &port)?;
     let port_before = f.admin("GET", &port_path, None, StatusCode::OK).await?;
-    f.call("GET", &port_path, None, caller, StatusCode::FORBIDDEN)
+    f.call("GET", &port_path, None, caller, StatusCode::NOT_FOUND)
         .await?;
     f.call(
         "PUT",
@@ -2579,6 +2580,162 @@ async fn component_template_attribute_policies_gate_parent_and_object_type() -> 
         port_after, port_before,
         "a class-scoped deny must block the write"
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL and Redis fixtures; policy write-time object_type gating"]
+async fn component_template_update_rejects_preimage_and_postimage_reference_escape() -> TestResult {
+    let f = Fixture::start().await?;
+    let parent = Parent::Device(f.seed.device_type);
+    let first = f
+        .create(
+            Kind::PowerPort,
+            parent,
+            &format!("first-{}", unique_suffix()),
+        )
+        .await?;
+    let second = f
+        .create(
+            Kind::PowerPort,
+            parent,
+            &format!("second-{}", unique_suffix()),
+        )
+        .await?;
+    let mut payload =
+        Kind::PowerOutlet.create_body(parent, &format!("outlet-{}", unique_suffix()), &f.seed);
+    payload["power_port_id"] = first["id"].clone();
+    let outlet = f
+        .admin(
+            "POST",
+            &Kind::PowerOutlet.collection(),
+            Some(payload),
+            StatusCode::CREATED,
+        )
+        .await?;
+    let path = item_path(Kind::PowerOutlet, &outlet)?;
+    let (role, cookie) = seed_restricted_principal(&f).await?;
+    let caller = Credential::Cookie(&cookie);
+    create_policy(
+        &f,
+        policy_payload("allow", json!(["READ", "UPDATE"]), None, role),
+    )
+    .await?;
+    create_policy(
+        &f,
+        policy_payload(
+            "deny",
+            json!(["UPDATE"]),
+            Some(json!({"attributes": {
+                "object_type": "dcim.poweroutlettemplate", "power_port_id": second["id"],
+            }})),
+            role,
+        ),
+    )
+    .await?;
+    f.call(
+        "PUT",
+        &path,
+        Some(json!({"label": "permitted metadata"})),
+        caller,
+        StatusCode::OK,
+    )
+    .await?;
+    f.call(
+        "PUT",
+        &path,
+        Some(json!({"power_port_id": second["id"]})),
+        caller,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    let after = f.admin("GET", &path, None, StatusCode::OK).await?;
+    assert_eq!(after["power_port_id"], first["id"]);
+    f.admin(
+        "PUT",
+        &path,
+        Some(json!({"power_port_id": second["id"]})),
+        StatusCode::OK,
+    )
+    .await?;
+    f.call(
+        "PUT",
+        &path,
+        Some(json!({"power_port_id": first["id"]})),
+        caller,
+        StatusCode::FORBIDDEN,
+    )
+    .await?;
+    let after = f.admin("GET", &path, None, StatusCode::OK).await?;
+    assert_eq!(after["power_port_id"], second["id"]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL and Redis fixtures; policy write-time object_type gating"]
+async fn component_template_conditional_create_allow_uses_the_persisted_candidate() -> TestResult {
+    let f = Fixture::start().await?;
+    let (role, cookie) = seed_restricted_principal(&f).await?;
+    let caller = Credential::Cookie(&cookie);
+    create_policy(
+        &f,
+        policy_payload_for_resources(
+            "allow",
+            json!(["READ"]),
+            None,
+            json!([format!("inventory:{}", f.seed.device_type)]),
+            role,
+        ),
+    )
+    .await?;
+    create_policy(
+        &f,
+        policy_payload(
+            "allow",
+            json!(["CREATE"]),
+            Some(json!({"attributes": {
+                "object_type": "dcim.consoleporttemplate",
+                "device_type_id": f.seed.device_type,
+            }})),
+            role,
+        ),
+    )
+    .await?;
+    f.call(
+        "POST",
+        &Kind::ConsolePort.collection(),
+        Some(Kind::ConsolePort.create_body(
+            Parent::Device(f.seed.device_type),
+            &format!("conditional-{}", unique_suffix()),
+            &f.seed,
+        )),
+        caller,
+        StatusCode::CREATED,
+    )
+    .await?;
+    for (kind, parent) in [
+        (
+            Kind::ConsolePort,
+            Parent::Device(f.seed.sibling_device_type),
+        ),
+        (Kind::PowerPort, Parent::Device(f.seed.device_type)),
+    ] {
+        let name = format!("conditional-refused-{}", unique_suffix());
+        f.call(
+            "POST",
+            &kind.collection(),
+            Some(kind.create_body(parent, &name, &f.seed)),
+            caller,
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let sql = format!("SELECT COUNT(*) FROM {} WHERE name=$1", kind.table());
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(&name)
+            .fetch_one(&f.db)
+            .await?;
+        assert_eq!(count, 0, "refused candidate must not persist");
+    }
     Ok(())
 }
 

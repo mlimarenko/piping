@@ -3,6 +3,7 @@ import { useTranslation, Trans } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { PageActions } from "@/shared/ui-shared/PageChrome";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EmptyState from "@/shared/ui-shared/EmptyState";
@@ -17,7 +18,7 @@ import { TogglePillGroup } from "@/shared/ui-shared/TogglePill";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Label } from "@/shared/ui-primitives/label";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Switch } from "@/shared/ui-primitives/switch";
@@ -26,15 +27,15 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import {
   Plus, Pencil, Trash2, FileCheck, ShieldCheck, ShieldX,
-  Users, Key, Globe, Server, User, Bot, KeyRound,
-  SlidersHorizontal,
+  Users, Key, Globe, Server, User, KeyRound,
+  SlidersHorizontal, Boxes,
 } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
 import { cn } from "@/shared/lib/utils";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import {
   useAccessData, useAccessLabels, actionCatalog,
-  type Policy, type SubjectRule, type ScopeRule
+  type InventoryTypeCapability, type Policy, type SubjectRule, type ScopeRule
 } from "./AccessDataContext";
 import EntitySelect, { type EntityOption } from "@/shared/ui-shared/EntitySelect";
 import EntityRef from "@/shared/ui-shared/EntityRef";
@@ -59,6 +60,7 @@ import {
 import { POLICIES_TABLE_CONFIG } from "@/features/access-control/tableConfig";
 import { useAccessTableControls, type AccessTableControls } from "@/features/access-control/useAccessTableControls";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
+import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
 
 /* ── Helpers ──────────────────────────── */
 
@@ -181,25 +183,139 @@ const buildConstraintSummary = (
   );
 };
 
-/** Object-attribute keys authorable for a policy = the union of
- *  `constraint_attribute_keys` over its selected resource-type scopes (uppercase
- *  vocabulary → lowercase scope values already reconciled in the context). The
- *  backend rejects any attributes key outside this union, so the builder offers
- *  exactly these — and nothing when no scopable resource type is selected.
+/** Canonical `attributes.object_type` key — the Inventory class discriminator.
+ *  The backend rejects any Inventory attribute constraint without it. */
+const OBJECT_TYPE_KEY = "object_type";
+
+/** The shared Inventory resource type every public inventory row is governed
+ *  by. Typed scoping is expressed on top of it through `object_type`, never by
+ *  a second resource type. */
+const INVENTORY_RESOURCE_TYPE = "inventory";
+
+/** A policy's scope on the shared Inventory resource type (persisted values are
+ *  SCREAMING_SNAKE on the wire). */
+const selectsInventory = (selectedScopes: readonly ScopeRule[]): boolean =>
+  selectedScopes.some(
+    (scope) =>
+      scope.type === "resource_type" &&
+      scope.value.toLowerCase() === INVENTORY_RESOURCE_TYPE,
+  );
+
+/** Object types currently authored in the builder — one `object_type` row per
+ *  value; several values OR together exactly as any other repeated key does. */
+const authoredObjectTypes = (rows: readonly AttributeConditionRow[]): string[] =>
+  Array.from(
+    new Set(
+      rows
+        .filter((row) => row.key === OBJECT_TYPE_KEY && row.value !== "")
+        .map((row) => row.value),
+    ),
+  );
+
+/** Object types carried by preserved constraint nodes (the JSON the editor does
+ *  not model, e.g. an attributes block with a null value). Purely structural:
+ *  it reads `attributes.object_type` wherever the preserved tree carries it and
+ *  never evaluates `and`/`or`, so it can inform capability display and the
+ *  action gate without inventing an evaluator or rewriting the node. */
+const preservedObjectTypes = (nodes: readonly unknown[]): string[] => {
+  const found = new Set<string>();
+  const walk = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (typeof node !== "object" || node === null) return;
+    const record = node as Record<string, unknown>;
+    const attributes = record.attributes;
+    if (typeof attributes === "object" && attributes !== null && !Array.isArray(attributes)) {
+      const token = (attributes as Record<string, unknown>).object_type;
+      if (typeof token === "string" && token !== "") found.add(token);
+    }
+    walk(record.and);
+    walk(record.or);
+  };
+  for (const node of nodes) walk(node);
+  return Array.from(found);
+};
+
+/** Inventory types the server advertises for typed authoring, in its order. */
+const typedInventoryTypes = (
+  inventoryTypes: readonly InventoryTypeCapability[],
+): InventoryTypeCapability[] =>
+  inventoryTypes.filter((type) => type.typedScoping && type.constraintAttributeKeys.length > 0);
+
+/** The advertised typed types matching every authored `object_type` value, or
+ *  `null` when one of them is not advertised (the server rejects that
+ *  discriminator, so the builder must explain instead of guessing). */
+const resolveAuthoredInventoryTypes = (
+  inventoryTypes: readonly InventoryTypeCapability[],
+  objectTypes: readonly string[],
+): InventoryTypeCapability[] | null => {
+  const typed = typedInventoryTypes(inventoryTypes);
+  const matched: InventoryTypeCapability[] = [];
+  for (const token of objectTypes) {
+    const type = typed.find((candidate) => candidate.objectType === token);
+    if (!type) return null;
+    matched.push(type);
+  }
+  return matched;
+};
+
+/** Attribute keys every authored object type supplies. The backend checks each
+ *  `attributes` key against every named discriminator, so a key only one of
+ *  several selected types supplies stays unauthorable. */
+const inventoryTypedKeys = (types: readonly InventoryTypeCapability[]): string[] => {
+  if (types.length === 0) return [];
+  const [first, ...rest] = types;
+  return first!.constraintAttributeKeys.filter((key) =>
+    rest.every((type) => type.constraintAttributeKeys.includes(key)),
+  );
+};
+
+/** Actions typed authoring supports for the authored object types — the
+ *  intersection, for the same per-discriminator reason as the keys. */
+const inventoryTypedActions = (
+  types: readonly InventoryTypeCapability[],
+): string[] => {
+  if (types.length === 0) return [];
+  const [first, ...rest] = types;
+  return first!.typedActions.filter((action) =>
+    rest.every((type) => type.typedActions.includes(action)),
+  );
+};
+
+/** Human-readable label for a canonical `app_label.model` object type. The
+ *  token itself is always rendered next to it, so the label is derived rather
+ *  than translated — the frontend holds no per-model label registry. */
+const inventoryTypeLabel = (objectType: string): string => {
+  const model = objectType.slice(objectType.lastIndexOf(".") + 1);
+  return humanizeIdentifier(model);
+};
+
+/** Object-attribute keys authorable for a policy's selected scopes.
  *  `constraintAttributeKeys` is keyed by the lowercase resource_type, but a
  *  scope value loaded from a persisted policy is SCREAMING_SNAKE wire form
  *  (e.g. "CONNECTION_TARGET"), so normalize before lookup — otherwise the
  *  id-entity queries stay disabled on edit and a saved site/role constraint
- *  renders as a raw UUID instead of the resolved name. */
+ *  renders as a raw UUID instead of the resolved name.
+ *
+ *  Inventory contributes only its per-object-type projection (`inventoryKeys`):
+ *  its coarse `constraint_attribute_keys` entry is the union over every row type
+ *  and the backend rejects such a constraint without a supported discriminator,
+ *  so offering that union would author policies that cannot save. */
 const buildAttributeKeys = (
-  selectedScopes: ScopeRule[],
+  selectedScopes: readonly ScopeRule[],
   constraintAttributeKeys: Record<string, string[]>,
+  inventoryKeys: readonly string[],
 ): string[] => {
   const keys = new Set<string>();
   for (const scope of selectedScopes) {
     if (scope.type !== "resource_type") continue;
-    for (const key of constraintAttributeKeys[scope.value.toLowerCase()] ?? []) keys.add(key);
+    const resourceType = scope.value.toLowerCase();
+    if (resourceType === INVENTORY_RESOURCE_TYPE) continue;
+    for (const key of constraintAttributeKeys[resourceType] ?? []) keys.add(key);
   }
+  for (const key of inventoryKeys) keys.add(key);
   return Array.from(keys);
 };
 
@@ -336,7 +452,7 @@ const buildPolicyColumns = ({
   { key: "scopes", label: t("accessControl.grants.scope"), ...controls.columnMeta("scopes"), render: (r: Policy) => (
     <div className="flex flex-wrap gap-1">
       {r.scopes.length === 0 ? <span className="text-xs text-muted-foreground italic">{t("accessControl.grants.scopeGlobal")}</span> :
-        r.scopes.slice(0, 2).map(s => <span key={s.id} title={renderScopeValue(s.type, s.value)} className="surface-chip px-1.5 py-0.5 rounded text-xs">{renderScopeValue(s.type, s.value)}</span>)
+        r.scopes.slice(0, 2).map(s => <span key={s.id} className="surface-chip px-1.5 py-0.5 rounded text-xs">{renderScopeValue(s.type, s.value)}</span>)
       }
       {r.scopes.length > 2 && <span className="text-xs text-muted-foreground">+{r.scopes.length - 2}</span>}
     </div>
@@ -372,6 +488,7 @@ const AccessPolicies = () => {
     users,
     resourceTypes,
     constraintAttributeKeys,
+    inventoryTypes,
     uid,
   } = useAccessData();
   const labels = useAccessLabels();
@@ -386,6 +503,10 @@ const AccessPolicies = () => {
   const [submitting, setSubmitting] = useState(false);
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedSearch(search, setPage);
+  useSearchSeed((term) => {
+    setSearch(term);
+    setPage(0);
+  });
   const [dialogOpen, setDialogOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Policy | null>(null);
   const [editing, setEditing] = useState<Policy | null>(null);
@@ -468,14 +589,137 @@ const AccessPolicies = () => {
     return acc;
   }, { resource_type: 0, resource: 0 }), [selectedScopes]);
 
-  // Attribute keys authorable for THIS policy — see `buildAttributeKeys` for
-  // the resource-type union + wire-form-normalization rationale. Nothing is
-  // offered when no scopable resource type is selected.
+  // ── Typed Inventory scoping ──────────────────────────
+  // The vocabulary advertises which Inventory row types accept a typed
+  // `object_type` discriminator, which actions their enforcement sites supply
+  // and which attribute keys their projection carries. The builder mirrors that
+  // verbatim — there is no per-model capability table in the frontend, and an
+  // empty/failed vocabulary advertises nothing rather than guessing.
+  const inventoryInScope = selectsInventory(selectedScopes);
+  const editableObjectTypes = useMemo(() => authoredObjectTypes(attributeRows), [attributeRows]);
+  // Types the editor cannot edit because they live in preserved constraint JSON
+  // (e.g. `{attributes:{object_type:"dcim.device", tenant_id:null}}` or a nested
+  // branch). They are still this policy's discriminators, so capability display
+  // and the action gate must account for them.
+  const preservedObjectTypeValues = useMemo(
+    () => preservedObjectTypes(constraintExtra),
+    [constraintExtra],
+  );
+  const objectTypes = useMemo(
+    () => Array.from(new Set([...editableObjectTypes, ...preservedObjectTypeValues])),
+    [editableObjectTypes, preservedObjectTypeValues],
+  );
+  const typedInventoryOptions = useMemo(
+    () => typedInventoryTypes(inventoryTypes),
+    [inventoryTypes],
+  );
+  const authoredTypes = useMemo(
+    () => resolveAuthoredInventoryTypes(inventoryTypes, objectTypes),
+    [inventoryTypes, objectTypes],
+  );
+  const editableAuthoredTypes = useMemo(
+    () => resolveAuthoredInventoryTypes(inventoryTypes, editableObjectTypes),
+    [inventoryTypes, editableObjectTypes],
+  );
+  // Only editable types bound the keys a new row may add: a preserved branch
+  // keeps its own discriminator, and rewriting it to satisfy a new row is out of
+  // scope for this builder.
+  const inventoryTypedAttributeKeys = useMemo(
+    () => (inventoryInScope && editableAuthoredTypes ? inventoryTypedKeys(editableAuthoredTypes) : []),
+    [inventoryInScope, editableAuthoredTypes],
+  );
+  /** True only when at least one object type (authored row or preserved node)
+   *  resolved to an advertised typed type; otherwise the rule stays coarse or
+   *  unverifiable. */
+  const typedSelectionActive = inventoryInScope && (authoredTypes?.length ?? 0) > 0;
+  const inventoryTypedActionValues = useMemo(
+    () => (typedSelectionActive && authoredTypes ? inventoryTypedActions(authoredTypes) : []),
+    [typedSelectionActive, authoredTypes],
+  );
+
+  // Attribute keys authorable for THIS policy — see `buildAttributeKeys`. The
+  // coarse Inventory key union never feeds this: only the selected object
+  // type's projection does.
   const hasResourceTypeScope = selectedScopes.some((s) => s.type === "resource_type");
   const attributeKeys = useMemo(
-    () => buildAttributeKeys(selectedScopes, constraintAttributeKeys),
-    [selectedScopes, constraintAttributeKeys],
+    () => buildAttributeKeys(selectedScopes, constraintAttributeKeys, inventoryTypedAttributeKeys),
+    [selectedScopes, constraintAttributeKeys, inventoryTypedAttributeKeys],
   );
+
+  const toggleObjectType = (objectType: string) => {
+    setAttributeRows((prev) => {
+      const existing = prev.find(
+        (row) => row.key === OBJECT_TYPE_KEY && row.value === objectType,
+      );
+      if (existing) return prev.filter((row) => row.id !== existing.id);
+      return [...prev, { id: uid(), key: OBJECT_TYPE_KEY, value: objectType }];
+    });
+  };
+
+  /** Editor-side authoring problems for typed Inventory rules. They mirror the
+   *  write-path contract (discriminator required, per-type keys and actions) so
+   *  an unsaveable combination is explained before Save instead of after a 400.
+   *  They never rewrite the draft: rows and actions stay exactly as authored. */
+  const typedInventoryProblems: string[] = [];
+  if (objectTypes.length > 0 && !inventoryInScope) {
+    typedInventoryProblems.push(
+      t("accessControl.policies.typedInventory.objectTypeNeedsInventory", {
+        types: objectTypes.join(", "),
+      }),
+    );
+  } else if (inventoryInScope) {
+    const authoredAttributeRows = attributeRows.filter(
+      (row) => row.value !== "" && row.key !== OBJECT_TYPE_KEY,
+    );
+    if (objectTypes.length === 0) {
+      if (authoredAttributeRows.length > 0) {
+        typedInventoryProblems.push(
+          t("accessControl.policies.typedInventory.objectTypeRequired"),
+        );
+      }
+    } else if (typedInventoryOptions.length > 0) {
+      // Checked against advertised capabilities. When the vocabulary advertises
+      // none (loading, failure or a coarse-only response) nothing is claimed:
+      // the object-type section reports the outage and the draft keeps its rows.
+      if (!authoredTypes) {
+        typedInventoryProblems.push(
+          t("accessControl.policies.typedInventory.objectTypeUnknown", {
+            types: objectTypes.join(", "),
+          }),
+        );
+      } else {
+        // Rows are validated only when at least one editable type exists; a
+        // preserved branch keeps its own discriminator, so its attribute keys are
+        // only checked by the server (no boolean analysis in the browser).
+        const unsupportedKeys = editableAuthoredTypes
+          ? Array.from(
+              new Set(
+                authoredAttributeRows
+                  .map((row) => row.key)
+                  .filter((key) => !inventoryTypedAttributeKeys.includes(key)),
+              ),
+            )
+          : [];
+        if (unsupportedKeys.length > 0) {
+          typedInventoryProblems.push(
+            t("accessControl.policies.typedInventory.attributeUnsupported", {
+              keys: unsupportedKeys.join(", "),
+            }),
+          );
+        }
+        const unsupportedActions = selectedActions.filter(
+          (action) => !inventoryTypedActionValues.includes(action),
+        );
+        if (unsupportedActions.length > 0) {
+          typedInventoryProblems.push(
+            t("accessControl.policies.typedInventory.actionUnsupported", {
+              actions: unsupportedActions.join(", "),
+            }),
+          );
+        }
+      }
+    }
+  }
 
   // Entity option sources for id-valued keys (role_id → Device Roles, …). Fetched
   // lazily: only while the dialog is open and only for keys the selected resource
@@ -552,11 +796,37 @@ const AccessPolicies = () => {
   const hierarchyChips = attributeRows.filter(
     (row) => HIERARCHY_KEYS.includes(row.key) && row.value !== "",
   );
-  // The conditions section keeps only the NON-hierarchy keys (protocol, status,
-  // …): inventory levels are authored via the scope tabs above, so offering
-  // them here again would be the same state behind two controls.
-  const conditionKeys = attributeKeys.filter((key) => !HIERARCHY_KEYS.includes(key));
-  const conditionRows = attributeRows.filter((row) => !HIERARCHY_KEYS.includes(row.key));
+  // The conditions section keeps only the NON-hierarchy, non-discriminator keys
+  // (protocol, status, …): inventory levels are authored via the scope tabs and
+  // the object type via its own selector, so offering them here again would be
+  // the same state behind two controls.
+  const conditionKeys = attributeKeys.filter(
+    (key) => !HIERARCHY_KEYS.includes(key) && key !== OBJECT_TYPE_KEY,
+  );
+  const conditionRows = attributeRows.filter(
+    (row) => !HIERARCHY_KEYS.includes(row.key) && row.key !== OBJECT_TYPE_KEY,
+  );
+  // Object types the vocabulary does not advertise (legacy, or a vocabulary
+  // that has not loaded): kept visible, never dropped. `preservedObjectTypeValues`
+  // distinguishes the ones the editor cannot toggle because they are stored in
+  // preserved constraint JSON.
+  const unadvertisedObjectTypes = objectTypes.filter(
+    (token) => !typedInventoryOptions.some((type) => type.objectType === token),
+  );
+
+  // The conditions section's empty-state message follows the same typed
+  // Inventory contract: a coarse Inventory rule cannot carry attributes, a typed
+  // one only offers what its projection declares, and a type that exists only in
+  // preserved JSON cannot receive new rows from this form.
+  const conditionsEmptyHint = inventoryInScope
+    ? objectTypes.length === 0
+      ? t("accessControl.policies.typedInventory.attributeNeedsObjectType")
+      : editableObjectTypes.length === 0
+        ? t("accessControl.policies.typedInventory.preservedTypedConditions")
+        : t("accessControl.policies.typedInventory.noTypedAttributeKeys")
+    : hasResourceTypeScope
+      ? t("accessControl.policies.constraintsUnavailable")
+      : t("accessControl.policies.constraintsSelectResourceType");
 
   const resetForm = () => {
     setName(""); setDescription(""); setEffect("allow"); setEnabled(true);
@@ -604,18 +874,30 @@ const AccessPolicies = () => {
   const toggleAction = (action: string) => {
     setSelectedActions(prev => prev.includes(action) ? prev.filter(a => a !== action) : [...prev, action]);
   };
+  /** Actions the current typed Inventory selection cannot carry. Only unselected
+   *  ones are disabled: an already-selected action stays operable so the author
+   *  can remove it, and a type/action change never silently rewrites the draft. */
+  const typedActionBlocked = (action: string): boolean =>
+    typedSelectionActive &&
+    !inventoryTypedActionValues.includes(action) &&
+    !selectedActionSet.has(action);
+  /** Values a bulk toggle may add: an unsupported action is never added for the
+   *  author, but one they already chose stays selected for removal. */
   const toggleActionGroup = (groupActions: string[]) => {
-    const allSelected = groupActions.every(a => selectedActions.includes(a));
+    const selectable = groupActions.filter((action) => !typedActionBlocked(action));
+    const allSelected = selectable.length > 0 && selectable.every(a => selectedActions.includes(a));
     if (allSelected) {
-      setSelectedActions(prev => prev.filter(a => !groupActions.includes(a)));
+      setSelectedActions(prev => prev.filter(a => !selectable.includes(a)));
     } else {
-      setSelectedActions(prev => [...new Set([...prev, ...groupActions])]);
+      setSelectedActions(prev => [...new Set([...prev, ...selectable])]);
     }
   };
-  const selectOnlyActionGroup = (groupActions: string[]) => setSelectedActions([...new Set(groupActions)]);
-  const allActionsSelected = allCatalogActions.every(a => selectedActionSet.has(a));
+  const selectOnlyActionGroup = (groupActions: string[]) =>
+    setSelectedActions([...new Set(groupActions.filter((action) => !typedActionBlocked(action)))]);
+  const selectableCatalogActions = allCatalogActions.filter((action) => !typedActionBlocked(action));
+  const allActionsSelected = selectableCatalogActions.every(a => selectedActionSet.has(a));
   const toggleAllCatalogActions = () => {
-    setSelectedActions(allActionsSelected ? [] : allCatalogActions);
+    setSelectedActions(allActionsSelected ? [] : selectableCatalogActions);
   };
 
   /* Subject add — append the picked entity as a canonical `kind:uuid` rule. */
@@ -658,6 +940,12 @@ const AccessPolicies = () => {
   const handleSave = async () => {
     if (!name.trim()) { setNameError(t("accessControl.policies.errors.nameRequired")); return; }
     if (selectedActions.length === 0) { notify("error", t("accessControl.policies.errors.noActions")); return; }
+    // Block an unsaveable typed Inventory combination with its reason instead of
+    // letting the backend reject it; the draft and the inline explanation stay.
+    if (typedInventoryProblems.length > 0) {
+      notify("error", typedInventoryProblems[0]!);
+      return;
+    }
 
     const payload: Omit<Policy, "id"> = {
       name: name.trim(),
@@ -680,6 +968,9 @@ const AccessPolicies = () => {
         await createPolicy(payload);
       }
       setDialogOpen(false);
+    } catch {
+      // The data layer already surfaced the backend error; the dialog stays open
+      // with the draft intact so the author can correct and retry.
     } finally {
       setSubmitting(false);
     }
@@ -778,11 +1069,9 @@ const AccessPolicies = () => {
           <FormSection title={t("accessControl.policies.builderBasics")} description={t("accessControl.policies.policyDescription")}>
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-                <div className="space-y-1">
-                  <FieldLabel htmlFor="policy-name" className="text-sm" required>{t("name")}</FieldLabel>
+                <FormField label={t("name")} htmlFor="policy-name" required error={nameError || undefined}>
                   <Input id="policy-name" aria-invalid={!!nameError} value={name} onChange={e => { setName(e.target.value); setNameError(""); }} placeholder={t("accessControl.policies.namePlaceholder")} maxLength={100} autoFocus />
-                  {nameError && <p className="text-xs text-destructive">{nameError}</p>}
-                </div>
+                </FormField>
                 <div className="space-y-1">
                   <span id="policy-effect-label" className="text-sm">{t("accessControl.policies.effect")}</span>
                   <div role="group" aria-labelledby="policy-effect-label">
@@ -806,10 +1095,9 @@ const AccessPolicies = () => {
                 </div>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-                <div className="space-y-1">
-                  <Label htmlFor="policy-description" className="text-sm">{t("description")}</Label>
+                <FormField label={t("description")} htmlFor="policy-description">
                   <Textarea id="policy-description" value={description} onChange={e => setDescription(e.target.value)} placeholder={t("configContexts.describe")} maxLength={500} />
-                </div>
+                </FormField>
                 <div className="space-y-1">
                   <span className="text-sm">{t("status")}</span>
                   <div className="flex items-center gap-2 h-9 px-3 rounded-md surface-inset">
@@ -828,7 +1116,22 @@ const AccessPolicies = () => {
                 key: g.group,
                 title: actionGroupLabel(t, g.group),
                 subtitle: `${g.actions.filter(a => selectedActionSet.has(a)).length}/${g.actions.length} · ${t("accessControl.policies.actionGroupHint", { count: g.actions.length })}`,
-                items: g.actions.map(action => ({ value: action, label: actionLabel(t, action), hint: action.toLowerCase(), description: actionTooltip(t, action) })),
+                items: g.actions.map(action => {
+                  const blocked = typedActionBlocked(action);
+                  return {
+                    value: action,
+                    label: actionLabel(t, action),
+                    hint: action.toLowerCase(),
+                    description: actionTooltip(t, action),
+                    disabled: blocked,
+                    disabledReason: blocked
+                      ? t("accessControl.policies.typedInventory.actionDisabled", {
+                          action: actionLabel(t, action),
+                          types: objectTypes.join(", "),
+                        })
+                      : undefined,
+                  };
+                }),
               }))}
               selectedValues={selectedActionSet}
               onToggleValue={toggleAction}
@@ -846,14 +1149,17 @@ const AccessPolicies = () => {
               searchPlaceholder={t("accessControl.policies.searchActions")}
               emptyLabel={t("noResults")}
               renderGroupActions={(group, state) => {
-                const values = group.items.map(item => item.value);
+                const values = group.items
+                  .map(item => item.value)
+                  .filter(action => !typedActionBlocked(action));
                 return (
                   <>
                     <button
                       type="button"
                       onClick={() => toggleActionGroup(values)}
+                      disabled={values.length === 0}
                       className={cn(
-                        "rounded border px-1.5 py-0.5 text-xs font-medium transition-colors",
+                        "rounded border px-1.5 py-0.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                         state.allSelected ? "border-primary/60 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground",
                       )}
                     >
@@ -862,7 +1168,8 @@ const AccessPolicies = () => {
                     <button
                       type="button"
                       onClick={() => selectOnlyActionGroup(values)}
-                      className="rounded border border-border px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                      disabled={values.length === 0}
+                      className="rounded border border-border px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {t("accessControl.policies.onlySection")}
                     </button>
@@ -902,8 +1209,7 @@ const AccessPolicies = () => {
                   }))}
                 />
               </div>
-              <div className="min-w-[140px] flex-1 space-y-1">
-                <FieldLabel htmlFor="policy-subject" className="text-sm font-medium">{t("accessControl.grants.subject")}</FieldLabel>
+              <FormField label={t("accessControl.grants.subject")} htmlFor="policy-subject" className="min-w-[140px] flex-1">
                 <EntitySelect
                   id="policy-subject"
                   items={subjectSources[subjectKind]}
@@ -912,7 +1218,7 @@ const AccessPolicies = () => {
                   placeholder={t("accessControl.grants.selectSubject")}
                   triggerClassName="h-9 text-sm"
                 />
-              </div>
+              </FormField>
               <Button size="sm" className="shrink-0 gap-1" onClick={addSubject} disabled={!subjectPick}>
                 <Plus /> {t("add")}
               </Button>
@@ -983,7 +1289,6 @@ const AccessPolicies = () => {
                 {filteredScopeOptions.length > 0 ? filteredScopeOptions.map(opt => (
                   <label
                     key={`${activeScopeType}:${opt.value}`}
-                    title={opt.desc || opt.label}
                     className={cn(
                       "flex min-h-9 min-w-0 cursor-pointer gap-2 rounded px-2 py-1 hover:bg-accent",
                       opt.desc ? "items-start" : "items-center",
@@ -996,7 +1301,7 @@ const AccessPolicies = () => {
                     />
                     <span className="min-w-0 flex-1">
                       <span className="block break-words text-sm">{opt.label}</span>
-                      {opt.desc && <span className="block truncate text-xs text-muted-foreground">{opt.desc}</span>}
+                      {opt.desc && <TooltipText className="block text-xs text-muted-foreground">{opt.desc}</TooltipText>}
                     </span>
                   </label>
                 )) : (
@@ -1043,9 +1348,29 @@ const AccessPolicies = () => {
 
           {/* ─ Attribute conditions ─ */}
           <FormSection title={t("accessControl.policies.builderConstraints")} description={t("accessControl.policies.constraintsHint")}>
+            {typedInventoryProblems.length > 0 && (
+              <ul
+                role="alert"
+                className="mb-2 list-disc space-y-0.5 rounded-md border border-status-negative/30 bg-status-negative/5 py-1.5 pl-7 pr-2 text-xs text-status-negative"
+              >
+                {typedInventoryProblems.map((problem) => (
+                  <li key={problem}>{problem}</li>
+                ))}
+              </ul>
+            )}
+            {inventoryInScope && (
+              <InventoryObjectTypeSection
+                t={t}
+                options={typedInventoryOptions}
+                unadvertised={unadvertisedObjectTypes}
+                selected={editableObjectTypes}
+                preserved={preservedObjectTypeValues}
+                onToggle={toggleObjectType}
+              />
+            )}
             <AttributeConditionsSection
               t={t}
-              hasResourceTypeScope={hasResourceTypeScope}
+              emptyHint={conditionsEmptyHint}
               conditionKeys={conditionKeys}
               conditionRows={conditionRows}
               idEntityOptionsByKey={idEntityOptionsByKey}
@@ -1066,6 +1391,7 @@ const AccessPolicies = () => {
                 selectedActions={selectedActions}
                 selectedScopes={selectedScopes}
                 constraintSummary={constraintSummary}
+                hasPreservedConstraints={constraintExtra.length > 0}
                 labels={labels}
                 renderScope={renderScopeValue}
                 t={t}
@@ -1100,17 +1426,97 @@ const AccessPolicies = () => {
 
 /* ── Sub-components ──────────────────── */
 
+/** The typed Inventory selector: the server-advertised object types, one
+ *  checkbox each. Selection writes `object_type` rows, so the constraint
+ *  grammar and the serializer stay the single authoring path; clearing every box
+ *  returns the rule to a coarse Inventory policy. A type the vocabulary does not
+ *  advertise is still shown (checked, removable) instead of being dropped. */
+const InventoryObjectTypeSection = ({
+  t, options, unadvertised, selected, preserved, onToggle,
+}: {
+  t: TFunction;
+  options: InventoryTypeCapability[];
+  unadvertised: string[];
+  selected: string[];
+  preserved: string[];
+  onToggle: (objectType: string) => void;
+}) => {
+  const rows = [
+    ...options.map((type) => ({ objectType: type.objectType, advertised: true })),
+    ...unadvertised.map((objectType) => ({ objectType, advertised: false })),
+  ].map((row) => ({
+    ...row,
+    editable: selected.includes(row.objectType),
+    preserved: preserved.includes(row.objectType),
+  }));
+  // Preserved discriminators come first: they are the policy's immutable type
+  // selection and must be reachable without scrolling past unrelated options.
+  const rank = (row: (typeof rows)[number]) => (row.preserved ? 0 : row.editable ? 1 : 2);
+  rows.sort((left, right) => rank(left) - rank(right));
+  return (
+    <div className="mb-3 space-y-1.5 rounded-md border border-border p-2">
+      <div className="flex items-center gap-1.5">
+        <Boxes className="size-4 shrink-0 text-muted-foreground" />
+        <span className="text-sm font-medium">{t("accessControl.policies.typedInventory.title")}</span>
+      </div>
+      <TooltipText className="block text-xs text-muted-foreground">
+        {t("accessControl.policies.typedInventory.hint")}
+      </TooltipText>
+      {rows.length === 0 ? (
+        <p className="text-xs italic text-muted-foreground">
+          {t("accessControl.policies.typedInventory.typesUnavailable")}
+        </p>
+      ) : (
+        <div className="max-h-40 overflow-y-auto" data-testid="policy-inventory-object-types">
+          {rows.map((row) => (
+            <label
+              key={row.objectType}
+              className="flex min-h-9 cursor-pointer items-center gap-2 rounded px-1 py-1 hover:bg-accent"
+            >
+              <Checkbox
+                checked={row.editable || row.preserved}
+                disabled={row.preserved}
+                onCheckedChange={() => onToggle(row.objectType)}
+                className="size-4 shrink-0"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="block break-words text-sm">{inventoryTypeLabel(row.objectType)}</span>
+                <span className="block truncate font-mono text-xs text-muted-foreground">{row.objectType}</span>
+              </span>
+              {row.preserved && (
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {t("accessControl.policies.typedInventory.preserved")}
+                </span>
+              )}
+              {!row.advertised && (
+                <span className="shrink-0 text-xs text-status-warning">
+                  {t("accessControl.policies.typedInventory.unadvertised")}
+                </span>
+              )}
+            </label>
+          ))}
+        </div>
+      )}
+      {rows.length > 0 && selected.length === 0 && preserved.length === 0 && (
+        <p className="text-xs text-muted-foreground">
+          {t("accessControl.policies.typedInventory.coarse")}
+        </p>
+      )}
+    </div>
+  );
+};
+
 /** The "Attribute conditions" builder section: an empty-state hint when the
  *  selected resource types offer no attribute keys, else the editable
  *  key/value condition rows. Hoisted to module scope (no hooks needed — pure
  *  props → JSX) so its ternary/`&&` chains don't count against the main
  *  component's cognitive complexity. */
 const AttributeConditionsSection = ({
-  t, hasResourceTypeScope, conditionKeys, conditionRows, idEntityOptionsByKey,
+  t, emptyHint, conditionKeys, conditionRows, idEntityOptionsByKey,
   onKeyChange, onValueChange, onRemoveRow, onAddRow,
 }: {
   t: TFunction;
-  hasResourceTypeScope: boolean;
+  emptyHint: string;
   conditionKeys: string[];
   conditionRows: AttributeConditionRow[];
   idEntityOptionsByKey: Record<string, EntityOption[]>;
@@ -1123,9 +1529,7 @@ const AttributeConditionsSection = ({
     return (
       <p className="flex items-center gap-1.5 text-xs italic text-muted-foreground">
         <SlidersHorizontal className="size-4 shrink-0" />
-        {hasResourceTypeScope
-          ? t("accessControl.policies.constraintsUnavailable")
-          : t("accessControl.policies.constraintsSelectResourceType")}
+        {emptyHint}
       </p>
     );
   }
@@ -1144,8 +1548,8 @@ const AttributeConditionsSection = ({
           : [...baseIdItems, { id: row.value, label: row.value }];
         return (
           <div key={row.id} className="flex flex-wrap items-end gap-2">
-            <div className="w-40 space-y-1">
-              <FormSelect<string>
+            <FormSelect<string>
+                className="w-40"
                 label={t("accessControl.policies.constraintKey")}
                 labelClassName="text-xs text-muted-foreground"
                 value={row.key}
@@ -1153,9 +1557,7 @@ const AttributeConditionsSection = ({
                 options={keyOptions.map((k) => ({ value: k, label: constraintKeyLabel(t, k) }))}
                 triggerClassName="h-9 text-sm"
               />
-            </div>
-            <div className="min-w-[160px] flex-1 space-y-1">
-              <FieldLabel htmlFor={`policy-condition-${row.id}`} className="text-sm font-medium">{t("accessControl.policies.constraintValue")}</FieldLabel>
+            <FormField label={t("accessControl.policies.constraintValue")} htmlFor={`policy-condition-${row.id}`} className="min-w-[160px] flex-1">
               {valueKind === "entity" && (
                 <EntitySelect
                   id={`policy-condition-${row.id}`}
@@ -1186,7 +1588,7 @@ const AttributeConditionsSection = ({
                   aria-label={t("accessControl.policies.constraintValue")}
                 />
               )}
-            </div>
+            </FormField>
             <Button
               variant="ghost"
               size="icon-sm"
@@ -1211,13 +1613,16 @@ const AttributeConditionsSection = ({
   );
 };
 
-const PolicyPreview = ({ effect, enabled, selectedSubjects, selectedActions, selectedScopes, constraintSummary, labels, renderScope, t }: {
+const PolicyPreview = ({ effect, enabled, selectedSubjects, selectedActions, selectedScopes, constraintSummary, hasPreservedConstraints, labels, renderScope, t }: {
   effect: "allow" | "deny";
   enabled: boolean;
   selectedSubjects: SubjectRule[];
   selectedActions: string[];
   selectedScopes: ScopeRule[];
   constraintSummary: string[];
+  /** True when constraint JSON the editor does not model is kept verbatim, so
+   *  the preview never reads as an unconstrained rule. */
+  hasPreservedConstraints: boolean;
   labels: ReturnType<typeof useAccessLabels>;
   /** Resolves a scope to its friendly label (named secret key for `resource`
    *  scopes, localized resource-type otherwise). Passed from the parent so the
@@ -1257,11 +1662,19 @@ const PolicyPreview = ({ effect, enabled, selectedSubjects, selectedActions, sel
         {selectedScopes.map((s, i) => (
           <span key={s.id}>
             {i > 0 && ", "}
-            <span className="font-mono text-xs" title={`${s.type}:${s.value}`}>
+            <Hint passive content={`${s.type}:${s.value}`}><span tabIndex={0} className="font-mono text-xs">
               {scopeTypeLabel(t, s.type)}:{renderScope(s.type, s.value)}
-            </span>
+            </span></Hint>
           </span>
         ))}
+      </>
+    )}
+    {hasPreservedConstraints && (
+      <>
+        {" "}
+        <span className="text-foreground/70">
+          {t("accessControl.policies.typedInventory.preservedPreview")}
+        </span>
       </>
     )}
     {constraintSummary.length > 0 && (

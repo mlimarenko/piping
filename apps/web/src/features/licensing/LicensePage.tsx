@@ -10,7 +10,7 @@ import EmptyState from "@/shared/ui-shared/EmptyState";
 import { Button } from "@/shared/ui-primitives/button";
 import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/shared/ui-primitives/collapsible";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import { RefreshCw, Shield, Zap, Loader2, AlertTriangle } from "lucide-react";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { activateLicense, getLicense, getLicenseHealth, refreshLicense } from "@/features/licensing/api";
@@ -54,9 +54,9 @@ const LicensePage = () => {
   const [activationToken, setActivationToken] = useState("");
 
   // View-but-not-edit: a READ-only role sees license state but no activate/refresh
-  // affordance — both are UPDATE mutations on LICENSE.
+  // affordance — both are entry mutations on the fixed instance LICENSE.
   const { can } = usePermissions();
-  const canUpdate = can("UPDATE", "LICENSE");
+  const canUpdate = can("UPDATE", "LICENSE", "entry");
 
   const licenseQuery = useQuery({
     queryKey: ["license", "state"],
@@ -175,7 +175,10 @@ const LicensePage = () => {
                     variant="outline"
                     disabled={refreshMutation.isPending || activateMutation.isPending}
                     aria-busy={refreshMutation.isPending}
-                    onClick={() => refreshMutation.mutate()}
+                    onClick={() => {
+                      if (!canUpdate) return;
+                      refreshMutation.mutate();
+                    }}
                   >
                     {refreshMutation.isPending ? (
                       <Loader2 className="size-4 animate-spin" />
@@ -201,10 +204,7 @@ const LicensePage = () => {
               <p className="text-sm leading-relaxed text-muted-foreground text-balance">
                 {t("licensePage.activationHelp")}
               </p>
-              <div>
-                <FieldLabel htmlFor="license-activation-token" className="mb-2 block" required>
-                  {t("licensePage.licenseKey")}
-                </FieldLabel>
+              <FormField label={t("licensePage.licenseKey")} htmlFor="license-activation-token" required>
                 <Textarea
                   id="license-activation-token"
                   disabled={activateMutation.isPending || refreshMutation.isPending}
@@ -215,16 +215,17 @@ const LicensePage = () => {
                   value={activationToken}
                   onChange={(e) => setActivationToken(e.target.value)}
                 />
-               </div>
+              </FormField>
               <div className="flex gap-2">
                 <Button
                   disabled={!activationToken.trim() || activateMutation.isPending || refreshMutation.isPending}
                   aria-busy={activateMutation.isPending}
-                  onClick={() =>
+                  onClick={() => {
+                    if (!canUpdate) return;
                     activateMutation.mutate({
                       activationToken: activationToken.trim(),
-                    })
-                  }
+                    });
+                  }}
                 >
                   {activateMutation.isPending && <Loader2 className="size-4 animate-spin" />}
                   {t("licensePage.activate")}

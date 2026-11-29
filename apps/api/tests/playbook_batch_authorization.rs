@@ -1,7 +1,7 @@
 use piping_backend::api::connection_authz_attributes::{
     ConnectionTargetFacets, batch_connection_target_is_allowed, connection_target_authz_attributes,
 };
-use piping_backend::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::domain::{
     Action, Policy, PolicyDecision, PolicyEffect, ResourceType,
     compile_connection_target_visibility, evaluate_policies_with_metadata,
 };
@@ -80,6 +80,35 @@ fn batch_decisions_match_point_lookup_for_security_boundaries() {
             Some(json!({"attributes": {"tenant_id": denied_tenant.to_string()}})),
         ),
     ];
+    let qualified_allow = vec![policy(
+        PolicyEffect::Allow,
+        vec![format!("connection_target:{target_id}")],
+        None,
+    )];
+    let bare_allow = vec![policy(
+        PolicyEffect::Allow,
+        vec![target_id.to_string()],
+        None,
+    )];
+    let wrong_namespace_allow = vec![policy(
+        PolicyEffect::Allow,
+        vec![format!("inventory:{target_id}")],
+        None,
+    )];
+    let bare_deny = vec![
+        policy(PolicyEffect::Allow, vec!["*".to_string()], None),
+        policy(PolicyEffect::Deny, vec![target_id.to_string()], None),
+    ];
+    let qualified_regex_allow = vec![policy(
+        PolicyEffect::Allow,
+        vec![format!("re:connection_target:{target_id}")],
+        None,
+    )];
+    let bare_regex_allow = vec![policy(
+        PolicyEffect::Allow,
+        vec![format!("re:{target_id}")],
+        None,
+    )];
     let unreadable_facets = ConnectionTargetFacets {
         site_id: Some(other_site),
         ..Default::default()
@@ -115,6 +144,24 @@ fn batch_decisions_match_point_lookup_for_security_boundaries() {
             deny_match_policies.as_slice(),
             Some(&deny_match_facets),
         ),
+        ("qualified object allow", qualified_allow.as_slice(), None),
+        ("bare object allow", bare_allow.as_slice(), None),
+        (
+            "wrong resource namespace",
+            wrong_namespace_allow.as_slice(),
+            None,
+        ),
+        ("bare object deny", bare_deny.as_slice(), None),
+        (
+            "qualified regex allow",
+            qualified_regex_allow.as_slice(),
+            None,
+        ),
+        (
+            "bare regex cannot bypass canonical identity",
+            bare_regex_allow.as_slice(),
+            None,
+        ),
     ];
 
     for (name, policies, facets) in cases {
@@ -140,4 +187,18 @@ fn batch_decisions_match_point_lookup_for_security_boundaries() {
         target_id,
         Some(&deny_match_facets)
     ));
+    assert!(point_lookup_decision(&qualified_allow, target_id, None));
+    assert!(point_lookup_decision(&bare_allow, target_id, None));
+    assert!(!point_lookup_decision(
+        &wrong_namespace_allow,
+        target_id,
+        None
+    ));
+    assert!(!point_lookup_decision(&bare_deny, target_id, None));
+    assert!(point_lookup_decision(
+        &qualified_regex_allow,
+        target_id,
+        None
+    ));
+    assert!(!point_lookup_decision(&bare_regex_allow, target_id, None));
 }

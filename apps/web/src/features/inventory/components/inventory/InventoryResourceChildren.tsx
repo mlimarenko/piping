@@ -9,6 +9,7 @@ import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { useServerTable } from "@/shared/ui-shared/useServerTable";
 import { listContentTypes } from "@/features/inventory/custom-fields-api";
 import { inventoryResourceDetailHref } from "@/features/inventory/resourceLinks";
+import CollectedPresenceIndicator from "@/features/inventory/CollectedPresenceIndicator";
 import { customFieldContentTypeTokenFor } from "@/features/inventory/tableConfig";
 import { inventoryResourceChildRelations, inventoryResourceChildTableId, listInventoryResourceChildren, type ChildListParams } from "./inventoryResourceChildLists";
 
@@ -31,7 +32,7 @@ function ChildRelationTable({ entity, parent, spec, returnTo }: { entity: Invent
   const typeUnavailable = needsType && (types.isError || (types.isSuccess && !typeId));
   const failed = typeUnavailable || table.query.isError;
   const columns: Column<Resource>[] = [
-    { key: "name", label: t("name"), sortable: false, render: row => <Link className="break-words text-primary underline" to={inventoryResourceDetailHref(spec.childEntity, row.id, returnTo)!}>{row.name || row.id}</Link> },
+    { key: "name", label: t("name"), sortable: false, className: "whitespace-normal", render: row => <span className="flex min-w-0 flex-wrap items-center gap-2"><Link className="break-words text-primary underline" to={inventoryResourceDetailHref(spec.childEntity, row.id, returnTo)!}>{row.name || row.id}</Link><CollectedPresenceIndicator presence={row.collectedPresence} /></span> },
     { key: "description", label: t("inventory.resources.fields.description"), sortable: false, render: row => <span className="whitespace-pre-wrap break-words">{row.description || "—"}</span> },
   ];
   const page = table.query.data;

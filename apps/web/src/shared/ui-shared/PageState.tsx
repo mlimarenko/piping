@@ -1,7 +1,10 @@
 import type { ReactNode } from "react";
-import { AlertTriangle, Inbox, Loader2 } from "lucide-react";
+import { AlertCircle, AlertTriangle, Inbox, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/shared/ui-primitives/button";
 import EmptyState from "./EmptyState";
+import PageChrome from "./PageChrome";
+import PageLayout from "./PageLayout";
 
 interface PageStateProps {
   kind: "loading" | "error" | "empty";
@@ -29,4 +32,12 @@ export default function PageState({ kind, title, description, action, children }
     </div>
     {action && <div className="flex flex-wrap items-center justify-center gap-2">{action}</div>}
   </div>;
+}
+
+export function PageRenderError({ reset, visible = true }: { reset: () => void; visible?: boolean }) {
+  const { t } = useTranslation();
+  return <PageLayout>
+    <PageChrome title={t("dataTable.errorTitle")} icon={AlertCircle} visible={visible} />
+    <PageState kind="error" title={t("unknownError")} action={<Button onClick={reset}>{t("retry")}</Button>} />
+  </PageLayout>;
 }

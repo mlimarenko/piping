@@ -1,4 +1,7 @@
 //! Connection proxy service: WebSocket bridges for SSH, RDP, VNC and application sessions, with agent-facing session helpers.
+use piping_inventory_domain::config::constants::{
+    PROXY_NODE_ID_ENV_KEY, PROXY_NODE_SECRET_ENV_KEY,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,12 +22,15 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio::time::Duration;
 use uuid::Uuid;
 
-use crate::config::ProxyConfig;
-use crate::errors::AppError;
-use crate::integrations::proxy::{
-    EnvProxySharedSecretProvider, PROXY_NODE_ID_ENV_KEY, PROXY_NODE_SECRET_ENV_KEY,
-    ProxySharedSecretProvider,
+use crate::integrations::proxy::{EnvProxySharedSecretProvider, ProxySharedSecretProvider};
+use piping_contracts::connection_timeout::extract_connect_timeout_seconds;
+#[cfg(test)]
+use piping_contracts::connection_timeout::{
+    DEFAULT_PROXY_CONNECT_TIMEOUT_SECS, MAX_PROXY_CONNECT_TIMEOUT_SECS,
+    MIN_PROXY_CONNECT_TIMEOUT_SECS,
 };
+use piping_inventory_domain::config::ProxyConfig;
+use piping_inventory_domain::errors::AppError;
 
 pub(crate) use crate::integrations::proxy::{
     ProxyLinkMetricsResponse, ProxyMetricsResponse, ProxyRuntimePresence,
@@ -56,6 +62,11 @@ pub use router::{
     build_proxy_router, handle_create_connection, handle_delete_connection, handle_get_metrics,
     serve_proxy, ws_observe_handler, ws_proxy_handler,
 };
+
+pub(crate) use ssh::validate_ssh_record_options;
+/// Multiplexed SSH forwarding leg, shared by the standalone proxy service and
+/// the embedded `/proxy/v1` registration in the API router.
+pub(crate) use ssh::ws_forward_handler;
 
 /// Per-session async-init mutex held in the shared session registries.
 type SessionInitLockMap = Arc<RwLock<HashMap<Uuid, Arc<Mutex<()>>>>>;
@@ -119,10 +130,6 @@ enum ProxyConnectionType {
     Vnc,
     App,
 }
-
-const DEFAULT_PROXY_CONNECT_TIMEOUT_SECS: f64 = crate::config::DEFAULT_PROXY_CONNECT_TIMEOUT_SECS;
-const MIN_PROXY_CONNECT_TIMEOUT_SECS: f64 = crate::config::MIN_PROXY_CONNECT_TIMEOUT_SECS;
-const MAX_PROXY_CONNECT_TIMEOUT_SECS: f64 = crate::config::MAX_PROXY_CONNECT_TIMEOUT_SECS;
 
 fn configure_interactive_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -648,28 +655,6 @@ pub(crate) fn extract_host_port(payload: &Value) -> Result<(String, u16), &'stat
 
 fn extract_connect_timeout_duration(payload: &Value) -> Result<Duration, &'static str> {
     extract_connect_timeout_seconds(payload).map(Duration::from_secs_f64)
-}
-
-fn extract_connect_timeout_seconds(payload: &Value) -> Result<f64, &'static str> {
-    let Some(timeout_value) = payload.as_object().and_then(|map| map.get("timeout")) else {
-        return Ok(DEFAULT_PROXY_CONNECT_TIMEOUT_SECS);
-    };
-    let parsed = parse_timeout_seconds(timeout_value)?;
-
-    Ok(parsed.clamp(
-        MIN_PROXY_CONNECT_TIMEOUT_SECS,
-        MAX_PROXY_CONNECT_TIMEOUT_SECS,
-    ))
-}
-
-fn parse_timeout_seconds(value: &Value) -> Result<f64, &'static str> {
-    match value {
-        Value::Number(number) => number
-            .as_f64()
-            .filter(|timeout| *timeout > 0.0)
-            .ok_or("Invalid timeout value"),
-        _ => Err("Invalid timeout value"),
-    }
 }
 
 fn require_secret(state: &ProxyState, headers: &HeaderMap) -> Result<(), Box<Response>> {

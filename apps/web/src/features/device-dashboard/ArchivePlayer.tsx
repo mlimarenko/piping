@@ -8,7 +8,7 @@ import { useDocumentActive } from "@/shared/hooks/useDocumentActive";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import type { DeviceChannel } from "@/features/device-dashboard/api";
 import {
   clampToRetention,
@@ -152,10 +152,7 @@ function ArchivePlayer({
     <div className={cn("@container min-w-0 space-y-4", className)}>
       <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @3xl:grid-cols-4">
         {channels.length > 1 && (
-          <div className="space-y-1">
-            <FieldLabel htmlFor="archive-channel">
-              {t("deviceDashboard.exportChannel", "Camera")}
-            </FieldLabel>
+          <FormField label={t("deviceDashboard.exportChannel", "Camera")} htmlFor="archive-channel">
             <select
               id="archive-channel"
               className="control-surface h-9 w-full rounded-md px-2 text-sm"
@@ -169,12 +166,9 @@ function ArchivePlayer({
                 </option>
               ))}
             </select>
-          </div>
+          </FormField>
         )}
-        <div className="space-y-1">
-          <FieldLabel htmlFor="archive-start">
-            {t("deviceDashboard.exportFrom", "From")}
-          </FieldLabel>
+        <FormField label={t("deviceDashboard.exportFrom", "From")} htmlFor="archive-start">
           <Input
             id="archive-start"
             type="datetime-local"
@@ -182,11 +176,8 @@ function ArchivePlayer({
             value={startInput}
             onChange={(event) => setStartInput(event.target.value)}
           />
-        </div>
-        <div className="space-y-1">
-          <FieldLabel htmlFor="archive-end">
-            {t("deviceDashboard.exportTo", "To")}
-          </FieldLabel>
+        </FormField>
+        <FormField label={t("deviceDashboard.exportTo", "To")} htmlFor="archive-end">
           <Input
             id="archive-end"
             type="datetime-local"
@@ -194,7 +185,7 @@ function ArchivePlayer({
             value={endInput}
             onChange={(event) => setEndInput(event.target.value)}
           />
-        </div>
+        </FormField>
         <div className="flex flex-wrap items-end gap-2">
           <Button
             type="button"

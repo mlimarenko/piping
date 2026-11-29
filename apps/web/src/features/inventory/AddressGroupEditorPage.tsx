@@ -16,7 +16,7 @@ import DataflowCatalogMetadataFields from "./DataflowCatalogMetadataFields";
 import type { EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
 import { customFieldDataRecord } from "./components/custom-fields/entityCustomFieldDraft";
 import DataflowEndpointPicker from "./DataflowEndpointPicker";
-import { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES } from "./dataflowCatalogRoutes";
 import { DATAFLOW_ENDPOINT_TYPES, dataflowEndpointError, dataflowEndpointInput } from "./dataflowEndpoints";
 import { inventoryErrorMessage } from "./inventoryErrors";
 import { createAddressGroup, getAddressGroup, updateAddressGroup } from "./dataflowCatalog-api";
@@ -108,7 +108,7 @@ function AddressGroupForm({ group }: Readonly<{ group?: AddressGroup }>) {
     const countInvalid = draft.members.length < 1 || draft.members.length > ADDRESS_GROUP_MEMBER_LIMIT;
     setMemberErrors(errors);
     if (invalidName || countInvalid || errors.some(Boolean)) return;
-    let custom_field_data = draft.custom_field_data;
+    let custom_field_data: AddressGroupDraft["custom_field_data"];
     try {
       custom_field_data = customFields.current?.buildPayload() ?? draft.custom_field_data;
       setCustomError(null);
@@ -126,7 +126,7 @@ function AddressGroupForm({ group }: Readonly<{ group?: AddressGroup }>) {
     saving={mutation.isPending}
     error={mutation.isError ? <p role="alert" className="text-sm text-destructive">{inventoryErrorMessage(t, mutation.error)}</p> : undefined}>
     <form className="flex min-w-0 flex-col gap-4" noValidate onSubmit={event => { event.preventDefault(); save(); }}>
-      <FormSection contentClassName="grid min-w-0 gap-4 @lg:grid-cols-2">
+      <FormSection fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("name")} htmlFor="address-group-name" required error={nameError}>
           <Input id="address-group-name" value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} disabled={!allowed || mutation.isPending} />
         </FormField>
@@ -142,7 +142,7 @@ function AddressGroupForm({ group }: Readonly<{ group?: AddressGroup }>) {
           onChange={metadata => setDraft({ ...draft, owner_id: metadata.owner_id ?? null, tenant_id: metadata.tenant_id ?? null, tags: metadata.tags ?? [] })}
           disabled={!allowed || mutation.isPending}
           entityKind="inventory.addressgroup" entityId={group?.id}
-          creationScopeToken={group ? undefined : "inventory.addressgroup"}
+          subject={{ content_type: "inventory.addressgroup" }} creating={!group}
           customFields={draft.custom_field_data}
           onRegisterCustomFields={handle => { customFields.current = handle; }} />
         {customError && <p role="alert" className="text-sm text-destructive">{customError}</p>}

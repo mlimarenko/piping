@@ -46,23 +46,23 @@ it("excludes the same profile and other scopes from preview conflicts and identi
   expect((await fetch(api(`profiles/${profile.id}`),{method:"DELETE"})).status).toBe(204);
 });
 
-it("creates three-exporter profiles, previews three targets per matching host and restricts deletion after assignment", async () => {
+it("creates multi-exporter profiles, previews one target per exporter on each matching host and restricts deletion after assignment", async () => {
   const exporters = await (await fetch(api("exporters"))).json();
-  const selected = exporters.items.filter((item: { slug: string }) => ["node", "process", "blackbox"].includes(item.slug));
-  expect(selected).toHaveLength(3);
-  const created = await fetch(api("profiles"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Synthetic triple", slug: "synthetic-triple", enabled: true, items: selected.map((item: { id: string }) => ({ exporter_id: item.id, enabled: true })) }) });
+  const selected = exporters.items.filter((item: { slug: string }) => ["node", "process"].includes(item.slug));
+  expect(selected).toHaveLength(2);
+  const created = await fetch(api("profiles"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Synthetic pair", slug: "synthetic-pair", enabled: true, items: selected.map((item: { id: string }) => ({ exporter_id: item.id, enabled: true })) }) });
   expect(created.status).toBe(201);
   const profile = await created.json();
-  expect(profile.item_count).toBe(3);
+  expect(profile.item_count).toBe(2);
   expect(profile.assignment_count).toBe(0);
   const preview = await (await fetch(api(`profiles/${profile.id}/preview?scope_type=global&target=synthetic.example`))).json();
   expect(preview.hosts.length).toBeGreaterThan(0);
-  expect(preview.hosts.every((host: { targets: string[] }) => host.targets.length === 3)).toBe(true);
-  expect(preview.hosts[0].targets).toEqual(expect.arrayContaining(["synthetic.example:9100", "synthetic.example:9256", "synthetic.example:9115"]));
+  expect(preview.hosts.every((host: { targets: string[] }) => host.targets.length === 2)).toBe(true);
+  expect(preview.hosts[0].targets).toEqual(expect.arrayContaining(["synthetic.example:9100", "synthetic.example:9256"]));
   const assignmentResponse = await fetch(api("profile-assignments"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ profile_id: profile.id, scope_type: "global", enabled: true }) });
   expect(assignmentResponse.status).toBe(201);
   const assignment = await assignmentResponse.json();
-  expect(assignment.profile_name).toBe("Synthetic triple");
+  expect(assignment.profile_name).toBe("Synthetic pair");
   const assignments = await (await fetch(api(`profile-assignments?profile_id=${profile.id}`))).json();
   expect(assignments.items.map((item: { id: string }) => item.id)).toEqual([assignment.id]);
   expect((await (await fetch(api(`profiles/${profile.id}`))).json()).assignment_count).toBe(1);

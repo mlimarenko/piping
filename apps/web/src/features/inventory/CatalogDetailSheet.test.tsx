@@ -3,6 +3,7 @@ import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
+import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
 import CatalogDetailSheet, { type CatalogDetailNames, type CatalogSelection } from "./CatalogDetailSheet";
 import type { AddressGroup, Application, DataflowGroup } from "./dataflowCatalog-api";
 
@@ -32,11 +33,17 @@ const names: CatalogDetailNames = {
   tags: ids => (ids ?? []).map(id => id === "tag-1" ? "prod" : "campus"),
 };
 
+const testPermissions: PermissionsValue = {
+  roles: [], isAdmin: false, userId: "test", scopeKey: "test",
+  can: (action, resource) => action === "READ" && resource === "INVENTORY",
+  canAny: () => false, hasRole: () => false,
+};
+
 function mount(selection: CatalogSelection, props: Partial<Parameters<typeof CatalogDetailSheet>[0]> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={client}><MemoryRouter>
+  return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={testPermissions}><MemoryRouter>
     <CatalogDetailSheet selection={selection} names={names} onClose={() => {}} onCloseAutoFocus={() => {}} {...props} />
-  </MemoryRouter></QueryClientProvider>);
+  </MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
 }
 
 describe("catalog detail sheet", () => {

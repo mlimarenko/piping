@@ -39103,15 +39103,16 @@
           },
           {
             "concrete": true,
-            "disposition": "exclude",
+            "disposition": "export",
             "many_to_many": null,
             "many_to_one": null,
             "name": "vid_ranges",
             "one_to_many": null,
             "one_to_one": null,
-            "reason": "non-inventory, credential-bearing, untyped, or unsupported field",
+            "reason": "approved bounded VLAN ID ranges",
             "target": null,
-            "type": "ArrayField"
+            "type": "ArrayField",
+            "value_shape": "vlan_id_ranges"
           },
           {
             "concrete": false,

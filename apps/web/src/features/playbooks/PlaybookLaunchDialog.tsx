@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Button } from "@/shared/ui-primitives/button";
@@ -10,7 +10,7 @@ import type { components } from "@/shared/api/schema.gen";
 import type { AutomationSecret } from "@/features/automation-secrets/api";
 import type { PlaybookLaunchTargetProjection } from "./hostSelection";
 import type { JobTemplateVarsSchema, PlaybookTargetSetPreview } from "./api";
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import {
   evaluateLaunchReadiness,
   LAUNCH_TARGET_LIMIT,
@@ -86,10 +86,16 @@ export default function PlaybookLaunchDialog(props: Readonly<PlaybookLaunchDialo
 
 function LaunchDialog({ open, intent, onOpenChange, onConfirm, jobTemplates, projects, onSelectedJobTemplateIdChange, loading = false, isSubmitting = false, canLaunch, quick = false, varsSchema, fixedTargets, preview, secrets, onRetryComposition, referenceError, launchError, onRetry }: Readonly<PlaybookLaunchDialogProps>) {
   const { t } = useTranslation();
+  const fieldId = useId();
   const [extraVars, setExtraVars] = useState("{}");
   const [parametersValid, setParametersValid] = useState(true);
   const focusReturn = useRef<HTMLElement | null>(null);
-  useEffect(() => { setExtraVars("{}"); setParametersValid(true); }, [open, intent?.jobTemplateId]);
+  const [resetKey, setResetKey] = useState({ open, jobTemplateId: intent?.jobTemplateId });
+  if (resetKey.open !== open || resetKey.jobTemplateId !== intent?.jobTemplateId) {
+    setResetKey({ open, jobTemplateId: intent?.jobTemplateId });
+    setExtraVars("{}");
+    setParametersValid(true);
+  }
   const job = jobTemplates.find((item) => item.id === intent?.jobTemplateId);
   const project = projects.find((item) => item.id === job?.project_id);
   const schema = jobVarsSchema(job?.vars_schema, varsSchema?.status === "ready" ? varsSchema.data : undefined);
@@ -101,7 +107,7 @@ function LaunchDialog({ open, intent, onOpenChange, onConfirm, jobTemplates, pro
   const effective = effectiveParameters(schema, jobValues, overrides);
   const missingFields = missingRequiredParameters(schema, effectiveParameters(schema, jobValues, {})).map((spec) => spec.name);
   const readiness = evaluateLaunchReadiness({
-    jobReady: Boolean(job && job.playbook_paths.length > 0 && project && (job.revision.kind === "fixed" ? job.revision.revision_id : project.current_revision_id)),
+    jobReady: Boolean(job?.enabled && job.playbook_paths.length > 0 && project && (job.revision.kind === "fixed" ? job.revision.revision_id : project.current_revision_id)),
     canLaunch,
     targetSetId: job?.inventory.kind === "managed" ? job.inventory.target_set_id : null,
     adHocTargets: fixedTargets !== undefined,
@@ -119,7 +125,8 @@ function LaunchDialog({ open, intent, onOpenChange, onConfirm, jobTemplates, pro
       <DialogHeader><DialogTitle>{t("playbooks.launchDraft.title", { defaultValue: "Launch job template" })}</DialogTitle><DialogDescription>{t("playbooks.launchDraft.saved", { defaultValue: "The saved job configuration is used for this run. No unsaved editor changes are included." })}</DialogDescription></DialogHeader>
       {referenceError !== undefined && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-status-warning"><span>{referenceError}</span>{onRetry && <Button type="button" variant="outline" size="sm" disabled={loading || isSubmitting} onClick={onRetry}>{t("retry")}</Button>}</div>}
       {launchError && <p role="alert" className="text-sm text-destructive">{launchError}</p>}
-      <FormField label={t("playbooks.scheduleDraft.job", { defaultValue: "Job template" })}><SearchableSelect value={intent?.jobTemplateId ?? ""} onValueChange={onSelectedJobTemplateIdChange} disabled={loading || isSubmitting} items={jobTemplates.filter((item) => Boolean(item.project_id)).map((item) => ({ id: item.id, label: item.name }))} placeholder={t("playbooks.scheduleDraft.chooseJob", { defaultValue: "Select a job template" })} searchPlaceholder={t("search")} /></FormField>
+      {job && !job.enabled && <p role="alert" className="text-sm text-status-warning">{t("playbooks.connectionReadiness.jobDisabled", { defaultValue: "This job is disabled. Check readiness and enable the saved job before launching." })}</p>}
+      <FormField label={t("playbooks.scheduleDraft.job", { defaultValue: "Job template" })} htmlFor={`${fieldId}-job`}><SearchableSelect id={`${fieldId}-job`} value={intent?.jobTemplateId ?? ""} onValueChange={onSelectedJobTemplateIdChange} disabled={loading || isSubmitting} items={jobTemplates.filter((item) => Boolean(item.project_id)).map((item) => ({ id: item.id, label: item.name }))} placeholder={t("playbooks.scheduleDraft.chooseJob", { defaultValue: "Select a job template" })} searchPlaceholder={t("search")} /></FormField>
       {job && <dl className="grid min-w-0 gap-2 text-sm sm:grid-cols-2"><div className="min-w-0"><dt className="text-muted-foreground">{t("playbooks.launchDraft.jobId", { defaultValue: "Job ID" })}</dt><dd className="break-all">{job.id}</dd></div><div className="min-w-0"><dt className="text-muted-foreground">{t("playbooks.launchDraft.project", { defaultValue: "Project" })}</dt><dd className="break-all">{project?.name ?? job.project_id}</dd></div>{project?.source.kind !== "git" && <div className="min-w-0"><dt className="text-muted-foreground">{t("playbooks.launchDraft.revision", { defaultValue: "Project revision" })}</dt><dd className="break-all">{(job.revision.kind === "fixed" ? job.revision.revision_id : project?.current_revision_id) ?? t("playbooks.launchDraft.revisionPending", { defaultValue: "Not available" })}</dd></div>}</dl>}
       {job && project?.source.kind === "git" && <GitSourceSummary project={project} selection={job.revision} disabled={isSubmitting} />}
       {fixedTargets !== undefined && <FormSection title={t("playbooks.launchDraft.fixedTargets", { defaultValue: "Selected hosts" })} description={t("playbooks.launchDraft.fixedTargetsConstraint", { defaultValue: "Selected hosts must belong to the job's saved managed inventory. Native inventory does not support host selection." })}>

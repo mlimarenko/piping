@@ -80,6 +80,8 @@ pub struct LaunchAccount {
     /// leaf attributes to the record that actually produced it (account record or
     /// a shared-default record), which the connect-time secret fence requires.
     pub attribution: BTreeMap<String, ConnConfSource>,
+    /// Assigned roots and templates applied to this account, including unsets.
+    pub route_record_ids: Vec<Uuid>,
 }
 
 /// Resolve the ordered list of launchable shared accounts for a device +
@@ -187,6 +189,11 @@ pub fn resolve_launch_accounts(
             scope_id: None,
             params: merged.params,
             attribution: merged.attribution,
+            route_record_ids: unique_route_records(
+                resolved
+                    .iter()
+                    .flat_map(|candidate| candidate.params.chain.iter().copied()),
+            ),
         }]);
     }
 
@@ -195,6 +202,7 @@ pub fn resolve_launch_accounts(
     // attribution to the contributing default record.
     let mut shared_defaults = Value::Object(Map::new());
     let mut shared_attribution: BTreeMap<String, ConnConfSource> = BTreeMap::new();
+    let mut shared_route_records = Vec::new();
     for candidate in resolved.iter().filter(|c| !c.has_identity) {
         merge_resolved_record(
             &mut shared_defaults,
@@ -203,6 +211,7 @@ pub fn resolve_launch_accounts(
             Some(candidate.key.scope_type),
             candidate.key.scope_id,
         );
+        shared_route_records.extend_from_slice(&candidate.params.chain);
     }
 
     // (5) For each identity account: effective params = merge(shared_defaults,
@@ -229,6 +238,12 @@ pub fn resolve_launch_accounts(
                 scope_id: candidate.key.scope_id,
                 params,
                 attribution,
+                route_record_ids: unique_route_records(
+                    shared_route_records
+                        .iter()
+                        .chain(&candidate.params.chain)
+                        .copied(),
+                ),
             },
             candidate.key,
         ));
@@ -246,6 +261,13 @@ pub fn resolve_launch_accounts(
         .into_iter()
         .map(|(account, _key)| account)
         .collect())
+}
+
+fn unique_route_records(ids: impl Iterator<Item = Uuid>) -> Vec<Uuid> {
+    let mut ids: Vec<_> = ids.collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// The sort/attribution key for a record: its most-specific matching assignment.

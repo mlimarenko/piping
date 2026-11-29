@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 
 use piping_backend::api::openapi::ApiDoc;
-use piping_backend::contexts::shared::list_query::ListColumn;
+use piping_inventory_domain::shared::list_query::ListColumn;
 use utoipa::OpenApi;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;

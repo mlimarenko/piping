@@ -1,7 +1,8 @@
 """Public release cohort, immutable publication and verified installer transport.
 
 The GitHub Release manifest is the readiness boundary, not an image tag.
-Only the installation engine in install.sh changes installation state.
+Only the packaged installation engine in install.sh changes installation state,
+and only for a fresh directory; existing stacks are operated with Docker Compose.
 """
 
 from __future__ import annotations
@@ -443,10 +444,9 @@ def registry_image(network, role, source, public_commit):
     return {"repository": IMAGES[role], "digest": digest}
 
 
-def installed_arguments(arguments):
-    # Let install.sh validate every option; inspect only its existing directory
-    # selector so a bare bootstrap rerun enters the installed engine, not a new
-    # version's source tree. Explicit image flags still use its guarded updater.
+def install_directory(arguments):
+    # Let install.sh validate every option; inspect only its directory selector
+    # so the bootstrap refuses an occupied target before any download.
     directory = Path.home() / "piping"
     for index, arg in enumerate(arguments):
         if arg == "--install-dir" and index + 1 < len(arguments):
@@ -456,35 +456,24 @@ def installed_arguments(arguments):
     return directory
 
 
-def installed_engine(destination):
+def fresh_destination(destination):
+    # Path shape and emptiness only: nothing inside an existing stack is read,
+    # trusted or executed by this bootstrap.
     require(destination != Path.home() and destination != Path(destination.anchor),
             "choose a stack-specific directory")
     require(not any(path.is_symlink() for path in (destination, *destination.parents)),
             "installation path must not contain symlinks")
     if not destination.exists():
-        return None
+        return True
     require(destination.is_dir(), "installation destination must be a directory")
-    if not any(destination.iterdir()):
-        return None
-    require((destination / ".env").is_file() and not (destination / ".env").is_symlink(),
-            "existing installation settings are missing; restore the original .env")
-    regular_file(destination, "install.sh")
-    for name in payload_paths(destination):
-        regular_file(destination, name)
-    return destination / "install.sh"
+    return not any(destination.iterdir())
 
 
 def install(selected, arguments, network=None):
     version(selected)
-    require("--source-base-url" not in arguments,
-            "public installation uses only the selected release transport")
-    destination = installed_arguments(arguments)
-    engine = installed_engine(destination)
-    if engine is not None:
-        # Running a newer public command is not an image or installer upgrade.
-        # The installed owner retains settings, TLS, locks and update policy.
-        subprocess.run(["bash", str(engine), *arguments], check=True)
-        return
+    destination = install_directory(arguments)
+    require(fresh_destination(destination),
+            "installation destination is not empty; use Docker Compose to operate an existing stack")
     require(not any(option in arguments for option in ("--backend-image", "--frontend-image", "--ansible-runner-image")),
             "fresh public installation uses the selected release image cohort")
     network = network or Network()
@@ -497,11 +486,12 @@ def install(selected, arguments, network=None):
         root = Path(temporary)
         extract_archive(raw, manifest, root)
         engine = root / "install.sh"
-        # Recheck after download, before executing a fresh package. The root
+        # Recheck after download, before executing a fresh package. The archive
         # engine takes the actual deployment lock before any settings mutation.
-        require(installed_engine(destination) is None, "installation destination changed during acquisition")
-        # No shell interpolation of user options; the existing engine owns all
-        # settings, image-update guards, locks, backups and data preservation.
+        require(fresh_destination(destination),
+                "installation destination changed during acquisition; use Docker Compose to operate an existing stack")
+        # No shell interpolation of user options; the packaged engine owns
+        # settings, image cohort and the fresh installation.
         subprocess.run(["bash", str(engine), *arguments], check=True)
 
 

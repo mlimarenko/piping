@@ -1,28 +1,29 @@
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::config::NetboxConfig;
-use crate::config::constants::SYNC_LOCK_TTL_SECONDS;
 use crate::contexts::sync::application::{
-    InventoryPullRunner, InventoryPullService, PolicyRequestCommitAuthority, SourceService,
-    netbox_provider_config::ProviderGenerationBinding,
+    InventoryPullRunner, InventoryPullService, SourceService,
+    inventory_pull::collect_selected_snapshot,
+    netbox_provider_config::{ProviderGenerationBinding, SourceCredentialRevision},
 };
 use crate::contexts::sync::domain::{
-    LocalInventoryCatalogView, Provider, ProviderType, parse_custom_provider_config,
+    LocalInventoryCatalogView, MappingConfigDocument, Provider, ProviderType, SourceEntity,
+    inventory_sync::SelectedPullSnapshot, parse_custom_provider_config,
 };
 use crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
 use crate::contexts::sync::infrastructure::persistence::{
     SqlxMappingConfigurationRepository, SqlxOutboundEventRepository, SqlxProviderRepository,
-    SqlxSourceRuntimeRepository, repositories::repository::ProviderRepository,
+    SqlxSourceRuntimeRepository,
 };
 use crate::contexts::sync::infrastructure::providers::NetboxInventorySource;
-use crate::errors::AppError;
 use crate::integrations::netbox::{
     NetboxClient, NetboxRepository, NetboxResourceRegistry, NetboxSchemaProvider,
 };
+use piping_inventory_domain::config::NetboxConfig;
+use piping_inventory_domain::config::constants::SYNC_LOCK_TTL_SECONDS;
+use piping_inventory_domain::errors::AppError;
 
 pub fn build_source_service(
     state: &AppState,
@@ -32,7 +33,7 @@ pub fn build_source_service(
         SqlxSourceRuntimeRepository,
         SqlxOutboundEventRepository,
         SqlxMappingConfigurationRepository,
-        crate::contexts::secrets::infrastructure::persistence::SqlxSecretRepository,
+        piping_inventory_domain::secrets::infrastructure::persistence::SqlxSecretRepository,
     >,
 > {
     state.services.source_service.clone()
@@ -96,7 +97,7 @@ pub async fn invalidate_netbox_registry_cache_for_provider(
     schema_provider.invalidate_cache().await
 }
 
-async fn build_netbox_registry(
+pub(crate) async fn build_netbox_registry(
     state: &AppState,
     netbox_config: NetboxConfig,
 ) -> Result<Arc<NetboxResourceRegistry>, AppError> {
@@ -104,6 +105,63 @@ async fn build_netbox_registry(
     let schema_provider = NetboxSchemaProvider::new_with_cache(netbox_config, cache);
     let schema = schema_provider.get_schema().await?;
     Ok(Arc::new(NetboxResourceRegistry::from_schema(schema)?))
+}
+
+pub(crate) async fn build_netbox_sample_source(
+    state: &AppState,
+    provider: &Provider,
+) -> Result<(NetboxClient, Arc<NetboxResourceRegistry>), AppError> {
+    let config = state
+        .services
+        .source_service
+        .resolve_netbox_config_for_provider(provider)
+        .await?;
+    let client = NetboxClient::from_config(&config)?;
+    // Discovery cache entries describe a base URL, not this connection's authority.
+    let schema = client.get_sample_schema().await?;
+    let registry = Arc::new(NetboxResourceRegistry::from_schema(schema)?);
+    Ok((client, registry))
+}
+
+fn netbox_inventory_source(
+    config: &NetboxConfig,
+    registry: &Arc<NetboxResourceRegistry>,
+    domain_id: uuid::Uuid,
+    approved: Vec<SourceEntity>,
+) -> Result<NetboxInventorySource, AppError> {
+    let repository = NetboxRepository::new(NetboxClient::from_config(config)?, registry.clone());
+    NetboxInventorySource::new(repository, registry, domain_id, approved, config.page_size)
+}
+
+/// Observe only the resource admitted by the native preview. This is not an
+/// inventory traversal receipt and never resolves the apply/worker services.
+pub(crate) async fn observe_bound_selection_source(
+    state: &AppState,
+    provider: &Provider,
+    document: &MappingConfigDocument,
+    entity: SourceEntity,
+) -> Result<(SelectedPullSnapshot, SourceCredentialRevision), AppError> {
+    if provider.provider_type != ProviderType::Netbox {
+        return Err(AppError::Validation(
+            "sync.bound_preview:unsupported_source".into(),
+        ));
+    }
+    let resolved = state
+        .services
+        .source_service
+        .resolve_netbox_source_for_provider(provider)
+        .await?;
+    let credential = resolved.sealed_credential()?.clone();
+    let config = resolved.config;
+    let schema = NetboxSchemaProvider::new(config.clone())
+        .get_schema()
+        .await?;
+    let registry = Arc::new(NetboxResourceRegistry::from_schema(schema)?);
+    let source = netbox_inventory_source(&config, &registry, provider.domain_id, vec![entity])?;
+    Ok((
+        collect_selected_snapshot(&source, document).await?,
+        credential,
+    ))
 }
 
 /// Build the object-safe pull runner for one provider.
@@ -134,7 +192,6 @@ pub async fn build_inventory_pull_runner(
     // namespace; a declared plugin with an unsupported shape fails here with
     // the exact field instead of silently shrinking the pull.
     let dataflow = crate::contexts::sync::infrastructure::providers::netbox_dataflow_source::resolve_capability(&registry)?;
-    let repository = NetboxRepository::new(NetboxClient::from_config(&config)?, registry.clone());
     let target = LocalInventoryCatalog::new(state.db_pool.clone())
         .with_generation_authority(state.services.source_service.clone());
     let approved = target
@@ -142,14 +199,8 @@ pub async fn build_inventory_pull_runner(
         .into_iter()
         .map(|resource| resource.source_entity)
         .collect();
-    let source = NetboxInventorySource::new(
-        repository,
-        &registry,
-        provider.id,
-        approved,
-        config.page_size,
-    )?
-    .with_dataflow_capability(&registry, dataflow)?;
+    let source = netbox_inventory_source(&config, &registry, provider.domain_id, approved)?
+        .with_dataflow_capability(&registry, dataflow)?;
     let source = match binding {
         Some(binding) => source.bind_generation(binding)?,
         None => source,
@@ -161,11 +212,7 @@ pub async fn build_inventory_pull_runner(
         target,
         state.redis.clone(),
         SYNC_LOCK_TTL_SECONDS as usize,
-        Arc::new(PolicyRequestCommitAuthority::new(
-            state.services.policy_evaluation.clone(),
-            state.services.user_api_tokens.clone(),
-            Arc::new(state.repositories.users.clone()),
-        )),
+        state.services.principal_authority.clone(),
     )))
 }
 
@@ -178,11 +225,7 @@ pub fn build_pull_schedule_service(
         SqlxPullScheduleRepository::new(state.db_pool.clone()),
         state.repositories.sync_providers.clone(),
         state.repositories.sync_mapping_configurations.clone(),
-        Arc::new(PolicyRequestCommitAuthority::new(
-            state.services.policy_evaluation.clone(),
-            state.services.user_api_tokens.clone(),
-            Arc::new(state.repositories.users.clone()),
-        )),
+        state.services.principal_authority.clone(),
     )
 }
 
@@ -192,34 +235,4 @@ pub fn local_inventory_catalog(
     state: &AppState,
 ) -> Result<Arc<dyn LocalInventoryCatalogView>, AppError> {
     Ok(Arc::new(LocalInventoryCatalog::new(state.db_pool.clone())))
-}
-
-/// Resolve and capture routing before local persistence. A bound row never changes source.
-pub async fn resolve_inventory_outbound_destination(
-    state: &AppState,
-    entity: crate::contexts::sync::domain::InventoryEntity,
-    local_id: Uuid,
-    create: bool,
-) -> Result<Option<Uuid>, AppError> {
-    let catalog = LocalInventoryCatalog::new(state.db_pool.clone());
-    if let Some(binding) = catalog.binding_for_local(entity, local_id).await? {
-        return Ok(Some(binding.identity.provider_id));
-    }
-    if !create {
-        return Ok(None);
-    }
-    let providers = state.repositories.sync_providers.list().await?;
-    let mut eligible = providers.iter().filter(|provider| {
-        provider.provider_type == ProviderType::Netbox
-            && provider.is_enabled
-            && provider.allows_remote_writes()
-    });
-    let destination = eligible.next().map(|provider| provider.id);
-    if eligible.next().is_some() {
-        return Err(AppError::Conflict(
-            "Multiple writable NetBox destinations; select a single source before creating a Site"
-                .into(),
-        ));
-    }
-    Ok(destination)
 }

@@ -5,6 +5,7 @@ import { Check, ChevronLeft, ChevronRight, Rocket } from "lucide-react";
 
 import { useApiMutation } from "@/shared/api/hooks";
 import type { ApiError } from "@/shared/api/client";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui-primitives/button";
@@ -26,8 +27,12 @@ import {
   type ExporterPresetCatalogItem,
 } from "@/features/observability/api";
 import ScopeFields from "./ScopeFields";
+import NamedSecretField, {
+  credentialBindingFailureKey,
+  useCredentialBindingGate,
+} from "./NamedSecretField";
 import { useUnsavedChangesGuard } from "@/shared/ui-shared/useUnsavedChangesGuard";
-import { MONITORING_SOURCE_TYPES } from "./monitoringTaxonomy";
+import MonitoringSourceFamilyField from "./MonitoringSourceFamilyField";
 import { type MonitoringScopeType } from "./scope";
 import { useScopeEntities } from "./useScopeEntities";
 import {
@@ -78,7 +83,7 @@ interface QuickStartWizardProps {
 
 /**
  * Three-step quick-start wizard:
- *   1. Source — URL + source_type radio + optional named-secret UUID
+ *   1. Source — URL + source_type radio + optional named secret
  *   2. Preset — pick one of the built-in exporter presets, or skip
  *   3. Scope — reuse {@link ScopeFields}
  * On submit, calls POST /api/v1/monitoring/quick-start, which atomically
@@ -87,12 +92,20 @@ interface QuickStartWizardProps {
  */
 const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardProps) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   const qc = useQueryClient();
+  // Quick-start creates the source, but its deterministic upsert and preset
+  // application also have update branches, so both write actions are required.
+  const canCreate = can("CREATE", "MONITORING", "entry");
+  const canUpdate = can("UPDATE", "MONITORING", "entry");
+  const canQuickStart = canCreate && canUpdate;
   const globalLabel = t("observability.scope.global", { defaultValue: "Global" });
   const entities = useScopeEntities(globalLabel);
 
   const [step, setStep] = useState<WizardStep>(1);
   const [draft, setDraft] = useState<DraftState>(EMPTY_DRAFT);
+  const [checkingCredential, setCheckingCredential] = useState(false);
+  const verifyCredentialBinding = useCredentialBindingGate();
 
   // Reset whenever the dialog (re)opens.
   const formKey = open ? "open" : "closed";
@@ -104,7 +117,7 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
   }
 
   const set = <K extends keyof DraftState>(key: K, value: DraftState[K]) =>
-    { if (!submitMutation.isPending) setDraft((prev) => ({ ...prev, [key]: value })); };
+    { if (!submitMutation.isPending && !checkingCredential) setDraft((prev) => ({ ...prev, [key]: value })); };
 
   // Catalog of built-in presets — the wizard only lists exporters that
   // actually have a preset, so no Finish-time 404s on "I picked nginx".
@@ -120,8 +133,15 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
   );
 
   const submitMutation = useApiMutation({
-    mutationFn: (input: DraftState) =>
-      monitoringQuickStart({
+    mutationFn: (input: DraftState) => {
+      // Re-check at submit: the launcher gate is not authority for an open dialog.
+      if (
+        !can("CREATE", "MONITORING", "entry") ||
+        !can("UPDATE", "MONITORING", "entry")
+      ) {
+        throw new Error("Permission removed");
+      }
+      return monitoringQuickStart({
         query_url: input.queryUrl,
         source_type: input.sourceType,
         name: input.name.trim() || null,
@@ -130,7 +150,8 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
         scope_type: input.scopeType,
         scope_id: input.scopeType === "global" ? null : input.scopeId || null,
         create_scrape_assignment: input.presetSlug ? input.createScrapeAssignment : undefined,
-      }),
+      });
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: QUERY_SOURCES_KEY });
       void qc.invalidateQueries({ queryKey: QUERY_SOURCE_ASSIGNMENTS_KEY });
@@ -151,35 +172,42 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
   const step1Valid = draft.queryUrl.trim().length > 0 && !!draft.sourceType;
   const { confirmExit, discardDialog } = useUnsavedChangesGuard(open && JSON.stringify(draft) !== JSON.stringify(EMPTY_DRAFT));
   const close = () => {
-    if (submitMutation.isPending) return;
+    if (submitMutation.isPending || checkingCredential) return;
     if (JSON.stringify(draft) !== JSON.stringify(EMPTY_DRAFT)) confirmExit(() => onOpenChange(false));
     else onOpenChange(false);
   };
   const step3Valid = draft.scopeType === "global" || !!draft.scopeId;
 
   const goNext = () => {
-    if (submitMutation.isPending) return;
+    if (submitMutation.isPending || checkingCredential) return;
     if (step === 1 && step1Valid) setStep(2);
     else if (step === 2 && step1Valid) setStep(3);
   };
   const goBack = () => {
-    if (submitMutation.isPending) return;
+    if (submitMutation.isPending || checkingCredential) return;
     if (step === 3) setStep(2);
     else if (step === 2) setStep(1);
   };
 
-  const sourceTypeLabel = (type: string) => {
-    if (type === "victoriametrics") {
-      return t("observability.source.families.victoriametrics.label", {
-        defaultValue: "VictoriaMetrics (PromQL-compatible)",
-      });
-    }
-    if (type === "zabbix") {
-      return t("observability.source.families.zabbix.label", { defaultValue: "Zabbix" });
-    }
-    return t("observability.source.families.prometheus.label", {
-      defaultValue: "Prometheus-compatible",
-    });
+  const finish = () => {
+    if (!canQuickStart) return;
+    if (submitMutation.isPending || checkingCredential || !step1Valid || !step3Valid) return;
+    setCheckingCredential(true);
+    void (async () => {
+      try {
+        const verdict = await verifyCredentialBinding("", draft.credentialRef);
+        const failureKey = credentialBindingFailureKey(verdict);
+        if (failureKey) {
+          notify("error", t(failureKey));
+          return;
+        }
+        submitMutation.mutate(draft, {
+          onSuccess: () => { onOpenChange(false); onCompleted?.(); },
+        });
+      } finally {
+        setCheckingCredential(false);
+      }
+    })();
   };
 
   const renderStepper = () => (
@@ -237,54 +265,16 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
         /></FormFieldControl>
       </FormField>
 
-      <FormField
-        label={t("observability.quickStart.sourceType", { defaultValue: "Source type" })}
-        required
-      >
-        <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={t("observability.quickStart.sourceType", { defaultValue: "Source type" })}>
-          {MONITORING_SOURCE_TYPES.map((type) => {
-            const selected = draft.sourceType === type;
-            return (
-              <button
-                key={type}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => set("sourceType", type)}
-                className={cn(
-                  "flex-1 rounded-md border px-3 py-2 text-left text-xs",
-                  selected
-                    ? "border-primary bg-accent text-foreground"
-                    : "border-input/30 bg-background text-muted-foreground hover:border-input/60",
-                )}
-              >
-                <span className="block font-medium text-foreground">
-                  {sourceTypeLabel(type)}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </FormField>
+      <MonitoringSourceFamilyField value={draft.sourceType}
+        disabled={submitMutation.isPending || checkingCredential}
+        onValueChange={(value) => set("sourceType", value)} />
 
-      <FormField
-        label={t("observability.quickStart.credentialRef", {
-          defaultValue: "Bearer-token named secret ID (optional)",
-        })}
-        htmlFor="quick-start-credential"
-        help={t("observability.quickStart.credentialRefHint", {
-          defaultValue:
-            "UUID of an existing named secret used as the bearer token; its value is never stored here.",
-        })}
-      >
-        <FormFieldControl><Input
-          className="text-sm font-mono"
-          value={draft.credentialRef}
-          id="quick-start-credential"
-          onChange={(event) => set("credentialRef", event.target.value)}
-          placeholder="00000000-0000-0000-0000-000000000000"
-        /></FormFieldControl>
-      </FormField>
+      <NamedSecretField
+        id="quick-start-credential"
+        value={draft.credentialRef}
+        onChange={(next) => set("credentialRef", next)}
+        disabled={submitMutation.isPending || checkingCredential}
+      />
 
       <FormField
         label={t("observability.quickStart.name", { defaultValue: "Display name (optional)" })}
@@ -398,11 +388,16 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
         </DialogHeader>
 
         {renderStepper()}
-        <fieldset disabled={submitMutation.isPending} className="min-w-0">
+        <fieldset disabled={submitMutation.isPending || checkingCredential} className="min-w-0">
         {step === 1 && renderStep1()}
         {step === 2 && renderStep2()}
         {step === 3 && renderStep3()}
         </fieldset>
+        {!canQuickStart && (
+          <p role="alert" className="text-sm text-status-warning">
+            {t("accessDenied.title")}
+          </p>
+        )}
 
         <DialogFooter className="justify-between gap-2 sm:justify-between">
           <div className="flex gap-2">
@@ -410,7 +405,7 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
               variant="outline"
 
               className="text-sm"
-              disabled={submitMutation.isPending}
+              disabled={submitMutation.isPending || checkingCredential}
               onClick={close}
             >
               {t("cancel", { defaultValue: "Cancel" })}
@@ -423,7 +418,7 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
 
                 className="gap-1.5"
                 onClick={goBack}
-                disabled={submitMutation.isPending}
+                disabled={submitMutation.isPending || checkingCredential}
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
                 {t("back", { defaultValue: "Back" })}
@@ -435,7 +430,7 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
                 className="gap-1.5"
                 // Gate Next on step1Valid for every forward jump — going back
                 // and clearing the URL must not let the user land on Finish.
-                disabled={!step1Valid}
+                disabled={!step1Valid || checkingCredential}
                 onClick={goNext}
               >
                 {t("next", { defaultValue: "Next" })}
@@ -446,12 +441,8 @@ const QuickStartWizard = ({ open, onOpenChange, onCompleted }: QuickStartWizardP
               <Button
 
                 className="text-sm"
-                disabled={!step3Valid || submitMutation.isPending || !step1Valid}
-                onClick={() => {
-                  if (!submitMutation.isPending && step1Valid && step3Valid) submitMutation.mutate(draft, {
-                    onSuccess: () => { onOpenChange(false); onCompleted?.(); },
-                  });
-                }}
+                disabled={!canQuickStart || !step3Valid || submitMutation.isPending || !step1Valid || checkingCredential}
+                onClick={finish}
               >
                 {t("observability.quickStart.finish", { defaultValue: "Finish" })}
               </Button>

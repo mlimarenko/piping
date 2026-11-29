@@ -6,7 +6,7 @@
 # require registry auth. ansible-core 2.20+ supports running the controller on
 # Python 3.13/3.14; 2.18 was EOL. Collections use immutable upstream release
 # commits declared in requirements.yml.
-FROM rust:1.99.1-bookworm AS builder
+FROM rust:1.100.0-bookworm AS builder
 # Incremental artifacts are written into a layer that is then discarded — pure
 # disk cost for a cold `--release` build that never reuses them. The shared
 # runner has hit ENOSPC on concurrent builds, and apps/api/Dockerfile already
@@ -14,13 +14,9 @@ FROM rust:1.99.1-bookworm AS builder
 ENV CARGO_INCREMENTAL=0
 WORKDIR /workspace
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml LICENSE ./
-COPY crates/contracts/Cargo.toml crates/contracts/Cargo.toml
-COPY apps/api/Cargo.toml apps/api/Cargo.toml
-COPY apps/ansible-runner/Cargo.toml apps/ansible-runner/Cargo.toml
-COPY crates/contracts crates/contracts
-COPY apps/ansible-runner apps/ansible-runner
-RUN cargo build --release -p piping-ansible-runner
+# Cargo loads every workspace manifest even when building only the runner.
+COPY . .
+RUN cargo build --locked --release -p piping-ansible-runner
 
 FROM docker:29.9.3-cli AS docker-client
 FROM registry.k8s.io/kubectl:v1.35.5 AS kubernetes-client
@@ -46,7 +42,8 @@ FROM python:3.14-slim AS runtime-base
 
 # openssh-client + sshpass (password SSH); tini = a real init/PID-1 reaper because
 # ansible spawns many ssh/sshpass children. WinRM/Kerberos libs come via pip.
-COPY apps/ansible-runner/docker/apt/debian-backports.sources /etc/apt/sources.list.d/debian-backports.sources
+COPY docker/apt/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY docker/apt/80-https /etc/apt/apt.conf.d/80-https
 COPY apps/ansible-runner/docker/apt/90-backports /etc/apt/preferences.d/90-backports
 # The mount is the cache key, not an input: the Release files change exactly when
 # a suite publishes, which is when this layer has to run again.

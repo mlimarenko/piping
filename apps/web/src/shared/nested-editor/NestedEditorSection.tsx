@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import CollectedPresenceIndicator from "@/features/inventory/CollectedPresenceIndicator";
 import { useTranslation } from "react-i18next";
 import {
   ChevronDown,
@@ -13,6 +14,7 @@ import {
 import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
 import FormSection from "@/shared/ui-shared/FormSection";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import EntityFormBody from "@/shared/forms/EntityFormBody";
 import type { EntityPickerOption } from "@/shared/forms/EntityPicker";
 import { fieldsByTab } from "@/features/inventory/components/inventory/inventoryTypes";
@@ -150,6 +152,7 @@ export default function NestedEditorSection({
         <p className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
           <AlertCircle className="h-3 w-3 shrink-0" />
           {t("nestedEditor.truncated", { shown: liveRows.length, total: levelTotal })}
+          {" "}{t("nestedEditor.deleteBlockedTruncated")}
         </p>
       )}
 
@@ -254,9 +257,10 @@ function NestedEditorRow({
         >
           {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
         </Button>
-        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+        <TooltipText className="flex-1 text-xs text-foreground">
           {rowLabel(node, t(spec.title))}
-        </span>
+        </TooltipText>
+        <CollectedPresenceIndicator presence={node.collectedPresence} />
         {node.status === "saving" && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-muted-foreground" />}
         {badge && (
           <Badge variant="outline" className={cn("min-h-5 px-1.5 text-xs", badge.className)}>
@@ -264,7 +268,7 @@ function NestedEditorRow({
           </Badge>
         )}
         {showPrimary && (
-          <Button
+          <Hint content={isPrimary ? t("nestedEditor.primaryIp") : t("nestedEditor.setPrimaryIp")} disabled={readOnly}><Button
             type="button"
             variant="ghost"
             size="icon-sm"
@@ -273,27 +277,25 @@ function NestedEditorRow({
               isPrimary ? "text-primary" : "text-muted-foreground hover:text-primary",
             )}
             disabled={readOnly}
-            title={isPrimary ? t("nestedEditor.primaryIp") : t("nestedEditor.setPrimaryIp")}
             aria-label={isPrimary ? t("nestedEditor.primaryIp") : t("nestedEditor.setPrimaryIp")}
             aria-pressed={isPrimary}
             onClick={() => node.realId && primarySelection?.onSelect(node.realId, isV6Ip)}
           >
             <Star className={cn("h-3.5 w-3.5", isPrimary && "fill-current")} />
-          </Button>
+          </Button></Hint>
         )}
         {!readOnly && (
-          <Button
+          <Hint content={deletesDisabled && node.realId ? t("nestedEditor.deleteBlockedTruncated") : t("delete")} disabled={deletesDisabled && !!node.realId}><Button
             type="button"
             variant="ghost"
             size="icon-sm"
             className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
             disabled={deletesDisabled && !!node.realId}
-            title={deletesDisabled && node.realId ? t("nestedEditor.deleteBlockedTruncated") : undefined}
             onClick={() => tree.markDeleted(node.localId)}
             aria-label={t("delete")}
           >
             <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          </Button></Hint>
         )}
       </div>
 

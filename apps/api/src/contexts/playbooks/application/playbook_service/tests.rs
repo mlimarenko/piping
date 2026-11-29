@@ -18,14 +18,80 @@ use super::{
     normalize_lease_owner, normalize_name, normalize_optional_range, normalize_project_scm_url,
     normalize_run_event_message, normalize_run_event_payload, normalize_run_event_record,
     normalize_run_event_type, normalize_run_group_event_record, normalize_run_timeout,
-    normalize_selector, normalize_static_member,
-    normalize_terminal_batch_run_status, normalize_terminal_group_status,
-    normalize_terminal_run_status, normalize_timezone, parse_job_token, validate_metadata,
+    normalize_selector, normalize_static_member, normalize_terminal_batch_run_status,
+    normalize_terminal_group_status, normalize_terminal_run_status, normalize_timezone,
+    parse_job_token, validate_metadata,
 };
 use crate::contexts::playbooks::domain::{
     PlaybookAssignmentScopeKind, PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunStatus,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+
+#[test]
+fn launch_provenance_accepts_only_valid_authenticated_pat_identity() {
+    use piping_inventory_domain::shared::request_context::RequestContext;
+
+    let token_id = Uuid::new_v4();
+    let mut context = RequestContext::new(
+        Some(Uuid::new_v4()),
+        "api_token".into(),
+        None,
+        "request".into(),
+        Default::default(),
+    );
+    context.api_token_id = Some(token_id.to_string());
+    assert_eq!(
+        super::launch_api_token_id(&context).unwrap(),
+        Some(token_id)
+    );
+    context.api_token_id = None;
+    assert!(super::launch_api_token_id(&context).is_err());
+    context.api_token_id = Some("invalid".into());
+    assert!(super::launch_api_token_id(&context).is_err());
+    for method in ["session", "playbook_job_token"] {
+        context.auth_method = method.into();
+        context.api_token_id = Some(token_id.to_string());
+        assert_eq!(super::launch_api_token_id(&context).unwrap(), None);
+    }
+}
+
+#[test]
+fn image_resolution_request_rejects_implicit_reference_and_invalid_policy() {
+    use piping_contracts::execution_image::ImagePullPolicy;
+    let now = Utc::now();
+    let mut environment = super::PlaybookExecutionEnvironment {
+        id: Uuid::new_v4(),
+        name: "test".into(),
+        description: None,
+        image: "registry.example/team/runner:stable".into(),
+        pull_policy: "always".into(),
+        runner_group: "default".into(),
+        enabled: true,
+        env: json!({}),
+        settings: json!({}),
+        metadata: json!({}),
+        created_by_user_id: None,
+        updated_by_user_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let request = super::image_resolution_request(&environment).unwrap();
+    assert_eq!(request.image, environment.image);
+    assert_eq!(request.pull_policy, ImagePullPolicy::Always);
+    environment.image = format!("registry.example/team/runner@sha256:{}", "a".repeat(64));
+    environment.pull_policy = "never".into();
+    assert_eq!(
+        super::image_resolution_request(&environment)
+            .unwrap()
+            .pull_policy,
+        ImagePullPolicy::Never
+    );
+    environment.image = "registry.example/team/runner".into();
+    assert!(super::image_resolution_request(&environment).is_err());
+    environment.image = "registry.example/team/runner:stable".into();
+    environment.pull_policy = "sometimes".into();
+    assert!(super::image_resolution_request(&environment).is_err());
+}
 
 #[test]
 fn launch_metadata_rejects_overrides_and_inline_secrets() {
@@ -42,23 +108,25 @@ fn launch_metadata_rejects_overrides_and_inline_secrets() {
 
 #[test]
 fn launch_audit_metadata_keeps_only_real_request_correlation() {
-    use crate::contexts::audit::domain::{AuditContext, AuditDecision};
-    use crate::contexts::shared::request_context::RequestContext;
+    use piping_inventory_domain::audit::domain::{AuditContext, AuditDecision};
+    use piping_inventory_domain::shared::request_context::RequestContext;
     let request_id = Uuid::new_v4();
+    let user_id = Uuid::new_v4();
+    let principal = super::Principal::user(user_id);
     let context = RequestContext::new(
-        Some(Uuid::new_v4()),
+        Some(user_id),
         "api_token".into(),
         None,
         request_id.to_string(),
         Default::default(),
     );
-    let metadata = super::stamp_launch_audit_metadata(json!({}), Some(&context));
+    let metadata = super::stamp_launch_audit_metadata(json!({}), Some(&context), &principal);
     let audit: AuditContext = serde_json::from_value(metadata["audit_context"].clone()).unwrap();
     assert_eq!(audit.correlation.request_id, Some(request_id));
     assert_eq!(audit.correlation.causation_id, None);
     assert_eq!(audit.decision, Some(AuditDecision::Allowed));
     assert_eq!(metadata["audit_actor_kind"], "api_token");
-    let metadata = super::stamp_launch_audit_metadata(json!({}), None);
+    let metadata = super::stamp_launch_audit_metadata(json!({}), None, &principal);
     let audit: AuditContext = serde_json::from_value(metadata["audit_context"].clone()).unwrap();
     assert_eq!(audit.correlation, Default::default());
     assert!(metadata.get("audit_actor_kind").is_none());
@@ -66,7 +134,8 @@ fn launch_audit_metadata_keeps_only_real_request_correlation() {
         correlation_id: "opaque-non-uuid-request".into(),
         ..context
     };
-    let metadata = super::stamp_launch_audit_metadata(json!({}), Some(&invalid_request));
+    let metadata =
+        super::stamp_launch_audit_metadata(json!({}), Some(&invalid_request), &principal);
     let audit: AuditContext = serde_json::from_value(metadata["audit_context"].clone()).unwrap();
     assert_eq!(audit.correlation.request_id, None);
 }
@@ -110,27 +179,6 @@ fn schedule_targets_require_concrete_fixed_identities_and_object_selector() {
         })
         .is_ok()
     );
-}
-
-#[test]
-fn launch_image_requires_repository_and_lowercase_sha256() {
-    let digest = "a".repeat(64);
-    let (image, pin) = super::split_pinned_image(&format!(
-        "registry.example:5000/team/runner@sha256:{digest}"
-    ))
-    .unwrap();
-    assert_eq!(image, "registry.example:5000/team/runner");
-    assert_eq!(pin, format!("sha256:{digest}"));
-    for image in [
-        format!("@sha256:{digest}"),
-        format!("runner@sha256:{}", "A".repeat(64)),
-        format!("runner@sha256:{}", "a".repeat(63)),
-        format!("bad//runner@sha256:{digest}"),
-        format!("registry:bad/runner@sha256:{digest}"),
-        format!("runner@sha256:{digest}@extra"),
-    ] {
-        assert!(super::split_pinned_image(&image).is_err(), "{image}");
-    }
 }
 
 #[test]
@@ -183,6 +231,7 @@ fn workspace_template_validates_execution_inputs() {
     };
 
     let mut template = JobTemplate {
+        enabled: true,
         id: Uuid::new_v4(),
         name: "deploy".into(),
         project_id: Uuid::new_v4(),
@@ -232,6 +281,39 @@ fn workspace_template_validates_execution_inputs() {
         ssh_record_id: None,
     };
     assert!(super::validate_workspace_job_template(&template).is_err());
+}
+
+#[test]
+fn callback_events_cannot_claim_server_verified_ingest() {
+    let run_id = Uuid::from_u128(101);
+    let event_type = " Collected_Facts_Ingest_Verified ".to_string();
+    let payload = Some(json!({"origin": "ingest_verified"}));
+    assert!(
+        normalize_run_event_record(
+            run_id,
+            CreateRunEventInput {
+                event_kind: PlaybookRunEventKind::Result,
+                event_type: event_type.clone(),
+                message: None,
+                payload: payload.clone(),
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        normalize_run_group_event_record(
+            Uuid::from_u128(102),
+            CreateRunGroupEventInput {
+                run_id: Some(run_id),
+                host: None,
+                event_kind: PlaybookRunEventKind::Result,
+                event_type,
+                message: None,
+                payload,
+            },
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -805,6 +887,7 @@ fn group_event_stream_dedupes_cross_run_hostless_events_only() {
     let now = Utc::now();
 
     let duplicate = PlaybookRunEvent {
+        server_verified_ingest: false,
         id: Uuid::from_u128(10),
         run_group_id: group_id,
         run_id: Some(run_a),
@@ -939,4 +1022,135 @@ fn normalize_terminal_group_status_rejects_an_unreported_process_verdict() {
     }
     assert!(normalize_terminal_group_status(PlaybookRunStatus::Unreported).is_err());
     assert!(normalize_terminal_group_status(PlaybookRunStatus::Running).is_err());
+}
+
+#[test]
+fn approved_launch_digest_wire_requires_supported_version_and_mac() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let mac = [7u8; 32];
+    let valid = format!("v1.{}", URL_SAFE_NO_PAD.encode(mac));
+    assert_eq!(super::decode_approved_launch_digest(&valid).unwrap(), mac);
+    for malformed in [
+        "not-a-digest".to_string(),
+        "v2.abc".to_string(),
+        format!("v1.{}", URL_SAFE_NO_PAD.encode([1u8; 31])),
+        "v1.***".to_string(),
+    ] {
+        assert!(
+            matches!(
+                super::decode_approved_launch_digest(&malformed),
+                Err(AppError::Validation(_))
+            ),
+            "expected validation rejection for {malformed}"
+        );
+    }
+}
+
+#[test]
+fn approved_launch_identity_requires_the_exact_pin() {
+    use piping_inventory_domain::config::ApprovedPlaybookLaunchConfig;
+    use piping_inventory_domain::shared::request_context::RequestContext;
+
+    let user_id = Uuid::new_v4();
+    let token_id = Uuid::new_v4();
+    let template_id = Uuid::new_v4();
+    let target_id = Uuid::new_v4();
+    let pin = ApprovedPlaybookLaunchConfig {
+        user_id,
+        api_token_id: token_id,
+        template_id,
+        target_id,
+    };
+    let mut context = RequestContext::new(
+        Some(user_id),
+        "api_token".into(),
+        None,
+        "request".into(),
+        Default::default(),
+    );
+    context.api_token_id = Some(token_id.to_string());
+    assert_eq!(
+        super::require_approved_launch_identity(&pin, template_id, target_id, &context).unwrap(),
+        (user_id, token_id)
+    );
+
+    let mut wrong_token = context.clone();
+    wrong_token.api_token_id = Some(Uuid::new_v4().to_string());
+    for (template, target, candidate) in [
+        (Uuid::new_v4(), target_id, context.clone()),
+        (template_id, Uuid::new_v4(), context.clone()),
+        (template_id, target_id, wrong_token),
+    ] {
+        assert!(matches!(
+            super::require_approved_launch_identity(&pin, template, target, &candidate),
+            Err(AppError::Forbidden(_))
+        ));
+    }
+
+    let mut wrong_user = context;
+    wrong_user.user_id = Some(Uuid::new_v4());
+    assert!(matches!(
+        super::require_approved_launch_identity(&pin, template_id, target_id, &wrong_user),
+        Err(AppError::Forbidden(_))
+    ));
+}
+
+#[test]
+fn approved_launch_digest_message_binds_user_and_api_token() {
+    use std::collections::BTreeMap;
+
+    use crate::contexts::playbooks::domain::{
+        InventorySelection, LaunchOptions, LaunchSpec, ResolvedTarget,
+    };
+
+    let target_id = Uuid::new_v4();
+    let spec = LaunchSpec {
+        catalog_capability: None,
+        template_id: Uuid::new_v4(),
+        project_id: Uuid::new_v4(),
+        revision_id: Uuid::new_v4(),
+        tree_sha256: "0".repeat(64),
+        execution_environment_id: Uuid::new_v4(),
+        image: "registry.example/playbook".into(),
+        image_digest: format!("sha256:{}", "0".repeat(64)),
+        workdir: "/work".into(),
+        playbook_paths: vec!["site.yml".into()],
+        inventory: InventorySelection::Managed {
+            target_set_id: Uuid::new_v4(),
+        },
+        vars_schema: None,
+        options: LaunchOptions {
+            argv: vec!["site.yml".into()],
+            extra_vars: json!({"label": "synthetic"}),
+            limit: None,
+            env: BTreeMap::new(),
+            secret_refs: BTreeMap::new(),
+            timeout_seconds: 60,
+        },
+        targets: vec![ResolvedTarget {
+            hostname: "host.example".into(),
+            target_id: Some(target_id),
+            source_id: Some(Uuid::new_v4()),
+        }],
+    };
+    let user_id = Uuid::new_v4();
+    let api_token_id = Uuid::new_v4();
+    let baseline = super::approved_launch_digest_message(&spec, user_id, api_token_id).unwrap();
+    assert_eq!(
+        baseline,
+        super::approved_launch_digest_message(&spec, user_id, api_token_id).unwrap(),
+        "same snapshot and identities must agree"
+    );
+    assert_ne!(
+        baseline,
+        super::approved_launch_digest_message(&spec, Uuid::new_v4(), api_token_id).unwrap(),
+        "a different authenticated user must change the proof"
+    );
+    assert_ne!(
+        baseline,
+        super::approved_launch_digest_message(&spec, user_id, Uuid::new_v4()).unwrap(),
+        "a different API token must change the proof"
+    );
 }

@@ -3,22 +3,26 @@ use std::{str::FromStr, sync::Arc};
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::future::BoxFuture;
 use saffron::Cron;
+use serde_json::json;
 use uuid::Uuid;
 
-use super::{RequestCommitAuthority, SchedulePrincipal, inventory_pull::ScheduledPullAdmission};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::contexts::sync::domain::{MappingConfigurationStatus, MappingRef, ProviderType};
+use super::{CommitPrincipal, PrincipalAuthority, inventory_pull::ScheduledPullAdmission};
+use crate::contexts::sync::domain::{
+    MappingConfigurationStatus, MappingRef, Provider, ProviderType,
+};
 use crate::contexts::sync::infrastructure::persistence::{
     MappingConfigurationRepository, ProviderRepository, PullSchedule,
     SqlxMappingConfigurationRepository, SqlxProviderRepository, SqlxPullScheduleRepository,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, SYNC_DOMAIN_CONDITION_KEY};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
 
 pub struct PullScheduleService {
     pub schedules: SqlxPullScheduleRepository,
     providers: SqlxProviderRepository,
     mappings: SqlxMappingConfigurationRepository,
-    authority: Arc<dyn RequestCommitAuthority>,
+    authority: Arc<dyn PrincipalAuthority>,
 }
 
 pub struct PullOccurrenceLease {
@@ -73,7 +77,7 @@ impl PullScheduleService {
         schedules: SqlxPullScheduleRepository,
         providers: SqlxProviderRepository,
         mappings: SqlxMappingConfigurationRepository,
-        authority: Arc<dyn RequestCommitAuthority>,
+        authority: Arc<dyn PrincipalAuthority>,
     ) -> Self {
         Self {
             schedules,
@@ -88,7 +92,7 @@ impl PullScheduleService {
         &self,
         provider_id: Uuid,
         mapping: MappingRef,
-    ) -> Result<(), AppError> {
+    ) -> Result<Provider, AppError> {
         let provider = self
             .providers
             .get_by_id(provider_id)
@@ -112,13 +116,66 @@ impl PullScheduleService {
             .await?
             .ok_or_else(|| AppError::NotFound("Mapping configuration not found".into()))?;
         if document.source_provider_id != provider_id
+            || document.source_domain_id != provider.domain_id
             || document.status != MappingConfigurationStatus::Active
         {
             return Err(AppError::Validation(
                 "An active mapping owned by the source is required".into(),
             ));
         }
-        document.target_sync_request().ensure_supported()
+        document.target_sync_request().ensure_supported()?;
+        Ok(provider)
+    }
+
+    async fn source_principal_id(&self, provider: &Provider) -> Result<Uuid, AppError> {
+        self.providers
+            .domain_principal(provider.id, provider.domain_id, Some(true))
+            .await?
+            .ok_or_else(|| {
+                AppError::Forbidden("Pull source has no enabled transport principal".into())
+            })
+    }
+
+    pub(crate) async fn authorize_occurrence(
+        &self,
+        schedule: &PullSchedule,
+        provider: &Provider,
+    ) -> Result<CommitPrincipal, AppError> {
+        if provider.id != schedule.provider_id {
+            return Err(AppError::Forbidden("Schedule source mismatch".into()));
+        }
+        let principal = match (
+            schedule.service_principal_id,
+            schedule.principal_method.as_deref(),
+            schedule.principal_user_id,
+            schedule.principal_token_id,
+        ) {
+            (Some(id), None, None, None) if self.source_principal_id(provider).await? == id => {
+                CommitPrincipal::InventorySource {
+                    service_principal_id: id,
+                    domain_id: provider.domain_id,
+                }
+            }
+            (None, Some(method @ ("session" | "oidc")), Some(user_id), None)
+            | (None, Some(method @ "api_token"), Some(user_id), Some(_)) => {
+                let mut request = RequestContext::new(
+                    Some(user_id),
+                    method.to_owned(),
+                    None,
+                    Uuid::now_v7().to_string(),
+                    RequestAuth::default(),
+                );
+                request.api_token_id = schedule.principal_token_id.map(|id| id.to_string());
+                request.into()
+            }
+            _ => {
+                return Err(AppError::Forbidden(
+                    "Schedule principal does not match the source or a stored user identity".into(),
+                ));
+            }
+        };
+        self.authority.ensure_commit_allowed(&principal).await?;
+        Ok(principal)
     }
 
     pub async fn create(
@@ -129,61 +186,40 @@ impl PullScheduleService {
         timezone: &str,
         request: &RequestContext,
     ) -> Result<PullSchedule, AppError> {
-        let principal = SchedulePrincipal::from_request(request)?;
-        self.authority.ensure_commit_allowed(request).await?;
-        self.validate_source(provider_id, mapping).await?;
+        if request.playbook_job_binding.is_some()
+            || (request.auth_method != "api_token" && request.api_token_id.is_some())
+        {
+            return Err(AppError::Forbidden(
+                "Schedule requires a user principal".into(),
+            ));
+        }
+        let operator = CommitPrincipal::from(request.clone());
+        self.authority.ensure_commit_allowed(&operator).await?;
+        let provider = self.validate_source(provider_id, mapping).await?;
+        // Creating a source-owned schedule delegates writes to that source.
+        self.authority
+            .ensure_mutation_allowed(
+                &operator,
+                Action::Update,
+                provider.id,
+                &json!({ (SYNC_DOMAIN_CONDITION_KEY): provider.domain_id }),
+            )
+            .await?;
+        let principal_id = self.source_principal_id(&provider).await?;
+        self.authority
+            .ensure_commit_allowed(&CommitPrincipal::InventorySource {
+                service_principal_id: principal_id,
+                domain_id: provider.domain_id,
+            })
+            .await?;
         let cron = normalize_cron(cron)?;
         let timezone = normalize_timezone(timezone)?;
         let now = self.schedules.database_now().await?;
         let next = next_occurrence(&cron, &timezone, now)?
             .ok_or_else(|| AppError::Validation("schedule has no future occurrence".into()))?;
-        let (method, user, token) = match principal {
-            SchedulePrincipal::Session { user_id } => ("session", user_id, None),
-            SchedulePrincipal::Oidc { user_id } => ("oidc", user_id, None),
-            SchedulePrincipal::ApiToken { user_id, token_id } => {
-                ("api_token", user_id, Some(token_id))
-            }
-        };
         self.schedules
-            .create(&PullSchedule {
-                id: Uuid::now_v7(),
-                provider_id,
-                mapping_logical_id: mapping.logical_id,
-                mapping_version_id: mapping.version_id,
-                principal_method: method.into(),
-                principal_user_id: user,
-                principal_token_id: token,
-                cron_expression: cron,
-                timezone,
-                enabled: true,
-                cancelled_at: None,
-                next_run_at: Some(next),
-                last_run_at: None,
-                created_at: now,
-                updated_at: now,
-            })
+            .create(provider_id, mapping, principal_id, &cron, &timezone, next)
             .await
-    }
-}
-
-pub fn schedule_principal(schedule: &PullSchedule) -> Result<SchedulePrincipal, AppError> {
-    match (
-        schedule.principal_method.as_str(),
-        schedule.principal_token_id,
-    ) {
-        ("session", None) => Ok(SchedulePrincipal::Session {
-            user_id: schedule.principal_user_id,
-        }),
-        ("oidc", None) => Ok(SchedulePrincipal::Oidc {
-            user_id: schedule.principal_user_id,
-        }),
-        ("api_token", Some(token_id)) => Ok(SchedulePrincipal::ApiToken {
-            user_id: schedule.principal_user_id,
-            token_id,
-        }),
-        _ => Err(AppError::Forbidden(
-            "Schedule principal is unrepresentable".into(),
-        )),
     }
 }
 

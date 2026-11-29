@@ -679,7 +679,6 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                         {variable.required && (
                           <span
                             className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-                            title={t("inventory.templates.builder.variableRequired")}
                             aria-label={t("inventory.templates.builder.variableRequired")}
                           />
                         )}

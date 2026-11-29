@@ -3,7 +3,7 @@ import { MemoryRouter, useLocation } from "react-router";
 import { describe, expect, it } from "vitest";
 import i18n from "@/shared/i18n";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
-import { syncSectionLinks } from "./syncSections";
+import { syncSectionLinks, syncSourceDetailHref, syncSourceListHref } from "./syncSections";
 
 function Sections({ counts, providerId }: { counts?: { providers?: number; mappings?: number }; providerId?: string }) {
   const location = useLocation();
@@ -64,5 +64,21 @@ describe("sync section links", () => {
     </MemoryRouter>);
     const providers = screen.getByRole("link", { name: i18n.t("inventory.sync.providersTab") });
     expect(providers).toHaveAttribute("href", "/inventory/sync?provider=provider-1");
+  });
+});
+
+describe("run history links", () => {
+  it("keeps the run page only within the same source", () => {
+    const a = "92834059-c39f-4b2d-aaf2-b8494920b471";
+    const b = "96d6ecd8-630a-457a-b52b-ad4bab0ada13";
+    const current = {
+      pathname: `/inventory/sync/${a}/runs`,
+      search: "?search=Fixture&runPage=2",
+      hash: "#origin",
+    };
+
+    expect(syncSourceDetailHref(a, "overview", current)).toBe(`/inventory/sync/${a}?search=Fixture&runPage=2#origin`);
+    expect(syncSourceDetailHref(b, "runs", current)).toBe(`/inventory/sync/${b}/runs?search=Fixture#origin`);
+    expect(syncSourceListHref(a, current)).toBe(`/inventory/sync?search=Fixture&provider=${a}#origin`);
   });
 });

@@ -18,7 +18,7 @@ vi.mock("@/features/playbooks/PlaybookTabViewer", () => ({ default: () => <p>Pla
 
 const sessions: LiveSession[] = (["ssh", "rdp", "vnc", "cctv"] as const).map(protocol => ({
   id: protocol, hostId: `host-${protocol}`, hostName: `${protocol}-host`, protocol,
-  status: "connected", websocketUrl: `/api/v1/ws/${protocol}/${protocol}`, token: "fixture",
+  status: "connected", websocketUrl: `/api/v1/ws/${protocol}/${protocol}`,
 }));
 function props() {
   return { sessions, activeSessionId: "ssh", onSelectSession: vi.fn(), onCloseSession: vi.fn(), onCloseAllSessions: vi.fn(),
@@ -78,7 +78,8 @@ describe("split connection panel", () => {
     openActions(1);
     const blocked = screen.getByRole("menuitem", { name: "Split side by side" });
     expect(blocked).toHaveAttribute("aria-disabled", "true");
-    expect(blocked.getAttribute("title")).toMatch(/To change the layout, return to Work group/);
+    expect(blocked).not.toHaveAttribute("title");
+    expect(blocked).toHaveAccessibleDescription(/To change the layout, return to Work group/);
     expect(screen.getByRole("menuitem", { name: "Split stacked" })).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(blocked);
     expect(writes).not.toHaveBeenCalled();
@@ -259,7 +260,7 @@ describe("split connection panel", () => {
     expect(screen.getByRole("menuitem", { name: "Split side by side" })).toBeInTheDocument();
   });
 
-  it("keeps mixed viewer identity on playbook selection and focuses a different pane without broadcasting input", () => {
+  it("keeps mixed viewer identity on playbook selection and focuses a different pane without broadcasting input", async () => {
     const callbacks = props();
     const { rerender } = render(<ConnectionsPanel {...callbacks} />);
     split(1, "stacked");
@@ -272,7 +273,7 @@ describe("split connection panel", () => {
     expect(rdp).toHaveAttribute("data-active", "false");
     const tab = { id: "group", groupId: "group", playbookName: "Run", hostSummary: "host", phase: "running" as const, target: { kind: "group" as const, groupId: "group" }, startedAt: "2026-10-02T00:00:00Z" };
     rerender(<ConnectionsPanel {...callbacks} activeSessionId={null} playbookTabs={[tab]} activePlaybookTabId="group" />);
-    expect(screen.getByText("Playbook fixture")).toBeInTheDocument();
+    expect(await screen.findByText("Playbook fixture")).toBeInTheDocument();
     expect(ssh).toHaveAttribute("data-visible", "false");
     expect(rdp).toHaveAttribute("data-visible", "false");
     rerender(<ConnectionsPanel {...callbacks} />);

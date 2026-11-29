@@ -31,6 +31,16 @@ beforeEach(() => {
 });
 
 describe("DataTable", () => {
+  it("shows a keyboard hint for sorting without a native title", () => {
+    render(<DataTable columns={columns} data={rows} getRowKey={(row) => row.id} />);
+    const sort = screen.getByRole("button", { name: "Name" });
+    expect(sort).not.toHaveAttribute("title");
+    fireEvent.focus(sort);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/sort by name/i);
+    fireEvent.click(sort);
+    expect(sort.closest("th")).toHaveAttribute("aria-sort", "ascending");
+  });
+
   it("keeps existing rows visible while a background load is in progress", () => {
     render(
       <DataTable
@@ -73,7 +83,11 @@ describe("DataTable", () => {
 
   it("reports row intent on hover and focus without requiring a row click", () => {
     const onRowClick = vi.fn();
-    const onRowIntent = vi.fn();
+    const onPointerEnter = vi.fn();
+    const onPointerLeave = vi.fn();
+    const onFocusCapture = vi.fn();
+    const onBlurCapture = vi.fn();
+    const rowIntentHandlers = vi.fn(() => ({ onPointerEnter, onPointerLeave, onFocusCapture, onBlurCapture }));
 
     render(
       <DataTable
@@ -81,17 +95,21 @@ describe("DataTable", () => {
         data={rows}
         getRowKey={(row) => row.id}
         onRowClick={onRowClick}
-        onRowIntent={onRowIntent}
+        rowIntentHandlers={rowIntentHandlers}
       />,
     );
 
     const row = screen.getByRole("button", { name: /persistent row/i });
     fireEvent.pointerEnter(row);
     fireEvent.focus(row);
+    fireEvent.pointerLeave(row);
+    fireEvent.blur(row);
 
-    expect(onRowIntent).toHaveBeenCalledTimes(2);
-    expect(onRowIntent).toHaveBeenNthCalledWith(1, rows[0]);
-    expect(onRowIntent).toHaveBeenNthCalledWith(2, rows[0]);
+    expect(rowIntentHandlers).toHaveBeenCalledWith(rows[0]);
+    expect(onPointerEnter).toHaveBeenCalledTimes(1);
+    expect(onFocusCapture).toHaveBeenCalledTimes(1);
+    expect(onPointerLeave).toHaveBeenCalledTimes(1);
+    expect(onBlurCapture).toHaveBeenCalledTimes(1);
     expect(onRowClick).not.toHaveBeenCalled();
   });
 
@@ -707,5 +725,83 @@ describe("DataTable", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /reset/i }));
 
     expect(columnVisibilityState.reset).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("DataTable column filter menu contract", () => {
+  it("matches an option's secondary technical text in the funnel search", () => {
+    render(
+      <DataTable
+        columns={[
+          {
+            key: "name",
+            label: "Name",
+            filterOptions: [
+              { value: "mcp.tool.invoked", label: "MCP tool call", secondary: "mcp.tool.invoked" },
+              { value: "other", label: "Other row" },
+            ],
+          },
+        ]}
+        data={rows}
+        getRowKey={(row) => row.id}
+        columnFilters={{ name: [] }}
+        onColumnFilterChange={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /filter.*name/i }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("mcp.tool.invoked")).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByPlaceholderText(/search values/i), {
+      target: { value: "mcp.tool" },
+    });
+    expect(within(dialog).getByText("MCP tool call")).toBeInTheDocument();
+    expect(within(dialog).queryByText("Other row")).toBeNull();
+  });
+
+  it("keeps the shared badge, header and clear action for a custom async body", () => {
+    const onColumnFilterChange = vi.fn();
+    const onClear = vi.fn();
+
+    render(
+      <DataTable
+        columns={[
+          {
+            key: "status",
+            label: "Status",
+            filterMenu: {
+              selectedCount: 2,
+              onClear,
+              render: ({ close }) => (
+                <div>
+                  <p>Async body</p>
+                  <button type="button" onClick={close}>Commit</button>
+                </div>
+              ),
+            },
+          },
+        ]}
+        data={rows}
+        getRowKey={(row) => row.id}
+        columnFilters={{ status: ["a", "b"] }}
+        onColumnFilterChange={onColumnFilterChange}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", { name: /filter.*status/i });
+    expect(trigger).toHaveAttribute("data-column-filter-selected-count", "2");
+
+    fireEvent.click(trigger);
+    expect(screen.getByText("Async body")).toBeInTheDocument();
+    expect(screen.getByText("2 selected")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    expect(screen.queryByText("Async body")).toBeNull();
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: /clear.*status.*filter/i }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onColumnFilterChange).not.toHaveBeenCalled();
   });
 });

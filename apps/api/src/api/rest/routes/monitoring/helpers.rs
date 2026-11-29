@@ -5,7 +5,8 @@ use std::str::FromStr;
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 
 use super::{GroupByField, GroupingMode, TargetSource};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::IP_ADDRESS_DISCOVERY_KIND;
 
 pub(super) fn normalize_metrics_path(path: &str) -> String {
     let path = path.trim();
@@ -43,6 +44,28 @@ pub(super) fn append_port(target: &str, port: u16) -> String {
     format!("{target}:{port}")
 }
 
+/// The bare address a scrape can dial, plus its family (`4` or `6`).
+///
+/// A stored `inet` value can arrive with its prefix length (`192.0.2.10/24`,
+/// `2001:db8::5/64`). A target is the address without that prefix, so exactly
+/// one numeric suffix is removed and the rest must parse as a plain IP address:
+/// anything else is refused instead of being published as a hostname or an
+/// endpoint this code did not verify.
+pub(super) fn bare_ip_address(value: &str) -> Option<(&str, i32)> {
+    let value = value.trim();
+    let (bare, suffix) = match value.split_once('/') {
+        Some((bare, suffix)) => (bare, Some(suffix)),
+        None => (value, None),
+    };
+    if suffix.is_some_and(|suffix| suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let address = IpAddr::from_str(bare).ok()?;
+    let family = if address.is_ipv4() { 4 } else { 6 };
+    Some((bare, family))
+}
+
 pub(super) fn deduplicate_targets(targets: &mut Vec<String>) {
     let mut seen = HashSet::new();
     targets.retain(|target| seen.insert(target.clone()));
@@ -53,11 +76,17 @@ pub(super) fn stable_label_key(labels: &HashMap<String, String>) -> String {
     sorted.sort_by(|left, right| left.0.cmp(right.0));
     sorted
         .into_iter()
-        .map(|(key, value)| format!("{key}={value}"))
+        .map(|(key, value)| format!("{}:{key}{}:{value}", key.len(), value.len()))
         .collect::<Vec<_>>()
-        .join("|")
+        .join("")
 }
 
+/// The one public `kind` vocabulary.
+///
+/// Each accepted token answers with the canonical discovery kind it names, or
+/// `all` for the every-targetable-object default. `ip_address` is accepted only
+/// in its canonical spelling: an operator selects address rows by the same token
+/// the `ip_address` scope uses, and no alias can widen the set.
 pub(super) fn parse_kind_filter(kind: Option<&str>) -> Result<Option<&'static str>, AppError> {
     let Some(kind) = normalize_string(kind) else {
         return Ok(None);
@@ -69,8 +98,11 @@ pub(super) fn parse_kind_filter(kind: Option<&str>) -> Result<Option<&'static st
         "virtual_machine" | "virtual-machines" | "virtual_machines" | "vm" | "vms" => {
             Ok(Some("virtual_machine"))
         }
+        "service" => Ok(Some("service")),
+        IP_ADDRESS_DISCOVERY_KIND => Ok(Some(IP_ADDRESS_DISCOVERY_KIND)),
         _ => Err(AppError::Validation(
-            "Query parameter `kind` must be one of: all, device, virtual_machine".to_string(),
+            "Query parameter `kind` must be one of: all, device, virtual_machine, service, ip_address"
+                .to_string(),
         )),
     }
 }
@@ -298,9 +330,9 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
 
     use super::{
-        append_port, extract_bearer_token, is_monitoring_request_authorized,
-        is_service_discovery_request_authorized, is_valid_label_name, parse_extra_labels,
-        parse_kind_filter, parse_target_source, secret_eq,
+        IP_ADDRESS_DISCOVERY_KIND, append_port, bare_ip_address, extract_bearer_token,
+        is_monitoring_request_authorized, is_service_discovery_request_authorized,
+        is_valid_label_name, parse_extra_labels, parse_kind_filter, parse_target_source, secret_eq,
     };
     use crate::api::rest::routes::monitoring::TargetSource;
 
@@ -324,6 +356,30 @@ mod tests {
         assert_eq!(append_port("10.0.0.10:9200", 9100), "10.0.0.10:9200");
     }
 
+    /// A stored CIDR strips to the bare address a scrape dials, with the
+    /// family the record declares; everything else is refused rather than
+    /// published as an unverified endpoint.
+    #[test]
+    fn bare_ip_address_strips_one_cidr_suffix() {
+        assert_eq!(bare_ip_address(" 192.0.2.10/24 "), Some(("192.0.2.10", 4)));
+        assert_eq!(bare_ip_address("2001:db8::5"), Some(("2001:db8::5", 6)));
+        assert_eq!(bare_ip_address("2001:db8::5/64"), Some(("2001:db8::5", 6)));
+        for refused in [
+            "",
+            "192.0.2.10/",
+            "192.0.2.10/24/8",
+            "192.0.2.10/abc",
+            "db.example",
+            "192.0.2.10:9100",
+        ] {
+            assert_eq!(
+                bare_ip_address(refused),
+                None,
+                "`{refused}` must be refused"
+            );
+        }
+    }
+
     #[test]
     fn parse_kind_filter_understands_synonyms() {
         assert_eq!(parse_kind_filter(Some("all")).expect("kind"), None);
@@ -335,6 +391,40 @@ mod tests {
             parse_kind_filter(Some("vms")).expect("kind"),
             Some("virtual_machine")
         );
+        assert_eq!(
+            parse_kind_filter(Some(" Service ")).expect("kind"),
+            Some("service")
+        );
+        // The address kind is the one canonical token the `ip_address` scope
+        // already uses; nothing widens or renames it.
+        assert_eq!(
+            parse_kind_filter(Some(" ip_address ")).expect("kind"),
+            Some(IP_ADDRESS_DISCOVERY_KIND)
+        );
+    }
+
+    /// An unknown or unavailable kind stays a client error: it must never fall
+    /// back to the host-only or the service-inclusive set.
+    #[test]
+    fn parse_kind_filter_rejects_unknown_kinds() {
+        for kind in [
+            "host",
+            "services",
+            "fhrpgroup",
+            "ipam.service",
+            "ip",
+            "ips",
+            "address",
+            "ipam.ipaddress",
+            "",
+        ] {
+            let result = parse_kind_filter(Some(kind));
+            if kind.is_empty() {
+                assert_eq!(result.expect("empty kind is absent"), None);
+                continue;
+            }
+            assert!(result.is_err(), "`{kind}` must be rejected");
+        }
     }
 
     #[test]

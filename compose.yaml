@@ -97,6 +97,9 @@ x-piping-resources-large: &piping-resources-large
 
 services:
   postgres:
+    # Do not raise this default before the installation has a qualified
+    # 18 -> 19 pg_upgrade --copy. An upgraded installation selects the exact
+    # registered 19 image through PIPING_POSTGRES_IMAGE.
     image: ${PIPING_POSTGRES_IMAGE:-postgres:18-alpine}
     restart: unless-stopped
     # OLTP read-model queries do not benefit from JIT compilation overhead.
@@ -169,6 +172,8 @@ services:
         condition: service_healthy
     environment:
       <<: *piping-runtime-env
+      PIPING_ERROR_REPORTING_ENABLED: ${PIPING_ERROR_REPORTING_ENABLED-${PIPING_TELEMETRY_ENABLED:-true}}
+      PIPING_ERROR_REPORTING_DSN: ${PIPING_ERROR_REPORTING_DSN:-}
       PIPING_RUN_MODE: backend
       PIPING_SERVER__BIND: 0.0.0.0:7000
       PIPING_SYNC_RUNTIME__CALLBACK_BASE_URL: http://backend:7000
@@ -262,7 +267,6 @@ services:
     build:
       context: .
       dockerfile: apps/ansible-runner/Dockerfile
-    # The guarded job network overlay disables restart and binds a runner unit.
     restart: unless-stopped
     # Trusted supervisor. Untrusted code runs in separate digest-pinned jobs;
     # neither this socket nor this service's control-plane network reaches them.
@@ -297,6 +301,7 @@ services:
       PIPING_SANDBOX_WORKSPACE_ROOT: /var/lib/piping-jobs
       PIPING_SANDBOX_HOST_WORKSPACE_ROOT: ${PIPING_ANSIBLE_JOB_ROOT:?Set the private job workspace directory}
       PIPING_SANDBOX_RUNTIME_DIR: /var/lib/piping-runner/runtime
+      # Empty keeps jobs disconnected. The operator owns policy for a custom network.
       PIPING_SANDBOX_DOCKER_NETWORK: ${PIPING_ANSIBLE_JOB_NETWORK:-}
       PIPING_ANSIBLE_RUNNER__SHARED_SECRET: ${PIPING_ANSIBLE_RUNNER__SHARED_SECRET:-dev-ansible-runner-secret}
       PIPING_ANSIBLE_RUNNER__NOFILE_SOFT_LIMIT: ${PIPING_ANSIBLE_RUNNER_NOFILE_SOFT:-65536}
@@ -335,7 +340,7 @@ services:
 
   # Edge TLS ingress is opt-in: docker compose --profile edge up -d.
   nginx:
-    image: ${PIPING_NGINX_IMAGE:-nginx:1.30-alpine}
+    image: ${PIPING_NGINX_IMAGE:-nginx:1.30.7-alpine}
     hostname: nginx
     profiles:
       - edge

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { useSearchParams } from "react-router";
 import EmptyState from "@/shared/ui-shared/EmptyState";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
@@ -11,6 +12,8 @@ import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { Key } from "lucide-react";
 import { AccessEntityList } from "./AccessEntityList";
 import { useAccessData, type Role } from "./AccessDataContext";
+import { AccessDependencyValue } from "./AccessDependencyValue";
+import { dependentReadState } from "./accessCollectionDependency";
 import { listRoles } from "@/features/access-control/api";
 import { ROLES_TABLE_CONFIG } from "@/features/access-control/tableConfig";
 import { usePermissions } from "@/shared/auth/permissionsContext";
@@ -18,7 +21,7 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 const AccessRoles = () => {
   const { t } = useTranslation();
   const [, setSearchParams] = useSearchParams();
-  const { createRole, updateRole, deleteRole, policies } = useAccessData();
+  const { createRole, updateRole, deleteRole, policies, collections } = useAccessData();
   // View-but-not-edit: hide create/edit/delete affordances the caller can't use.
   const { can } = usePermissions();
   const canCreate = can("CREATE", "ROLE");
@@ -58,6 +61,7 @@ const AccessRoles = () => {
   // subjects are canonical `role:{uuid}`, so match on the role id, not name.
   const getPolicyCount = (roleId: string) =>
     policies.filter(p => p.subjects.some(s => s.kind === "role" && s.id === roleId)).length;
+  const policiesRead = dependentReadState(collections.policies);
 
   const editor = (
     <EntityEditorHost open={dialogOpen} onOpenChange={next => { if (!submitting) setDialogOpen(next); }}
@@ -99,15 +103,16 @@ const AccessRoles = () => {
           // the title makes that explicit. Clicking opens the authoritative rule list.
           const count = getPolicyCount(r.id);
           return (
-            <button
-              type="button"
-              title={t("accessControl.roles.usedByLoaded", { count })}
-              aria-label={`${t("accessControl.roles.usedByLoaded", { count })}, ${t("accessControl.roles.viewAllRules")}`}
-              className="surface-chip rounded px-1.5 py-0.5 text-xs transition-colors hover:text-primary"
-              onClick={(e) => { e.stopPropagation(); setSearchParams({ tab: "access" }); }}
-            >
-              {count}
-            </button>
+            <AccessDependencyValue state={policiesRead} hint={t("accessControl.roles.policiesUnknown")}>
+              <Hint content={t("accessControl.roles.usedByLoaded", { count })}><button
+                type="button"
+                aria-label={`${t("accessControl.roles.usedByLoaded", { count })}, ${t("accessControl.roles.viewAllRules")}`}
+                className="surface-chip rounded px-1.5 py-0.5 text-xs transition-colors hover:text-primary"
+                onClick={(e) => { e.stopPropagation(); setSearchParams({ tab: "access" }); }}
+              >
+                {count}
+              </button></Hint>
+            </AccessDependencyValue>
           );
         } },
       ]}

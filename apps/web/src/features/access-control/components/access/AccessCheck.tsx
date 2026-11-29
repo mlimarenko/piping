@@ -11,17 +11,28 @@ import { Loader2, Search, Shield, CheckCircle, XCircle, ChevronRight } from "luc
 import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
 import { useAccessData } from "./AccessDataContext";
+import { AccessDependencyValue } from "./AccessDependencyValue";
+import { combineDependentReadStates, dependentReadState } from "./accessCollectionDependency";
 import { checkAccess } from "@/features/access-control/api";
 import type { AccessCheckResponse } from "@/shared/api/types";
 import type { ApiError } from "@/shared/api/client";
 
 const AccessCheck = () => {
   const { t } = useTranslation();
-  const { users, resourceTypes, allActions } = useAccessData();
+  const { users, resourceTypes, allActions, collections } = useAccessData();
   const [selectedUser, setSelectedUser] = useState("");
   const [selectedAction, setSelectedAction] = useState("");
   const [selectedResourceType, setSelectedResourceType] = useState("");
   const [result, setResult] = useState<AccessCheckResponse | null>(null);
+
+  // The subject catalog is the users directory; the evaluation endpoint itself
+  // requires READ POLICY and READ USER, so both must be readable before a live
+  // subject picker and an evaluation claim are honest.
+  const usersRead = dependentReadState(collections.users);
+  const policiesRead = dependentReadState(collections.policies);
+  const evaluationReady = combineDependentReadStates(usersRead, policiesRead);
+  const subjectUnavailableHint = t("accessControl.accessCheck.subjectUnavailable");
+  const evaluationUnavailableHint = t("accessControl.accessCheck.evaluationUnavailable");
 
   const checkMutation = useApiMutation({
     mutationFn: () =>
@@ -39,6 +50,7 @@ const AccessCheck = () => {
 
   const evaluate = () => {
     if (!selectedUser || !selectedAction || !selectedResourceType) return;
+    if (evaluationReady !== "ready") return;
     checkMutation.mutate();
   };
 
@@ -62,7 +74,11 @@ const AccessCheck = () => {
               onValueChange={setSelectedUser}
               placeholder={t("accessControl.accessCheck.subjectPlaceholder")}
               triggerClassName="h-9 text-sm"
+              disabled={usersRead !== "ready"}
             />
+            {usersRead !== "ready" && (
+              <AccessDependencyValue state={usersRead} hint={subjectUnavailableHint} />
+            )}
           </FormField>
           <FormSelect
             label={t("accessControl.accessCheck.actionLabel")}
@@ -97,7 +113,7 @@ const AccessCheck = () => {
           <Button
             className="w-full"
             onClick={evaluate}
-            disabled={!selectedUser || !selectedAction || !selectedResourceType || checkMutation.isPending}
+            disabled={!selectedUser || !selectedAction || !selectedResourceType || checkMutation.isPending || evaluationReady !== "ready"}
           >
             {checkMutation.isPending ? (
               <Loader2 className="animate-spin" />
@@ -107,6 +123,11 @@ const AccessCheck = () => {
               </>
             )}
           </Button>
+          {evaluationReady === "unavailable" && (
+            <p role="alert" className="text-xs text-muted-foreground">
+              {usersRead === "unavailable" ? subjectUnavailableHint : evaluationUnavailableHint}
+            </p>
+          )}
         </SurfaceCardContent>
       </SurfaceCard>
 

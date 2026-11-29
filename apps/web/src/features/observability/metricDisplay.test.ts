@@ -46,6 +46,8 @@ function latest(value: string, valueType: string): LatestMetricItem {
       },
     },
     error: null,
+    observed_at: null,
+    expires_at: null,
   };
 }
 

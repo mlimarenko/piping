@@ -18,7 +18,11 @@
     "allow-show-app-menu",
     "allow-change-service-address",
     "allow-open-detached-window",
+    "allow-connection-monitors",
     "allow-open-external-url",
-    "allow-open-app-uri"
+    "allow-open-app-uri",
+    "allow-open-port-forward",
+    "allow-close-port-forward",
+    "allow-list-port-forwards"
   ]
 }

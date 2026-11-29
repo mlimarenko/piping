@@ -24,7 +24,9 @@ describe("projectWorkspaceTargets", () => {
     expect(groups[0]).toMatchObject({ id: "a", lat: 0, lng: 0 });
     expect(groups[0]?.sites.map(entry => entry.id)).toEqual(["a", "b"]);
     expect(groups[0]?.targets.map(entry => entry.id)).toEqual(["target-a", "target-b"]);
-    expect(groupWorkspaceLocations([...located].reverse())).toEqual(groups);
+    const reversed = groupWorkspaceLocations([...located].reverse());
+    expect(reversed.map(({ id, sites: entries }) => ({ id, sites: entries }))).toEqual(groups.map(({ id, sites: entries }) => ({ id, sites: entries })));
+    expect(reversed[0]?.targets.map(entry => entry.id)).toEqual(["target-b", "target-a"]);
     expect(located).toHaveLength(4);
   });
 
@@ -36,6 +38,16 @@ describe("projectWorkspaceTargets", () => {
     expect(groupId(first)).toBe("a");
     expect(groupId(second)).toBe(groupId(first));
     expect(groupId([...second].reverse())).toBe(groupId(first));
+  });
+
+  it("preserves interleaved ranked targets within co-located sites and unplaced targets", () => {
+    const sites = [site("a", "0", "0"), site("z", "0", "0")];
+    const entries = [target("z-first", "z"), target("unplaced-first"), target("a-second", "a"), target("z-third", "z"), target("unplaced-last", "missing")];
+    const { located, unplaced } = projectWorkspaceTargets(entries, sites);
+    const [group] = groupWorkspaceLocations(located);
+    expect(group?.id).toBe("a");
+    expect(group?.targets.map(entry => entry.id)).toEqual(["z-first", "a-second", "z-third"]);
+    expect(unplaced.map(({ target: entry }) => entry.id)).toEqual(["unplaced-first", "unplaced-last"]);
   });
 
   it("keeps Amsterdam and Frankfurt at their own actual coordinates", () => {

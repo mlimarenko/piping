@@ -7,8 +7,8 @@ mod common;
 use std::{path::Path, sync::Arc, time::Duration};
 
 use axum::{Router, http::StatusCode};
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
-use piping_backend::contexts::inventory::application::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::inventory::application::{
     BackupService, FullBackupImportAction, FullBackupImportRequest, FullBackupImportRules,
     FullBackupSelection,
 };
@@ -258,7 +258,7 @@ fn public_openapi_validates_real_termination_write_boundaries() -> TestResult {
 #[test]
 fn identifier_parser_and_serialization_preserve_signed_i64_without_browser_rounding() -> TestResult
 {
-    use piping_backend::contexts::inventory::domain::vpn::l2vpn::{L2Vpn, parse_identifier};
+    use piping_inventory_domain::inventory::domain::vpn::l2vpn::{L2Vpn, parse_identifier};
     for number in [i64::MIN, -1, 0, 9_007_199_254_740_993, i64::MAX] {
         let text = number.to_string();
         assert_eq!(parse_identifier(&text)?, number);
@@ -424,7 +424,7 @@ async fn native() -> TestResult<Native> {
     let selection = ExclusiveSelection::from_env()?;
     let pool = selection.empty_pool().await?;
     // Even the settings/cipher bootstrap is after the one fail-closed guard.
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = selection.database;
     settings.redis.url = selection.redis;
     settings.security.allow_weak_dev_secrets = true;
@@ -1017,7 +1017,7 @@ async fn object_and_reference_permissions(
     vct: &str,
     vpn: &str,
     term_path: &str,
-    vc: Uuid,
+    _vc: Uuid,
     interface: Uuid,
 ) -> TestResult {
     let saved: Value =
@@ -1034,6 +1034,9 @@ async fn object_and_reference_permissions(
         .execute(&n.pool)
         .await?;
     invalidate(&mut n.redis).await?;
+    // A changed parent reference must be readable; an unchanged one needs no new
+    // read. The stage below therefore attaches a second real virtual circuit.
+    let second_parent = virtual_circuit(&n.pool).await?;
     let result: TestResult = async {
         for path in paths {
             call(&n.app, Some(&n.cookie), "GET", path, None, StatusCode::OK).await?;
@@ -1047,7 +1050,24 @@ async fn object_and_reference_permissions(
             )
             .await?;
         }
-        for collection in [VCTS, VPNS, TERMS] {
+        // The VCT collection applies the caller's typed row predicate: an
+        // object-scoped grant is a positive filtered read, not a collection-wide
+        // veto. Only the granted termination appears; the other collections keep
+        // their collection-level requirement.
+        let page = call(&n.app, Some(&n.cookie), "GET", VCTS, None, StatusCode::OK).await?;
+        assert_eq!(
+            page["total"],
+            json!(1),
+            "only the granted termination is listed: {page}"
+        );
+        let items = page["items"].as_array().cloned().unwrap_or_default();
+        assert_eq!(items.len(), 1, "one filtered item: {page}");
+        assert_eq!(
+            items[0]["id"],
+            json!(vct.rsplit('/').next().ok_or("vct id")?),
+            "the filtered page carries the granted row"
+        );
+        for collection in [VPNS, TERMS] {
             call(
                 &n.app,
                 Some(&n.cookie),
@@ -1062,7 +1082,7 @@ async fn object_and_reference_permissions(
             (
                 "virtual circuit parent",
                 vct,
-                json!({"virtual_circuit_id":vc}),
+                json!({"virtual_circuit_id":second_parent}),
             ),
             (
                 "virtual circuit interface",
@@ -1586,39 +1606,103 @@ async fn conditional_reference_attributes(
     term_path: &str,
     interface: Uuid,
 ) -> TestResult {
-    let policy = Uuid::now_v7();
-    // Deny only READ of this persisted virtual Interface. Child UPDATE remains
-    // allowed, so a 403 must come from supplied-reference authorization.
+    let vct_id = Uuid::parse_str(vct.rsplit('/').next().ok_or("vct path")?)?;
+    let original_interface: Uuid = sqlx::query_scalar(
+        "SELECT interface_id FROM circuits_virtualcircuittermination WHERE id=$1",
+    )
+    .bind(vct_id)
+    .fetch_one(&n.pool)
+    .await?;
+    // The VCT payload attaches the same persisted interface. `dcim.interface`
+    // declares no typed attribute keys, so this writer's reference projection is
+    // the persisted identity; the denial is expressed on that identity instead of
+    // an unsupported `type` facet. Child UPDATE stays allowed.
+    let attached = Uuid::now_v7();
     sqlx::query("INSERT INTO rbac_policy(id,name,effect,actions,resource_types,constraints,subjects,resources,enabled) SELECT $1,$2,'deny',$3,$4,$5,subjects,$6,true FROM rbac_policy WHERE name='test-admin-policy'")
-        .bind(policy).bind(policy.to_string()).bind(json!([Action::Read])).bind(json!([ResourceType::Inventory])).bind(json!({"attributes":{"object_type":"dcim.interface","type":"virtual"}})).bind(json!([format!("inventory:{interface}")])).execute(&n.pool).await?;
+        .bind(attached).bind(attached.to_string()).bind(json!([Action::Read])).bind(json!([ResourceType::Inventory])).bind(json!({"attributes":{"object_type":"dcim.interface"}})).bind(json!([format!("inventory:{interface}")])).execute(&n.pool).await?;
+    // The L2VPN endpoint keeps its conditional-attribute fixture unchanged. It is
+    // installed only for that stage: an attribute constraint on an undeclared
+    // interface key is unrepresentable for this class's label scope, so leaving it
+    // in place during a VCT request would refuse the request before the writer
+    // decides the reference.
+    let typed = Uuid::now_v7();
     invalidate(&mut n.redis).await?;
     let result: TestResult = async {
-        for (stage, path, body) in [
-            (
-                "virtual circuit interface",
-                vct,
-                json!({"interface_id":interface}),
-            ),
-            (
-                "L2VPN endpoint",
-                term_path,
-                json!({"assigned_object":endpoint("dcim.interface",interface)}),
-            ),
-        ] {
-            eprintln!("termination conditional reference check: {stage}");
-            call(
-                &n.app,
-                Some(&n.cookie),
-                "PATCH",
-                path,
-                Some(body),
-                StatusCode::FORBIDDEN,
-            )
+        eprintln!("termination conditional reference check: virtual circuit interface");
+        call(
+            &n.app,
+            Some(&n.cookie),
+            "PATCH",
+            vct,
+            Some(json!({"interface_id":interface})),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        // The refused VCT attachment changed no stored reference.
+        let stored: Uuid = sqlx::query_scalar(
+            "SELECT interface_id FROM circuits_virtualcircuittermination WHERE id=$1",
+        )
+        .bind(vct_id)
+        .fetch_one(&n.pool)
+        .await?;
+        assert_eq!(
+            stored, original_interface,
+            "a denied reference must not be attached"
+        );
+        // Narrow allow control: once the object-scoped deny no longer covers the
+        // interface, the same changed reference is accepted and the stored
+        // reference moves; the original reference is restored for the rest of the
+        // graph scenario.
+        sqlx::query("DELETE FROM rbac_policy WHERE id=$1")
+            .bind(attached)
+            .execute(&n.pool)
             .await?;
-        }
+        invalidate(&mut n.redis).await?;
+        call(
+            &n.app,
+            Some(&n.cookie),
+            "PATCH",
+            vct,
+            Some(json!({"interface_id":interface})),
+            StatusCode::OK,
+        )
+        .await?;
+        let attached_store: Uuid = sqlx::query_scalar(
+            "SELECT interface_id FROM circuits_virtualcircuittermination WHERE id=$1",
+        )
+        .bind(vct_id)
+        .fetch_one(&n.pool)
+        .await?;
+        assert_eq!(
+            attached_store, interface,
+            "an allowed reference change is stored"
+        );
+        call(
+            &n.app,
+            Some(&n.cookie),
+            "PATCH",
+            vct,
+            Some(json!({"interface_id":original_interface})),
+            StatusCode::OK,
+        )
+        .await?;
+
+        sqlx::query("INSERT INTO rbac_policy(id,name,effect,actions,resource_types,constraints,subjects,resources,enabled) SELECT $1,$2,'deny',$3,$4,$5,subjects,$6,true FROM rbac_policy WHERE name='test-admin-policy'")
+            .bind(typed).bind(typed.to_string()).bind(json!([Action::Read])).bind(json!([ResourceType::Inventory])).bind(json!({"attributes":{"object_type":"dcim.interface","type":"virtual"}})).bind(json!([format!("inventory:{interface}")])).execute(&n.pool).await?;
+        invalidate(&mut n.redis).await?;
+        eprintln!("termination conditional reference check: L2VPN endpoint");
+        call(
+            &n.app,
+            Some(&n.cookie),
+            "PATCH",
+            term_path,
+            Some(json!({"assigned_object":endpoint("dcim.interface",interface)})),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
         sqlx::query("UPDATE rbac_policy SET constraints=$1 WHERE id=$2")
             .bind(json!({"attributes":{"object_type":"dcim.interface","type":"bridge"}}))
-            .bind(policy)
+            .bind(typed)
             .execute(&n.pool)
             .await?;
         invalidate(&mut n.redis).await?;
@@ -1635,10 +1719,12 @@ async fn conditional_reference_attributes(
         Ok(())
     }
     .await;
-    sqlx::query("DELETE FROM rbac_policy WHERE id=$1")
-        .bind(policy)
-        .execute(&n.pool)
-        .await?;
+    for policy in [typed, attached] {
+        sqlx::query("DELETE FROM rbac_policy WHERE id=$1")
+            .bind(policy)
+            .execute(&n.pool)
+            .await?;
+    }
     invalidate(&mut n.redis).await?;
     result
 }
@@ -2043,7 +2129,10 @@ async fn selective_restore_reparented_termination_preserves_only_final_live_secr
             .await
             .expect_err("later endpoint FK must block restore");
         assert!(
-            matches!(error, piping_backend::errors::AppError::DeleteBlocked(_)),
+            matches!(
+                error,
+                piping_inventory_domain::errors::AppError::DeleteBlocked(_)
+            ),
             "restore must retain canonical blocker classification"
         );
         assert!(

@@ -5,8 +5,8 @@ mod common;
 
 use axum::{Router, http::StatusCode};
 use common::{TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, login_and_get_cookie, request_with_auth};
-use piping_backend::contexts::access_control::application::CreateUserApiTokenInput;
-use piping_backend::contexts::access_control::domain::{Action, ResourceType, UserApiTokenScope};
+use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType, UserApiTokenScope};
 use serde_json::{Value, json};
 use uuid::Uuid;
 

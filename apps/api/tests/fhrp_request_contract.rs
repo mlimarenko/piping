@@ -2,8 +2,8 @@
 
 use piping_backend::api::openapi::ApiDoc;
 use piping_backend::api::rest::routes::inventory::BulkCreateRequest;
-use piping_backend::contexts::inventory::domain::ipam::fhrp_group::FhrpGroupRequest;
-use piping_backend::contexts::secrets::application::SecretFieldIntent;
+use piping_inventory_domain::inventory::domain::ipam::fhrp_group::FhrpGroupRequest;
+use piping_inventory_domain::secrets::application::SecretFieldIntent;
 use serde_json::{Value, json};
 use utoipa::OpenApi;
 

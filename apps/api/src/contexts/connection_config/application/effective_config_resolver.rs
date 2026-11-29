@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::contexts::connection_config::domain::record::is_unset_sentinel;
 use crate::contexts::connection_config::domain::{
     ConnConfAssignment, ConnConfProtocol, ConnConfRecord, ConnConfScope, ConnConfSource,
     EffectiveConnConfig,
@@ -301,14 +302,6 @@ fn merge_value_annotated(
     clear_attribution_subtree(current_path, attribution);
     *target = incoming.clone();
     assign_attribution_tree(current_path, incoming, source, attribution);
-}
-
-/// True iff `value` is the typed clear sentinel `{"unset": true}` (and nothing
-/// else): a single-key object `unset` = JSON `true`.
-fn is_unset_sentinel(value: &Value) -> bool {
-    value
-        .as_object()
-        .is_some_and(|map| map.len() == 1 && map.get("unset") == Some(&Value::Bool(true)))
 }
 
 fn join_path(base: &str, segment: &str) -> String {

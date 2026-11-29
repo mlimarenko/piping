@@ -1,4 +1,6 @@
 import { DEFAULT_UI_SCALE, sanitizeUiScale } from "@/shared/ui-scale";
+import { INVENTORY_ORDERING_SETTING, normalizeInventoryOrdering } from "./inventoryOrdering";
+import { DEFAULT_TREE_CONFIG, normalizeTreeConfig } from "./treeConfig";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type LanguageCode = "en" | "ru";
@@ -23,9 +25,89 @@ export type SettingControl = "select" | "text" | "boolean" | "number" | "json";
 export type SettingVisibility = "all" | "admin";
 export type ConnectionOpenInNewTabProtocol = "ssh" | "rdp" | "vnc";
 
+/** How a compact Connections surface presents a target's monitoring. */
+export type MonitoringPresentation = "profile" | "availability";
+
+export const CONNECTIONS_MONITORING_PRESENTATION_SETTING = "connections.monitoring.presentation";
+export const CONNECTIONS_MONITORING_SHOW_NO_DATA_SETTING = "connections.monitoring.show_no_data";
+export const CONNECTIONS_MONITORING_SUMMARY_METRICS_SETTING = "connections.monitoring.summary_metrics";
+export interface MonitoringSummaryMetric { metric_query_id: string; label: string }
+
+export function normalizeMonitoringSummaryMetrics(value: unknown): MonitoringSummaryMetric[] | null {
+  if (!Array.isArray(value)) return null;
+  const seen = new Set<string>();
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.metric_query_id !== "string" || typeof item.label !== "string") return [];
+    const metric_query_id = item.metric_query_id.trim();
+    const label = item.label.trim();
+    if (!metric_query_id || !label || seen.has(metric_query_id)) return [];
+    seen.add(metric_query_id);
+    return [{ metric_query_id, label }];
+  });
+}
+export const DEFAULT_MONITORING_PRESENTATION: MonitoringPresentation = "profile";
+export const DEFAULT_MONITORING_SHOW_NO_DATA = true;
+
+export function normalizeMonitoringPresentation(value: unknown): MonitoringPresentation {
+  if (value === "availability" || value === "profile") return value;
+  if (isRecord(value) && "value" in value) return normalizeMonitoringPresentation(value.value);
+  return DEFAULT_MONITORING_PRESENTATION;
+}
+
+/**
+ * `show_no_data` defaults to true so an unset or malformed value preserves the
+ * current presentation. Only an explicit false hides no-value metric labels.
+ */
+export function normalizeMonitoringShowNoData(value: unknown): boolean {
+  if (value === undefined || value === null) return DEFAULT_MONITORING_SHOW_NO_DATA;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["true", "1", "yes", "on"].includes(normalized)) return true;
+    if (["false", "0", "no", "off"].includes(normalized)) return false;
+    return DEFAULT_MONITORING_SHOW_NO_DATA;
+  }
+  if (isRecord(value)) {
+    if ("value" in value) return normalizeMonitoringShowNoData(value.value);
+    if ("enabled" in value) return normalizeMonitoringShowNoData(value.enabled);
+  }
+  return DEFAULT_MONITORING_SHOW_NO_DATA;
+}
+
 export interface ConnectionsOpenInNewTabSettingValue {
   enabled: boolean;
   protocols: Record<ConnectionOpenInNewTabProtocol, boolean>;
+}
+
+export interface ConnectionWindowLayout {
+  rows: number;
+  columns: number;
+}
+
+export interface ConnectionWindowDeviceSetting {
+  layout: ConnectionWindowLayout;
+  monitorId: string | null;
+  x: number | null;
+  y: number | null;
+}
+
+export const DEFAULT_CONNECTION_WINDOW_DEVICE: ConnectionWindowDeviceSetting = {
+  layout: { rows: 1, columns: 1 }, monitorId: null, x: null, y: null,
+};
+
+export function normalizeConnectionWindowDevice(value: unknown): ConnectionWindowDeviceSetting {
+  if (!isRecord(value)) return DEFAULT_CONNECTION_WINDOW_DEVICE;
+  const layout = isRecord(value.layout) ? value.layout : {};
+  const validLayout = (layout.rows === 1 && layout.columns === 1)
+    || (layout.rows === 2 && layout.columns === 3)
+    || (layout.rows === 3 && layout.columns === 2);
+  const coordinate = (input: unknown) => typeof input === "number" && Number.isInteger(input)
+    && Math.abs(input) <= 32768 ? input : null;
+  return {
+    layout: validLayout ? { rows: layout.rows as number, columns: layout.columns as number } : { rows: 1, columns: 1 },
+    monitorId: typeof value.monitorId === "string" && value.monitorId.length <= 256 && value.monitorId.length > 0 ? value.monitorId : null,
+    x: coordinate(value.x), y: coordinate(value.y),
+  };
 }
 
 export interface SettingDefinition<T = unknown> {
@@ -39,7 +121,10 @@ export interface SettingDefinition<T = unknown> {
   normalize: (value: unknown) => T;
   control: SettingControl;
   visibility?: SettingVisibility;
+  /** State edited by its owning interface, rather than in the settings catalog. */
+  internal?: boolean;
   options?: readonly { value: unknown; labelKey: string }[];
+  placeholderKey?: string;
 }
 
 export const TABLE_PAGE_SIZE_OPTIONS = [50, 100, 250, 500, 1000] as const;
@@ -314,7 +399,49 @@ export function normalizeConfigContextFormat(value: unknown): ConfigContextForma
   return DEFAULT_CONFIG_CONTEXT_FORMAT;
 }
 
+/**
+ * Page-local definition of the assistant provider API key.
+ *
+ * The control is rendered by the assistant settings section against the secret
+ * store, not by the generic server-settings catalog, so this definition is
+ * deliberately kept out of `SERVER_SETTING_DEFINITIONS`. It still belongs to the
+ * settings metadata owner: its title and description are static labels and are
+ * safe to search, while the value, its default and the secret target never enter
+ * metadata. The row keeps the catalog's `?setting=` reveal destination.
+ */
+export const ASSISTANT_API_KEY_DEFINITION: SettingDefinition<string> = {
+  key: "assistant.instance.api_key",
+  titleKey: "settingsRegistry.assistantApiKey.title",
+  descriptionKey: "settingsRegistry.assistantApiKey.description",
+  category: "assistant",
+  persistence: "server",
+  cachePolicy: "none",
+  defaultValue: "",
+  normalize: (value) => (typeof value === "string" ? value : ""),
+  control: "text",
+  visibility: "admin",
+};
+
+/**
+ * Settings rendered by a page owner rather than the generic catalog. They keep
+ * the catalog's reveal destination and are searchable by their static labels.
+ */
+export const PAGE_LOCAL_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
+  ASSISTANT_API_KEY_DEFINITION,
+];
+
 export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
+  {
+    key: INVENTORY_ORDERING_SETTING,
+    titleKey: "settingsRegistry.inventoryOrdering.title",
+    descriptionKey: "settingsRegistry.inventoryOrdering.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: { contexts: {} },
+    normalize: normalizeInventoryOrdering,
+    control: "json",
+  },
   {
     key: "app.theme",
     titleKey: "settingsRegistry.appTheme.title",
@@ -384,6 +511,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "table.column_visibility",
+    internal: true,
     titleKey: "settingsRegistry.tableColumnVisibility.title",
     descriptionKey: "settingsRegistry.tableColumnVisibility.description",
     category: "data",
@@ -416,28 +544,13 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     category: "connections",
     persistence: "server",
     cachePolicy: "none",
-    defaultValue: {
-      mode: "auto",
-      order: ["site", "tenant", "role"],
-      includeUnknown: true,
-      quickAccess: {
-        enabled: true,
-        protocols: ["ssh", "playbook"],
-      },
-    },
-    normalize: identityJson({
-      mode: "auto",
-      order: ["site", "tenant", "role"],
-      includeUnknown: true,
-      quickAccess: {
-        enabled: true,
-        protocols: ["ssh", "playbook"],
-      },
-    }),
+    defaultValue: DEFAULT_TREE_CONFIG,
+    normalize: normalizeTreeConfig,
     control: "json",
   },
   {
     key: "connections.tree.collapsed",
+    internal: true,
     titleKey: "settingsRegistry.treeCollapsed.title",
     descriptionKey: "settingsRegistry.treeCollapsed.description",
     category: "connections",
@@ -459,7 +572,70 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     control: "json",
   },
   {
+    key: CONNECTIONS_MONITORING_SUMMARY_METRICS_SETTING,
+    titleKey: "settingsRegistry.monitoringSummaryMetrics.title",
+    descriptionKey: "settingsRegistry.monitoringSummaryMetrics.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: null,
+    normalize: normalizeMonitoringSummaryMetrics,
+    control: "json",
+    visibility: "admin",
+  },
+  {
+    key: CONNECTIONS_MONITORING_PRESENTATION_SETTING,
+    titleKey: "settingsRegistry.monitoringPresentation.title",
+    descriptionKey: "settingsRegistry.monitoringPresentation.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: DEFAULT_MONITORING_PRESENTATION,
+    normalize: normalizeMonitoringPresentation,
+    control: "select",
+    visibility: "admin",
+    options: [
+      { value: "profile", labelKey: "settingsRegistry.monitoringPresentation.profile" },
+      { value: "availability", labelKey: "settingsRegistry.monitoringPresentation.availability" },
+    ],
+  },
+  {
+    key: CONNECTIONS_MONITORING_SHOW_NO_DATA_SETTING,
+    titleKey: "settingsRegistry.monitoringShowNoData.title",
+    descriptionKey: "settingsRegistry.monitoringShowNoData.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: DEFAULT_MONITORING_SHOW_NO_DATA,
+    normalize: normalizeMonitoringShowNoData,
+    control: "boolean",
+    visibility: "admin",
+  },
+  {
+    key: "connections.window.width",
+    titleKey: "settingsRegistry.connectionWindowWidth.title",
+    descriptionKey: "settingsRegistry.connectionWindowWidth.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: 1280,
+    normalize: boundedInteger(1280, 480, 7680),
+    control: "number",
+  },
+  {
+    key: "connections.window.height",
+    titleKey: "settingsRegistry.connectionWindowHeight.title",
+    descriptionKey: "settingsRegistry.connectionWindowHeight.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: 800,
+    normalize: boundedInteger(800, 320, 4320),
+    control: "number",
+  },
+  {
     key: "connections.workspace.filters",
+    internal: true,
     titleKey: "settingsRegistry.workspaceFilters.title",
     descriptionKey: "settingsRegistry.workspaceFilters.description",
     category: "workspace",
@@ -471,6 +647,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "connections.workspace.panel",
+    internal: true,
     titleKey: "settingsRegistry.workspacePanel.title",
     descriptionKey: "settingsRegistry.workspacePanel.description",
     category: "workspace",
@@ -482,6 +659,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "connections.workspace.playbook_tabs",
+    internal: true,
     titleKey: "settingsRegistry.workspacePlaybookTabs.title",
     descriptionKey: "settingsRegistry.workspacePlaybookTabs.description",
     category: "workspace",
@@ -493,6 +671,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "connections.workspace.playbooks_dock",
+    internal: true,
     titleKey: "settingsRegistry.workspacePlaybooksDock.title",
     descriptionKey: "settingsRegistry.workspacePlaybooksDock.description",
     category: "workspace",
@@ -504,6 +683,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "automation.runs.detail_width",
+    internal: true,
     titleKey: "settingsRegistry.automationRunsDetailWidth.title",
     descriptionKey: "settingsRegistry.automationRunsDetailWidth.description",
     category: "workspace",
@@ -532,10 +712,11 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     category: "assistant",
     persistence: "server",
     cachePolicy: "none",
-    defaultValue: "openrouter",
+    defaultValue: "",
     normalize: normalizeStringSetting,
     control: "select",
     visibility: "admin",
+    placeholderKey: "settingsRegistry.assistantProvider.placeholder",
     options: [
       { value: "openrouter", labelKey: "settingsRegistry.assistantProviders.openrouter" },
       { value: "litellm", labelKey: "settingsRegistry.assistantProviders.litellm" },
@@ -603,6 +784,7 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "assistant.window",
+    internal: true,
     titleKey: "settingsRegistry.assistantWindow.title",
     descriptionKey: "settingsRegistry.assistantWindow.description",
     category: "assistant",
@@ -616,7 +798,16 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
 
 export const LOCAL_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   {
+    key: "connections.window.device",
+    titleKey: "settingsRegistry.connectionWindowDevice.title",
+    descriptionKey: "settingsRegistry.connectionWindowDevice.description",
+    category: "connections", persistence: "browser", cachePolicy: "none",
+    defaultValue: DEFAULT_CONNECTION_WINDOW_DEVICE,
+    normalize: normalizeConnectionWindowDevice, control: "json",
+  },
+  {
     key: "connections.sshFileBrowser",
+    internal: true,
     titleKey: "settingsRegistry.sshFileBrowser.title",
     descriptionKey: "settingsRegistry.sshFileBrowser.description",
     category: "connections",
@@ -628,6 +819,7 @@ export const LOCAL_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
   },
   {
     key: "connections.workspace.sessionTabs",
+    internal: true,
     titleKey: "settingsRegistry.sessionTabs.title",
     descriptionKey: "settingsRegistry.sessionTabs.description",
     category: "workspace",

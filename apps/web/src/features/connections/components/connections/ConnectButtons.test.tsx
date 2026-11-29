@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import "@/shared/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,7 +19,10 @@ const useConnectionLaunchOptionsMock = vi.fn<
 >();
 
 vi.mock("@/features/connections/hooks", () => ({
-  useConnectionLaunchOptions: (hostId: string) => useConnectionLaunchOptionsMock(hostId),
+  useConnectionLaunchOptions: (hostId: string) => {
+    const result = useConnectionLaunchOptionsMock(hostId);
+    return { ...result, refetch: result.refetch ?? (() => Promise.resolve({ data: result.data, isError: false })) };
+  },
 }));
 
 // These tests exercise launch behaviour for a user who can connect; grant
@@ -99,6 +102,18 @@ describe("ConnectButtons", () => {
     render(<ConnectButtons host={host} onConnect={vi.fn()} />);
 
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("prompts for an incomplete shared SSH account rather than launching it", () => {
+    const onConnect = vi.fn();
+    const onOpenAdHoc = vi.fn();
+    useConnectionLaunchOptionsMock.mockReturnValue({ data: { hostId: host.id, protocols: [{
+      protocol: "ssh", render: "buttons", accounts: [{ entryId: "config:connconf:ssh:0", kind: "shared", label: "Shared", username: "root", source: {}, isDefault: false, requiresInput: true }],
+    }] }, dataUpdatedAt: Date.now(), isPending: false, isError: false });
+    render(<ConnectButtons host={host} onConnect={onConnect} onOpenAdHoc={onOpenAdHoc} />);
+    fireEvent.click(screen.getByRole("button", { name: "SSH Shared" }));
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(onOpenAdHoc).toHaveBeenCalledWith(expect.objectContaining({ protocol: "ssh", account: expect.objectContaining({ entryId: "config:connconf:ssh:0", username: "root" }) }));
   });
 
   it("opens the ad-hoc credentials dialog (fill-in) when a shared RDP account still requires input", () => {
@@ -201,7 +216,7 @@ describe("ConnectButtons", () => {
     expect(onConnect).toHaveBeenCalledWith(host, "ssh", "ssh-entry", undefined);
   });
 
-  it("renders shared accounts as direct buttons and personal accounts in a caret dropdown", () => {
+  it("renders the personal default as primary and retains the shared account in alternatives", async () => {
     const onConnect = vi.fn();
     useConnectionLaunchOptionsMock.mockReturnValue({
       data: {
@@ -240,17 +255,14 @@ describe("ConnectButtons", () => {
 
     render(<ConnectButtons host={host} onConnect={onConnect} />);
 
-    // Shared account is a direct button…
-    const sharedButton = screen.getByRole("button", { name: /^SSH root$/i });
-    fireEvent.click(sharedButton);
-    expect(onConnect).toHaveBeenCalledWith(host, "ssh", "config:connconf:ssh:0", "root");
-
-    // …the personal account is not a direct button; it lives behind the caret.
-    expect(screen.queryByRole("button", { name: /^me$/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Personal/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^SSH me$/i }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledExactlyOnceWith(host, "ssh", "user:connconf:ssh:0:me", "ops"));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Other connection options" }), { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByRole("menuitem", { name: /root/i }));
+    expect(onConnect).toHaveBeenLastCalledWith(host, "ssh", "config:connconf:ssh:0", "root");
   });
 
-  it("launches the configured RDP server action through the default personal credential set", () => {
+  it("launches the configured RDP server action through the default personal credential set", async () => {
     const onConnect = vi.fn();
     useConnectionLaunchOptionsMock.mockReturnValue({
       data: {
@@ -297,23 +309,24 @@ describe("ConnectButtons", () => {
 
     render(<ConnectButtons host={host} onConnect={onConnect} />);
 
-    expect(screen.queryByRole("button", { name: /GRAD/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /OPS/i })).not.toBeInTheDocument();
-    const button = screen.getByRole("button", { name: /Сервер — RDP/i });
+    const button = screen.getByRole("button", { name: /RDP GRAD/i });
     expect(button).toBeEnabled();
-    expect(button).toHaveAttribute("title", expect.stringContaining("m.limarenko@grad.net"));
+    expect(button).not.toHaveAttribute("title");
+    fireEvent.focus(button);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("m.limarenko@grad.net");
 
     fireEvent.click(button);
 
-    expect(onConnect).toHaveBeenCalledWith(
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(
       host,
       "rdp",
       "user:connconf:rdp:0:grad",
       "m.limarenko@grad.net",
-    );
+    ));
   });
 
-  it("keeps launch-ready shared RDP credentials instead of replacing them with personal credentials", () => {
+  it("prefers the saved personal RDP default while keeping ready shared credentials available", async () => {
     const onConnect = vi.fn();
     useConnectionLaunchOptionsMock.mockReturnValue({
       data: {
@@ -352,20 +365,24 @@ describe("ConnectButtons", () => {
 
     render(<ConnectButtons host={host} onConnect={onConnect} />);
 
-    expect(screen.queryByRole("button", { name: /GRAD/i })).not.toBeInTheDocument();
-    const button = screen.getByRole("button", { name: /Сервер — RDP/i });
+    const button = screen.getByRole("button", { name: /RDP GRAD/i });
     expect(button).toBeEnabled();
-    expect(button).toHaveAttribute("title", expect.stringContaining("leader"));
-    expect(button).not.toHaveAttribute("title", expect.stringContaining("m.limarenko"));
+    expect(button).not.toHaveAttribute("title");
+    fireEvent.focus(button);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("m.limarenko");
+    expect(screen.getByRole("tooltip")).not.toHaveTextContent("leader");
 
     fireEvent.click(button);
 
-    expect(onConnect).toHaveBeenCalledWith(
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith(
       host,
       "rdp",
-      "config:connconf:rdp:0",
-      "leader",
-    );
+      "user:connconf:rdp:0:grad",
+      "m.limarenko@grad.net",
+    ));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Other connection options" }), { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByRole("menuitem", { name: /Сервер — RDP/i }));
+    expect(onConnect).toHaveBeenLastCalledWith(host, "rdp", "config:connconf:rdp:0", "leader");
   });
 
   it("opens the device console for a non-video family after options load", () => {

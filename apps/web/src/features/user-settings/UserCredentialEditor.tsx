@@ -7,6 +7,7 @@ import { useApiMutation } from "@/shared/api/hooks";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSection from "@/shared/ui-shared/FormSection";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Input } from "@/shared/ui-primitives/input";
@@ -14,11 +15,12 @@ import { Label } from "@/shared/ui-primitives/label";
 import { notify } from "@/shared/lib/notifications";
 import {
   createMyCredential,
+  invalidateMyCredentialQueries,
   listMyCredentials,
   updateMyCredential,
 } from "@/features/user-settings/api";
 import type { CredentialProtocol, PersonalCredential } from "@/shared/api/types";
-import { userSettingsSectionHref } from "./userSettingsRoutes";
+import { accountSettingsSectionHref } from "@/shared/settings/navigation";
 
 const PROTOCOLS: CredentialProtocol[] = ["SSH", "RDP", "VNC"];
 
@@ -63,9 +65,9 @@ function CredentialEditor({ credential }: Readonly<{ credential?: PersonalCreden
   const [submitAttempted, setSubmitAttempted] = useState(false);
   const [baseline] = useState<CredentialForm>(() => credential ? formFromCredential(credential) : emptyCredentialForm);
   const [form, setForm] = useState(baseline);
-  const back = () => { void navigate(userSettingsSectionHref("credentials", location)); };
+  const back = () => { void navigate(accountSettingsSectionHref("credentials", location)); };
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ["user", "credentials"] });
+  const invalidate = () => invalidateMyCredentialQueries(qc);
 
   const createMutation = useApiMutation({
     mutationFn: (body: Omit<PersonalCredential, "id" | "userId">) => createMyCredential(body),
@@ -131,7 +133,7 @@ function CredentialEditor({ credential }: Readonly<{ credential?: PersonalCreden
       error={createMutation.isError || updateMutation.isError ? <p role="alert">{t(credential ? "userSettings.updateFailed" : "userSettings.saveFailed")}</p> : undefined}
     >
       <FormSection contentClassName="flex flex-col gap-4">
-        <div className="grid gap-4 sm:grid-cols-2">
+        <FormGrid className="gap-4 sm:grid-cols-2">
           <FormSelect<CredentialProtocol>
             value={form.protocol}
             onValueChange={(protocol) => setForm({ ...form, protocol })}
@@ -151,9 +153,9 @@ function CredentialEditor({ credential }: Readonly<{ credential?: PersonalCreden
             />
             </FormFieldControl>
           </FormField>
-        </div>
+        </FormGrid>
         {form.protocol !== "VNC" && (
-          <div className={form.protocol === "RDP" ? "grid gap-4 sm:grid-cols-2" : "flex flex-col gap-2"}>
+          <FormGrid className={form.protocol === "RDP" ? "gap-4 sm:grid-cols-2" : "gap-2"}>
             <FormField htmlFor="credential-username" label={t("userSettings.username")}>
               <FormFieldControl>
               <Input
@@ -175,7 +177,7 @@ function CredentialEditor({ credential }: Readonly<{ credential?: PersonalCreden
                 </FormFieldControl>
               </FormField>
             )}
-          </div>
+          </FormGrid>
         )}
         <FormField htmlFor="credential-password" label={t("userSettings.password")}>
           <FormFieldControl>
@@ -228,7 +230,7 @@ export default function UserCredentialEditor() {
     queryKey: ["user", "credentials", "options"],
     queryFn: () => listMyCredentials(),
   });
-  const back = () => { void navigate(userSettingsSectionHref("credentials", location)); };
+  const back = () => { void navigate(accountSettingsSectionHref("credentials", location)); };
   const renderState = (content: ReactNode) => <EntityEditorPage scope="routed"
     title={t(id ? "userSettings.editCredential" : "userSettings.addCredential")}
     description={t("userSettings.credentialWriteOnly")} onBack={back} backLabel={t("back")}

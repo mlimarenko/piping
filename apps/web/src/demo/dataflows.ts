@@ -74,7 +74,7 @@ export function createDemoDataflows(count = 24): Dataflow[] {
   return Array.from({ length: count }, (_, index) => {
     const pattern = patterns[index % patterns.length]!;
     const round = Math.floor(index / patterns.length);
-    const status = pattern.group === DEMO_GROUP_LEGACY ? "disabled" : (["active", "draft", "disabled"] as const)[round % 3]!;
+    const status = (["active", "draft", "disabled"] as const)[round % 3]!;
     const effectiveStatus = pattern.group === DEMO_GROUP_LEGACY ? "disabled" : status;
     const inheritedTags = pattern.group === DEMO_GROUP_EDGE ? [CORE_TAG] : [];
     const directTags = pattern.group === DEMO_GROUP_EDGE ? [CAMPUS_TAG] : pattern.group === DEMO_GROUP_PROD ? [CORE_TAG] : [];

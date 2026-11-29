@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 
 use crate::contexts::config::domain::{InstanceBranding, InstanceBrandingUpdate};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Reads and upserts the org-wide branding singleton (`instance_branding`,
 /// `id = 1`). Mirrors the `auth_oidc_settings` singleton pattern.

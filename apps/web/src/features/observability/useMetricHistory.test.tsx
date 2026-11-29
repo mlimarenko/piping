@@ -1,9 +1,9 @@
-import type { ReactNode } from "react";
-import { renderHook, waitFor } from "@testing-library/react";
+import { useState, type ReactNode } from "react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { MetricHistoryResponse } from "@/features/observability/api";
+import type { MetricHistoryResponse, MonitoringMetricDescriptor } from "@/features/observability/api";
 import {
   mapHistorySeriesToPoints,
   useMetricHistory,
@@ -26,9 +26,16 @@ function historyResponse(points: unknown[]): MetricHistoryResponse {
   };
 }
 
-function wrapper({ children }: { children: ReactNode }) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function Wrapper({ children }: { children: ReactNode }) {
+  const [client] = useState(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }));
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
+
+function metric(query = "up", id = "metric-1"): MonitoringMetricDescriptor {
+  return {
+    metric_query_id: id, name: "metric", query, source_type: "prometheus", query_type: "promql",
+    value_type: "number", options: {}, show_in_list: false, list_render: "auto",
+  };
 }
 
 describe("mapHistorySeriesToPoints", () => {
@@ -82,8 +89,8 @@ describe("useMetricHistory", () => {
     );
 
     const { result } = renderHook(
-      () => useMetricHistory("target-1", "up", { rangeSeconds: 3600, step: 60 }),
-      { wrapper },
+      () => useMetricHistory("target-1", metric(), { rangeSeconds: 3600, step: 60 }),
+      { wrapper: Wrapper },
     );
 
     await waitFor(() => expect(result.current.isPending).toBe(false));
@@ -94,22 +101,43 @@ describe("useMetricHistory", () => {
     ]);
     expect(apiMock.getMetricHistory).toHaveBeenCalledTimes(1);
     const call = apiMock.getMetricHistory.mock.calls[0] ?? [];
-    const [targetId, query, start, end, step] = call as [string, string, number, number, number?];
+    const [targetId, requestedMetric, start, end, step] = call as [string, MonitoringMetricDescriptor, number, number, number?];
     expect(targetId).toBe("target-1");
-    expect(query).toBe("up");
+    expect(requestedMetric).toMatchObject({ query: "up", metric_query_id: "metric-1" });
     expect(step).toBe(60);
     expect(end - start).toBe(3600);
   });
 
   it("does not fetch when disabled or missing identifiers", () => {
     renderHook(
-      () => useMetricHistory("target-1", "up", { rangeSeconds: 3600, enabled: false }),
-      { wrapper },
+      () => useMetricHistory("target-1", metric(), { rangeSeconds: 3600, enabled: false }),
+      { wrapper: Wrapper },
     );
-    renderHook(() => useMetricHistory(undefined, "up", { rangeSeconds: 3600 }), { wrapper });
-    renderHook(() => useMetricHistory("target-1", undefined, { rangeSeconds: 3600 }), { wrapper });
+    renderHook(() => useMetricHistory(undefined, metric(), { rangeSeconds: 3600 }), { wrapper: Wrapper });
+    renderHook(() => useMetricHistory("target-1", undefined, { rangeSeconds: 3600 }), { wrapper: Wrapper });
 
     expect(apiMock.getMetricHistory).not.toHaveBeenCalled();
+  });
+
+  it("does not show another metric's history while a same-text identity is loading", async () => {
+    let resolve!: (response: MetricHistoryResponse) => void;
+    const pending = new Promise<MetricHistoryResponse>((done) => { resolve = done; });
+    apiMock.getMetricHistory.mockResolvedValueOnce(historyResponse([[1700000000, "10"]]))
+      .mockReturnValueOnce(pending);
+    const { result, rerender } = renderHook(
+      ({ descriptor }) => useMetricHistory("target-1", descriptor, { rangeSeconds: 3600 }),
+      { wrapper: Wrapper, initialProps: { descriptor: metric("shared", "metric-first") } },
+    );
+    await waitFor(() => expect(result.current.points[0]?.value).toBe(10));
+    rerender({ descriptor: metric("shared", "metric-second") });
+    expect(result.current.points).toEqual([]);
+    expect(result.current.isPending).toBe(true);
+    await act(async () => {
+      resolve(historyResponse([[1700000000, "90"]]));
+      await pending;
+    });
+    await waitFor(() => expect(result.current.points[0]?.value).toBe(90));
+    expect(apiMock.getMetricHistory.mock.calls[1]?.[1]).toMatchObject({ metric_query_id: "metric-second" });
   });
 });
 
@@ -128,20 +156,20 @@ describe("useMetricHistorySeries", () => {
     );
 
     const { result } = renderHook(
-      () => useMetricHistorySeries("host-9", "rate(node_cpu_seconds_total[5m])"),
-      { wrapper },
+      () => useMetricHistorySeries("host-9", metric("rate(node_cpu_seconds_total[5m])")),
+      { wrapper: Wrapper },
     );
 
     await waitFor(() => expect(result.current.length).toBeGreaterThan(0));
-    const [targetId, query, start, end, step] = apiMock.getMetricHistory.mock.calls[0] as [
+    const [targetId, requestedMetric, start, end, step] = apiMock.getMetricHistory.mock.calls[0] as [
       string,
-      string,
+      MonitoringMetricDescriptor,
       number,
       number,
       number?,
     ];
     expect(targetId).toBe("host-9");
-    expect(query).toBe("rate(node_cpu_seconds_total[5m])");
+    expect(requestedMetric.query).toBe("rate(node_cpu_seconds_total[5m])");
     expect(end - start).toBe(3600);
     expect(step).toBe(60);
     expect(result.current).toEqual([

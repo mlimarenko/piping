@@ -1,6 +1,7 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { EndpointLabel, EndpointSummary, FlowStatus, FlowStatusLine, FlowStatusSummary, FlowTraffic, endpointDisplayName, endpointSummaryText } from "./DataflowConnection";
+import { EndpointLabel, EndpointSummary, FlowStatus, FlowStatusLine, FlowTraffic, FlowTrafficSummary } from "./DataflowConnection";
+import { endpointDisplayName, endpointSummaryText } from "./dataflowEndpoints";
 import type { Dataflow } from "./dataflows-api";
 import { changeAppLanguage } from "@/shared/i18n";
 
@@ -14,18 +15,20 @@ const flow = {
 } satisfies Dataflow;
 
 describe("dataflow connection vocabulary", () => {
-  it("counts effective statuses and keeps zero-count statuses discoverable", () => {
-    const { rerender } = render(<FlowStatusSummary flows={[flow, { ...flow, id: "second" }, { ...flow, id: "draft", status: "active", effective_status: "draft" }]} />);
-    const summary = screen.getByLabelText("Status");
-    expect(within(summary).getAllByRole("term").map(term => term.textContent)).toEqual(["Active", "Draft", "Disabled", "Mixed statuses"]);
-    expect(within(summary).getAllByRole("definition").map(count => count.textContent)).toEqual(["2", "1", "0"]);
-    rerender(<FlowStatusSummary flows={[{ ...flow, status: "active", effective_status: "disabled" }]} />);
-    expect(within(summary).getAllByRole("definition").map(count => count.textContent)).toEqual(["0", "0", "1"]);
+  it("describes distinct traffic in an aggregate without presenting the first flow as the whole edge", () => {
+    const udp = { ...flow, id: "dns", transport: "udp" as const, destination_ports: [53] };
+    const third = { ...flow, id: "ssh", destination_ports: [22] };
+    const { rerender } = render(<FlowTrafficSummary flows={[flow, { ...flow, id: "same", destination_ports: [8443, 443] }, udp]} />);
+    expect(screen.getAllByText("TCP")).toHaveLength(1);
+    expect(screen.getByText("UDP")).toBeInTheDocument();
+    expect(screen.getByText("53")).toBeInTheDocument();
+    rerender(<FlowTrafficSummary flows={[flow, udp, third]} />);
+    expect(screen.getByText("+1 other traffic types")).toBeInTheDocument();
+    expect(screen.queryByText("22")).not.toBeInTheDocument();
   });
 
-  it("uses the actual edge line patterns in the status legend", () => {
+  it("distinguishes flow states by line pattern, not just color", () => {
     render(<>
-      <FlowStatusSummary flows={[]} />
       <svg aria-label="Graph edge samples">
         <FlowStatusLine status="active" d="M 0 0 H 24" markerEnd="url(#arrow)" strokeWidth={3} />
         <FlowStatusLine status="draft" d="M 0 12 H 24" />
@@ -33,18 +36,30 @@ describe("dataflow connection vocabulary", () => {
         <FlowStatusLine status="mixed" d="M 0 36 H 24" />
       </svg>
     </>);
-    const legend = [...screen.getByLabelText("Status").querySelectorAll("path")];
     const edges = [...screen.getByLabelText("Graph edge samples").querySelectorAll("path")];
     expect(edges.map(edge => edge.getAttribute("stroke-dasharray"))).toEqual([null, "2 4", "7 5", "7 3 2 3"]);
-    expect(legend.map(edge => edge.getAttribute("stroke-dasharray"))).toEqual(edges.map(edge => edge.getAttribute("stroke-dasharray")));
     expect(edges[0]).toHaveAttribute("marker-end", "url(#arrow)");
     expect(edges[0]).toHaveAttribute("stroke-width", "3");
   });
 
-  it("bounds a multi-endpoint side to a readable summary with the full list as a title", () => {
+  it("bounds a multi-endpoint side and exposes the full list on focus", () => {
     const sources = [...flow.sources, ...flow.sources.map(endpoint => ({ ...endpoint, object_id: `${endpoint.object_id}-2`, label: "Region B" })), ...flow.sources.map(endpoint => ({ ...endpoint, object_id: `${endpoint.object_id}-3`, label: "Region C" }))];
     render(<EndpointSummary endpoints={sources} />);
-    expect(screen.getByText("Region A +2")).toHaveAttribute("title", "Region A, Region B, Region C");
+    const summary = screen.getByText("Region A +2");
+    expect(summary).not.toHaveAttribute("title");
+    fireEvent.focus(summary);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Region A, Region B, Region C");
+  });
+
+  it("keeps the endpoint list open for a complete touch sequence", () => {
+    const sources = [...flow.sources, ...flow.sources.map(endpoint => ({ ...endpoint, object_id: "other", label: "Region B" }))];
+    render(<EndpointSummary endpoints={sources} />);
+    const summary = screen.getByText("Region A +1");
+    fireEvent.pointerDown(summary, { pointerType: "touch" });
+    fireEvent.focus(summary);
+    fireEvent.pointerUp(summary, { pointerType: "touch" });
+    fireEvent.click(summary);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Region A, Region B");
   });
 
   it("keeps unresolved and global endpoints distinct", () => {

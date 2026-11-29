@@ -38,7 +38,7 @@ import {
   toggleBundle,
 } from "@/features/user-settings/tokenScopes";
 import type { ApiToken } from "@/shared/api/types";
-import { userSettingsSectionHref } from "./userSettingsRoutes";
+import { accountSettingsSectionHref } from "@/shared/settings/navigation";
 
 interface TokenScopeRow {
   id: string;
@@ -92,7 +92,7 @@ export default function UserTokenEditor() {
   const [revealedToken, setRevealedToken] = useState<ApiToken | null>(null);
   const [tokenCopied, setTokenCopied] = useState(false);
 
-  const back = () => { void navigate(userSettingsSectionHref("tokens", location)); };
+  const back = () => { void navigate(accountSettingsSectionHref("tokens", location)); };
 
   const meQuery = useQuery({ queryKey: ["auth", "me"], queryFn: me });
   const tokenScopesQuery = useQuery({

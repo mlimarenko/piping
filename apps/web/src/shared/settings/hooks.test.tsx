@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useSetting } from "./hooks";
 import { writeCachedSettingValue } from "./local-cache";
-import { deleteUserSetting, upsertUserSetting, type EffectiveSettingDto } from "./api";
+import { deleteUserSetting, fetchEffectiveSetting, upsertUserSetting, type EffectiveSettingDto } from "./api";
+import { useTreeConfig } from "./useTreeConfig";
 
 vi.mock("./api", () => ({
   deleteAdminSettingDefault: vi.fn(),
@@ -89,6 +90,73 @@ describe("useSetting", () => {
     vi.useRealTimers();
     vi.clearAllMocks();
     window.localStorage.clear();
+  });
+
+  it.each(["failed", "unset", "inspector"])("distinguishes an effective tree setting read that is %s", async (result) => {
+    const request = deferred<EffectiveSettingDto>();
+    vi.mocked(fetchEffectiveSetting).mockReturnValueOnce(request.promise);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result: hook, unmount } = renderHook(() => useTreeConfig(), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    expect(hook.current.isConfirmed).toBe(false);
+    await act(async () => {
+      if (result === "failed") request.reject(new Error("offline"));
+      else request.resolve(result === "unset"
+        ? { key: "connections.tree.config", source: "unset" }
+        : { key: "connections.tree.config", source: "user", value: { quickAccess: { connectionPlacement: "inspector" } } });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(hook.current.isLoading).toBe(false));
+    expect(hook.current.isConfirmed).toBe(result !== "failed");
+    expect(hook.current.config.quickAccess.connectionPlacement).toBe(result === "inspector" ? "inspector" : "hover");
+    unmount();
+    client.clear();
+  });
+
+  it.each(["write failure", "write success", "reset failure", "reset success"])(
+    "does not apply a previous identity's %s to the current cache",
+    async (scenario) => {
+      const pending = deferred<void>();
+      const reset = scenario.startsWith("reset");
+      if (reset) deleteUserSettingMock.mockReturnValue(pending.promise);
+      else upsertUserSettingMock.mockReturnValue(pending.promise);
+      const { client, writes } = renderSettingHarness({
+        bootstrapCache: true,
+        initialSetting: { key: TEST_SETTING_KEY, value: "old", source: "user", user_value: "old", instance_value: "instance" },
+      });
+      client.setQueryData(["auth", "me"], { id: "old-user" });
+      fireEvent.click(screen.getByRole("button", { name: reset ? "reset" : "set" }));
+      await flushMicrotasks();
+      client.setQueryData(["auth", "me"], { id: "new-user" });
+      const current = { key: TEST_SETTING_KEY, value: "new-user-value", source: "user" as const, user_value: "new-user-value" };
+      act(() => { client.setQueryData(TEST_SETTING_QUERY_KEY, current); });
+      await waitFor(() => expect(window.localStorage.getItem(TEST_SETTING_CACHE_KEY)).toContain("new-user-value"));
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+      await act(async () => {
+        if (scenario.endsWith("failure")) pending.reject(new Error("old request failed"));
+        else pending.resolve();
+        expect(await writes[0]).toBe(false);
+      });
+      expect(client.getQueryData(TEST_SETTING_QUERY_KEY)).toEqual(current);
+      expect(invalidate).not.toHaveBeenCalled();
+      expect(window.localStorage.getItem(TEST_SETTING_CACHE_KEY)).toContain("new-user-value");
+    },
+  );
+
+  it("does not send a queued reset after the setting query was replaced", async () => {
+    const write = deferred<void>();
+    upsertUserSettingMock.mockReturnValue(write.promise);
+    deleteUserSettingMock.mockResolvedValue(undefined);
+    const { client, writes } = renderSettingHarness();
+    fireEvent.click(screen.getByRole("button", { name: "set" }));
+    await flushMicrotasks();
+    fireEvent.click(screen.getByRole("button", { name: "reset" }));
+    client.removeQueries({ queryKey: TEST_SETTING_QUERY_KEY, exact: true });
+    client.setQueryData(TEST_SETTING_QUERY_KEY, { key: TEST_SETTING_KEY, value: "new-user", source: "user" });
+    await act(async () => { write.resolve(); expect(await writes[1]).toBe(false); });
+    expect(deleteUserSettingMock).not.toHaveBeenCalled();
+    expect(client.getQueryData<EffectiveSettingDto>(TEST_SETTING_QUERY_KEY)?.value).toBe("new-user");
   });
 
   it.each([

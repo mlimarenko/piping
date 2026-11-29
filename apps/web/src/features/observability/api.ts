@@ -1,13 +1,15 @@
 import { API_BASE_URL, apiClient, unwrap } from "@/shared/api/client";
 import { collectAllPages } from "@/shared/api/pagination";
 import type { components, paths } from "@/shared/api/schema.gen";
+import type { CoverageState } from "./coverage";
+import { metricKey } from "./metricHelpers";
 
 export type MonitoringScrapeConfig = components["schemas"]["MonitoringScrapeConfig"];
 export type MonitoringMetricDescriptor = components["schemas"]["MonitoringMetricDescriptor"];
 export type ServiceDiscoveryTargetGroup = components["schemas"]["ServiceDiscoveryTargetGroup"];
 export type ServiceDiscoveryHostPreview = components["schemas"]["ServiceDiscoveryHostPreview"];
-export type ServiceDiscoveryPreviewResponse =
-  components["schemas"]["ServiceDiscoveryPreviewResponse"];
+
+export type ServiceDiscoveryPreviewResponse = components["schemas"]["ServiceDiscoveryPreviewResponse"];
 export type ConnectionTargetObservabilityResponse =
   components["schemas"]["ConnectionTargetObservabilityResponse"];
 export type LatestMetricItem = components["schemas"]["LatestMetricItem"];
@@ -18,6 +20,8 @@ export type MetricHistorySeries = components["schemas"]["MetricHistorySeries"];
 export type HostLabelsResponse = components["schemas"]["HostLabelsResponse"];
 export type HostLabelEntry = components["schemas"]["HostLabelEntry"];
 export type HostLabelMetric = components["schemas"]["HostLabelMetric"];
+export type HostMetricSelection = components["schemas"]["HostMetricSelection"];
+export type HostMetricSelectionsResponse = components["schemas"]["HostMetricSelectionsResponse"];
 export type HostAlert = components["schemas"]["HostAlert"];
 export type MonitoringCoverageResponse = components["schemas"]["MonitoringCoverageResponse"];
 
@@ -29,7 +33,17 @@ type ServiceDiscoveryQueryParams = NonNullable<
 
 export type ServiceDiscoveryParams = Pick<
   ServiceDiscoveryQueryParams,
-  "kind" | "group_by" | "search" | "port" | "job" | "with_port" | "limit" | "site_id" | "role_id" | "status"
+  | "kind"
+  | "group_by"
+  | "search"
+  | "port"
+  | "job"
+  | "with_port"
+  | "limit"
+  | "offset"
+  | "site_id"
+  | "role_id"
+  | "status"
 >;
 
 function appendParam(params: URLSearchParams, key: string, value: unknown): void {
@@ -45,7 +59,10 @@ function appendParam(params: URLSearchParams, key: string, value: unknown): void
   params.set(key, JSON.stringify(value));
 }
 
-function discoveryQuery(params?: ServiceDiscoveryParams): string {
+/** Filter params accepted by the collector endpoint; it is never paginated. */
+export type ServiceDiscoveryCollectorParams = Omit<ServiceDiscoveryParams, "limit" | "offset">;
+
+function discoveryQuery(params?: ServiceDiscoveryCollectorParams): string {
   const search = new URLSearchParams();
   appendParam(search, "kind", params?.kind);
   appendParam(search, "group_by", params?.group_by);
@@ -56,7 +73,6 @@ function discoveryQuery(params?: ServiceDiscoveryParams): string {
   appendParam(search, "site_id", params?.site_id);
   appendParam(search, "role_id", params?.role_id);
   appendParam(search, "status", params?.status);
-  appendParam(search, "limit", params?.limit);
   const query = search.toString();
   return query ? `?${query}` : "";
 }
@@ -70,11 +86,10 @@ function absoluteApiUrl(path: string): string {
 export async function getServiceDiscoveryPreview(
   params?: ServiceDiscoveryParams,
 ): Promise<ServiceDiscoveryPreviewResponse> {
-  return unwrap(
-    await apiClient.GET("/api/v1/monitoring/sd/preview", {
-      params: { query: params },
-    }),
-  );
+  const result = await apiClient.GET("/api/v1/monitoring/sd/preview", {
+    params: { query: params },
+  });
+  return unwrap(result);
 }
 
 export async function getConnectionTargetObservability(
@@ -91,18 +106,19 @@ export async function getConnectionTargetObservability(
 }
 
 export async function getLatestMetrics(
-  queries: string[],
+  metrics: MonitoringMetricDescriptor[],
   targetId?: string,
   signal?: AbortSignal,
 ): Promise<LatestMetricsResponse> {
-  const cleanedQueries = queries.filter(Boolean);
-  if (cleanedQueries.length <= LATEST_METRIC_QUERY_BATCH_SIZE) {
-    return getLatestMetricsBatch(cleanedQueries, targetId, signal);
+  const selection = [...new Map(metrics.filter((metric) => metric.query.trim())
+    .map((metric) => [metricKey(metric), metric])).values()];
+  if (selection.length <= LATEST_METRIC_QUERY_BATCH_SIZE) {
+    return getLatestMetricsBatch(selection, targetId, signal);
   }
 
-  const batches: string[][] = [];
-  for (let index = 0; index < cleanedQueries.length; index += LATEST_METRIC_QUERY_BATCH_SIZE) {
-    batches.push(cleanedQueries.slice(index, index + LATEST_METRIC_QUERY_BATCH_SIZE));
+  const batches: MonitoringMetricDescriptor[][] = [];
+  for (let index = 0; index < selection.length; index += LATEST_METRIC_QUERY_BATCH_SIZE) {
+    batches.push(selection.slice(index, index + LATEST_METRIC_QUERY_BATCH_SIZE));
   }
 
   const responses = await Promise.all(
@@ -121,13 +137,17 @@ export async function getLatestMetrics(
 }
 
 async function getLatestMetricsBatch(
-  queries: string[],
+  metrics: MonitoringMetricDescriptor[],
   targetId?: string,
   signal?: AbortSignal,
 ): Promise<LatestMetricsResponse> {
   return unwrap(
     await apiClient.GET("/api/v1/monitoring/latest", {
-      params: { query: { query: queries, target_id: targetId || undefined } },
+      params: { query: {
+        query: metrics.filter((metric) => !metric.metric_query_id).map((metric) => metric.query),
+        metric_query_id: metrics.flatMap((metric) => metric.metric_query_id ? [metric.metric_query_id] : []),
+        target_id: targetId || undefined,
+      } },
       signal,
     }),
   );
@@ -135,14 +155,17 @@ async function getLatestMetricsBatch(
 
 export async function getMetricHistory(
   targetId: string,
-  query: string,
+  metric: MonitoringMetricDescriptor,
   start: number,
   end: number,
   step?: number,
 ): Promise<MetricHistoryResponse> {
   return unwrap(
     await apiClient.GET("/api/v1/monitoring/history", {
-      params: { query: { target_id: targetId, query, start, end, step } },
+      params: { query: {
+        target_id: targetId, query: metric.query, metric_query_id: metric.metric_query_id || undefined,
+        start, end, step,
+      } },
     }),
   );
 }
@@ -156,7 +179,24 @@ export async function getHostLabels(hostIds: string[], signal?: AbortSignal): Pr
   );
 }
 
-export function serviceDiscoveryCollectorUrl(params?: ServiceDiscoveryParams): string {
+/** Effective monitoring configuration per target; repeated `target_id` preserves caller order. */
+export async function getHostMetricSelections(
+  targetIds: string[],
+  signal?: AbortSignal,
+): Promise<HostMetricSelectionsResponse> {
+  return unwrap(
+    await apiClient.GET("/api/v1/monitoring/host-selections", {
+      params: { query: { target_id: targetIds.filter(Boolean) } },
+      signal,
+    }),
+  );
+}
+
+/**
+ * Machine collector URL. It always returns the complete current snapshot, so it
+ * never carries preview page metadata.
+ */
+export function serviceDiscoveryCollectorUrl(params?: ServiceDiscoveryCollectorParams): string {
   return absoluteApiUrl(`/api/v1/monitoring/sd${discoveryQuery(params)}`);
 }
 
@@ -169,6 +209,8 @@ export interface MonitoringCoverageParams {
   kind?: string;
   status?: string;
   search?: string;
+  /** Narrow the host page to one coverage state; applied before pagination. */
+  state?: CoverageState;
   limit?: number;
   offset?: number;
 }
@@ -196,6 +238,7 @@ export const MONITORING_SCOPE_TYPES = [
   "tenant",
   "role",
   "connection_target",
+  "ip_address",
 ] as const;
 export type MonitoringScopeType = (typeof MONITORING_SCOPE_TYPES)[number];
 
@@ -225,6 +268,85 @@ function normalizeSdLabelSettings(
 
 export async function getSdLabelSettings(): Promise<SdLabelSettingsResponse> {
   return normalizeSdLabelSettings(unwrap(await apiClient.GET("/api/v1/monitoring/sd/label-settings")));
+}
+
+export const SD_CUSTOM_FIELD_MAX_COUNT = 16;
+export const SD_CUSTOM_FIELD_ALLOWED_TYPES = new Set([
+  "text",
+  "integer",
+  "decimal",
+  "boolean",
+  "date",
+  "datetime",
+  "url",
+  "select",
+]);
+
+export type SdCustomFieldCatalogItem = components["schemas"]["CustomFieldDefinitionResponse"];
+
+export function isSdCustomFieldEligible(field: Pick<SdCustomFieldCatalogItem, "field_type" | "is_secret">): boolean {
+  return !field.is_secret && SD_CUSTOM_FIELD_ALLOWED_TYPES.has(field.field_type);
+}
+
+export function normalizeSdCustomFieldLabel(name: string): string {
+  const normalized = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `piping_cf_${normalized}`;
+}
+
+export async function listSdCustomFieldCatalog(): Promise<SdCustomFieldCatalogItem[]> {
+  const page = unwrap(
+    await apiClient.GET("/api/v1/custom-fields", {
+      params: { query: { limit: 200, offset: 0 } },
+    }),
+  );
+  return page.items ?? [];
+}
+
+// ── Monitoring access profiles (PIP-257 / PIP-258) ───────
+
+export type AccessProfileEntry = components["schemas"]["AccessProfileEntry"];
+export type AccessProfileListResponse = components["schemas"]["AccessProfileListResponse"];
+export type AccessProfilePayload = components["schemas"]["AccessProfilePayload"];
+export type AccessProfilePreviewRequest = components["schemas"]["AccessProfilePreviewRequest"];
+export type AccessProfilePreviewResponse = components["schemas"]["AccessProfilePreviewResponse"];
+
+export async function listAccessProfiles(): Promise<AccessProfileEntry[]> {
+  const response = unwrap(await apiClient.GET("/api/v1/monitoring/access-profiles"));
+  return response.items ?? [];
+}
+
+export async function createAccessProfile(body: AccessProfilePayload): Promise<AccessProfileEntry> {
+  return unwrap(await apiClient.POST("/api/v1/monitoring/access-profiles", { body }));
+}
+
+export async function updateAccessProfile(
+  id: string,
+  body: AccessProfilePayload,
+): Promise<AccessProfileEntry> {
+  return unwrap(
+    await apiClient.PUT("/api/v1/monitoring/access-profiles/{id}", {
+      params: { path: { id } },
+      body,
+    }),
+  );
+}
+
+export async function deleteAccessProfile(id: string): Promise<void> {
+  unwrap(
+    await apiClient.DELETE("/api/v1/monitoring/access-profiles/{id}", {
+      params: { path: { id } },
+    }),
+  );
+}
+
+export async function previewAccessProfile(
+  body: AccessProfilePreviewRequest,
+): Promise<AccessProfilePreviewResponse> {
+  return unwrap(await apiClient.POST("/api/v1/monitoring/access-profiles/preview", { body }));
 }
 
 export async function updateSdLabelSettings(groups: SdLabelGroups): Promise<SdLabelSettingsResponse> {
@@ -393,6 +515,96 @@ export async function deleteProfileAssignment(id: string): Promise<void> {
   });
 }
 
+// ── Target rules: inventory-matched profile sets ─────────
+
+export type TargetRule = components["schemas"]["TargetRuleResponse"];
+export type TargetRuleListResponse = components["schemas"]["TargetRuleListResponse"];
+export type TargetRuleDraftRequest = components["schemas"]["TargetRuleDraftRequest"];
+export type TargetRuleWriteRequest = components["schemas"]["TargetRuleWriteRequest"];
+export type TargetRulePreview = components["schemas"]["TargetRulePreviewResponse"];
+
+export interface TargetRuleListFilter {
+  limit?: number;
+  offset?: number;
+}
+
+export interface TargetRulePreviewParams {
+  /** Restrict the evaluation to one visible host for a single-host explain. */
+  host_id?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * Page size for rule reads that need the whole set.
+ *
+ * The endpoint honours `limit`/`offset` and defaults to a page, so the lineage
+ * join must page to completion instead of joining against one page.
+ */
+const TARGET_RULE_PAGE_SIZE = 200;
+
+export async function listTargetRules(
+  filter?: TargetRuleListFilter,
+): Promise<TargetRuleListResponse> {
+  return unwrap(
+    await apiClient.GET("/api/v1/monitoring/target-rules", {
+      params: { query: filter },
+    }),
+  );
+}
+
+/** Every target rule, paged to completion. */
+export async function listAllTargetRules(): Promise<TargetRule[]> {
+  return collectAllPages(
+    (limit, offset) => listTargetRules({ limit, offset }),
+    TARGET_RULE_PAGE_SIZE,
+  );
+}
+
+export async function getTargetRule(id: string): Promise<TargetRule> {
+  return unwrap(
+    await apiClient.GET("/api/v1/monitoring/target-rules/{id}", {
+      params: { path: { id } },
+    }),
+  );
+}
+
+export async function createTargetRule(body: TargetRuleWriteRequest): Promise<TargetRule> {
+  return unwrap(await apiClient.POST("/api/v1/monitoring/target-rules", { body }));
+}
+
+export async function updateTargetRule(
+  id: string,
+  body: TargetRuleWriteRequest,
+): Promise<TargetRule> {
+  return unwrap(
+    await apiClient.PUT("/api/v1/monitoring/target-rules/{id}", {
+      params: { path: { id } },
+      body,
+    }),
+  );
+}
+
+export async function deleteTargetRule(id: string): Promise<void> {
+  await apiClient.DELETE("/api/v1/monitoring/target-rules/{id}", {
+    params: { path: { id } },
+  });
+}
+
+export async function previewTargetRule(
+  body: TargetRuleDraftRequest,
+  params?: TargetRulePreviewParams,
+  signal?: AbortSignal,
+): Promise<TargetRulePreview> {
+  return unwrap(
+    await apiClient.POST("/api/v1/monitoring/target-rules/preview", {
+      params: { query: params },
+      body,
+      signal,
+    }),
+  );
+}
+
 // ── Coverage: impact of an unsaved assignment ────────────
 
 export async function previewProfile(id: string, query: { scope_type: string; scope_id?: string | null; target?: string | null }): Promise<ProfilePreview> {
@@ -402,6 +614,91 @@ export async function previewProfile(id: string, query: { scope_type: string; sc
   }));
 }
 
+// ── Service Discovery: static (external) target groups ───
+//
+// A static target group is a hand-written list of `host`/`host:port` endpoints
+// emitted to service discovery next to the inventory-derived targets. Nothing
+// is resolved against the inventory and no host labels are added: the group,
+// its exporter profile and the per-target labels are the whole label source.
+
+export type StaticTargetGroupItem = components["schemas"]["StaticTargetGroupItem"];
+export type StaticTargetGroupDetail = components["schemas"]["StaticTargetGroupDetail"];
+export type StaticTargetGroupListResponse =
+  components["schemas"]["StaticTargetGroupListResponse"];
+export type StaticTargetGroupRequest = components["schemas"]["StaticTargetGroupRequest"];
+export type StaticTargetGroupPreviewResponse =
+  components["schemas"]["StaticTargetGroupPreviewResponse"];
+export type StaticTargetItem = components["schemas"]["StaticTargetItem"];
+export type StaticTargetRequest = components["schemas"]["StaticTargetRequest"];
+
+export interface StaticTargetGroupFilter extends MonitoringListControls {
+  exporter_id?: string;
+}
+
+export async function listStaticTargetGroups(
+  filter?: StaticTargetGroupFilter,
+): Promise<StaticTargetGroupListResponse> {
+  return unwrap(
+    await apiClient.GET("/api/v1/monitoring/static-target-groups", {
+      params: { query: filter as never },
+    }),
+  );
+}
+
+const STATIC_TARGET_GROUP_PAGE_SIZE = 200;
+
+/** Every static target group matching the filter, paged to completion. */
+export async function listAllStaticTargetGroups(
+  filter?: StaticTargetGroupFilter,
+): Promise<StaticTargetGroupItem[]> {
+  return collectAllPages(
+    (limit, offset) => listStaticTargetGroups({ ...filter, limit, offset }),
+    STATIC_TARGET_GROUP_PAGE_SIZE,
+  );
+}
+
+export async function getStaticTargetGroup(id: string): Promise<StaticTargetGroupDetail> {
+  return unwrap(
+    await apiClient.GET("/api/v1/monitoring/static-target-groups/{id}", {
+      params: { path: { id } },
+    }),
+  );
+}
+
+export async function createStaticTargetGroup(
+  body: StaticTargetGroupRequest,
+): Promise<StaticTargetGroupDetail> {
+  return unwrap(
+    await apiClient.POST("/api/v1/monitoring/static-target-groups", { body }),
+  );
+}
+
+export async function updateStaticTargetGroup(
+  id: string,
+  body: StaticTargetGroupRequest,
+): Promise<StaticTargetGroupDetail> {
+  return unwrap(
+    await apiClient.PUT("/api/v1/monitoring/static-target-groups/{id}", {
+      params: { path: { id } },
+      body,
+    }),
+  );
+}
+
+export async function deleteStaticTargetGroup(id: string): Promise<void> {
+  await apiClient.DELETE("/api/v1/monitoring/static-target-groups/{id}", {
+    params: { path: { id } },
+  });
+}
+
+/** Validate a draft group and return the targets service discovery would emit. */
+export async function previewStaticTargetGroup(
+  body: StaticTargetGroupRequest,
+): Promise<StaticTargetGroupPreviewResponse> {
+  return unwrap(
+    await apiClient.POST("/api/v1/monitoring/static-target-groups/preview", { body }),
+  );
+}
 // ── Inspector: query sources (CRUD) ──────────────────────
 
 export type QuerySourceItem = components["schemas"]["QuerySourceItem"];
@@ -786,5 +1083,21 @@ export type MetricQueryTestResponse = components["schemas"]["MetricQueryTestResp
 export async function testMetricQuery(
   body: MetricQueryTestRequest,
 ): Promise<MetricQueryTestResponse> {
-  return unwrap(await apiClient.POST("/api/v1/monitoring/metric-queries/test", { body }));
+  return unwrap(
+    await apiClient.POST("/api/v1/monitoring/metric-queries/test", {
+      body,
+    }),
+  );
+}
+
+export type ZabbixMetricCatalogRequest = components["schemas"]["ZabbixMetricCatalogRequest"];
+export type ZabbixMetricItem = components["schemas"]["ZabbixMetricItem"];
+export type ZabbixMetricItemCatalog = components["schemas"]["ZabbixMetricItemCatalog"];
+
+export async function listZabbixMetricItems(
+  body: ZabbixMetricCatalogRequest,
+): Promise<ZabbixMetricItemCatalog> {
+  return unwrap(
+    await apiClient.POST("/api/v1/monitoring/metric-queries/zabbix-items", { body }),
+  );
 }

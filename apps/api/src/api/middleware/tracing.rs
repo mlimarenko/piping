@@ -5,7 +5,7 @@ use axum::{extract::Request, middleware::Next, response::Response};
 use crate::api::client_ip::extract_client_ip;
 use crate::api::middleware::metrics::RequestMetricsContext;
 use crate::api::middleware::request_id::RequestId;
-use crate::observability::{
+use piping_inventory_domain::observability::{
     EventFields, LogLevel, attach_parent_context_from_headers, http_request_span, instrument_span,
     log_error_event, log_event, log_operation_completion,
 };

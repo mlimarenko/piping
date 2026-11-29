@@ -297,8 +297,9 @@ describe("TemplateRunDialog reference variables", () => {
     expect(rolePicker).toHaveAttribute("aria-invalid", "true");
     fireEvent.click(rolePicker);
     fireEvent.click(await screen.findByRole("option", { name: "Operations" }));
-    expect(rolePicker).toHaveAttribute("aria-invalid", "false");
-    expect(rolePicker).not.toHaveAccessibleDescription(/Required/);
+    const selectedRolePicker = screen.getByRole("combobox", { name: "Contact role - row 1" });
+    expect(selectedRolePicker).toHaveAttribute("aria-invalid", "false");
+    expect(selectedRolePicker).not.toHaveAccessibleDescription(/Required/);
     expect(screen.getByRole("textbox", { name: "Batch" })).toHaveAttribute("aria-invalid", "true");
     fireEvent.click(preview);
     expect(screen.getByRole("textbox", { name: "Email - row 1" })).toHaveAccessibleDescription("Row 1: Enter a valid email address.");
@@ -421,7 +422,7 @@ describe("TemplateRunDialog reference variables", () => {
     fireEvent.click(screen.getByRole("button", { name: /^preview/i }));
     const field = await screen.findByRole("combobox", { name: "Contact role - row 1" });
     await waitFor(() => expect(field).toHaveFocus());
-    expect(field).toHaveAccessibleDescription("Row 1: Required");
+    expect(field).toHaveAccessibleDescription(/Row 1: Required/);
     expect(screen.queryByText("private trace")).not.toBeInTheDocument();
   });
 
@@ -711,16 +712,17 @@ describe("TemplateRunDialog reference variables", () => {
     const onRun = vi.fn();
     renderDialog(onRun, idReferenceTemplate);
 
-    const rolePicker = await screen.findByRole("combobox", { name: "Device role" });
-    await waitFor(() => expect(rolePicker).toHaveTextContent("Network device"));
-    fireEvent.click(rolePicker);
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Device role" })).toHaveTextContent("Network device"));
+    fireEvent.click(screen.getByRole("combobox", { name: "Device role" }));
     fireEvent.click(await screen.findByRole("option", { name: /Server/ }));
 
     fireEvent.click(screen.getByRole("button", { name: /^preview/i }));
 
     // The preview echoes the picked object; the payload keeps its UUID.
-    const echoed = await screen.findByTitle("00000000-0000-4000-8000-000000000012");
+    const echoed = await screen.findByText("Server", { selector: "dd" });
     expect(echoed).toHaveTextContent("Server");
+    fireEvent.focus(echoed);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("00000000-0000-4000-8000-000000000012");
 
     fireEvent.click(screen.getByRole("button", { name: /run now/i }));
     await waitFor(() =>
@@ -768,6 +770,9 @@ describe("TemplateRunDialog reference variables", () => {
 
     const rolePicker = await screen.findByRole("combobox", { name: "Device role" });
     await waitFor(() => expect(rolePicker).not.toHaveTextContent("network-device"));
+    // The slug is judged against the loaded option list, so the preview below
+    // waits for that answer instead of racing it.
+    await waitFor(() => expect(rolePicker).not.toBeDisabled());
 
     fireEvent.click(screen.getByRole("button", { name: /^preview/i }));
 

@@ -6,27 +6,32 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::PowerPanel;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::power_panel_repository::PowerPanelFilter;
-use crate::contexts::inventory::infrastructure::persistence::{
-    POWER_PANEL_COLUMNS, PowerPanelRepository,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::PowerPanel;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::power_panel_repository::{
+    POWER_PANEL_COLUMNS, POWER_PANEL_CONTENT_TYPE, PowerPanelFilter, PowerPanelRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
+    bump_host_config_cache_generation, parse_optional_uuid, parse_required_string, parse_uuid,
+    push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+
+super::super::impl_inventory_custom_fields!(PowerPanel, "dcim.powerpanel");
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -76,6 +81,21 @@ fn build_power_panel(id: Uuid, parsed: ParsedPowerPanel, payload: PowerPanelPayl
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one power-panel read. The class is coarse, so
+/// only the identity and the `dcim.powerpanel` discriminator are representable.
+fn power_panel_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(POWER_PANEL_CONTENT_TYPE, &[])?)
+}
+
 /// List power panels.
 #[utoipa::path(
     get,
@@ -96,16 +116,14 @@ pub async fn list_power_panels(
     Query(query): Query<PowerPanelListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match power_panel_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let sort = match SortSpec::parse_columns(
@@ -127,30 +145,40 @@ pub async fn list_power_panels(
     match state
         .repositories
         .power_panels
-        .list_paginated(
-            query.limit,
-            query.offset,
+        .list(
             PowerPanelFilter {
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 site_id,
                 location_id,
                 sort,
+                visibility: (!visibility.is_always()).then_some(visibility),
             },
+            query.limit,
+            query.offset,
         )
         .await
     {
-        Ok((items, total)) => (
-            StatusCode::OK,
-            Json(InventoryListEnvelope {
-                items,
-                total,
-                limit: resolved_limit,
-                offset: resolved_offset,
-            }),
-        )
-            .into_response(),
+        Ok((mut items, total)) => {
+            // The response carries the canonical masked custom-field view of the
+            // readable page; the stored document and secret bindings are untouched.
+            if let Err(error) =
+                super::super::mask_inventory_projection_page(&state, &mut items).await
+            {
+                return handle_app_error(error);
+            }
+            (
+                StatusCode::OK,
+                Json(InventoryListEnvelope {
+                    items,
+                    total,
+                    limit: resolved_limit,
+                    offset: resolved_offset,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -177,22 +205,27 @@ pub async fn get_power_panel(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match power_panel_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "power_panel_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.power_panels.get_by_id(entity_id).await {
-        Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
+    match state
+        .repositories
+        .power_panels
+        .get_visible_by_id(entity_id, &visibility)
+        .await
+    {
+        Ok(Some(item)) => {
+            super::super::masked_inventory_response(&state, StatusCode::OK, item).await
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Power panel not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -219,25 +252,20 @@ pub async fn create_power_panel(
     EnvelopeJson(payload): EnvelopeJson<PowerPanelPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let parsed = match parse_power_panel_payload(&payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let item = build_power_panel(Uuid::now_v7(), parsed, payload);
-    match state.repositories.power_panels.create(&item).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .power_panels
+        .create(&item, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(record) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(item)).into_response()
+            super::super::masked_inventory_response(&state, StatusCode::CREATED, record).await
         }
         Err(error) => handle_app_error(error),
     }
@@ -264,9 +292,6 @@ pub async fn bulk_create_power_panels(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<PowerPanelPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -276,6 +301,8 @@ pub async fn bulk_create_power_panels(
     let mut created = Vec::new();
     let mut errors = Vec::new();
 
+    // Each item is its own write transaction, so one refused or failing item does
+    // not roll back another and no echo outlives its transaction.
     for (index, payload) in items.into_iter().enumerate() {
         let parsed = match parse_power_panel_payload(&payload) {
             Ok(value) => value,
@@ -286,14 +313,25 @@ pub async fn bulk_create_power_panels(
         };
         let item = build_power_panel(Uuid::now_v7(), parsed, payload);
 
-        match state.repositories.power_panels.create(&item).await {
-            Ok(()) => created.push(item),
+        match state
+            .repositories
+            .power_panels
+            .create(&item, &mut MutationAccess::new(&state, &request_context))
+            .await
+        {
+            Ok(record) => created.push(record),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
 
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+    }
+
+    // One masked projection for the whole created page, through the same owner as
+    // list and detail; the stored documents and secret bindings are untouched.
+    if let Err(error) = super::super::mask_inventory_projection_page(&state, &mut created).await {
+        return handle_app_error(error);
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -325,16 +363,6 @@ pub async fn update_power_panel(
     EnvelopeJson(payload): EnvelopeJson<PowerPanelPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "power_panel_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -344,20 +372,18 @@ pub async fn update_power_panel(
         Err(error) => return handle_app_error(error),
     };
 
-    match state.repositories.power_panels.get_by_id(entity_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Power panel not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
     let item = build_power_panel(entity_id, parsed, payload);
-    match state.repositories.power_panels.update(&item).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .power_panels
+        .update(&item, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(Some(record)) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(item)).into_response()
+            super::super::masked_inventory_response(&state, StatusCode::OK, record).await
         }
+        Ok(None) => handle_app_error(AppError::NotFound("Power panel not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }
@@ -384,32 +410,24 @@ pub async fn delete_power_panel(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "power_panel_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.power_panels.get_by_id(entity_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Power panel not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.power_panels.delete(entity_id).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .power_panels
+        .delete(
+            entity_id,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
+        Ok(true) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(false) => handle_app_error(AppError::NotFound("Power panel not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }

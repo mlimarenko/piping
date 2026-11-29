@@ -13,7 +13,7 @@ use crate::contexts::sync::infrastructure::persistence::local_inventory_target::
     LocalInventoryBatch, LocalInventoryCatalog, assess_preparation_from_source,
 };
 use crate::contexts::sync::infrastructure::providers::ImmutableInventorySource;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub struct OfflineAssessment {
     pub report: PreflightReport,

@@ -6,27 +6,33 @@ use axum::{
 };
 use uuid::Uuid;
 
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::RackReservation;
-use crate::contexts::inventory::infrastructure::persistence::{
-    RACK_RESERVATION_COLUMNS, RackReservationRepository, parse_csv_strings, parse_csv_uuids,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::RackReservation;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::rack_reservation_repository::{
+    NewRackReservation, RACK_RESERVATION_COLUMNS, RACK_RESERVATION_CONTENT_TYPE,
+    RackReservationFilter, RackReservationRepository, UpdateRackReservation,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::rack_reservation_repository::RackReservationFilter;
-use crate::contexts::shared::list_query::SortSpec;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
+
+super::super::impl_inventory_custom_fields!(RackReservation, "dcim.rackreservation");
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
+    bump_host_config_cache_generation, parse_optional_uuid, parse_required_string, parse_uuid,
+    push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -76,13 +82,12 @@ fn parse_rack_reservation_payload(
     })
 }
 
-fn build_rack_reservation(
-    id: Uuid,
-    parsed: ParsedRackReservation,
+fn build_new_rack_reservation(
     payload: RackReservationPayload,
-) -> RackReservation {
-    RackReservation {
-        id,
+) -> Result<NewRackReservation, AppError> {
+    let parsed = parse_rack_reservation_payload(&payload)?;
+    Ok(NewRackReservation {
+        id: Uuid::now_v7(),
         units: payload.units,
         rack_id: parsed.rack_id,
         user_id: parsed.user_id,
@@ -90,8 +95,38 @@ fn build_rack_reservation(
         tenant_id: parsed.tenant_id,
         description: payload.description.unwrap_or_default(),
         comments: payload.comments.unwrap_or_default(),
-        ..Default::default()
+    })
+}
+
+fn build_update_rack_reservation(
+    payload: RackReservationPayload,
+) -> Result<UpdateRackReservation, AppError> {
+    let parsed = parse_rack_reservation_payload(&payload)?;
+    Ok(UpdateRackReservation {
+        units: payload.units,
+        rack_id: parsed.rack_id,
+        user_id: parsed.user_id,
+        status: parsed.status,
+        tenant_id: parsed.tenant_id,
+        description: payload.description.unwrap_or_default(),
+        comments: payload.comments.unwrap_or_default(),
+    })
+}
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
     }
+}
+
+/// The typed Inventory row scope of one rack-reservation read. The class is
+/// coarse, so only the identity and the `dcim.rackreservation` discriminator are
+/// representable.
+fn rack_reservation_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(RACK_RESERVATION_CONTENT_TYPE, &[])?)
 }
 
 /// List rack reservations.
@@ -114,16 +149,15 @@ pub async fn list_rack_reservations(
     Query(query): Query<RackReservationListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match rack_reservation_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let rack_id = match parse_csv_uuids(query.rack_id.as_deref(), "rack_id") {
@@ -148,29 +182,41 @@ pub async fn list_rack_reservations(
         Err(error) => return handle_app_error(error),
     };
     let filter = RackReservationFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         rack_id,
         user_id,
         status,
         tenant_id,
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
     match state
         .repositories
         .rack_reservations
-        .list_paginated(filter, query.limit, query.offset)
+        .list(filter, query.limit, query.offset)
         .await
     {
-        Ok((items, total)) => (
-            StatusCode::OK,
-            Json(InventoryListEnvelope {
-                items,
-                total,
-                limit: resolved_limit,
-                offset: resolved_offset,
-            }),
-        )
-            .into_response(),
+        Ok((mut items, total)) => {
+            // The response carries the canonical masked custom-field view of the
+            // readable page; the stored document and secret bindings are untouched.
+            if let Err(error) =
+                super::super::mask_inventory_projection_page(&state, &mut items).await
+            {
+                return handle_app_error(error);
+            }
+            (
+                StatusCode::OK,
+                Json(InventoryListEnvelope {
+                    items,
+                    total,
+                    limit: resolved_limit,
+                    offset: resolved_offset,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -197,16 +243,14 @@ pub async fn get_rack_reservation(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match rack_reservation_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "rack_reservation_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -214,10 +258,12 @@ pub async fn get_rack_reservation(
     match state
         .repositories
         .rack_reservations
-        .get_by_id(entity_id)
+        .get_visible_by_id(entity_id, &visibility)
         .await
     {
-        Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
+        Ok(Some(item)) => {
+            super::super::masked_inventory_response(&state, StatusCode::OK, item).await
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Rack reservation not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -244,25 +290,22 @@ pub async fn create_rack_reservation(
     EnvelopeJson(payload): EnvelopeJson<RackReservationPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    let parsed = match parse_rack_reservation_payload(&payload) {
+    let new_item = match build_new_rack_reservation(payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let item = build_rack_reservation(Uuid::now_v7(), parsed, payload);
-    match state.repositories.rack_reservations.create(&item).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .rack_reservations
+        .create(
+            &new_item,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
+        Ok(record) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(item)).into_response()
+            super::super::masked_inventory_response(&state, StatusCode::CREATED, record).await
         }
         Err(error) => handle_app_error(error),
     }
@@ -289,9 +332,6 @@ pub async fn bulk_create_rack_reservations(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<RackReservationPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -301,24 +341,39 @@ pub async fn bulk_create_rack_reservations(
     let mut created = Vec::new();
     let mut errors = Vec::new();
 
+    // Each item is its own write transaction with its own decision, locked
+    // references, insert, replay, stored echo and commit. A refused item leaves
+    // the rest of the envelope untouched.
     for (index, payload) in items.into_iter().enumerate() {
-        let parsed = match parse_rack_reservation_payload(&payload) {
+        let new_item = match build_new_rack_reservation(payload) {
             Ok(value) => value,
             Err(error) => {
                 push_bulk_error(&mut errors, index, error);
                 continue;
             }
         };
-        let item = build_rack_reservation(Uuid::now_v7(), parsed, payload);
-
-        match state.repositories.rack_reservations.create(&item).await {
-            Ok(()) => created.push(item),
+        match state
+            .repositories
+            .rack_reservations
+            .create(
+                &new_item,
+                &mut MutationAccess::new(&state, &request_context),
+            )
+            .await
+        {
+            Ok(record) => created.push(record),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
 
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+    }
+
+    // One masked projection for the whole created page, through the same owner as
+    // list and detail; the stored documents and secret bindings are untouched.
+    if let Err(error) = super::super::mask_inventory_projection_page(&state, &mut created).await {
+        return handle_app_error(error);
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -350,21 +405,11 @@ pub async fn update_rack_reservation(
     EnvelopeJson(payload): EnvelopeJson<RackReservationPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "rack_reservation_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let parsed = match parse_rack_reservation_payload(&payload) {
+    let changes = match build_update_rack_reservation(payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -372,22 +417,18 @@ pub async fn update_rack_reservation(
     match state
         .repositories
         .rack_reservations
-        .get_by_id(entity_id)
+        .update(
+            entity_id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Rack reservation not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
-    let item = build_rack_reservation(entity_id, parsed, payload);
-    match state.repositories.rack_reservations.update(&item).await {
-        Ok(()) => {
+        Ok(Some(record)) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(item)).into_response()
+            super::super::masked_inventory_response(&state, StatusCode::OK, record).await
         }
+        Ok(None) => handle_app_error(AppError::NotFound("Rack reservation not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }
@@ -414,16 +455,6 @@ pub async fn delete_rack_reservation(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "rack_reservation_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -431,20 +462,17 @@ pub async fn delete_rack_reservation(
     match state
         .repositories
         .rack_reservations
-        .get_by_id(entity_id)
+        .delete(
+            entity_id,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Rack reservation not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.rack_reservations.delete(entity_id).await {
-        Ok(()) => {
+        Ok(true) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(false) => handle_app_error(AppError::NotFound("Rack reservation not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }

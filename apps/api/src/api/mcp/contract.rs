@@ -30,6 +30,11 @@ type OperationInputSchemas = HashMap<(String, String), Arc<Value>>;
 static OPERATION_INPUT_SCHEMAS: Lazy<OperationInputSchemas> =
     Lazy::new(build_operation_input_schemas);
 
+/// Memoized `operationId` values, keyed like [`endpoint_input_schema`].
+type OperationIds = HashMap<(String, String), &'static str>;
+
+static OPERATION_IDS: Lazy<OperationIds> = Lazy::new(build_operation_ids);
+
 static GENERIC_INPUT_SCHEMA: Lazy<Arc<Value>> = Lazy::new(|| Arc::new(generic_input_schema()));
 
 /// The request body one operation declares, if any.
@@ -64,6 +69,47 @@ pub(super) fn operation_input_schema(method: &str, path_template: &str) -> Value
     endpoint_input_schema(method, path_template)
         .as_ref()
         .clone()
+}
+
+/// The contract `operationId` of one operation, keyed by method and path
+/// template. Operations that declare none yield `None`.
+pub(super) fn endpoint_operation_id(method: &str, path_template: &str) -> Option<&'static str> {
+    OPERATION_IDS
+        .get(&(
+            method.trim().to_ascii_lowercase(),
+            path_template.to_string(),
+        ))
+        .copied()
+}
+
+fn build_operation_ids() -> OperationIds {
+    let mut ids = HashMap::new();
+    let Some(paths) = OPENAPI_DOCUMENT.get("paths").and_then(Value::as_object) else {
+        return ids;
+    };
+    for (path_template, path_spec) in paths {
+        let Some(operations) = path_spec.as_object() else {
+            continue;
+        };
+        for (method_key, operation) in operations {
+            if method_from_str(method_key).is_err() {
+                continue;
+            }
+            let Some(operation_id) = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            ids.insert(
+                (method_key.to_ascii_lowercase(), path_template.clone()),
+                operation_id,
+            );
+        }
+    }
+    ids
 }
 
 fn build_operation_input_schemas() -> OperationInputSchemas {
@@ -386,7 +432,6 @@ fn resolved_object_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::test_support::*;
 
     #[test]
     fn every_mcp_rest_endpoint_advertises_an_input_schema() {

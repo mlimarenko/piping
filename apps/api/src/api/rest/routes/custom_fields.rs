@@ -15,35 +15,54 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_host_custom_field_visibility,
+    resolve_inventory_connection_target_visibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::list_fields::{
+    definitions_for_context, inventory_host_fields,
+};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::{AuditContext, AuditEvent, AuditOutcome};
-use crate::contexts::custom_fields::CustomFieldChoiceSetRepository;
-use crate::contexts::custom_fields::{
+use piping_inventory_domain::access_control::domain::{Action, Facet, ResourceType, VisibilityPredicate};
+use piping_inventory_domain::audit::domain::{AuditContext, AuditEvent, AuditOutcome};
+use piping_inventory_domain::custom_fields::CustomFieldChoiceSetRepository;
+use piping_inventory_domain::custom_fields::domain::{
+    CustomFieldApplicability, CustomFieldApplicabilityPatch,
+};
+use piping_inventory_domain::custom_fields::{
     CUSTOM_FIELD_CHOICE_SET_COLUMNS, CUSTOM_FIELD_DEFINITION_COLUMNS, Choice, CustomFieldChoiceSet,
     CustomFieldChoiceSetListFilter, CustomFieldDefinition, CustomFieldDefinitionListFilter,
     FilterLogic, NewCustomFieldChoiceSet, NewCustomFieldDefinition, UiEditable, UiVisible,
     UpdateCustomFieldChoiceSet, UpdateCustomFieldDefinition,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::content_type_lookup::CONTENT_TYPE_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::normalize_page;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::content_type_lookup::CONTENT_TYPE_COLUMNS;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::object_ref_resolver::object_ref_visibility_columns;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::visibility_sql::push_visibility_expr;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::normalize_page;
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
+use sqlx::{Postgres, QueryBuilder, Row};
 
 // ── DTOs ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
 pub struct CustomFieldDefinitionListQuery {
+    /// JSON-encoded proposed inventory subject; filters definitions before pagination.
+    pub subject: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
     pub search: Option<String>,
@@ -57,6 +76,192 @@ pub struct CustomFieldDefinitionListQuery {
     pub choice_set_id: Option<String>,
     pub related_object_type_id: Option<String>,
     pub object_type_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CustomFieldSubject {
+    pub content_type: String,
+    pub site_id: Option<Uuid>,
+    pub site_type_id: Option<Uuid>,
+    pub device_role_id: Option<Uuid>,
+    pub device_type_id: Option<Uuid>,
+}
+
+async fn resolve_field_subject(
+    state: &AppState,
+    request_context: &RequestContext,
+    raw: &str,
+) -> Result<
+    (
+        Uuid,
+        piping_inventory_domain::custom_fields::domain::ApplicabilityContext,
+    ),
+    AppError,
+> {
+    use piping_inventory_domain::custom_fields::domain::ApplicabilityContext;
+    if raw.len() > 4096 {
+        return Err(AppError::Validation(
+            "Custom-field subject is too large".into(),
+        ));
+    }
+    let subject: CustomFieldSubject = serde_json::from_str(raw)
+        .map_err(|_| AppError::Validation("Invalid custom-field subject".into()))?;
+    let native =
+        piping_inventory_domain::inventory::domain::content_type::by_token(&subject.content_type)
+            .filter(|_| supports_custom_fields_scope(&subject.content_type))
+            .ok_or_else(|| AppError::Validation("Unsupported custom-field subject".into()))?;
+    let content_type_id = state
+        .services
+        .custom_field_definitions
+        .resolve_content_type_id(native.app_label, native.model)
+        .await?
+        .ok_or_else(|| AppError::Validation("Unsupported custom-field subject".into()))?;
+    match subject.content_type.as_str() {
+        "dcim.site"
+            if subject.site_id.is_none()
+                && subject.device_role_id.is_none()
+                && subject.device_type_id.is_none() => {}
+        "dcim.device" if subject.site_type_id.is_none() => {}
+        "virtualization.virtualmachine"
+            if subject.site_type_id.is_none() && subject.device_type_id.is_none() => {}
+        _ if subject.site_id.is_none()
+            && subject.site_type_id.is_none()
+            && subject.device_role_id.is_none()
+            && subject.device_type_id.is_none() => {}
+        _ => {
+            return Err(AppError::Validation(
+                "Relations do not belong to this custom-field subject".into(),
+            ));
+        }
+    }
+    let mut scope = EntityReadScope::resolve(state, request_context).await?;
+    for (id, kind) in [
+        (subject.site_id, InventoryEntityKind::Site),
+        (subject.site_type_id, InventoryEntityKind::SiteType),
+        (subject.device_role_id, InventoryEntityKind::DeviceRole),
+        (subject.device_type_id, InventoryEntityKind::DeviceType),
+    ] {
+        if let Some(id) = id {
+            ensure_field_subject_relation(state, request_context, &mut scope, kind, id).await?;
+        }
+    }
+    let site_type_id = if let Some(site_id) = subject.site_id {
+        // The Site relation above already passed the caller's typed read
+        // boundary, so this metadata lookup decides no authority of its own.
+        let site_type_id = persisted_site_type_id(state, site_id).await?;
+        if let Some(id) = site_type_id {
+            ensure_field_subject_relation(
+                state,
+                request_context,
+                &mut scope,
+                InventoryEntityKind::SiteType,
+                id,
+            )
+            .await?;
+        }
+        site_type_id
+    } else {
+        subject.site_type_id
+    };
+    Ok((
+        content_type_id,
+        ApplicabilityContext {
+            site_type_id,
+            device_role_id: subject.device_role_id,
+            device_type_id: subject.device_type_id,
+        },
+    ))
+}
+
+/// One request's typed `Read × Inventory` boundary, shared by every entity kind
+/// a custom-field subject names. The connection-target leg is resolved at most
+/// once, so a subject with several relations pays for one host projection.
+struct EntityReadScope {
+    policy_context: InventoryReadPolicyContext,
+    host_visibility: HostVisibility,
+}
+
+impl EntityReadScope {
+    async fn resolve(state: &AppState, context: &RequestContext) -> Result<Self, AppError> {
+        Ok(Self {
+            policy_context: resolve_inventory_read_context(state, context).await?,
+            host_visibility: HostVisibility::default(),
+        })
+    }
+
+    /// The row predicate for one entity kind. A request with no applicable
+    /// Inventory read grant is refused the way a native detail read refuses it;
+    /// a grant that admits no row is left to the row query, which then reports
+    /// the entity as missing rather than as forbidden.
+    async fn row_predicate(
+        &mut self,
+        state: &AppState,
+        context: &RequestContext,
+        kind: InventoryEntityKind,
+    ) -> Result<VisibilityPredicate, AppError> {
+        let token = kind.content_type_token();
+        let policy = content_type::inventory_type_policy(token)
+            .ok_or_else(|| AppError::Validation("Unsupported custom-field subject".into()))?;
+        let facets = declared_read_facets(&policy);
+        if !matches!(
+            self.policy_context.compile(token, &facets)?,
+            InventoryReadVisibility::Filtered(_)
+        ) {
+            return Err(AppError::Forbidden("Access denied".to_string()));
+        }
+        resolve_inventory_type_read_predicate(
+            state,
+            context,
+            &self.policy_context,
+            &mut self.host_visibility,
+            token,
+        )
+        .await
+    }
+}
+
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type policy rather than restated here.
+fn declared_read_facets(
+    policy: &piping_inventory_domain::inventory::domain::content_type::ResolvedInventoryTypePolicy,
+) -> Vec<Facet> {
+    policy
+        .attribute_keys
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+async fn ensure_field_subject_relation(
+    state: &AppState,
+    request_context: &RequestContext,
+    scope: &mut EntityReadScope,
+    kind: InventoryEntityKind,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let predicate = scope.row_predicate(state, request_context, kind).await?;
+    fetch_visible_entity_row(state, kind, id, &predicate)
+        .await
+        .map(|_| ())
+}
+
+/// The persisted site type of a Site row whose typed read already passed. This
+/// is metadata for applicability only: it authorizes nothing, and it is reached
+/// only for an admitted row.
+async fn persisted_site_type_id(state: &AppState, site_id: Uuid) -> Result<Option<Uuid>, AppError> {
+    let site = content_type::by_token(CONTENT_TYPE_SITE)
+        .ok_or_else(|| AppError::Internal("Site content type is not registered".into()))?;
+    let mut query = QueryBuilder::<Postgres>::new("SELECT t.site_type_id FROM ");
+    query.push(site.table).push(" t WHERE t.id = ");
+    query.push_bind(site_id);
+    let site_type_id: Option<Uuid> = query
+        .build_query_scalar()
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| AppError::Database(format!("Failed to read site applicability: {error}")))?
+        .flatten();
+    Ok(site_type_id)
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -110,6 +315,7 @@ pub struct CustomFieldDefinitionResponse {
     pub filter_logic: String,
     /// Inventory `content_type` ids this field is scoped to.
     pub object_types: Vec<Uuid>,
+    pub applicability: CustomFieldApplicability,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -149,6 +355,7 @@ impl From<CustomFieldDefinition> for CustomFieldDefinitionResponse {
             search_weight: def.search_weight,
             filter_logic: def.filter_logic.as_str().to_string(),
             object_types: def.object_types,
+            applicability: def.applicability,
             created_at: def.created_at,
             updated_at: def.updated_at,
         }
@@ -194,6 +401,8 @@ pub struct CustomFieldDefinitionCreatePayload {
     pub filter_logic: Option<String>,
     #[serde(default)]
     pub object_types: Vec<Uuid>,
+    #[serde(default)]
+    pub applicability: CustomFieldApplicability,
 }
 
 /// Patch payload for a custom-field definition. Absent fields are unchanged.
@@ -221,6 +430,7 @@ pub struct CustomFieldDefinitionUpdatePayload {
     pub search_weight: Option<i32>,
     pub filter_logic: Option<String>,
     pub object_types: Option<Vec<Uuid>>,
+    pub applicability: Option<CustomFieldApplicabilityPatch>,
 }
 
 /// A `{value, label}` choice option.
@@ -331,7 +541,8 @@ pub struct ContentTypeResponse {
     /// Feature capabilities for models with a pinned native contract; absent
     /// for the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<crate::contexts::inventory::domain::content_type::ModelCapabilities>,
+    pub capabilities:
+        Option<piping_inventory_domain::inventory::domain::content_type::ModelCapabilities>,
 }
 
 /// Build a human label from `(app_label, model)`, e.g.
@@ -348,7 +559,8 @@ fn content_type_label(app_label: &str, model: &str) -> String {
 }
 
 fn supports_custom_fields_scope(token: &str) -> bool {
-    if let Some(definition) = crate::contexts::inventory::domain::content_type::by_token(token)
+    if let Some(definition) =
+        piping_inventory_domain::inventory::domain::content_type::by_token(token)
         && let Some(capabilities) = definition.capabilities()
     {
         return capabilities.custom_fields;
@@ -357,6 +569,8 @@ fn supports_custom_fields_scope(token: &str) -> bool {
         token,
         CONTENT_TYPE_SITE
             | CONTENT_TYPE_DEVICE
+            | "dcim.devicerole"
+            | "dcim.devicetype"
             | CONTENT_TYPE_REGION
             | CONTENT_TYPE_CLUSTER
             | CONTENT_TYPE_TENANT
@@ -412,8 +626,8 @@ async fn ensure_access(
 
 fn parse_field_type(
     raw: &str,
-) -> Result<crate::contexts::custom_fields::CustomFieldType, AppError> {
-    crate::contexts::custom_fields::CustomFieldType::parse(raw)
+) -> Result<piping_inventory_domain::custom_fields::CustomFieldType, AppError> {
+    piping_inventory_domain::custom_fields::CustomFieldType::parse(raw)
         .ok_or_else(|| AppError::Validation(format!("unknown custom field type '{raw}'")))
 }
 
@@ -453,6 +667,8 @@ fn build_definition_list_filter(
     }
 
     Ok(CustomFieldDefinitionListFilter {
+        excluded_ids: Vec::new(),
+        applicability: None,
         search: query
             .search
             .as_deref()
@@ -476,6 +692,63 @@ fn build_definition_list_filter(
             CUSTOM_FIELD_DEFINITION_COLUMNS,
         )?,
     })
+}
+
+/// Definitions the caller cannot read because every host context they apply to
+/// is outside the caller's Inventory grants.
+///
+/// This is the row mask of the catalog list, and portal search reuses it
+/// verbatim: it is not a permission the collection-wide `READ INVENTORY` gate
+/// lacks, and it never widens that gate. `pub(crate)` so the search provider can
+/// call the same owner instead of copying the rule.
+pub(crate) async fn inaccessible_host_definitions(
+    state: &AppState,
+    request_context: &RequestContext,
+    requested_types: &[Uuid],
+) -> Result<Vec<Uuid>, AppError> {
+    // Unrestricted schema readers can define fields before creating any hosts.
+    // Scoped readers must not use the admin catalog to bypass host metadata access.
+    match resolve_host_custom_field_visibility(state, request_context).await {
+        Ok(predicate) if predicate.is_always() => return Ok(Vec::new()),
+        Ok(_) | Err(AppError::Validation(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let target_visibility = resolve_inventory_connection_target_visibility(state, request_context)
+        .await?
+        .into_filter();
+    let mut protected = HashSet::new();
+    let mut visible = HashSet::new();
+    for (app, model, context) in [
+        ("dcim", "device", CONTENT_TYPE_DEVICE),
+        (
+            "virtualization",
+            "virtualmachine",
+            CONTENT_TYPE_VIRTUAL_MACHINE,
+        ),
+    ] {
+        let content_type = state
+            .services
+            .custom_field_definitions
+            .resolve_content_type_id(app, model)
+            .await?
+            .ok_or_else(|| AppError::Validation("Unsupported host context".into()))?;
+        if !requested_types.is_empty() && !requested_types.contains(&content_type) {
+            continue;
+        }
+        protected.extend(
+            definitions_for_context(state, context)
+                .await?
+                .into_iter()
+                .map(|field| field.id),
+        );
+        let (fields, _) =
+            inventory_host_fields(state, request_context, context, target_visibility.clone())
+                .await?;
+        visible.extend(fields.into_iter().map(|field| field.id));
+    }
+    let mut excluded: Vec<_> = protected.difference(&visible).copied().collect();
+    excluded.sort_unstable();
+    Ok(excluded)
 }
 
 // ── Definition endpoints ────────────────────────────────────────────────────
@@ -504,10 +777,30 @@ pub async fn list_custom_fields(
         return handle_app_error(error);
     }
     let (limit, offset) = normalize_page(query.limit, query.offset);
-    let filter = match build_definition_list_filter(&query) {
+    let mut filter = match build_definition_list_filter(&query) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Some(raw) = query.subject.as_deref() {
+        let (content_type_id, context) =
+            match resolve_field_subject(&state, &request_context, raw).await {
+                Ok(subject) => subject,
+                Err(error) => return handle_app_error(error),
+            };
+        if !filter.object_type_id.is_empty() && !filter.object_type_id.contains(&content_type_id) {
+            return handle_app_error(AppError::Validation(
+                "Conflicting custom-field subject and object type".into(),
+            ));
+        }
+        filter.object_type_id = vec![content_type_id];
+        filter.applicability = Some(context);
+    }
+    filter.excluded_ids =
+        match inaccessible_host_definitions(&state, &request_context, &filter.object_type_id).await
+        {
+            Ok(ids) => ids,
+            Err(error) => return handle_app_error(error),
+        };
     let items = match state
         .services
         .custom_field_definitions
@@ -559,6 +852,13 @@ pub async fn get_custom_field(
     let request_context = build_request_context(&request_id, auth_context, &headers);
     if let Err(error) = ensure_access(&state, &request_context, Action::Read).await {
         return handle_app_error(error);
+    }
+    match inaccessible_host_definitions(&state, &request_context, &[]).await {
+        Ok(ids) if ids.contains(&id) => {
+            return handle_app_error(AppError::NotFound("Custom field not found".into()));
+        }
+        Ok(_) => {}
+        Err(error) => return handle_app_error(error),
     }
     match state.services.custom_field_definitions.get(id).await {
         Ok(Some(def)) => (
@@ -948,24 +1248,26 @@ pub async fn list_content_types(
         .await
     {
         Ok(rows) => {
-            let items: Vec<ContentTypeResponse> =
-                rows.into_iter()
-                    .map(|row| {
-                        let label = content_type_label(&row.app_label, &row.model);
-                        let token = format!("{}.{}", row.app_label, row.model);
-                        ContentTypeResponse {
-                            id: row.id,
-                            app_label: row.app_label,
-                            model: row.model,
-                            supported_for_custom_fields: supports_custom_fields_scope(&token),
-                            capabilities:
-                                crate::contexts::inventory::domain::content_type::by_token(&token)
-                                    .and_then(|def| def.capabilities()),
-                            token,
-                            label,
-                        }
-                    })
-                    .collect();
+            let items: Vec<ContentTypeResponse> = rows
+                .into_iter()
+                .map(|row| {
+                    let label = content_type_label(&row.app_label, &row.model);
+                    let token = format!("{}.{}", row.app_label, row.model);
+                    ContentTypeResponse {
+                        id: row.id,
+                        app_label: row.app_label,
+                        model: row.model,
+                        supported_for_custom_fields: supports_custom_fields_scope(&token),
+                        capabilities:
+                            piping_inventory_domain::inventory::domain::content_type::by_token(
+                                &token,
+                            )
+                            .and_then(|def| def.capabilities()),
+                        token,
+                        label,
+                    }
+                })
+                .collect();
             (StatusCode::OK, Json(items)).into_response()
         }
         Err(error) => handle_app_error(error),
@@ -987,7 +1289,7 @@ pub async fn list_content_types(
     path = "/api/v1/inventory/{entity}/{id}/custom-fields/reveal",
     tag = "custom-fields",
     params(
-        ("entity" = String, Path, description = "Entity kind: sites | devices | regions | clusters | tenants | virtual-machines | virtual-machine-types | rack-groups | cable-bundles | fhrp-groups | wireless_lan_groups | wireless_lans | wireless_links"),
+        ("entity" = String, Path, description = "Entity kind: sites | site_types | devices | device_roles | device_types | regions | clusters | tenants | virtual-machines | virtual-machine-types | rack-groups | cable-bundles | fhrp-groups | wireless_lan_groups | wireless_lans | wireless_links"),
         ("id" = String, Path, description = "Entity id"),
     ),
     responses(
@@ -1015,26 +1317,22 @@ pub async fn reveal_entity_custom_fields(
         }
     };
 
-    if let Err(error) = crate::api::permission_helpers::ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
+    let entity = async {
+        // The canonical typed Inventory read boundary decides which row this
+        // caller may read, before any custom-field value is returned: an
+        // attribute-less coarse preflight is not enough, because a broad read
+        // narrowed by a typed deny must still hide its row.
+        let mut scope = EntityReadScope::resolve(&state, &request_context).await?;
+        let predicate = scope.row_predicate(&state, &request_context, kind).await?;
+        fetch_visible_entity_row(&state, kind, id, &predicate).await
     }
+    .await;
 
-    // Fetch the entity to obtain its stored custom-field data and the attributes
-    // that drive the per-entity secret authz decision.
-    let (raw_custom_fields, attributes) = match fetch_entity_custom_fields(&state, kind, id).await {
+    let (raw_custom_fields, attributes) = match entity {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
 
-    // Enforce token scopes as well as user policies against the stored entity.
     if let Err(error) = state
         .services
         .policy_evaluation
@@ -1103,318 +1401,266 @@ pub async fn reveal_entity_custom_fields(
         .into_response()
 }
 
-/// Fetch an inventory entity's stored custom-field data and the attributes that
-/// drive the per-entity secret authz decision.
-async fn fetch_entity_custom_fields(
+/// One policy attribute the `Secret` gate receives for a custom-field entity.
+enum SecretAttribute {
+    /// A stored row column, read as JSON exactly as the enforcement site passed it.
+    Column(&'static str),
+    /// The row's own id, exposed under the policy key the base projection used.
+    RowId,
+    /// The canonical content-type token of a stored reference column.
+    ContentTypeToken(&'static str),
+}
+
+/// The explicit, closed-world `Secret` attribute projection of one content type.
+///
+/// This table is the whole attribute contract of the per-entity secret gate: the
+/// keys the base per-kind projection supplied (so a stored deny or allow keeps
+/// every component it matched), plus the canonical `object_type` added by the
+/// query. Column names and content-type tokens are static table/registry facts,
+/// every value is read from the persisted row, and `custom_field_data` and
+/// credential columns are never projected. A projected column the table does not
+/// have fails the read closed (see `fetch_visible_entity_row`) instead of
+/// dropping the attribute and silently weakening a stored deny.
+fn secret_attribute_projection(token: &str) -> &'static [(&'static str, SecretAttribute)] {
+    match token {
+        "dcim.devicerole" => &[("name", SecretAttribute::Column("name"))],
+        "dcim.devicetype" => &[
+            ("model", SecretAttribute::Column("model")),
+            (
+                "manufacturer_id",
+                SecretAttribute::Column("manufacturer_id"),
+            ),
+        ],
+        "dcim.sitetype" => &[("name", SecretAttribute::Column("name"))],
+        "wireless.wirelesslangroup" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            ("parent_id", SecretAttribute::Column("parent_id")),
+        ],
+        "wireless.wirelesslan" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+            ("group_id", SecretAttribute::Column("group_id")),
+            ("scope_id", SecretAttribute::Column("scope_id")),
+            (
+                "scope_type",
+                SecretAttribute::ContentTypeToken("scope_type_id"),
+            ),
+        ],
+        "wireless.wirelesslink" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+            ("interface_a_id", SecretAttribute::Column("interface_a_id")),
+            ("interface_b_id", SecretAttribute::Column("interface_b_id")),
+        ],
+        "dcim.modulebaytype" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            (
+                "manufacturer_id",
+                SecretAttribute::Column("manufacturer_id"),
+            ),
+        ],
+        "dcim.moduletype" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            (
+                "manufacturer_id",
+                SecretAttribute::Column("manufacturer_id"),
+            ),
+            ("profile_id", SecretAttribute::Column("profile_id")),
+        ],
+        "dcim.moduletypeprofile" => &[("owner_id", SecretAttribute::Column("owner_id"))],
+        "circuits.virtualcircuittermination" => &[
+            (
+                "virtual_circuit_id",
+                SecretAttribute::Column("virtual_circuit_id"),
+            ),
+            ("interface_id", SecretAttribute::Column("interface_id")),
+            ("role", SecretAttribute::Column("role")),
+        ],
+        "vpn.l2vpn" => &[
+            ("owner_id", SecretAttribute::Column("owner_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("type", SecretAttribute::Column("type")),
+            ("status", SecretAttribute::Column("status")),
+        ],
+        "vpn.l2vpntermination" => &[
+            ("l2vpn_id", SecretAttribute::Column("l2vpn_id")),
+            (
+                "assigned_object_type",
+                SecretAttribute::ContentTypeToken("assigned_object_type_id"),
+            ),
+            (
+                "assigned_object_id",
+                SecretAttribute::Column("assigned_object_id"),
+            ),
+        ],
+        "ipam.vlantranslationpolicy" => &[("owner_id", SecretAttribute::Column("owner_id"))],
+        "ipam.vlantranslationrule" => &[("policy_id", SecretAttribute::Column("policy_id"))],
+        "circuits.circuitgroupassignment" => &[
+            ("group_id", SecretAttribute::Column("group_id")),
+            (
+                "member_type",
+                SecretAttribute::ContentTypeToken("member_type_id"),
+            ),
+            ("member_id", SecretAttribute::Column("member_id")),
+        ],
+        "dcim.rackgroup" => &[("owner_id", SecretAttribute::Column("owner_id"))],
+        "dcim.cablebundle" => &[("owner_id", SecretAttribute::Column("owner_id"))],
+        "ipam.fhrpgroup" => &[("protocol", SecretAttribute::Column("protocol"))],
+        // A virtual-machine type is a global reference object: its documented
+        // secret contract scopes on the stored default platform.
+        "virtualization.virtualmachinetype" => &[(
+            "platform_id",
+            SecretAttribute::Column("default_platform_id"),
+        )],
+        "dcim.site" => &[
+            ("site_id", SecretAttribute::RowId),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+        ],
+        "dcim.device" => &[
+            ("site_id", SecretAttribute::Column("site_id")),
+            ("role_id", SecretAttribute::Column("role_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+        ],
+        "dcim.region" => &[("region_id", SecretAttribute::RowId)],
+        "virtualization.cluster" => &[
+            ("site_id", SecretAttribute::Column("_site_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+        ],
+        "tenancy.tenant" => &[("tenant_id", SecretAttribute::RowId)],
+        "virtualization.virtualmachine" => &[
+            ("site_id", SecretAttribute::Column("site_id")),
+            ("role_id", SecretAttribute::Column("role_id")),
+            ("tenant_id", SecretAttribute::Column("tenant_id")),
+            ("status", SecretAttribute::Column("status")),
+        ],
+        _ => &[],
+    }
+}
+
+/// The cooling record types whose base projection passed the stored row itself.
+/// The projection keeps that fidelity while never carrying the raw custom-field
+/// blob or any credential column.
+fn is_cooling_content_type(token: &str) -> bool {
+    matches!(
+        token,
+        "dcim.coolingsource" | "dcim.coolingfeed" | "dcim.coolingintake" | "dcim.coolingoutflow"
+    )
+}
+
+/// Stored custom-field data and the policy attribute object of ONE row the
+/// caller's typed Inventory read admits.
+///
+/// This is the single fetch/projection owner for per-entity custom fields. The
+/// table comes from the canonical content-type registry, the caller's typed read
+/// predicate is applied to the row itself before any value is returned (so a
+/// broad read narrowed by a typed deny hides the row exactly as the native
+/// collections do), and the attributes are that type's explicit
+/// `secret_attribute_projection` read from the same persisted row. A hidden row
+/// is reported exactly like a missing one, and a projected column the table does
+/// not have makes the read fail closed.
+async fn fetch_visible_entity_row(
     state: &AppState,
     kind: InventoryEntityKind,
     id: Uuid,
+    predicate: &VisibilityPredicate,
 ) -> Result<(Value, Value), AppError> {
-    let inventory = state.services.inventory_admin.clone();
-    match kind {
-        InventoryEntityKind::WirelessLanGroup => {
-            let item = state
-                .repositories
-                .wireless
-                .get_group(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Wireless LAN group not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id, "parent_id": item.parent_id}),
-            ))
+    let token = kind.content_type_token();
+    let definition = content_type::by_token(token).ok_or_else(|| {
+        AppError::Internal(format!(
+            "Custom-field entity type {token} is not registered"
+        ))
+    })?;
+    let mut query = QueryBuilder::<Postgres>::new(
+        "SELECT t.custom_field_data AS custom_field_data, \
+         jsonb_build_object('object_type', ",
+    );
+    query.push_bind(token.to_owned());
+    query.push(")");
+    let mut projected_columns: Vec<&'static str> = Vec::new();
+    for (key, attribute) in secret_attribute_projection(token) {
+        query
+            .push(" || jsonb_build_object(")
+            .push_bind((*key).to_owned())
+            .push(", ");
+        match attribute {
+            SecretAttribute::Column(column) => {
+                query
+                    .push("to_jsonb(t) -> ")
+                    .push_bind((*column).to_owned());
+                projected_columns.push(*column);
+            }
+            SecretAttribute::RowId => {
+                query.push("to_jsonb(t) -> 'id'");
+            }
+            SecretAttribute::ContentTypeToken(column) => {
+                query
+                    .push(
+                        "(SELECT content_type.app_label || '.' || content_type.model \
+                         FROM inventory_content_type content_type WHERE content_type.id = t.",
+                    )
+                    .push(*column)
+                    .push(")");
+                projected_columns.push(*column);
+            }
         }
-        InventoryEntityKind::WirelessLan => {
-            let item = state
-                .repositories
-                .wireless
-                .get_lan(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Wireless LAN not found".into()))?;
-            // Use only stored attributes; never infer site/tenant from the scope graph.
-            Ok((
-                item.custom_fields,
-                serde_json::json!({
-                    "owner_id": item.owner_id,
-                    "tenant_id": item.tenant_id,
-                    "status": item.status,
-                    "group_id": item.group_id,
-                    "scope_type": item.scope_type,
-                    "scope_id": item.scope_id,
-                }),
-            ))
-        }
-        InventoryEntityKind::WirelessLink => {
-            let item = state
-                .repositories
-                .wireless
-                .get_link(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Wireless link not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({
-                    "owner_id": item.owner_id,
-                    "tenant_id": item.tenant_id,
-                    "status": item.status,
-                    "interface_a_id": item.interface_a_id,
-                    "interface_b_id": item.interface_b_id,
-                }),
-            ))
-        }
-        InventoryEntityKind::ModuleBayType => {
-            let item = state
-                .repositories
-                .module_bay_types
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Module bay type not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id, "manufacturer_id": item.manufacturer_id}),
-            ))
-        }
-        InventoryEntityKind::Cooling(kind) => {
-            let item = state
-                .repositories
-                .cooling
-                .get(kind, id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Cooling record not found".into()))?;
-            Ok((item["custom_field_data"].clone(), item))
-        }
-        InventoryEntityKind::ModuleType => state
-            .repositories
-            .module_types
-            .custom_field_snapshot(id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Module type not found".into())),
-        InventoryEntityKind::ModuleTypeProfile => {
-            let item = state
-                .repositories
-                .module_type_profiles
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Module type profile not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id}),
-            ))
-        }
-        InventoryEntityKind::VirtualCircuitTermination => {
-            let item = state
-                .repositories
-                .virtual_circuit_terminations
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| {
-                    AppError::NotFound("Virtual circuit termination not found".into())
-                })?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"virtual_circuit_id":item.virtual_circuit_id,"interface_id":item.interface_id,"role":item.role}),
-            ))
-        }
-        InventoryEntityKind::L2Vpn => {
-            let item = state
-                .repositories
-                .l2vpns
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("L2VPN not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id":item.owner_id,"tenant_id":item.tenant_id,"type":item.vpn_type,"status":item.status}),
-            ))
-        }
-        InventoryEntityKind::L2VpnTermination => {
-            let item = state
-                .repositories
-                .l2vpn_terminations
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("L2VPN termination not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"l2vpn_id":item.l2vpn_id,"assigned_object_type":item.assigned_object.object_type,"assigned_object_id":item.assigned_object.object_id}),
-            ))
-        }
-        InventoryEntityKind::VlanTranslationPolicy => {
-            let item = state
-                .repositories
-                .vlan_translation_policies
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("VLAN translation policy not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id}),
-            ))
-        }
-        InventoryEntityKind::VlanTranslationRule => {
-            let item = state
-                .repositories
-                .vlan_translation_rules
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("VLAN translation rule not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"policy_id": item.policy_id}),
-            ))
-        }
-        InventoryEntityKind::CircuitGroupAssignment => {
-            let item = state
-                .repositories
-                .circuit_group_assignments
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Circuit group assignment not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"group_id":item.group_id,"member_type":item.member.object_type,"member_id":item.member.object_id}),
-            ))
-        }
-        InventoryEntityKind::RackGroup => {
-            use crate::contexts::inventory::infrastructure::persistence::RackGroupRepository;
-            let item = state
-                .repositories
-                .rack_groups
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Rack group not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id}),
-            ))
-        }
-        InventoryEntityKind::CableBundle => {
-            use crate::contexts::inventory::infrastructure::persistence::CableBundleRepository;
-            let item = state
-                .repositories
-                .cable_bundles
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Cable bundle not found".into()))?;
-            Ok((
-                item.custom_fields,
-                serde_json::json!({"owner_id": item.owner_id}),
-            ))
-        }
-        InventoryEntityKind::FhrpGroup => {
-            use crate::contexts::inventory::infrastructure::persistence::FhrpGroupRepository;
-            let item = state
-                .repositories
-                .fhrp_groups
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("FHRP group not found".into()))?;
-            // Groups have no intrinsic site or tenant; do not infer one from members.
-            Ok((
-                item.custom_fields.unwrap_or(Value::Null),
-                serde_json::json!({
-                    "owner_id": item.owner_id,
-                    "group_id": item.group_id,
-                    "protocol": item.protocol,
-                }),
-            ))
-        }
-        InventoryEntityKind::VirtualMachineType => {
-            use crate::contexts::inventory::infrastructure::persistence::VirtualMachineTypeRepository;
-            let item = state
-                .repositories
-                .virtual_machine_types
-                .get_by_id(id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("Virtual machine type not found".into()))?;
-            // Types are global reference objects: they have no site or tenant.
-            // Secret policies may constrain their id or default platform; site/
-            // tenant-scoped grants remain fail-closed for this entity kind.
-            Ok((
-                item.custom_fields.unwrap_or(Value::Null),
-                serde_json::json!({"platform_id": item.default_platform_id}),
-            ))
-        }
-        InventoryEntityKind::Site => match inventory.get_site(id).await {
-            Ok(Some(site)) => Ok((
-                site.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "site_id": site.id,
-                    "tenant_id": site.tenant_id,
-                    "status": site.status,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Site not found".to_string())),
-            Err(error) => Err(error),
-        },
-        InventoryEntityKind::Device => match inventory.get_device(id).await {
-            Ok(Some(device)) => Ok((
-                device.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "site_id": device.site_id,
-                    "role_id": device.role_id,
-                    "tenant_id": device.tenant_id,
-                    "status": device.status,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Device not found".to_string())),
-            Err(error) => Err(error),
-        },
-        InventoryEntityKind::Region => match inventory.get_region(id).await {
-            Ok(Some(region)) => Ok((
-                region.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "region_id": region.id,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Region not found".to_string())),
-            Err(error) => Err(error),
-        },
-        InventoryEntityKind::Cluster => match inventory.get_cluster(id).await {
-            Ok(Some(cluster)) => Ok((
-                cluster.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "site_id": cluster.site_id,
-                    "tenant_id": cluster.tenant_id,
-                    "status": cluster.status,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Cluster not found".to_string())),
-            Err(error) => Err(error),
-        },
-        InventoryEntityKind::Tenant => match inventory.get_tenant(id).await {
-            Ok(Some(tenant)) => Ok((
-                tenant.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "tenant_id": tenant.id,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Tenant not found".to_string())),
-            Err(error) => Err(error),
-        },
-        InventoryEntityKind::VirtualMachine => match inventory.get_virtual_machine(id).await {
-            Ok(Some(vm)) => Ok((
-                vm.custom_fields.clone().unwrap_or(Value::Null),
-                serde_json::json!({
-                    "site_id": vm.site_id,
-                    "role_id": vm.role_id,
-                    "tenant_id": vm.tenant_id,
-                    "status": vm.status,
-                }),
-            )),
-            Ok(None) => Err(AppError::NotFound("Virtual machine not found".to_string())),
-            Err(error) => Err(error),
-        },
+        query.push(")");
     }
+    if is_cooling_content_type(token) {
+        // The base projection handed the cooling record over as a whole; keep
+        // every stored column except the raw custom-field blob.
+        query
+            .push(" || (to_jsonb(t) - ")
+            .push_bind(vec!["custom_field_data".to_owned()])
+            .push("::text[])");
+    }
+    query.push(" AS attributes FROM ");
+    query.push(definition.table);
+    query.push(" t WHERE t.id = ");
+    query.push_bind(id);
+    query.push(" AND ");
+    push_visibility_expr(
+        &mut query,
+        predicate,
+        &object_ref_visibility_columns(definition),
+    );
+    for column in projected_columns {
+        // Fail closed when a projected column is missing from the table: an
+        // absent attribute would silently stop a stored deny from firing.
+        query
+            .push(" AND to_jsonb(t) ? ")
+            .push_bind(column.to_owned());
+    }
+    let row = query
+        .build()
+        .fetch_optional(&state.db_pool)
+        .await
+        .map_err(|error| {
+            AppError::Database(format!("Failed to read custom-field entity: {error}"))
+        })?;
+    let Some(row) = row else {
+        return Err(AppError::NotFound("Entity not found".into()));
+    };
+    Ok((
+        row.try_get("custom_field_data")?,
+        row.try_get("attributes")?,
+    ))
 }
 
 /// The inventory entity kinds that carry per-entity custom fields, with their
 /// NetBox content-type token.
 #[derive(Debug, Clone, Copy)]
 enum InventoryEntityKind {
-    Cooling(crate::contexts::inventory::domain::dcim::cooling::CoolingKind),
+    Cooling(piping_inventory_domain::inventory::domain::dcim::cooling::CoolingKind),
     Site,
+    SiteType,
     Device,
+    DeviceRole,
+    DeviceType,
     Region,
     Cluster,
     Tenant,
@@ -1441,19 +1687,22 @@ impl InventoryEntityKind {
     fn parse(raw: &str) -> Option<Self> {
         match raw {
             "cooling-sources" => Some(Self::Cooling(
-                crate::contexts::inventory::domain::dcim::cooling::CoolingKind::Source,
+                piping_inventory_domain::inventory::domain::dcim::cooling::CoolingKind::Source,
             )),
             "cooling-feeds" => Some(Self::Cooling(
-                crate::contexts::inventory::domain::dcim::cooling::CoolingKind::Feed,
+                piping_inventory_domain::inventory::domain::dcim::cooling::CoolingKind::Feed,
             )),
             "cooling-intakes" => Some(Self::Cooling(
-                crate::contexts::inventory::domain::dcim::cooling::CoolingKind::Intake,
+                piping_inventory_domain::inventory::domain::dcim::cooling::CoolingKind::Intake,
             )),
             "cooling-outflows" => Some(Self::Cooling(
-                crate::contexts::inventory::domain::dcim::cooling::CoolingKind::Outflow,
+                piping_inventory_domain::inventory::domain::dcim::cooling::CoolingKind::Outflow,
             )),
             "sites" => Some(Self::Site),
+            "site_types" => Some(Self::SiteType),
             "devices" => Some(Self::Device),
+            "device_roles" => Some(Self::DeviceRole),
+            "device_types" => Some(Self::DeviceType),
             "regions" => Some(Self::Region),
             "clusters" => Some(Self::Cluster),
             "tenants" => Some(Self::Tenant),
@@ -1482,7 +1731,10 @@ impl InventoryEntityKind {
         match self {
             Self::Cooling(kind) => kind.content_type(),
             Self::Site => CONTENT_TYPE_SITE,
+            Self::SiteType => "dcim.sitetype",
             Self::Device => CONTENT_TYPE_DEVICE,
+            Self::DeviceRole => "dcim.devicerole",
+            Self::DeviceType => "dcim.devicetype",
             Self::Region => CONTENT_TYPE_REGION,
             Self::Cluster => CONTENT_TYPE_CLUSTER,
             Self::Tenant => CONTENT_TYPE_TENANT,
@@ -1509,14 +1761,15 @@ impl InventoryEntityKind {
 
 pub const CONTENT_TYPE_SITE: &str = "dcim.site";
 pub const CONTENT_TYPE_VIRTUAL_CIRCUIT_TERMINATION: &str =
-    crate::contexts::inventory::domain::circuits::virtual_circuit_termination::CONTENT_TYPE;
-pub const CONTENT_TYPE_L2VPN: &str = crate::contexts::inventory::domain::vpn::l2vpn::CONTENT_TYPE;
+    piping_inventory_domain::inventory::domain::circuits::virtual_circuit_termination::CONTENT_TYPE;
+pub const CONTENT_TYPE_L2VPN: &str =
+    piping_inventory_domain::inventory::domain::vpn::l2vpn::CONTENT_TYPE;
 pub const CONTENT_TYPE_L2VPN_TERMINATION: &str =
-    crate::contexts::inventory::domain::vpn::l2vpn_termination::CONTENT_TYPE;
+    piping_inventory_domain::inventory::domain::vpn::l2vpn_termination::CONTENT_TYPE;
 pub const CONTENT_TYPE_VLAN_TRANSLATION_POLICY: &str =
-    crate::contexts::inventory::domain::ipam::vlan_translation_policy::CONTENT_TYPE;
+    piping_inventory_domain::inventory::domain::ipam::vlan_translation_policy::CONTENT_TYPE;
 pub const CONTENT_TYPE_VLAN_TRANSLATION_RULE: &str =
-    crate::contexts::inventory::domain::ipam::vlan_translation_rule::CONTENT_TYPE;
+    piping_inventory_domain::inventory::domain::ipam::vlan_translation_rule::CONTENT_TYPE;
 pub const CONTENT_TYPE_DEVICE: &str = "dcim.device";
 pub const CONTENT_TYPE_REGION: &str = "dcim.region";
 pub const CONTENT_TYPE_CLUSTER: &str = "virtualization.cluster";
@@ -1528,7 +1781,7 @@ pub const CONTENT_TYPE_MODULE_BAY_TYPE: &str = "dcim.modulebaytype";
 pub const CONTENT_TYPE_MODULE_TYPE: &str = "dcim.moduletype";
 pub const CONTENT_TYPE_MODULE_TYPE_PROFILE: &str = "dcim.moduletypeprofile";
 pub const CONTENT_TYPE_CIRCUIT_GROUP_ASSIGNMENT: &str =
-    crate::contexts::inventory::domain::circuits::circuit_group_assignment::CONTENT_TYPE;
+    piping_inventory_domain::inventory::domain::circuits::circuit_group_assignment::CONTENT_TYPE;
 pub const CONTENT_TYPE_CABLE_BUNDLE: &str = "dcim.cablebundle";
 pub const CONTENT_TYPE_FHRP_GROUP: &str = "ipam.fhrpgroup";
 pub const CONTENT_TYPE_WIRELESS_LAN_GROUP: &str = "wireless.wirelesslangroup";
@@ -1577,6 +1830,7 @@ fn build_new_definition(
         search_weight: payload.search_weight,
         filter_logic,
         object_types: payload.object_types,
+        applicability: payload.applicability,
     })
 }
 
@@ -1622,5 +1876,6 @@ fn build_update_definition(
         search_weight: payload.search_weight,
         filter_logic,
         object_types: payload.object_types,
+        applicability: payload.applicability,
     })
 }

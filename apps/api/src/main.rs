@@ -3,7 +3,8 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use piping_backend::{app, config, contexts, observability, proxy, storage};
+use piping_backend::{app, contexts, proxy, storage};
+use piping_inventory_domain::{config, observability};
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 
@@ -34,7 +35,9 @@ async fn main() -> MainResult {
 
     // Apply the SSRF escape-hatch from config (default off / fail-closed).
     // Done after observability init so the disabled-guard warning is captured.
-    contexts::shared::ssrf::set_ssrf_allow_private(settings.security.ssrf_allow_private);
+    piping_inventory_domain::shared::ssrf::set_ssrf_allow_private(
+        settings.security.ssrf_allow_private,
+    );
 
     log_bootstrap_started();
 
@@ -191,39 +194,40 @@ async fn init_redis(
         "cache.redis.connection.requested",
         observability::EventFields::default().with_operation("redis.connect"),
     );
-    let redis_manager = match storage::cache::redis::client::build_connection_manager(
-        &settings.redis.url,
-    )
-    .await
-    {
-        Ok(conn) => {
-            observability::log_event(
-                observability::LogLevel::Info,
-                "cache.redis.connection.ready",
-                observability::EventFields::default()
-                    .with_operation("redis.connect")
-                    .with_status("ok"),
-            );
-            conn
-        }
-        Err(e) => {
-            observability::log_error_event(
-                "cache.redis.connection.failed",
-                "redis_error",
-                e.to_string(),
-                observability::EventFields::default()
-                    .with_operation("redis.connect")
-                    .with_resource("system_component", "redis"),
-            );
-            observability::log_error_event(
-                "cache.redis.connection.hint",
-                "redis_error",
-                "ensure Redis is running and PIPING_REDIS__URL is correct (e.g. redis://localhost:6379)",
-                observability::EventFields::default().with_operation("redis.connect"),
-            );
-            return Err(e.into());
-        }
-    };
+    let redis_manager =
+        match piping_inventory_domain::cache::redis::client::build_connection_manager(
+            &settings.redis.url,
+        )
+        .await
+        {
+            Ok(conn) => {
+                observability::log_event(
+                    observability::LogLevel::Info,
+                    "cache.redis.connection.ready",
+                    observability::EventFields::default()
+                        .with_operation("redis.connect")
+                        .with_status("ok"),
+                );
+                conn
+            }
+            Err(e) => {
+                observability::log_error_event(
+                    "cache.redis.connection.failed",
+                    "redis_error",
+                    e.to_string(),
+                    observability::EventFields::default()
+                        .with_operation("redis.connect")
+                        .with_resource("system_component", "redis"),
+                );
+                observability::log_error_event(
+                    "cache.redis.connection.hint",
+                    "redis_error",
+                    "ensure Redis is running and PIPING_REDIS__URL is correct (e.g. redis://localhost:6379)",
+                    observability::EventFields::default().with_operation("redis.connect"),
+                );
+                return Err(e.into());
+            }
+        };
 
     Ok(redis_manager)
 }
@@ -248,14 +252,14 @@ async fn serve_backend(
             .with_status("ready")
             .with_resource("listener", bind),
     );
-    app::serve(state).await?;
+    app::serve(state, app::shutdown_signal()).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::should_start_backend_server;
-    use piping_backend::config::StartMode;
+    use piping_inventory_domain::config::StartMode;
 
     #[test]
     fn start_mode_start_runs_server() {

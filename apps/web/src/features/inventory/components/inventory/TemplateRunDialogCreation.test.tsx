@@ -14,8 +14,12 @@ import type { InventoryTemplate, Paginated, Resource } from "@/shared/api/types"
 // dirty confirmation use their real primitives and focus/inert behavior.
 const api = vi.hoisted(() => ({
   listAllResources: vi.fn(), createResource: vi.fn(), previewTemplateRun: vi.fn(),
+  listContentTypes: vi.fn(), listCustomFields: vi.fn(),
 }));
 vi.mock("@/features/inventory/api", async (original) => ({ ...(await original()), ...api }));
+vi.mock("@/features/inventory/custom-fields-api", async (original) => ({
+  ...(await original()), listContentTypes: api.listContentTypes, listCustomFields: api.listCustomFields,
+}));
 
 const roleId = "00000000-0000-4000-8000-000000000001";
 const createdRole: Resource = { id: roleId, name: "Fresh role", type: "role" };
@@ -47,7 +51,7 @@ const collectionTemplate: InventoryTemplate = {
 function setup(initialTemplate = template, allowCreate = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onRun = vi.fn(), onOpenChange = vi.fn();
-  const view = (open: boolean, currentTemplate: InventoryTemplate) => <QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action) => action !== "CREATE" || allowCreate, canAny: () => true, hasRole: () => true }}><TooltipProvider>
+  const view = (open: boolean, currentTemplate: InventoryTemplate) => <QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action) => action !== "CREATE" || allowCreate, canAny: () => true, hasRole: () => true }}><TooltipProvider>
     <main id="main-content"><button>Workspace action</button>
       <TemplateRunDialog open={open} onOpenChange={onOpenChange} template={currentTemplate} onRun={onRun} />
     </main>
@@ -66,7 +70,7 @@ async function startCreation(label = "Device role") {
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   const create = screen.getByRole("button", { name: "Create"  });
   expect(create.closest("[inert], [aria-hidden=true]")).toBeNull();
-  expect(screen.getByRole("heading", { level: 2 })).toHaveFocus();
+  expect(screen.getByRole("heading", { level: 2, name: new RegExp(`^${label.replace(/ - row \d+$/, "")}$`, "i") })).toHaveFocus();
 }
 
 async function expectRestored(label = "Device role") {
@@ -77,6 +81,20 @@ async function expectRestored(label = "Device role") {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // These scenarios use supported device catalog types with no custom fields.
+  const tokens = ["dcim.devicerole", "dcim.devicetype"];
+  api.listContentTypes.mockResolvedValue(tokens.map((token, index) => ({
+    id: `00000000-0000-4000-8000-00000000000${index + 2}`, token,
+    app_label: "dcim", model: token.split(".")[1], label: token,
+    supported_for_custom_fields: true, capabilities: { custom_fields: true, tags: true, change_dates: true },
+  })));
+  api.listCustomFields.mockImplementation(({ limit, offset, subject }: { limit: number; offset: number; subject: string }) => {
+    const parsed: unknown = JSON.parse(subject);
+    if (!parsed || typeof parsed !== "object" || !("content_type" in parsed) || !tokens.includes(String(parsed.content_type))) {
+      throw new Error("Unexpected custom-field subject");
+    }
+    return Promise.resolve({ items: [], total: 0, limit, offset });
+  });
   api.listAllResources.mockResolvedValue([]);
   api.createResource.mockImplementation(() => {
     api.listAllResources.mockImplementation((entity: string) => Promise.resolve(entity === "Device Roles" ? [createdRole] : []));
@@ -105,7 +123,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
       api.listAllResources.mockImplementation((entity: string) => Promise.resolve(entity === "Contacts" ? order === "inventory-first" ? [existing, created] : [created] : []));
       return Promise.resolve(created);
     });
-    const view = (inventory: boolean) => <QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: ["admin"], isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true }}><TooltipProvider><MemoryRouter initialEntries={["/inventory/resources/Contact%20Assignments/new"]}>
+    const view = (inventory: boolean) => <QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: ["admin"], userId: null, scopeKey: "test-fixture", isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true }}><TooltipProvider><MemoryRouter initialEntries={["/inventory/resources/Contact%20Assignments/new"]}>
       <main id="main-content">{inventory ? <Routes><Route path="/inventory/resources/:entity/new" element={<EntityResourceEditorPage />} /></Routes> : <TemplateRunDialog open template={collectionTemplate} onOpenChange={vi.fn()} onRun={vi.fn()} />}</main>
     </MemoryRouter></TooltipProvider></PermissionsContext.Provider></QueryClientProvider>;
     const rendered = render(view(order === "inventory-first"));
@@ -265,6 +283,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
   it("exposes the create page, caches and selects the persisted typed UUID, and keeps wizard inputs through preview and run", async () => {
     const { client, onRun, onOpenChange } = setup();
     await startCreation();
+    expect(await screen.findByText("No custom fields apply to this entity type.")).toBeInTheDocument();
     fireEvent.change(screen.getByRole("textbox", { name: /^Name/ }), { target: { value: "Fresh role" } });
     fireEvent.click(screen.getByRole("button", { name: "Create"  }));
     await expectRestored();
@@ -288,7 +307,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
   it.each(["Cancel", "Escape", "Back"])("returns from a clean create page via %s without resetting values or closing the wizard", async (action) => {
     const { onOpenChange } = setup();
     await startCreation();
-    if (action === "Escape") fireEvent.keyDown(screen.getByRole("heading", { level: 2 }), { key: "Escape" });
+    if (action === "Escape") fireEvent.keyDown(screen.getByRole("heading", { level: 2, name: /^Device role$/i }), { key: "Escape" });
     else fireEvent.click(screen.getByRole("button", { name: action  }));
     await expectRestored();
     expect(onOpenChange).not.toHaveBeenCalled();

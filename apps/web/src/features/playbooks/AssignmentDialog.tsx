@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown } from "lucide-react";
 
@@ -18,7 +19,9 @@ import type {
 import { FieldHelp } from "./FieldHelp";
 import { automationDocUrl } from "@/shared/lib/automationDocs";
 import PlaybookScopeFields from "./PlaybookScopeFields";
-import { FormField, SectionLabel, ToggleField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
+import { SectionLabel, ToggleField } from "./PlaybookFormFields";
 import { TargetSetPicker, type TargetSetPreviewState } from "./TargetSetPicker";
 import type { AssignmentForm } from "./assignmentFormModel";
 import type { PlaybookScopeEntities } from "./usePlaybookScopeEntities";
@@ -55,7 +58,8 @@ export function AssignmentDialog({
   submitting: boolean;
   error?: string;
 }>) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const fieldId = useId();
   const onFormChange: typeof changeDraft = (next) => { if (!submitting) changeDraft(next); };
   return (
     <EntityEditorHost open={open} onOpenChange={(next) => { if (!submitting) onOpenChange(next); }}
@@ -73,9 +77,10 @@ export function AssignmentDialog({
             {/* Basics */}
             <section className="space-y-2">
               <SectionLabel>{t("playbooks.page.dialogs.assignment.sectionBasics")}</SectionLabel>
-              <div className="grid gap-3 md:grid-cols-2">
-                <FormField label={t("playbooks.scheduleDraft.job", { defaultValue: "Job template" })}>
+              <FormGrid className="gap-3 md:grid-cols-2">
+                <FormField label={t("playbooks.scheduleDraft.job", { defaultValue: "Job template" })} htmlFor={`${fieldId}-job`}>
                   <SearchableSelect
+                    id={`${fieldId}-job`}
                     disabled={submitting}
                     value={form.jobTemplateId}
                     onValueChange={(value) => onFormChange((prev) => ({ ...prev, jobTemplateId: value }))}
@@ -87,24 +92,22 @@ export function AssignmentDialog({
                     searchPlaceholder={t("search")}
                   />
                 </FormField>
-                <FormField label={t("name")}>
-                  <Input value={form.name} onChange={(event) => onFormChange((prev) => ({ ...prev, name: event.target.value }))} />
+                <FormField label={t("name")} htmlFor={`${fieldId}-name`}>
+                  <Input id={`${fieldId}-name`} value={form.name} onChange={(event) => onFormChange((prev) => ({ ...prev, name: event.target.value }))} />
                 </FormField>
-              </div>
+              </FormGrid>
             </section>
 
             {/* Targeting */}
             <section className="space-y-2">
               <SectionLabel>{t("playbooks.page.dialogs.assignment.sectionTargeting")}</SectionLabel>
               <FormField
-                label={
-                  <span className="flex items-center gap-1">
-                    {t("playbooks.page.fields.targetSet")}
-                    <FieldHelp text={t("playbooks.page.help.targetSet")} href={automationDocUrl("targets", "assignments")} />
-                  </span>
-                }
+                label={t("playbooks.page.fields.targetSet")}
+                labelAccessory={<FieldHelp text={t("playbooks.page.help.targetSet")} href={automationDocUrl(i18n.resolvedLanguage, "targets", "assignments")} />}
+                htmlFor={`${fieldId}-target-set`}
               >
                 <TargetSetPicker
+                  id={`${fieldId}-target-set`}
                   targetSets={allTargetSets}
                   value={form.targetSetId}
                   onValueChange={(targetSetId) => onFormChange((prev) => ({ ...prev, targetSetId }))}
@@ -131,14 +134,11 @@ export function AssignmentDialog({
               </CollapsibleTrigger>
               <CollapsibleContent className="space-y-3 pt-2">
                 <FormField
-                  label={
-                    <span className="flex items-center gap-1">
-                      {t("playbooks.page.fields.priority")}
-                      <FieldHelp text={t("playbooks.page.help.priority")} href={automationDocUrl("targets", "assignments")} />
-                    </span>
-                  }
+                  label={t("playbooks.page.fields.priority")}
+                  labelAccessory={<FieldHelp text={t("playbooks.page.help.priority")} href={automationDocUrl(i18n.resolvedLanguage, "targets", "assignments")} />}
+                  htmlFor={`${fieldId}-priority`}
                 >
-                  <Input inputMode="numeric" value={form.priority} onChange={(event) => onFormChange((prev) => ({ ...prev, priority: event.target.value }))} />
+                  <Input id={`${fieldId}-priority`} inputMode="numeric" value={form.priority} onChange={(event) => onFormChange((prev) => ({ ...prev, priority: event.target.value }))} />
                 </FormField>
                 <div className="grid gap-3 md:grid-cols-2">
                   <ToggleField label={t("enabled")} description={t("playbooks.page.help.enabled")} checked={form.enabled} onCheckedChange={(checked) => onFormChange((prev) => ({ ...prev, enabled: checked }))} />

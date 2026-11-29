@@ -19,22 +19,22 @@ use super::{
 };
 use crate::contexts::connections::domain::{ConnectionLaunchParams, ConnectionProtocol};
 use crate::contexts::connections::infrastructure::SqlxConnectionRepository;
-use crate::contexts::shared::host_key_pins;
-use crate::errors::AppError;
 use crate::integrations::proxy::shared_secret_provider::ProxyCredential;
 use crate::integrations::proxy::{
     ProxyClient, ProxyMetricsResponse, ProxyMetricsSample, ProxySession,
 };
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::host_key_pins;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 #[test]
 fn session_audit_context_keeps_outcome_independent_and_request_ids_validated() {
-    use crate::contexts::audit::domain::{
-        AuditEmitterKind, AuditEvent, AuditLifecycleState, AuditOutcome, AuditSessionState,
-    };
     use crate::contexts::connections::domain::{
         ConnectionSession, ConnectionStatus, RoutingSource,
+    };
+    use piping_inventory_domain::audit::domain::{
+        AuditEmitterKind, AuditEvent, AuditLifecycleState, AuditOutcome, AuditSessionState,
     };
     let session = ConnectionSession {
         id: Uuid::now_v7(),
@@ -601,8 +601,8 @@ mod launch_account_selection {
     use crate::contexts::connection_config::{
         LaunchAccount, ResolveInput, resolve_effective_config, resolve_launch_accounts,
     };
-    use crate::errors::AppError;
     use chrono::Utc;
+    use piping_inventory_domain::errors::AppError;
 
     const REGION: u128 = 100;
     const DEVICE: u128 = 200;
@@ -615,6 +615,7 @@ mod launch_account_selection {
             scope_id: Some(Uuid::from_u128(DEVICE)),
             params: json!({ "host": "10.0.0.1", "credentials": { "username": username } }),
             attribution: BTreeMap::new(),
+            route_record_ids: vec![Uuid::from_u128(record)],
         }
     }
 
@@ -788,6 +789,7 @@ mod launch_account_selection {
                 "credentials": { "username": "a", "password": secret_uuid }
             }),
             attribution: attr_a,
+            route_record_ids: vec![Uuid::from_u128(2)],
         };
         let account_b = LaunchAccount {
             record_id: Uuid::from_u128(3),
@@ -797,6 +799,7 @@ mod launch_account_selection {
             // B has no secret leaf and no attribution to A's record.
             params: json!({ "host": "10.0.0.1", "credentials": { "username": "b" } }),
             attribution: BTreeMap::new(),
+            route_record_ids: vec![Uuid::from_u128(3)],
         };
         let accounts = vec![account_a, account_b];
 

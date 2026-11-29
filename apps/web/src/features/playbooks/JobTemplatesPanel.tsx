@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { GitBranch, Play } from "lucide-react";
 
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import EntityRef from "@/shared/ui-shared/EntityRef";
@@ -31,7 +32,10 @@ export function JobTemplatesPanel({
   executionEnvironmentById,
   onRun,
   runPending,
+  search,
+  onSearchChange,
   emptyState,
+  onEdit,
 }: Readonly<{
   jobTemplates: JobTemplate[];
   loading: boolean;
@@ -42,7 +46,10 @@ export function JobTemplatesPanel({
   executionEnvironmentById: Map<string, PlaybookExecutionEnvironment>;
   onRun: (template: JobTemplate) => void;
   runPending: boolean;
+  search: string;
+  onSearchChange: (value: string) => void;
   emptyState?: ReactNode;
+  onEdit?: (template: JobTemplate) => void;
 }>) {
   const { t } = useTranslation();
   const { can } = usePermissions();
@@ -57,6 +64,7 @@ export function JobTemplatesPanel({
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium text-sm text-foreground">{template.name}</span>
             {!hasProjectEntrypoint(template) && <Badge variant="status-neutral" className="rounded-md">{t("playbooks.jobDraft.incomplete", { defaultValue: "Unavailable: project or entrypoint missing" })}</Badge>}
+            {!template.enabled && <Badge variant="status-neutral" className="rounded-md">{t("disabled")}</Badge>}
           </div>
         </div>
       ),
@@ -134,12 +142,15 @@ export function JobTemplatesPanel({
       excludeFromSettings: true,
       className: "text-right",
       render: (template) =>
-        canExecute ? (
+        !template.enabled && onEdit && can("UPDATE", "PLAYBOOK_JOB_TEMPLATE") ? (
+          <Button variant="outline" size="sm" onClick={(event) => { event.stopPropagation(); onEdit(template); }}>
+            {t("playbooks.connectionReadiness.configure", { defaultValue: "Check and configure" })}
+          </Button>
+        ) : canExecute ? (
           <Button
             size="sm"
             className="gap-2"
-            disabled={runPending || !hasProjectEntrypoint(template)}
-            title={t("playbooks.page.actions.run")}
+            disabled={runPending || !template.enabled || !hasProjectEntrypoint(template)}
             onClick={(event) => {
               event.stopPropagation();
               onRun(template);
@@ -160,10 +171,17 @@ export function JobTemplatesPanel({
       data={jobTemplates}
       getRowKey={(template) => template.id}
       onRowClick={canExecute && !runPending ? onRun : undefined}
-      isRowClickable={hasProjectEntrypoint}
+      isRowClickable={(template) => template.enabled && hasProjectEntrypoint(template)}
       loading={loading}
       error={error}
       onRetry={onRetry}
+      toolbar={
+        <SearchInput
+          value={search}
+          onValueChange={onSearchChange}
+          placeholder={t("playbooks.page.jobTemplates.searchPlaceholder")}
+        />
+      }
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.jobTemplates")} />}
     />
   );

@@ -12,8 +12,6 @@ export interface GuacAdapterOptions {
   container: HTMLElement;
   /** Absolute `wss://` URL from the backend, including any existing query. */
   url: string;
-  /** Per-session token issued by `POST /api/v1/connections/sessions`. */
-  token: string;
   readOnly?: boolean;
   width?: number;
   height?: number;
@@ -77,13 +75,13 @@ function cloneTouchState(state: Guacamole.Touch.State): Guacamole.Touch.State {
  * Build the tuple expected by Guacamole.WebSocketTunnel.
  *
  * guacamole-common-js appends `?${connectData}` itself when `client.connect()`
- * is called. Putting the token directly in `tunnelUrl` would produce
- * `/api/v1/ws/rdp/id?token=abc?width=...`, so all query parameters must live in
- * `connectData`.
+ * is called, so any query parameter that belongs on the wire must live in
+ * `connectData` rather than in `tunnelUrl`. The socket authenticates with the
+ * session cookie: the API keeps its proxy credential to itself, so no
+ * credential is added here.
  */
 export function buildGuacTunnelConnection(
   url: string,
-  token: string,
 ): { tunnelUrl: string; connectData: URLSearchParams } {
   const parsed = /^wss?:\/\//i.test(url)
     ? new URL(url)
@@ -94,7 +92,6 @@ export function buildGuacTunnelConnection(
         : "ws://localhost",
     );
   const connectData = new URLSearchParams(parsed.search);
-  if (token) connectData.set("token", token);
   parsed.search = "";
   return { tunnelUrl: parsed.toString(), connectData };
 }

@@ -1,12 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-const captureException = vi.hoisted(() => vi.fn());
-vi.mock("@/shared/lib/observability", () => ({
-  captureException,
-  tagRequestId: vi.fn(),
+const trackApiFailure = vi.hoisted(() => vi.fn());
+vi.mock("@/shared/lib/telemetry", () => ({
+  trackApiFailure,
 }));
 
-afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.resetModules(); captureException.mockReset(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.resetModules(); trackApiFailure.mockReset(); });
 
 it("refreshes once and retries a protected request instead of exposing its 401", async () => {
   vi.resetModules();
@@ -21,6 +20,25 @@ it("refreshes once and retries a protected request instead of exposing its 401",
   expect(result.data).toMatchObject({ items: [], total: 0 });
   expect(fetch).toHaveBeenCalledTimes(3);
   expect(new URL((fetch.mock.calls[1]?.[0] as Request).url).pathname).toBe("/api/v1/auth/session-refresh");
+});
+
+it.each([200, 401])("recovers session state without replaying an observation (refresh %s)", async (refreshStatus) => {
+  const observationPath = "/api/v1/sync/mapping-configurations/11111111-1111-4111-8111-111111111111:2/selection-preview";
+  const fetch = vi.fn((request: Request) => Promise.resolve(Response.json({}, {
+    status: new URL(request.url).pathname === observationPath ? 401 : refreshStatus,
+  })));
+  const { sendWithSession, subscribeSessionExpired } = await clientWith(fetch);
+  const expired = vi.fn();
+  const unsubscribe = subscribeSessionExpired(expired);
+  const request = new Request(new URL(observationPath, window.location.origin), { method: "POST" });
+  const response = await sendWithSession(request, fetch, "no-replay");
+
+  expect(response.status).toBe(401);
+  expect(fetch.mock.calls.map(([attempt]) => new URL(attempt.url).pathname))
+    .toEqual([observationPath, "/api/v1/auth/session-refresh"]);
+  expect(request.headers.get("traceparent")).toMatch(/^00-[\da-f]{32}-[\da-f]{16}-01$/);
+  expect(expired).toHaveBeenCalledTimes(refreshStatus === 401 ? 1 : 0);
+  unsubscribe();
 });
 
 async function clientWith(fetch: ReturnType<typeof vi.fn>) {
@@ -137,7 +155,7 @@ it("preserves a typed openapi-fetch mutation across refresh", async () => {
 });
 
 it("starts a W3C trace context for same-origin API calls and keeps a caller's", async () => {
-  const fetch = vi.fn(async () => Response.json({}));
+  const fetch = vi.fn(() => Promise.resolve(Response.json({})));
   const { fetchWithSession } = await clientWith(fetch);
   await fetchWithSession("/api/v1/inventory/sites");
   await fetchWithSession("/api/v1/inventory/sites", { headers: { traceparent: "00-" + "a".repeat(32) + "-" + "b".repeat(16) + "-01" } });
@@ -148,7 +166,7 @@ it("starts a W3C trace context for same-origin API calls and keeps a caller's", 
   expect(sent[2]).toBeNull();
 });
 
-it("reports a 5xx answer with the request id tying it to the backend record", async () => {
+it("reports a 5xx answer once through the bounded relay path", async () => {
   const fetch = vi.fn().mockResolvedValueOnce(
     new Response("", { status: 503, headers: { "X-Request-Id": "req-9" } }),
   );
@@ -157,18 +175,53 @@ it("reports a 5xx answer with the request id tying it to the backend record", as
   const response = await fetchWithSession("/api/v1/inventory/sites?token=secret");
 
   expect(response.status).toBe(503);
-  expect(captureException).toHaveBeenCalledTimes(1);
-  const [error, context] = captureException.mock.calls[0] as [Error, { tags: Record<string, string>; extras: Record<string, unknown> }];
-  expect(error.message).toBe("API 503 GET /api/v1/inventory/sites");
-  expect(context.tags).toEqual({ source: "api", status: "503", traceId: "req-9" });
-  expect(JSON.stringify(context)).not.toContain("secret");
+  expect(trackApiFailure).toHaveBeenCalledExactlyOnceWith("/api/v1/inventory/sites", 503);
+  expect(JSON.stringify(trackApiFailure.mock.calls)).not.toContain("secret");
 });
 
-it("leaves expected 4xx answers out of the error tracker", async () => {
+it("counts a network rejection once as the zero-status API class", async () => {
+  const fetch = vi.fn().mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  const { fetchWithSession } = await clientWith(fetch);
+
+  await expect(fetchWithSession("/api/v1/inventory/sites?token=secret")).rejects.toThrow();
+
+  expect(trackApiFailure).toHaveBeenCalledExactlyOnceWith("/api/v1/inventory/sites", 0);
+});
+
+it.each([
+  ["navigation", new DOMException("Navigation cancelled", "AbortError"), false],
+  ["caller reason", new Error("Caller cancelled"), false],
+  ["deadline", new DOMException("Request timed out", "TimeoutError"), true],
+] as const)("distinguishes %s from a network failure", async (_scenario, reason, report) => {
+  const fetch = vi.fn((request: Request) => new Promise<Response>((_resolve, reject) => {
+    request.signal.addEventListener("abort", () => reject(reason), { once: true });
+  }));
+  const { fetchWithSession } = await clientWith(fetch);
+  const controller = new AbortController();
+  const request = fetchWithSession("/api/v1/connections/targets", { signal: controller.signal });
+  controller.abort(reason);
+
+  await expect(request).rejects.toBe(reason);
+  if (report) {
+    expect(trackApiFailure).toHaveBeenCalledExactlyOnceWith("/api/v1/connections/targets", 0);
+  } else {
+    expect(trackApiFailure).not.toHaveBeenCalled();
+  }
+});
+
+it("does not report an upload abort when the transport constructs its own AbortError", async () => {
+  const { sendWithSession } = await clientWith(vi.fn());
+  const abort = new DOMException("Upload cancelled", "AbortError");
+  const request = new Request(new URL("/api/v1/connections/sessions/fixture/files/upload", window.location.origin));
+  await expect(sendWithSession(request, () => Promise.reject(abort))).rejects.toBe(abort);
+  expect(trackApiFailure).not.toHaveBeenCalled();
+});
+
+it("leaves expected 4xx answers out of the failure counter", async () => {
   const fetch = vi.fn().mockResolvedValueOnce(Response.json({}, { status: 404 }));
   const { fetchWithSession } = await clientWith(fetch);
 
   await fetchWithSession("/api/v1/inventory/sites");
 
-  expect(captureException).not.toHaveBeenCalled();
+  expect(trackApiFailure).not.toHaveBeenCalled();
 });

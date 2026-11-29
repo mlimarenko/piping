@@ -4,46 +4,40 @@ import type {
   MonitoringMetricDescriptor,
 } from "@/features/observability/api";
 import { metricCardStatus } from "./metricDisplay";
-import { metricHasValue, metricValueSummary } from "./metricHelpers";
+import { metricHasValue, metricKey, metricValueSummary } from "./metricHelpers";
 import { hostLabelMetricDescriptor, hostLabelMetricItem } from "./hostLabelProjection";
 
-export type HostObservabilityState = "normal" | "warning" | "critical" | "unknown";
+type HostObservabilityState = "normal" | "warning" | "critical" | "unknown";
 
 export interface HostObservabilitySummary {
   state: HostObservabilityState;
   total: number;
-  ok: number;
   warning: number;
   critical: number;
   unknown: number;
   stale: boolean;
 }
 
-export function summarizeHostObservability(
-  metrics: MonitoringMetricDescriptor[],
-  latestByQuery: Map<string, LatestMetricItem>,
+function aggregateMetricStatuses(
+  pairs: Array<{ descriptor: MonitoringMetricDescriptor; latest: LatestMetricItem | undefined }>,
   stale: boolean,
 ): HostObservabilitySummary {
-  let ok = 0;
   let warning = 0;
   let critical = 0;
   let unknown = 0;
 
-  for (const metric of metrics) {
-    const latest = latestByQuery.get(metric.query);
+  for (const { descriptor, latest } of pairs) {
     if (!latest) {
       unknown += 1;
       continue;
     }
 
-    const status = metricCardStatus(metric, latest, metricValueSummary(latest, metric));
+    const status = metricCardStatus(descriptor, latest, metricValueSummary(latest, descriptor));
     if (status === "critical") {
       critical += 1;
     } else if (status === "warning") {
       warning += 1;
-    } else if (metricHasValue(latest)) {
-      ok += 1;
-    } else {
+    } else if (!metricHasValue(latest)) {
       unknown += 1;
     }
   }
@@ -53,8 +47,7 @@ export function summarizeHostObservability(
 
   return {
     state,
-    total: metrics.length,
-    ok,
+    total: pairs.length,
     warning,
     critical,
     unknown,
@@ -62,20 +55,33 @@ export function summarizeHostObservability(
   };
 }
 
+export function summarizeHostObservability(
+  metrics: MonitoringMetricDescriptor[],
+  latestByMetric: Map<string, LatestMetricItem>,
+  stale: boolean,
+): HostObservabilitySummary {
+  const pairs = metrics.map((metric) => ({
+    descriptor: metric,
+    latest: latestByMetric.get(metricKey(metric)),
+  }));
+  return aggregateMetricStatuses(pairs, stale);
+}
+
 /**
  * Rolls up the threshold state of a cached host-label entry by projecting its
  * `HostLabelMetric`s onto the descriptor/latest shape and running the same
- * `summarizeHostObservability` logic the inspector uses. Reused by the alert
- * badge and the hover card so the per-host status is derived in exactly one
- * place from exactly one conversion.
+ * status aggregation logic the inspector uses. Reused by the alert badge and
+ * the hover card so the per-host status is derived in exactly one place from
+ * exactly one conversion, without losing metrics that share query text across
+ * different providers or selector types.
  */
 export function summarizeHostLabelEntry(
   entry: Pick<HostLabelEntry, "metrics" | "stale"> | undefined,
 ): HostObservabilitySummary {
   const metrics = entry?.metrics ?? [];
-  const descriptors = metrics.map(hostLabelMetricDescriptor);
-  const latestByQuery = new Map<string, LatestMetricItem>(
-    metrics.map((metric) => [metric.query, hostLabelMetricItem(metric)]),
-  );
-  return summarizeHostObservability(descriptors, latestByQuery, entry?.stale ?? false);
+  const pairs = metrics.map((metric) => ({
+    descriptor: hostLabelMetricDescriptor(metric),
+    latest: hostLabelMetricItem(metric),
+  }));
+  return aggregateMetricStatuses(pairs, entry?.stale ?? false);
 }

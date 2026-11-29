@@ -14,7 +14,7 @@
 mod common;
 
 use base64::Engine as _;
-use piping_backend::contexts::shared::host_key_pins::{
+use piping_inventory_domain::shared::host_key_pins::{
     delete_pins, fetch_pins, mismatch_diagnosis, upsert_lines,
 };
 

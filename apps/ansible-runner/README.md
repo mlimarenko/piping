@@ -124,6 +124,13 @@ The defaults bundle is not a job-wide security boundary against authorized
 project code. Credential delegation authorization and the execution pool's
 network isolation remain separate requirements.
 
+### Supported OpenSSH options
+
+The API, SSH proxy and runner share the validated `params.options.openssh`
+catalog. See [SSH connections](../api/docs/ssh-connections.md) for its wire format
+and managed boundaries. The runner applies transport and authentication settings;
+terminal-only `RemoteCommand` and `RequestTTY` are rejected for Ansible routes.
+
 ## Supported transports and authentication
 
 The transport is not inferred from a hostname, address or platform name. It is

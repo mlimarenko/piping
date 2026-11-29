@@ -57,6 +57,7 @@ async fn start_native_group(
             scheduled_for: None,
             trigger_kind: PlaybookRunTriggerKind::Manual,
             requested_by_user_id: None,
+            requested_by_api_token_id: None,
             service_principal_id: None,
             metadata: json!({}),
             secret_env_authorization: None,
@@ -584,7 +585,7 @@ async fn callback_audit_rows(
     group_id: Uuid,
 ) -> Result<Vec<CallbackAuditRow>, Box<dyn std::error::Error + Send + Sync>> {
     let rows = sqlx::query(
-        "SELECT actor_id, actor_kind, target_type, target_id, metadata FROM audit_event \
+        "SELECT actor_user_id, actor_kind, target_type, target_id, metadata FROM audit_event \
          WHERE event_type = 'playbook.run_group_events.appended' \
            AND metadata #>> '{audit_context,correlation,run_group_id}' = $1",
     )
@@ -595,7 +596,7 @@ async fn callback_audit_rows(
         .iter()
         .map(|row| {
             (
-                row.get("actor_id"),
+                row.get("actor_user_id"),
                 row.get("actor_kind"),
                 row.get("target_type"),
                 row.get("target_id"),

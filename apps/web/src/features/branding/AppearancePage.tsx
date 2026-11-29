@@ -72,9 +72,10 @@ const AppearancePage = () => {
   const { t } = useTranslation();
   const qc = useQueryClient();
 
-  // View-but-not-edit: hide save/reset affordances when the caller lacks UPDATE.
+  // View-but-not-edit: hide save/reset affordances when the caller lacks the
+  // entry UPDATE decision for this fixed instance resource.
   const { can } = usePermissions();
-  const canUpdate = can("UPDATE", "BRANDING");
+  const canUpdate = can("UPDATE", "BRANDING", "entry");
 
   const brandingQuery = useQuery({
     queryKey: BRANDING_QUERY_KEY,

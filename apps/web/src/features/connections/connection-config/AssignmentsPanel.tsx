@@ -1,11 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Pencil, Trash2, Globe, AlertCircle, Info, ServerCog } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { listResources } from "@/features/inventory/api";
-import type { ApiError } from "@/shared/api/client";
 import { notify } from "@/shared/lib/notifications";
 import DataTable, {
   type Column,
@@ -68,6 +67,8 @@ const AssignmentsPanel = ({
   const [bulkDialogOpen, setBulkDialogOpen] = useState(false);
   const [dialogTarget, setDialogTarget] = useState<ConnConfAssignment | null>(null);
   const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
+  const editInvoker = useRef<HTMLButtonElement | null>(null);
+  const weightReadOnlyHintId = useId();
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
   const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>({});
 
@@ -208,15 +209,15 @@ const AssignmentsPanel = ({
       void invalidate();
       notify("success", t("connectionConfig.assignments.added"));
     },
-    onError: (err: ApiError) =>
-      notify("error", err.message || t("connectionConfig.assignments.addFailed")),
+    onError: () =>
+      notify("error", t("connectionConfig.assignments.addFailed")),
   });
 
   const reweightMutation = useApiMutation({
     mutationFn: ({ id, value }: { id: string; value: number }) =>
       updateAssignment(id, { weight: value }),
     onSuccess: () => void invalidate(),
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: () => notify("error", t("connectionConfig.assignments.updateFailed")),
   });
 
   const removeMutation = useApiMutation({
@@ -225,7 +226,7 @@ const AssignmentsPanel = ({
       void invalidate();
       notify("success", t("connectionConfig.assignments.removed"));
     },
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: () => notify("error", t("connectionConfig.assignments.removeFailed")),
   });
 
   const openCreate = useCallback(() => {
@@ -233,7 +234,8 @@ const AssignmentsPanel = ({
     setDialogOpen(true);
   }, []);
 
-  const openEdit = useCallback((assignment: ConnConfAssignment) => {
+  const openEdit = useCallback((assignment: ConnConfAssignment, invoker?: HTMLButtonElement) => {
+    editInvoker.current = invoker ?? actionTriggers.current.get(assignment.id) ?? null;
     setDialogTarget(assignment);
     setDialogOpen(true);
   }, []);
@@ -284,6 +286,7 @@ const AssignmentsPanel = ({
             className="h-8 w-20 text-xs text-center font-mono"
             defaultValue={assignment.weight}
             disabled={!canUpdate || reweightMutation.isPending}
+            aria-describedby={!canUpdate ? weightReadOnlyHintId : undefined}
             onBlur={(event) => {
               const value = Number(event.target.value) || 0;
               if (value !== assignment.weight) {
@@ -295,15 +298,15 @@ const AssignmentsPanel = ({
       },
       {
         key: "enabled",
-        label: t("enabled"),
+        label: t("connectionConfig.assignments.assignmentStatus"),
         sortable: true,
         filterable: true,
         filterOptions: filterOptionsByKey.enabled,
         render: (assignment) => (
-          <StatusChip
+          <div className="flex flex-wrap items-center gap-2"><StatusChip
             status={assignment.enabled ? "positive" : "neutral"}
             label={assignment.enabled ? t("enabled") : t("disabled")}
-          />
+          />{!assignment.enabled && canUpdate && <Button size="sm" variant="outline" onClick={(event) => openEdit(assignment, event.currentTarget)}>{t("connectionConfig.assignments.editHeading")}</Button>}</div>
         ),
       },
       {
@@ -321,7 +324,7 @@ const AssignmentsPanel = ({
           <RowActions
             label={`${t("actions")}: ${assignment.scope_type === "global"
               ? t("connectionConfig.scope.appliesAll")
-              : scopeResolved(assignment.scope_type, assignment.scope_id)?.name ?? assignment.scope_id ?? assignment.id}`}
+              : scopeResolved(assignment.scope_type, assignment.scope_id)?.name ?? t("connectionConfig.assignments.scopeUnavailable")}`}
             ref={(node) => {
               if (node) actionTriggers.current.set(assignment.id, node);
               else actionTriggers.current.delete(assignment.id);
@@ -341,7 +344,7 @@ const AssignmentsPanel = ({
         ) : null,
       },
     ],
-    [canDelete, canUpdate, filterOptionsByKey.enabled, filterOptionsByKey.scope, filterOptionsByKey.scopeType, openEdit, reweightMutation, removeMutation, scopeResolved, t],
+    [canDelete, canUpdate, filterOptionsByKey.enabled, filterOptionsByKey.scope, filterOptionsByKey.scopeType, openEdit, reweightMutation, removeMutation, scopeResolved, t, weightReadOnlyHintId],
   );
 
   const hasActiveFilters = Object.keys(sanitizedColumnFilters).length > 0;
@@ -351,6 +354,7 @@ const AssignmentsPanel = ({
   return (
     <section aria-label={t("connectionConfig.assignments.title")} className="grid min-w-0 gap-4">
       <p className="text-sm text-muted-foreground">{t("connectionConfig.assignments.whatIsHint")}</p>
+      {!canUpdate && <p id={weightReadOnlyHintId} className="text-xs text-muted-foreground">{t("connectionConfig.assignments.weightReadOnly")}</p>}
 
       <div className="flex flex-col gap-4">
         {/* EMPTY STATE — guided primary path. The record does nothing yet, so
@@ -422,7 +426,7 @@ const AssignmentsPanel = ({
                 setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
               }}
               loading={assignmentsQuery.isPending}
-              error={assignmentsQuery.error}
+              error={assignmentsQuery.isError ? t("connectionConfig.assignments.loadError") : undefined}
               onRetry={() => assignmentsQuery.refetch()}
               toolbar={
                 <div
@@ -482,7 +486,7 @@ const AssignmentsPanel = ({
         )}
 
         {assignmentsQuery.isError ? (
-          <PageState kind="error" title={t("connectionConfig.assignments.loadError")} />
+          <PageState kind="error" title={t("connectionConfig.assignments.loadError")} action={<Button variant="outline" onClick={() => void assignmentsQuery.refetch()}>{t("retry")}</Button>} />
         ) : null}
       </div>
 
@@ -491,7 +495,7 @@ const AssignmentsPanel = ({
         onOpenChange={(open) => {
           setDialogOpen(open);
           if (!open && dialogTarget) {
-            const trigger = actionTriggers.current.get(dialogTarget.id);
+            const trigger = editInvoker.current;
             requestAnimationFrame(() => trigger?.focus());
           }
         }}

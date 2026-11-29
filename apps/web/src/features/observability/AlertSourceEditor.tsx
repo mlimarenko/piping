@@ -4,11 +4,13 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/shared/ui-primitives/button";
 import { useApiMutation } from "@/shared/api/hooks";
-import type { ApiError } from "@/shared/api/client";
+import { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Switch } from "@/shared/ui-primitives/switch";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
@@ -16,16 +18,19 @@ import PageState from "@/shared/ui-shared/PageState";
 import {
   createAlertSource,
   listAlertSources,
+  listQuerySources,
   updateAlertSource,
   type AlertSourceItem,
   type AlertSourceListResponse,
   type AlertSourceRequest,
 } from "@/features/observability/api";
-import {
-  MONITORING_ALERT_SOURCE_TYPES,
-  isMonitoringAlertSourceType,
-} from "./monitoringTaxonomy";
-import { ALERT_SOURCES_KEY } from "./keys";
+import { isMonitoringAlertSourceType } from "./monitoringTaxonomy";
+import MonitoringSourceFamilyField from "./MonitoringSourceFamilyField";
+import NamedSecretField, {
+  credentialBindingFailureKey,
+  useCredentialBindingGate,
+} from "./NamedSecretField";
+import { ALERT_SOURCES_KEY, QUERY_SOURCES_KEY } from "./keys";
 import {
   OBSERVABILITY_ENTITY_ROUTES,
   observabilityListHref,
@@ -38,6 +43,7 @@ interface DraftState {
   credentialRef: string;
   timeoutMs: string;
   sourceType: string;
+  querySourceId: string;
   enabled: boolean;
 }
 
@@ -47,16 +53,18 @@ const EMPTY_DRAFT: DraftState = {
   credentialRef: "",
   timeoutMs: "5000",
   sourceType: "alertmanager",
+  querySourceId: "",
   enabled: true,
 };
 
 function draftFromItem(item: AlertSourceItem): DraftState {
   return {
     name: item.name,
-    queryUrl: item.query_url,
+    queryUrl: item.query_url ?? "",
     credentialRef: item.credential_ref ?? "",
     timeoutMs: String(item.timeout_ms),
     sourceType: item.source_type,
+    querySourceId: item.query_source_id ?? "",
     enabled: item.enabled,
   };
 }
@@ -66,49 +74,42 @@ const { base: ALERT_SOURCES_BASE, view: ALERT_SOURCES_VIEW } =
 
 const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const requiredAction = item ? "UPDATE" : "CREATE";
   const [baseline] = useState<DraftState>(() => (item ? draftFromItem(item) : EMPTY_DRAFT));
   const [draft, setDraft] = useState<DraftState>(baseline);
+  const [checkingCredential, setCheckingCredential] = useState(false);
+  const verifyCredentialBinding = useCredentialBindingGate();
+  const mappingSources = useQuery({
+    queryKey: QUERY_SOURCES_KEY,
+    queryFn: () => listQuerySources(),
+    enabled: draft.sourceType === "zabbix",
+  });
+  const zabbixSources = (mappingSources.data?.items ?? []).filter(
+    (source) => source.source_type === "zabbix",
+  );
 
   const back = () => {
-    if (mutation.isPending) return;
+    if (mutation.isPending || checkingCredential) return;
     void navigate(item ? observabilityRecordHref(ALERT_SOURCES_BASE, item.id) : observabilityListHref(ALERT_SOURCES_VIEW));
   };
 
   const set = <K extends keyof DraftState>(key: K, value: DraftState[K]) =>
-    { if (!mutation.isPending) setDraft((prev) => ({ ...prev, [key]: value })); };
-
-  const sourceLabel = (type: string) =>
-    t(`observability.alertSource.families.${type}.label`, {
-      defaultValue:
-        type === "zabbix"
-          ? "Zabbix"
-          : type === "vmalert"
-            ? "vmalert"
-            : "Alertmanager",
-    });
-
-  const sourceDescription = (type: string) =>
-    t(`observability.alertSource.families.${type}.description`, {
-      defaultValue:
-        type === "zabbix"
-          ? "Active problems from a Zabbix server."
-          : type === "vmalert"
-            ? "Firing alerts from a vmalert instance."
-            : "Active alerts from an Alertmanager instance.",
-    });
+    { if (!mutation.isPending && !checkingCredential) setDraft((prev) => ({ ...prev, [key]: value })); };
 
   const sourceUrlPlaceholder =
-    draft.sourceType === "zabbix"
-      ? "https://zabbix.example/api_jsonrpc.php"
-      : draft.sourceType === "vmalert"
+    draft.sourceType === "vmalert"
         ? "http://vmalert:8880/api/v1/alerts"
         : "http://alertmanager:9093/api/v2/alerts"; // allow: canonical-vocab
 
   const mutation = useApiMutation({
-    mutationFn: (body: AlertSourceRequest) =>
-      item ? updateAlertSource(item.id, body) : createAlertSource(body),
+    mutationFn: (body: AlertSourceRequest) => {
+      // Re-check at submit: the right can be revoked while the editor is open.
+      if (!can(requiredAction, "MONITORING", "entry")) throw new Error("Permission removed");
+      return item ? updateAlertSource(item.id, body) : createAlertSource(body);
+    },
     onSuccess: (saved) => {
       qc.setQueryData<AlertSourceListResponse>(ALERT_SOURCES_KEY, (current) => {
         const items = current?.items ?? [];
@@ -129,17 +130,34 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
 
   const submit = () => {
     if (!canSubmit) return;
-    mutation.mutate({
-      name: draft.name.trim(),
-      query_url: draft.queryUrl.trim(),
-      credential_ref: draft.credentialRef.trim() || null,
-      timeout_ms: Number.parseInt(draft.timeoutMs, 10) || 5000,
-      source_type: isMonitoringAlertSourceType(draft.sourceType) ? draft.sourceType : "alertmanager",
-      enabled: draft.enabled,
-    }, { onSuccess: (saved) => { void navigate(observabilityRecordHref(ALERT_SOURCES_BASE, saved.id)); } });
+    setCheckingCredential(true);
+    void (async () => {
+      try {
+        const verdict = await verifyCredentialBinding(baseline.credentialRef, draft.credentialRef);
+        const failureKey = credentialBindingFailureKey(verdict);
+        if (failureKey) {
+          notify("error", t(failureKey));
+          return;
+        }
+        mutation.mutate({
+          name: draft.name.trim(),
+          query_url: draft.sourceType === "zabbix" ? null : draft.queryUrl.trim(),
+          credential_ref: draft.credentialRef.trim() || null,
+          timeout_ms: Number.parseInt(draft.timeoutMs, 10) || 5000,
+          source_type: isMonitoringAlertSourceType(draft.sourceType) ? draft.sourceType : "alertmanager",
+          query_source_id: draft.sourceType === "zabbix" ? draft.querySourceId || null : null,
+          enabled: draft.enabled,
+        }, { onSuccess: (saved) => { void navigate(observabilityRecordHref(ALERT_SOURCES_BASE, saved.id)); } });
+      } finally {
+        setCheckingCredential(false);
+      }
+    })();
   };
 
-  const canSubmit = !!draft.name.trim() && !!draft.queryUrl.trim() && !mutation.isPending;
+  const canSubmit = !!draft.name.trim() && (draft.sourceType === "zabbix" || !!draft.queryUrl.trim()) && !mutation.isPending &&
+    !checkingCredential &&
+    (draft.sourceType !== "zabbix" || !draft.enabled ||
+      (!mappingSources.isError && zabbixSources.some((source) => source.id === draft.querySourceId && source.enabled)));
 
   return (
     <EntityEditorPage scope="routed"
@@ -154,16 +172,16 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
       cancelLabel={t("cancel")}
       onSave={submit}
       saveLabel={item ? t("save") : t("create")}
-      saving={mutation.isPending}
+      saving={mutation.isPending || checkingCredential}
       saveDisabled={!canSubmit}
       dirty={JSON.stringify(draft) !== JSON.stringify(baseline)}
     >
-      <fieldset disabled={mutation.isPending} className="grid min-w-0 gap-4 sm:grid-cols-2">
+      <fieldset disabled={mutation.isPending || checkingCredential} className="min-w-0">
+        <FormGrid className="gap-4 sm:grid-cols-2">
         <FormField
           htmlFor="alert-source-name"
           label={t("observability.alertSource.name", { defaultValue: "Name" })}
           required
-          className="grid gap-1.5"
         >
           <Input
             id="alert-source-name"
@@ -173,40 +191,41 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
           />
         </FormField>
 
-        <FormSelect
-          label={t("observability.alertSource.family", { defaultValue: "Alert source family" })}
+        <MonitoringSourceFamilyField
+          kind="alerts"
           value={draft.sourceType}
-          disabled={mutation.isPending}
+          disabled={mutation.isPending || checkingCredential}
           onValueChange={(v) => set("sourceType", v)}
-          options={MONITORING_ALERT_SOURCE_TYPES.map((type) => ({
-            value: type,
-            label: (
-              <>
-                <span className="block font-medium">{sourceLabel(type)}</span>
-                <span className="block text-xs text-muted-foreground">
-                  {sourceDescription(type)}
-                </span>
-              </>
-            ),
-          }))}
-          help={t("observability.alertSource.familyHint", {
-            defaultValue:
-              "Alertmanager and vmalert expose active alerts over their REST API; Zabbix exposes current problems over JSON-RPC.",
-          })}
-          itemClassName="py-2"
-          className="grid gap-1.5"
         />
 
-        <FormField
+        {draft.sourceType === "zabbix" && (
+          <FormSelect
+            label={t("observability.alertSource.hostMappingSource")}
+            required={draft.enabled}
+            value={draft.querySourceId}
+            onValueChange={(value) => set("querySourceId", value)}
+            options={zabbixSources.map((source) => ({
+              value: source.id,
+              label: `${source.name} (${source.slug})${source.enabled ? "" : ` — ${t("observability.alertSource.mappingDisabled")}`}`,
+              disabled: !source.enabled && source.id !== draft.querySourceId,
+            }))}
+            placeholder={t("observability.alertSource.hostMappingPlaceholder")}
+            disabled={mappingSources.isPending || mappingSources.isError}
+            error={mappingSources.isError ? t("observability.alertSource.hostMappingError") : undefined}
+            help={item && !draft.querySourceId
+              ? t("observability.alertSource.hostMappingReconfigure")
+              : zabbixSources.length === 0 && !mappingSources.isPending && !mappingSources.isError
+                ? t("observability.alertSource.hostMappingEmpty")
+                : t("observability.alertSource.hostMappingEndpointHint")}
+          />
+        )}
+
+        {draft.sourceType !== "zabbix" && <FormField
           label={t("observability.alertSource.url", { defaultValue: "Alerts URL" })}
           htmlFor="alert-source-url"
           required
           help={
-            draft.sourceType === "zabbix"
-              ? t("observability.alertSource.zabbixUrlHint", {
-                  defaultValue: "Use the Zabbix JSON-RPC endpoint, usually /api_jsonrpc.php.",
-                })
-              : draft.sourceType === "vmalert"
+            draft.sourceType === "vmalert"
                 ? t("observability.alertSource.vmalertUrlHint", {
                     defaultValue: "Use the vmalert active-alerts endpoint, usually /api/v1/alerts.",
                   })
@@ -215,7 +234,6 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
                       "Use the Alertmanager active-alerts endpoint, usually /api/v2/alerts.", // allow: canonical-vocab
                   })
           }
-          className="grid gap-1.5"
         >
           <FormFieldControl><Input
             className="text-sm font-mono"
@@ -224,32 +242,18 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
             onChange={(e) => set("queryUrl", e.target.value)}
             placeholder={sourceUrlPlaceholder}
           /></FormFieldControl>
-        </FormField>
+        </FormField>}
 
-        <FormField
-          label={t("observability.alertSource.credentialRef", {
-            defaultValue: "Bearer-token named secret ID (optional)",
-          })}
-          htmlFor="alert-source-credential"
-          help={t("observability.alertSource.credentialRefHint", {
-            defaultValue:
-              "UUID of an existing named secret. The secret value is never stored in the source.",
-          })}
-          className="grid gap-1.5"
-        >
-          <FormFieldControl><Input
-            className="text-sm font-mono"
-            value={draft.credentialRef}
-            id="alert-source-credential"
-            onChange={(e) => set("credentialRef", e.target.value)}
-            placeholder="00000000-0000-0000-0000-000000000000"
-          /></FormFieldControl>
-        </FormField>
+        <NamedSecretField
+          id="alert-source-credential"
+          value={draft.credentialRef}
+          onChange={(next) => set("credentialRef", next)}
+          disabled={mutation.isPending || checkingCredential}
+        />
 
         <FormField
           label={t("observability.alertSource.timeout", { defaultValue: "Timeout (ms)" })}
           htmlFor="alert-source-timeout"
-          className="grid gap-1.5"
         >
           <Input
             type="number"
@@ -267,6 +271,7 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
           </span>
           <Switch checked={draft.enabled} onCheckedChange={(v) => set("enabled", v)} />
         </label>
+        </FormGrid>
       </fieldset>
     </EntityEditorPage>
   );
@@ -280,21 +285,30 @@ const AlertSourceEditor = () => {
   const { id } = useParams();
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const query = useQuery({ queryKey: ALERT_SOURCES_KEY, queryFn: () => listAlertSources() });
+  // Create needs no collection read: the form starts empty and only the submit
+  // route decides availability. Edit still resolves its record through the
+  // actual backend list read.
+  const query = useQuery({
+    queryKey: ALERT_SOURCES_KEY,
+    queryFn: () => listAlertSources(),
+    enabled: !!id,
+  });
   const item = query.data?.items.find(candidate => candidate.id === id) ?? null;
-  if (query.isPending || query.isError || (id && !item)) {
+  if (id && (query.isPending || query.isError || !item)) {
+    const denied = query.isError && query.error instanceof ApiError && query.error.status === 403;
     return <EntityEditorPage scope="routed"
       title={t(id ? "observability.alertSource.editTitle" : "observability.alertSource.createTitle")}
       onBack={() => { void navigate(observabilityListHref(ALERT_SOURCES_VIEW)); }}
       backLabel={t("back")} cancelLabel={t("cancel")}>
       <PageState kind={query.isPending ? "loading" : query.isError ? "error" : "empty"}
-        title={t(query.isPending ? "loading" : query.isError ? "observability.entityLoadFailed" : "observability.entityNotFound")}
-        action={query.isError ? <Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button> : undefined} />
+        title={denied ? t("accessDenied.title") : t(query.isPending ? "loading" : query.isError ? "observability.entityLoadFailed" : "observability.entityNotFound")}
+        description={denied ? t("accessDenied.body") : undefined}
+        action={query.isError && !denied ? <Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button> : undefined} />
     </EntityEditorPage>;
   }
 
   return (
-    <RequireCapability check={(p) => p.can(id ? "UPDATE" : "CREATE", "MONITORING")}>
+    <RequireCapability check={(p) => p.can(id ? "UPDATE" : "CREATE", "MONITORING", "entry")}>
       <AlertSourceForm key={id ?? "new"} item={item} />
     </RequireCapability>
   );

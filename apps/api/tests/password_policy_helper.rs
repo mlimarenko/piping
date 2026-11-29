@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::contexts::access_control::application::validate_local_password;
+use piping_inventory_domain::access_control::application::validate_local_password;
 
 #[test]
 fn password_policy_accepts_letters_digits_and_min_length() {

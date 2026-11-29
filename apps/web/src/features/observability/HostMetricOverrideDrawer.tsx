@@ -198,7 +198,7 @@ const HostMetricOverrideForm = ({
   });
 
   const isPending = saveMutation.isPending || deleteMutation.isPending;
-  const canSave = can(existing ? "UPDATE" : "CREATE", "MONITORING");
+  const canSave = can(existing ? "UPDATE" : "CREATE", "MONITORING", "entry");
   const dirty = labelOverride !== (existing?.label_override ?? "") ||
     unitOverride !== (existing?.unit_override ?? "") ||
     JSON.stringify(threshold) !== JSON.stringify(thresholdValueFromStatus(seededDisplay.status));
@@ -286,7 +286,7 @@ const HostMetricOverrideForm = ({
         )}
 
         <SheetFooter className="mt-auto">
-          {existing && can("DELETE", "MONITORING") ? (
+          {existing && can("DELETE", "MONITORING", "entry") ? (
             <Button
               type="button"
               variant="outline"
@@ -296,7 +296,7 @@ const HostMetricOverrideForm = ({
                   : undefined
               }
               onClick={() => {
-                if (isPending || !can("DELETE", "MONITORING")) return;
+                if (isPending || !can("DELETE", "MONITORING", "entry")) return;
                 if (!revertArmed) {
                   // First click: arm the revert, give the operator ~3s to
                   // change their mind. Single-click destructive ops are a

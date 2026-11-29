@@ -27,11 +27,10 @@ export interface DetachedHandoff {
   hostId: string;
   hostName: string;
   // `cctv` is a client-only console (no proxied websocket): its handoff
-  // carries empty websocketUrl/token and the detached page renders the CCTV
+  // carries an empty websocketUrl and the detached page renders the CCTV
   // console straight from `hostId` instead of resuming a backend session.
   protocol: "ssh" | "rdp" | "vnc" | "cctv";
   websocketUrl: string;
-  token: string;
   username?: string;
 }
 
@@ -43,7 +42,6 @@ export function normalizeDetachedHandoff(value: unknown): DetachedHandoff | null
     typeof parsed.hostId !== "string" ||
     typeof parsed.hostName !== "string" ||
     typeof parsed.websocketUrl !== "string" ||
-    typeof parsed.token !== "string" ||
     (parsed.protocol !== "ssh" &&
       parsed.protocol !== "rdp" &&
       parsed.protocol !== "vnc" &&
@@ -52,7 +50,7 @@ export function normalizeDetachedHandoff(value: unknown): DetachedHandoff | null
   ) {
     return null;
   }
-  if (parsed.protocol !== "cctv" && !isSessionWsConnectable(parsed.websocketUrl, parsed.token)) {
+  if (parsed.protocol !== "cctv" && !isSessionWsConnectable(parsed.websocketUrl)) {
     return null;
   }
   return parsed as DetachedHandoff;

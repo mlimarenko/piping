@@ -13,26 +13,36 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::location_repository::LOCATION_LIST_COLUMNS;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::location_repository::{
+    LOCATION_CONTENT_TYPE, LOCATION_LIST_COLUMNS, LOCATION_PARENT_LABEL_CONTENT_TYPE,
+    LOCATION_SITE_LABEL_CONTENT_TYPE, LOCATION_TENANT_LABEL_CONTENT_TYPE, LocationLabelVisibility,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkLocationResult, LocationFilter, LocationListItem, LocationRecord, LocationRepository,
     NewLocation, UpdateLocation,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for location listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -180,6 +190,80 @@ fn resolve_slug(slug: Option<String>, name: &str) -> String {
         .unwrap_or_else(|| derive_slug(name))
 }
 
+/// The typed Inventory row scope of one location read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn location_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, LOCATION_CONTENT_TYPE, &[]).await? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The three label scopes of one Location collection read. Each referenced
+/// content type is decided on its own through the canonical association helper,
+/// which derives that reference's exact declared facet set from the registry — so
+/// a policy naming a facet the class really declares (`dcim.site`'s `tenant_id`
+/// and `status`) compiles as that facet instead of an unsupported attribute.
+///
+/// The parent reference is the same class as the location row, but it keeps its
+/// own resource-scoped decision: a grant for a child never renders its parent's
+/// name, and no scope is inherited from the row predicate. No grant for a
+/// reference stays the constant `Never`.
+#[derive(Default)]
+struct LocationLabelScopes {
+    site: Option<VisibilityPredicate>,
+    parent: Option<VisibilityPredicate>,
+    tenant: Option<VisibilityPredicate>,
+}
+
+impl LocationLabelScopes {
+    fn borrow(&self) -> LocationLabelVisibility<'_> {
+        LocationLabelVisibility {
+            site: self.site.as_ref(),
+            parent: self.parent.as_ref(),
+            tenant: self.tenant.as_ref(),
+        }
+    }
+}
+
+async fn location_label_scopes(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<LocationLabelScopes, AppError> {
+    // One resolved policy context and one connection-target cache for the whole
+    // request: every reference class is compiled against the same authority.
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let mut scopes = LocationLabelScopes::default();
+    for token in [
+        LOCATION_SITE_LABEL_CONTENT_TYPE,
+        LOCATION_PARENT_LABEL_CONTENT_TYPE,
+        LOCATION_TENANT_LABEL_CONTENT_TYPE,
+    ] {
+        let predicate = resolve_inventory_type_read_predicate(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            token,
+        )
+        .await?;
+        let scope = (!predicate.is_always()).then_some(predicate);
+        match token {
+            LOCATION_SITE_LABEL_CONTENT_TYPE => scopes.site = scope,
+            LOCATION_PARENT_LABEL_CONTENT_TYPE => scopes.parent = scope,
+            LOCATION_TENANT_LABEL_CONTENT_TYPE => scopes.tenant = scope,
+            _ => {}
+        }
+    }
+    Ok(scopes)
+}
+
 /// List locations.
 #[utoipa::path(
     get,
@@ -200,16 +284,14 @@ pub async fn list_locations(
     Query(query): Query<LocationListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match location_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let label_scopes = match location_label_scopes(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let site_ids = match parse_csv_uuids(query.site_id.as_deref(), "site_id") {
         Ok(value) => value,
@@ -237,19 +319,21 @@ pub async fn list_locations(
     match state
         .repositories
         .locations
-        .list(
+        .list_hydrated(
             LocationFilter {
                 site_ids: &site_ids,
                 parent_ids: &parent_ids,
                 tenant_ids: &tenant_ids,
                 status: &status,
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 sort,
             },
             query.limit,
             query.offset,
+            visibility.as_ref(),
+            label_scopes.borrow(),
         )
         .await
     {
@@ -294,21 +378,20 @@ pub async fn get_location(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match location_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.locations.get_by_id(id).await {
+    match state
+        .repositories
+        .locations
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_location(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Location not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -335,16 +418,6 @@ pub async fn create_location(
     EnvelopeJson(payload): EnvelopeJson<LocationCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -377,7 +450,13 @@ pub async fn create_location(
         owner_id: None,
     };
 
-    match state.repositories.locations.create(&new_location).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .locations
+        .create(&new_location, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_location(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -408,16 +487,6 @@ pub async fn update_location(
     EnvelopeJson(payload): EnvelopeJson<LocationUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -446,7 +515,13 @@ pub async fn update_location(
         description: payload.description,
     };
 
-    match state.repositories.locations.update(id, &changes).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .locations
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_location(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Location not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -475,23 +550,18 @@ pub async fn delete_location(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.locations.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.locations.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        // Blocker details are projected by the canonical Inventory delete
+        // projector: a referencing row the caller may not read stays private.
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -515,16 +585,6 @@ pub async fn bulk_create_locations(
     EnvelopeJson(payload): EnvelopeJson<LocationBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -567,7 +627,13 @@ pub async fn bulk_create_locations(
         });
     }
 
-    match state.repositories.locations.bulk_create(&items).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .locations
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_location_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

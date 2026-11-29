@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, Plus, Radar, Trash2 } from "lucide-react";
+import { Link } from "react-router";
 
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import EmptyState from "@/shared/ui-shared/EmptyState";
@@ -24,23 +25,38 @@ import {
   deleteProfileAssignment,
   getMonitoringCoverage,
   listAllProfiles,
+  listAllTargetRules,
   serviceDiscoveryCollectorUrl,
   type ProfileAssignmentRequest,
   type MonitoringProfile,
+  type TargetRule,
 } from "./api";
-import { COVERAGE_KEY, PROFILES_KEY, invalidateMonitoringProfileCaches } from "./keys";
+import {
+  COVERAGE_KEY,
+  PROFILES_KEY,
+  TARGET_RULES_KEY,
+  invalidateMonitoringProfileCaches,
+} from "./keys";
+import { targetRuleEditorHref } from "./observabilityRoutes";
+import { TargetRuleMatchSummary } from "./TargetRuleMatchSummary";
+import { targetRuleInventoryNameRequests, useTargetRuleInventoryNames } from "./useTargetRuleInventory";
+import { parseTargetRuleMatch } from "./targetRuleMatch";
 import CollectorConfigPanel from "./CollectorConfigPanel";
 import {
   assignmentsCoveringOtherScopes,
   assignmentsForScope,
   collectorTargetsOf,
+  coverageRuleIds,
   coverageScope,
+  ruleTargetLineage,
   stateBadgeClass,
   type CoverageAssignmentSummary,
   type CoverageHost,
   type CoverageResponse,
   type MonitoringSubject,
+  type RuleTargetLineage,
 } from "./coverage";
+import { targetRuleCoverageById, type TargetRuleCoverage } from "./targetRuleCoverage";
 
 function summaryOf(response: CoverageResponse | undefined) {
   return (
@@ -55,7 +71,99 @@ const SummaryTile = ({ label, value }: { label: string; value: number }) => (
   </div>
 );
 
-const HostRow = ({ host }: { host: CoverageHost }) => {
+/**
+ * A target rule rendered by its canonical predicate, linked to its editor.
+ *
+ * A rule missing from the rules cache is not invented: the actual rule id and
+ * the localized unavailable label are shown, and the profile/scrape chain of
+ * the target stays visible below it.
+ */
+const RuleReference = ({
+  ruleId,
+  rule,
+}: {
+  ruleId: string;
+  rule?: TargetRule;
+}) => {
+  const { t } = useTranslation();
+  const match = parseTargetRuleMatch(rule?.canonical_match);
+  const names = useTargetRuleInventoryNames(rule ? targetRuleInventoryNameRequests(match) : []);
+  if (!rule) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        {t("observability.targetRules.lineageRuleUnavailable")}{" "}
+        <code className="break-all text-foreground">{ruleId}</code>
+      </span>
+    );
+  }
+  const href = targetRuleEditorHref(rule.id);
+  return (
+    <Link to={href} className="min-w-0 text-primary underline-offset-2 hover:underline">
+      <TargetRuleMatchSummary
+        match={match}
+        resolveValue={names.resolve}
+        emptyLabel={rule.id}
+        variant="compact"
+      />
+    </Link>
+  );
+};
+
+/** `rule -> included profile -> scrape` chains of exactly one host. */
+const HostRuleLineage = ({
+  lineage,
+  ruleById,
+}: {
+  lineage: RuleTargetLineage;
+  ruleById: Map<string, TargetRule>;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-1.5 rounded-md border border-border bg-accent/40 p-2">
+      <p className="text-xs font-medium text-muted-foreground">
+        {t("observability.targetRules.lineageTitle")}
+      </p>
+      <ul className="grid gap-1.5">
+        {lineage.rules.map((ruleLineage) => (
+          <li key={ruleLineage.ruleId} className="grid gap-1">
+            <RuleReference ruleId={ruleLineage.ruleId} rule={ruleById.get(ruleLineage.ruleId)} />
+            {ruleLineage.profiles.map((profile) => (
+              <div key={profile.assignmentId} className="flex flex-wrap items-center gap-1 pl-2">
+                <span aria-hidden className="text-xs text-muted-foreground">
+                  →
+                </span>
+                <Badge variant="outline" className="max-w-full whitespace-normal break-all text-xs">
+                  {t("observability.targetRules.lineageProfile")}:{" "}
+                  {profile.profileName ?? profile.profileSlug ?? "—"}
+                </Badge>
+                {profile.scrapes.map((scrape) => (
+                  <Badge
+                    key={`${scrape.assignmentId}:${scrape.job ?? ""}:${scrape.target}`}
+                    variant="secondary"
+                    className="max-w-full whitespace-normal break-all text-xs"
+                  >
+                    {t("observability.targetRules.lineageScrape")}: {scrape.job ?? "—"} ·{" "}
+                    {scrape.target} · {scrape.exporterSlug}
+                  </Badge>
+                ))}
+              </div>
+            ))}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
+
+const HostRow = ({
+  host,
+  lineage,
+  ruleById,
+}: {
+  host: CoverageHost;
+  lineage?: RuleTargetLineage;
+  ruleById: Map<string, TargetRule>;
+}) => {
   const { t } = useTranslation();
   return (
     <div className="grid gap-1.5 p-3">
@@ -84,6 +192,7 @@ const HostRow = ({ host }: { host: CoverageHost }) => {
           ))}
         </div>
       )}
+      {lineage && <HostRuleLineage lineage={lineage} ruleById={ruleById} />}
     </div>
   );
 };
@@ -120,6 +229,35 @@ const AssignmentRow = ({
           <Trash2 className="size-3.5" />
           {t("delete")}
         </Button>
+      )}
+    </div>
+  );
+};
+
+/**
+ * One rule's scoped coverage, read-only.
+ *
+ * A rule write owns these children; the manual assignment UI must never offer
+ * or issue `deleteProfileAssignment` on a generated child association id.
+ */
+const RuleScopeRow = ({
+  ruleId,
+  rule,
+  coverage,
+}: {
+  ruleId: string;
+  rule?: TargetRule;
+  coverage?: TargetRuleCoverage;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div className="grid gap-1 p-3">
+      <RuleReference ruleId={ruleId} rule={rule} />
+      {coverage && (
+        <p className="text-xs text-muted-foreground">
+          {t("observability.monitoring.hosts")}: {coverage.matchedHosts} ·{" "}
+          {t("observability.monitoring.targets")}: {coverage.targets}
+        </p>
       )}
     </div>
   );
@@ -221,6 +359,15 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
     queryFn: () => getMonitoringCoverage({ ...scope.params, limit: 200 }),
     retry: false,
   });
+  const data = query.data;
+  const scopedRuleIds = data ? coverageRuleIds(data) : [];
+  const rulesEnabled = can("READ", "MONITORING", "entry") && scopedRuleIds.length > 0;
+  const rulesQuery = useQuery({
+    queryKey: [...TARGET_RULES_KEY, "all"],
+    queryFn: () => listAllTargetRules(),
+    enabled: rulesEnabled,
+    retry: false,
+  });
   const removeMutation = useApiMutation({
     mutationFn: (assignment: CoverageAssignmentSummary) => deleteProfileAssignment(assignment.assignment_id),
     onSuccess: () => {
@@ -231,14 +378,20 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
     onError: () => notify("error", t("observability.monitoring.removeFailed")),
   });
 
-  const data = query.data;
   const totals = summaryOf(data);
   const hosts = data?.hosts ?? [];
   const ownAssignments = data ? assignmentsForScope(data, subject) : [];
   const otherAssignments = data ? assignmentsCoveringOtherScopes(data, subject) : [];
+  const ruleCoverage = targetRuleCoverageById(data);
+  const ruleById = new Map((rulesQuery.data ?? []).map((rule) => [rule.id, rule] as const));
+  const lineageByHost = new Map(
+    (data ? ruleTargetLineage(data) : []).map((lineage) => [lineage.hostId, lineage] as const),
+  );
+  const rulesPending = rulesEnabled && rulesQuery.isPending;
+  const rulesFailed = rulesEnabled && rulesQuery.isError;
   const targets = data ? collectorTargetsOf(data) : [];
-  const canCreate = can("CREATE", "MONITORING");
-  const canDelete = can("DELETE", "MONITORING");
+  const canCreate = can("CREATE", "MONITORING", "entry");
+  const canDelete = can("DELETE", "MONITORING", "entry");
 
   return (
     <section className="flex flex-col gap-3" aria-label={t("observability.monitoring.title")}>
@@ -282,6 +435,31 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
           <SurfaceCard className="overflow-hidden">
             <div className="border-b border-border px-3 py-2">
               <p className="text-sm font-semibold">{t("observability.monitoring.hosts")}</p>
+              {data && data.total > hosts.length && (
+                <p className="text-xs text-muted-foreground">
+                  {t("observability.monitoring.hostsShown", {
+                    shown: hosts.length,
+                    total: data.total,
+                    defaultValue: "Showing {{shown}} of {{total}} matching hosts.",
+                  })}
+                </p>
+              )}
+              {rulesPending && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {t("loading")}
+                </p>
+              )}
+              {rulesFailed && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center gap-2 text-xs text-destructive"
+                >
+                  <span>{t("observability.targetRules.lineageLoadFailed")}</span>
+                  <Button variant="outline" size="sm" onClick={() => void rulesQuery.refetch()}>
+                    {t("retry")}
+                  </Button>
+                </div>
+              )}
             </div>
             {hosts.length === 0 ? (
               <div className="p-4">
@@ -294,7 +472,12 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
             ) : (
               <div className="divide-y divide-border">
                 {hosts.map((host) => (
-                  <HostRow key={host.host_id} host={host} />
+                  <HostRow
+                    key={host.host_id}
+                    host={host}
+                    lineage={rulesPending ? undefined : lineageByHost.get(host.host_id)}
+                    ruleById={ruleById}
+                  />
                 ))}
               </div>
             )}
@@ -304,7 +487,9 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
             <div className="border-b border-border px-3 py-2">
               <p className="text-sm font-semibold">{t("observability.monitoring.scrapes")}</p>
             </div>
-            {ownAssignments.length === 0 && otherAssignments.length === 0 ? (
+            {ownAssignments.length === 0 &&
+            otherAssignments.length === 0 &&
+            scopedRuleIds.length === 0 ? (
               <div className="p-4">
                 <EmptyState
                   icon={Radar}
@@ -330,6 +515,15 @@ const MonitoringSection = ({ subject }: MonitoringSectionProps) => {
                     onRemove={setRemoving}
                   />
                 ))}
+                {!rulesPending &&
+                  scopedRuleIds.map((ruleId) => (
+                    <RuleScopeRow
+                      key={ruleId}
+                      ruleId={ruleId}
+                      rule={ruleById.get(ruleId)}
+                      coverage={ruleCoverage.get(ruleId)}
+                    />
+                  ))}
               </div>
             )}
             {targets.length > 0 && (

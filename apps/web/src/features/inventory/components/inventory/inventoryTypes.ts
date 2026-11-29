@@ -2,7 +2,7 @@ import { interfaceNetworkingFields, POE_MODES, POE_TYPES, RF_ROLES } from "@/fea
 import type { UseQueryOptions } from "@tanstack/react-query";
 import type { EntityPickerOption } from "@/shared/forms/EntityPicker";
 import { listApplications } from "@/features/inventory/dataflowCatalog-api";
-import { DATAFLOW_CATALOG_ROUTES } from "@/features/inventory/DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES } from "@/features/inventory/dataflowCatalogRoutes";
 import { L2VPN_TYPES, L2VPN_STATUSES, VIRTUAL_INTERFACE_TYPES, VIRTUAL_TERMINATION_ROLES } from "@/features/inventory/terminationGraph";
 import {
   MapPin,
@@ -81,6 +81,7 @@ export const tabConfig = [
   { key: "Contact Assignments", icon: Link2, singular: "Contact Assignment" },
   { key: "Manufacturers", icon: Factory, singular: "Manufacturer" },
   { key: "Site Groups", icon: LayoutGrid, singular: "Site Group" },
+  { key: "Site Types", icon: Building2, singular: "Site Type" },
   { key: "Platforms", icon: Layers, singular: "Platform" },
   { key: "Device Types", icon: Cpu, singular: "Device Type" },
   { key: "Racks", icon: HardDrive, singular: "Rack" },
@@ -161,7 +162,26 @@ export const tabConfig = [
   { key: "Virtual Circuit Terminations", icon: Link2, singular: "Virtual Circuit Termination" },
   { key: "L2VPNs", icon: Network, singular: "L2VPN" },
   { key: "L2VPN Terminations", icon: Link2, singular: "L2VPN Termination" },
+  // Read-only DCIM components and IPAM/application catalogues. They are reached
+  // through search and the persisted detail route, never a rail tab.
+  { key: "Console Ports", icon: Plug, singular: "Console Port" },
+  { key: "Console Server Ports", icon: Plug, singular: "Console Server Port" },
+  { key: "Device Bays", icon: Container, singular: "Device Bay" },
+  { key: "Front Ports", icon: CableIcon, singular: "Front Port" },
+  { key: "Power Outlets", icon: Plug, singular: "Power Outlet" },
+  { key: "Power Ports", icon: Plug, singular: "Power Port" },
+  { key: "Rear Ports", icon: CableIcon, singular: "Rear Port" },
+  { key: "Application Roles", icon: SlidersHorizontal, singular: "Application Role" },
+  { key: "IPAM Roles", icon: CircleDot, singular: "IPAM Role" },
+  { key: "VLAN Groups", icon: FolderTree, singular: "VLAN Group" },
 ] as const;
+
+/**
+ * Every registered inventory entity key, derived from `tabConfig` so the
+ * detail route and the link builders accept exactly the records the UI names.
+ * Rail navigation is a narrower set; see `CATEGORIZED_ENTITIES`.
+ */
+export const INVENTORY_ENTITY_KEYS: readonly InventoryEntityKey[] = tabConfig.map((tab) => tab.key);
 
 /**
  * Inventory entities the backend exposes read-only (native list/detail routes,
@@ -169,6 +189,16 @@ export const tabConfig = [
  * for these; it never fakes a write endpoint.
  */
 export const READ_ONLY_INVENTORY_ENTITIES: ReadonlySet<InventoryEntityKey> = new Set([
+  "Console Ports",
+  "Console Server Ports",
+  "Device Bays",
+  "Front Ports",
+  "Power Outlets",
+  "Power Ports",
+  "Rear Ports",
+  "Application Roles",
+  "IPAM Roles",
+  "VLAN Groups",
 ]);
 
 export function inventoryEntityIsReadOnly(entity: InventoryEntityKey): boolean {
@@ -519,6 +549,7 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
   Sites: [
     { key: "region", idKey: "regionId", label: "inventory.resources.fields.region", type: "related", relatedTab: "Regions", placeholder: "inventory.resources.fields.regionPlaceholder" },
     { key: "siteGroupName", idKey: "siteGroupId", label: "inventory.resources.fields.siteGroup", type: "related", relatedTab: "Site Groups", placeholder: "inventory.resources.fields.siteGroupPlaceholder" },
+    { key: "siteTypeName", idKey: "siteTypeId", label: "inventory.resources.fields.siteType", type: "related", relatedTab: "Site Types", emptyValue: null },
     { key: "tenant", idKey: "tenantId", label: "inventory.resources.fields.tenant", type: "related", relatedTab: "Tenants", placeholder: "inventory.resources.fields.tenantPlaceholder" },
     { key: "facility", label: "inventory.resources.fields.facility", type: "text", placeholder: "inventory.resources.fields.facilityPlaceholder" },
     { key: "timeZone", label: "inventory.resources.fields.timeZone", type: "text", placeholder: "inventory.resources.fields.timeZonePlaceholder" },
@@ -526,6 +557,7 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "shippingAddress", label: "inventory.resources.fields.shippingAddress", type: "textarea", placeholder: "inventory.resources.fields.shippingAddressPlaceholder", maxLength: 500 },
     { key: "latitude", label: "inventory.resources.fields.latitude", type: "number", numberMode: "decimal", placeholder: "inventory.resources.fields.latitudePlaceholder" },
     { key: "longitude", label: "inventory.resources.fields.longitude", type: "number", numberMode: "decimal", placeholder: "inventory.resources.fields.longitudePlaceholder" },
+    { key: "asnIds", label: "inventory.resources.fields.asns", type: "related-multiple", relatedTab: "ASNs", tableColumn: false },
     { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
     { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 1024 },
   ],
@@ -647,6 +679,9 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
   "Site Groups": [
     { key: "parentName", idKey: "parentId", label: "inventory.resources.fields.parentGroup", type: "related", relatedTab: "Site Groups", placeholder: "inventory.resources.fields.parentGroupPlaceholder" },
     { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
+  ],
+  "Site Types": [
+    { key: "description", label: "inventory.resources.fields.description", type: "textarea", maxLength: 255 },
   ],
   // Platforms: name (generic) + manufacturer FK + NAPALM driver + description.
   Platforms: [
@@ -1015,8 +1050,9 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
   ],
   // ── Circuits / Providers / Provider Networks / … ──
-  // Providers: name (generic) + slug + description + comments.
+  // Providers: name (generic) + slug + asn_ids (circuits_provider_asns) + description + comments.
   Providers: [
+    { key: "asnIds", label: "inventory.resources.fields.asns", type: "related-multiple", relatedTab: "ASNs", tableColumn: false },
     { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
     { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 500 },
   ],
@@ -1175,8 +1211,20 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 500 },
   ],
   "Circuit Terminations": [
-    { key: "termSide", label: "inventory.resources.fields.termSide", type: "select", options: ["A", "Z"], placeholder: "inventory.resources.fields.termSidePlaceholder" },
+    { key: "termSide", label: "inventory.resources.fields.termSide", type: "select", options: ["A", "Z"], placeholder: "inventory.resources.fields.termSidePlaceholder", required: true },
     { key: "circuitName", idKey: "circuitId", label: "inventory.resources.fields.circuit", type: "related", relatedTab: "Circuits", placeholder: "inventory.resources.fields.circuitPlaceholder", required: true },
+    {
+      key: "termination",
+      label: "inventory.resources.fields.termination",
+      type: "objectRef",
+      objectTypes: [
+        { token: "dcim.site", relatedTab: "Sites", label: "inventory.resources.objectTypes.dcim.site" },
+        { token: "dcim.location", relatedTab: "Locations", label: "inventory.resources.objectTypes.dcim.location" },
+        { token: "dcim.region", relatedTab: "Regions", label: "inventory.resources.objectTypes.dcim.region" },
+        { token: "dcim.sitegroup", relatedTab: "Site Groups", label: "inventory.resources.objectTypes.dcim.sitegroup" },
+        { token: "circuits.providernetwork", relatedTab: "Provider Networks", label: "inventory.resources.objectTypes.circuits.providernetwork" },
+      ],
+    },
     { key: "xconnectId", label: "inventory.resources.fields.xconnectId", type: "text", placeholder: "inventory.resources.fields.xconnectIdPlaceholder" },
     { key: "ppInfo", label: "inventory.resources.fields.ppInfo", type: "text", placeholder: "inventory.resources.fields.ppInfoPlaceholder" },
     { key: "portSpeed", label: "inventory.resources.fields.portSpeed", type: "number", numberMode: "numeric", placeholder: "inventory.resources.fields.portSpeedPlaceholder" },
@@ -1255,6 +1303,29 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "portMappings", label: "inventory.resources.fields.portMappings", type: "port-mappings", placeholder: "inventory.resources.fields.portMappingsPlaceholder", required: true, tableColumn: false },
     { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
     { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 500 },
+  ],
+  // Read-only component/catalogue records reached through GlobalSearch. They
+  // render the persisted detail projection; no editor form or table config is
+  // invented for them.
+  "Console Ports": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Console Server Ports": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Device Bays": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Front Ports": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Power Outlets": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Power Ports": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Rear Ports": [{ key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true }],
+  "Application Roles": [
+    { key: "slug", label: "inventory.resources.fields.slug", type: "text", readOnly: true },
+    { key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true },
+  ],
+  "IPAM Roles": [
+    { key: "slug", label: "inventory.resources.fields.slug", type: "text", readOnly: true },
+    { key: "weight", label: "inventory.resources.fields.weight", type: "number", readOnly: true },
+    { key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true },
+  ],
+  "VLAN Groups": [
+    { key: "slug", label: "inventory.resources.fields.slug", type: "text", readOnly: true },
+    { key: "description", label: "inventory.resources.fields.description", type: "textarea", readOnly: true },
   ],
 };
 

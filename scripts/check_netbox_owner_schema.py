@@ -78,6 +78,7 @@ def source_provenance(require_clean: bool = False) -> dict:
         ROOT / "scripts/check_netbox_owner_schema.py",
         ROOT / "scripts/ci/postgres_migration_contract.py",
         MIGRATIONS / "README.md",
+        MIGRATIONS / "source-history.json",
         MIGRATIONS / "maintenance-transition.json",
         ROOT / "scripts/rebaseline_sqlx.py",
         FIXTURES / "netbox_forward_schema.sql",

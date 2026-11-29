@@ -3,7 +3,7 @@ use std::time::Instant;
 use axum::{extract::Request, middleware::Next, response::Response};
 use uuid::Uuid;
 
-use crate::observability::metrics;
+use piping_inventory_domain::observability::metrics;
 
 #[derive(Clone, Debug)]
 pub struct RequestMetricsContext {

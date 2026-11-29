@@ -87,15 +87,23 @@ export interface ConnConfCredentials {
 }
 
 /**
- * Protocol options shared by RDP and VNC. `width`/`height` are RDP-only;
- * `color_depth` and `force_lossless` apply to both and define the session's
- * default image quality.
+ * Protocol-specific session options. SSH directives are described and validated
+ * by the backend catalog; RDP/VNC image options retain their protocol semantics.
  */
 export interface ConnConfSessionOptions {
   width?: number;
   height?: number;
   color_depth?: number;
   force_lossless?: boolean;
+  shell?: "sh" | "powershell" | "cmd";
+  openssh?: Record<string, string>;
+}
+
+export type SshOptionSpec = components["schemas"]["SshOptionMetadataResponse"];
+
+export async function listSshOptions(): Promise<SshOptionSpec[]> {
+  const raw = unwrap(await apiClient.GET("/api/v1/connection-config/ssh-options"));
+  return raw.items;
 }
 
 export interface ConnConfUi {
@@ -147,6 +155,15 @@ export async function listRecords(query?: ConnConfRecordListQuery): Promise<Conn
     }),
   );
   return raw.items ?? [];
+}
+
+/** Read one record by its own id; 404 is the server's answer for a missing id. */
+export async function getRecord(id: string): Promise<ConnConfRecord> {
+  return unwrap(
+    await apiClient.GET("/api/v1/connection-config/records/{id}", {
+      params: { path: { id } },
+    }),
+  );
 }
 
 /**

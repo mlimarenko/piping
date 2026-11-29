@@ -228,7 +228,7 @@ function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom
         </div>
         <details className="@2xl:col-span-2 text-xs text-muted-foreground"><summary>{t("dataflows.addressHelp")}</summary><p className="pt-2">{t("dataflows.addressHint")}</p></details>
       </FormSection>
-      <FormSection title={t("dataflows.trafficSection")} contentClassName="grid min-w-0 gap-4 @lg:grid-cols-2">
+      <FormSection title={t("dataflows.trafficSection")} fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("dataflows.transport")}>
           <Select value={draft.transport ?? "any"} onValueChange={transport => setDraft({ ...draft, transport: transport as DataflowTransport })} disabled={!allowed || mutation.isPending}>
             <SelectTrigger aria-label={t("dataflows.transport")}><SelectValue /></SelectTrigger>
@@ -246,7 +246,7 @@ function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom
           <p className="text-xs text-muted-foreground">{t("dataflows.portsIcmpHint")}</p>
         </>}
       </FormSection>
-      <FormSection title={t("dataflows.metadataSection")} contentClassName="grid min-w-0 gap-4 @lg:grid-cols-2">
+      <FormSection title={t("dataflows.metadataSection")} fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("dataflows.optionalName")} htmlFor="flow-name">
           <Input id="flow-name" value={draft.name ?? ""} placeholder={t("dataflows.namePlaceholder")} disabled={!allowed || mutation.isPending} aria-invalid={!!errors.name} aria-describedby={errors.name ? "flow-name-error" : undefined}
             onChange={event => setDraft({ ...draft, name: event.target.value })} />
@@ -286,7 +286,7 @@ function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom
             onChange={change => setDraft({ ...draft, ...change })}
             disabled={!allowed || mutation.isPending}
             entityKind="inventory.dataflow" entityId={flow?.id}
-            creationScopeToken={flow ? undefined : "inventory.dataflow"}
+            subject={{ content_type: "inventory.dataflow" }} creating={!flow}
             customFields={customFieldDataRecord(draft.custom_field_data)}
             onRegisterCustomFields={handle => { customFields.current = handle; }} />
           {errors.custom && <p role="alert" className="text-sm text-destructive">{errors.custom}</p>}

@@ -1,6 +1,60 @@
 use super::*;
 
 #[tokio::test]
+async fn username_only_override_preserves_default_ssh_secret_and_shared_endpoint()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let set_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+    let secret_id = Uuid::now_v7();
+    let host_config = json!({"piping": {"connections": {"ssh": [{"host": "10.10.1.230", "port": SSH_PORT_DEFAULT}]}}});
+    let ConnectionServiceFixture {
+        service,
+        proxy_client,
+    } = build_connection_service_fixture(
+        ConnectionServiceTestData::new(host_config)
+            .with_secret_value(secret_id, "fixture-secret")
+            .with_bindings(set_id, HashMap::from([(FIELD_KEY_SSH_PASSWORD, secret_id)]))
+            .with_user_set(test_user_set(
+                set_id,
+                user_id,
+                ConnectionProtocol::Ssh,
+                "default",
+                json!({}),
+                true,
+            )),
+    );
+    service
+        .create_session(
+            CreateSessionInput {
+                target_id: Uuid::now_v7(),
+                user_id,
+                protocol: ConnectionProtocol::Ssh,
+                client_ip: None,
+                audit_auth_method: None,
+                audit_api_token_id: None,
+                session_metadata: Some(session_metadata_with_entry_id("config:connconf:ssh:0")),
+                template_id: None,
+                protocol_params: Some(
+                    json!({"credentials": {"username": "operator"}})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+                requested_proxy_node_id: None,
+                require_embedded_proxy: false,
+            },
+            Some(&TEST_AUTHORITY),
+            Some(&request_context_for(user_id)),
+        )
+        .await?;
+    let payload = proxy_client.take_payload().await?;
+    assert_eq!(payload["host"], "10.10.1.230");
+    assert_eq!(payload["credentials"]["username"], "operator");
+    assert!(payload["credentials"]["password"].as_str() == Some("fixture-secret"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn user_owned_credentials_override_selected_entry_and_are_resolved_server_side()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let host_secret_password_1 = Uuid::now_v7();
@@ -346,6 +400,104 @@ async fn default_ssh_user_credential_set_merges_with_context_entry()
         Some("ssh-user-pass"),
         "default personal set password must be merged and resolved"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_launch_does_not_use_another_users_or_protocols_default()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let user_id = Uuid::now_v7();
+    let other_id = Uuid::now_v7();
+    let other_set = Uuid::now_v7();
+    let rdp_set = Uuid::now_v7();
+    let secret_id = Uuid::now_v7();
+    let host_config = json!({"piping": {"connections": {"ssh": [{
+        "host": "10.10.1.230", "port": SSH_PORT_DEFAULT,
+        "credentials": {"username": "shared"}
+    }]}}});
+    let ConnectionServiceFixture {
+        service,
+        proxy_client,
+    } = build_connection_service_fixture(
+        ConnectionServiceTestData::new(host_config)
+            .with_secret_value(secret_id, "fixture-secret")
+            .with_bindings(
+                other_set,
+                HashMap::from([(FIELD_KEY_SSH_PASSWORD, secret_id)]),
+            )
+            .with_user_set(test_user_set(
+                other_set,
+                other_id,
+                ConnectionProtocol::Ssh,
+                "other",
+                json!({}),
+                true,
+            ))
+            .with_user_set(test_user_set(
+                rdp_set,
+                user_id,
+                ConnectionProtocol::Rdp,
+                "rdp",
+                json!({}),
+                true,
+            )),
+    );
+    create_session_for_test(
+        &service,
+        Uuid::now_v7(),
+        user_id,
+        ConnectionProtocol::Ssh,
+        Some(session_metadata_with_entry_id(
+            ENTRY_ID_CONFIG_CONTEXT_SSH_PRIMARY,
+        )),
+    )
+    .await?;
+    let payload = proxy_client.take_payload().await?;
+    assert_eq!(payload["host"], "10.10.1.230");
+    assert_eq!(payload["credentials"]["username"], "shared");
+    assert!(payload["credentials"].get("password").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_ssh_binding_replaces_blank_shared_secret_after_normalization()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let set_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+    let secret_id = Uuid::now_v7();
+    let host_config = json!({"piping": {"connections": {"ssh": [{
+        "host": "10.10.1.230", "port": SSH_PORT_DEFAULT,
+        "credentials": {"username": "shared", "password": ""}
+    }]}}});
+    let ConnectionServiceFixture {
+        service,
+        proxy_client,
+    } = build_connection_service_fixture(
+        ConnectionServiceTestData::new(host_config)
+            .with_secret_value(secret_id, "fixture-secret")
+            .with_bindings(set_id, HashMap::from([(FIELD_KEY_SSH_PASSWORD, secret_id)]))
+            .with_user_set(test_user_set(
+                set_id,
+                user_id,
+                ConnectionProtocol::Ssh,
+                "default",
+                json!({}),
+                true,
+            )),
+    );
+    create_session_for_test(
+        &service,
+        Uuid::now_v7(),
+        user_id,
+        ConnectionProtocol::Ssh,
+        Some(session_metadata_with_entry_id(
+            ENTRY_ID_CONFIG_CONTEXT_SSH_PRIMARY,
+        )),
+    )
+    .await?;
+    let payload = proxy_client.take_payload().await?;
+    assert_eq!(payload["credentials"]["username"], "shared");
+    assert!(payload["credentials"]["password"].as_str() == Some("fixture-secret"));
     Ok(())
 }
 

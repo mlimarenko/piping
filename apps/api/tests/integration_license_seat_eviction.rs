@@ -3,17 +3,14 @@
 use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Duration, Utc};
-use piping_backend::contexts::access_control::infrastructure::persistence::repositories::UserApiTokenRepository;
-use piping_backend::{
-    config::Settings,
-    contexts::licensing::{
-        application::service::LicensingService,
-        infrastructure::repositories::{
-            LicensingRepository, SqlxLicensingRepository, repository::RefreshSuccess,
-        },
+use piping_backend::contexts::licensing::{
+    application::service::LicensingService,
+    infrastructure::repositories::{
+        LicensingRepository, SqlxLicensingRepository, repository::RefreshSuccess,
     },
-    errors::AppError,
 };
+use piping_inventory_domain::access_control::infrastructure::persistence::repositories::UserApiTokenRepository;
+use piping_inventory_domain::{config::Settings, errors::AppError};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -48,7 +45,7 @@ impl Fixture {
             .add_source(config::File::from(path))
             .build()?
             .try_deserialize()?;
-        piping_backend::contexts::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
+        piping_inventory_domain::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
             "inline:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
         )?;
         let service = LicensingService::new(Arc::new(settings), pool.clone());
@@ -264,15 +261,15 @@ async fn evicted_user_cannot_mint_api_token() -> TestResult {
     let fixture = Fixture::new().await?;
     fixture.refresh(2).await?;
     fixture.assert_eviction(2).await?;
-    let repository = piping_backend::contexts::access_control::infrastructure::persistence::repositories::SqlxUserApiTokenRepository::new(fixture.pool.clone());
+    let repository = piping_inventory_domain::access_control::infrastructure::persistence::repositories::SqlxUserApiTokenRepository::new(fixture.pool.clone());
     let now = Utc::now();
-    let token = piping_backend::contexts::access_control::domain::UserApiToken {
+    let token = piping_inventory_domain::access_control::domain::UserApiToken {
         id: Uuid::now_v7(),
         user_id: fixture.users[2],
         name: "post-eviction".to_string(),
         token_prefix: "piping_test".to_string(),
         token_hash: "synthetic-hash".to_string(),
-        status: piping_backend::contexts::access_control::domain::UserApiTokenStatus::Active,
+        status: piping_inventory_domain::access_control::domain::UserApiTokenStatus::Active,
         expires_at: None,
         last_used_at: None,
         created_at: now,
@@ -281,7 +278,7 @@ async fn evicted_user_cannot_mint_api_token() -> TestResult {
         revoked_by_user_id: None,
         scopes: Vec::new(),
     };
-    let audit = piping_backend::contexts::audit::domain::AuditEvent {
+    let audit = piping_inventory_domain::audit::domain::AuditEvent {
         id: Uuid::now_v7(),
         event_type: "access_control.user_api_token.created".to_string(),
         actor_id: Some(fixture.users[2]),

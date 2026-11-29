@@ -55,7 +55,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { ConnectionTarget, InventoryEntityKey } from "@/shared/api/types";
-import type { TreeGroupKey } from "@/features/connections/components/connections/treeConfig";
+import type { TreeGroupKey } from "@/shared/settings/treeConfig";
 
 export const CUSTOM_ICON_FIELD = "piping_icon";
 
@@ -246,6 +246,7 @@ const INVENTORY_ENTITY_ICON: Record<InventoryEntityKey, EntityIconName> = {
   "Contact Assignments": "route",
   Manufacturers: "factory",
   "Site Groups": "stack",
+  "Site Types": "site",
   Platforms: "platform",
   "Device Types": "device-type",
   Racks: "rack",
@@ -328,6 +329,16 @@ const INVENTORY_ENTITY_ICON: Record<InventoryEntityKey, EntityIconName> = {
   "Service Templates": "component",
   "FHRP Groups": "network",
   "FHRP Group Assignments": "interface",
+  "Console Ports": "plug",
+  "Console Server Ports": "plug",
+  "Device Bays": "module",
+  "Front Ports": "interface",
+  "Power Outlets": "plug",
+  "Power Ports": "plug",
+  "Rear Ports": "interface",
+  "Application Roles": "role",
+  "IPAM Roles": "role",
+  "VLAN Groups": "network",
 };
 
 const TREE_GROUP_ICON: Record<TreeGroupKey, EntityIconName> = {
@@ -382,10 +393,11 @@ export function entitySupportsCustomIcon(entity: InventoryEntityKey): boolean {
 
 export function extractPersistedIcon(customFields: unknown): PersistedEntityIcon {
   const root = isRecord(customFields) ? customFields : {};
-  const direct = root[CUSTOM_ICON_FIELD];
-  const nested = isRecord(root.piping) ? root.piping.icon : undefined;
-  const raw = isRecord(direct) ? direct : isRecord(nested) ? nested : undefined;
-  if (!raw) return {};
+  return parseEntityIcon(root[CUSTOM_ICON_FIELD]);
+}
+
+export function parseEntityIcon(raw: unknown): PersistedEntityIcon {
+  if (!isRecord(raw)) return {};
 
   return {
     name: isEntityIconName(raw.name) ? raw.name : undefined,

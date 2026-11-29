@@ -21,9 +21,12 @@ ADD https://deb.debian.org/debian/dists/trixie-backports/Release /archive/trixie
 ############################
 # Builder
 ############################
-FROM rust:1.99.1-trixie AS builder
+FROM rust:1.100.0-trixie AS rust-base
 
-COPY docker/apt/debian-backports.sources /etc/apt/sources.list.d/debian-backports.sources
+FROM rust-base AS builder-deps
+
+COPY docker/apt/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY docker/apt/80-https /etc/apt/apt.conf.d/80-https
 COPY docker/apt/90-backports /etc/apt/preferences.d/90-backports
 # The bind mount is the cache key, not an input: the Release files change
 # exactly when a suite publishes, which is when this layer has to run again.
@@ -35,21 +38,27 @@ RUN --mount=type=bind,from=debian-archive,source=/archive,target=/tmp/debian-arc
     && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates clang openssl \
     && rm -rf /var/lib/apt/lists/*
 
+FROM builder-deps AS builder
+
 ENV CARGO_HOME=/usr/local/cargo \
     CARGO_TARGET_DIR=/app/target-docker-trixie \
+    CARGO_BUILD_JOBS=1 \
     CARGO_INCREMENTAL=0 \
     CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 WORKDIR /app
 
-# Copy the whole source tree once. BuildKit cache mounts keep `target/` and
-# the cargo registry warm between builds — better reuse than manual manifest
-# layer priming.
-COPY . .
+# BuildKit cache mounts do not survive a fresh CI worker. Keep compiled
+# dependencies in a layer the registry cache can export before copying source.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY apps/api/Cargo.toml apps/api/Cargo.toml
+COPY apps/ansible-runner/Cargo.toml apps/ansible-runner/Cargo.toml
+COPY crates/contracts/Cargo.toml crates/contracts/Cargo.toml
+COPY crates/inventory-domain/Cargo.toml crates/inventory-domain/Cargo.toml
+COPY crates/monitoring/Cargo.toml crates/monitoring/Cargo.toml
+COPY scripts/ci-rust-release.sh scripts/ci-rust-release.sh
+COPY scripts/validate-license-public-key.sh scripts/validate-license-public-key.sh
 
-ARG CACHEBUST=0
-ARG VERSION
-ENV VERSION="${VERSION}"
 # License JWT verification public key, baked into the binary at compile time.
 # Release builds fail to compile unless this is provided (fail-closed): the only
 # way to ship an image is to bake a key. An empty arg must NOT set the env (the
@@ -57,11 +66,42 @@ ENV VERSION="${VERSION}"
 # non-empty.
 ARG PIPING_LICENSE_BAKED_PUBLIC_KEY_PEM
 ARG PIPING_LICENSE_BAKED_PUBLIC_KEY_PEM_B64
+
+# The wrapper still validates the public license key, so a key change busts
+# this layer. Real crate build scripts and version stamping run after COPY.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,target=/app/target-docker-trixie,sharing=locked \
+    mkdir -p apps/api/src/bin apps/api/tests apps/ansible-runner/src \
+        crates/contracts/src crates/inventory-domain/src crates/monitoring/src \
+ && : > apps/api/src/lib.rs \
+ && printf 'fn main() {}\n' > apps/api/src/main.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/dump_openapi.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/inventory_transfer.rs \
+ && printf 'fn main() {}\n' > apps/api/src/bin/convert_fhrp_auth_keys.rs \
+ && : > apps/api/tests/integration_netbox_stock_site.rs \
+ && printf 'fn main() {}\n' > apps/ansible-runner/src/main.rs \
+ && : > crates/contracts/src/lib.rs \
+ && : > crates/inventory-domain/src/lib.rs \
+ && : > crates/monitoring/src/lib.rs \
+ && bash scripts/ci-rust-release.sh build --release --no-default-features \
+        -p piping-backend --bin piping-backend --bin inventory-transfer \
+        --bin convert-fhrp-auth-keys
+
+# BuildKit preserves source mtimes. Clean workspace packages before rebuilding
+# so an older checkout cannot make Cargo reuse a stub artifact.
+COPY . .
+
+ARG CACHEBUST=0
+ARG VERSION
+ENV VERSION="${VERSION}"
+ARG PIPING_GIT_REVISION
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     echo "Cache bust: ${CACHEBUST}" \
-   && bash scripts/ci-rust-release.sh build --release -p piping-backend --bin piping-backend --bin inventory-transfer --bin convert-fhrp-auth-keys \
+   && cargo clean --release -p piping-backend -p piping-contracts \
+        -p piping-inventory-domain -p piping-monitoring -p piping-ansible-runner \
+   && bash scripts/ci-rust-release.sh build --release --no-default-features -p piping-backend \
+        --bin piping-backend --bin inventory-transfer --bin convert-fhrp-auth-keys \
  && mkdir -p /out \
   && cp "${CARGO_TARGET_DIR}/release/piping-backend" /out/piping-backend \
    && cp "${CARGO_TARGET_DIR}/release/inventory-transfer" /out/inventory-transfer \
@@ -80,7 +120,9 @@ WORKDIR /tmp/guacd-src
 # still references them — see GUACAMOLE-2146.
 ENV CPPFLAGS="-Wno-error=deprecated-declarations"
 
-COPY docker/apt/debian-backports.sources /etc/apt/sources.list.d/debian-backports.sources
+COPY --from=rust-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY docker/apt/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY docker/apt/80-https /etc/apt/apt.conf.d/80-https
 COPY docker/apt/90-backports /etc/apt/preferences.d/90-backports
 RUN --mount=type=bind,from=debian-archive,source=/archive,target=/tmp/debian-archive \
     echo "debian archive fingerprint:" \
@@ -127,7 +169,9 @@ LABEL org.opencontainers.image.title="piping-backend" \
 
 WORKDIR /app
 
-COPY docker/apt/debian-backports.sources /etc/apt/sources.list.d/debian-backports.sources
+COPY --from=rust-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY docker/apt/debian.sources /etc/apt/sources.list.d/debian.sources
+COPY docker/apt/80-https /etc/apt/apt.conf.d/80-https
 COPY docker/apt/90-backports /etc/apt/preferences.d/90-backports
 RUN --mount=type=bind,from=debian-archive,source=/archive,target=/tmp/debian-archive \
     echo "debian archive fingerprint:" \
@@ -156,7 +200,8 @@ COPY --from=builder /out/inventory-transfer /usr/local/bin/inventory-transfer
 COPY --from=builder /out/convert-fhrp-auth-keys /usr/local/bin/convert-fhrp-auth-keys
 COPY --from=builder /app/apps/api/scripts/netbox_snapshot_export.py /usr/local/share/piping/inventory-transfer/scripts/netbox_snapshot_export.py
 COPY --from=builder /app/apps/api/contracts/netbox-4.7.1-source.json /usr/local/share/piping/inventory-transfer/contracts/netbox-4.7.1-source.json
-COPY --from=builder /app/apps/api/config ./config
+# Keep source-tree overrides out of the runtime image.
+COPY --from=builder /app/apps/api/config/default.toml ./config/default.toml
 COPY --from=builder /app/apps/api/migrations ./migrations
 COPY --from=builder /app/ansible/playbooks ./ansible/playbooks
 COPY --from=builder /app/apps/api/entrypoint.sh /usr/local/bin/entrypoint.sh

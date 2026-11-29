@@ -6,18 +6,25 @@ import {
   IPAM_WORKSPACE_RAIL_KEY,
   type RailEntity,
 } from "./components/inventory/inventoryCategories";
+import {
+  INVENTORY_ENTITY_KEYS,
+  inventoryEntityIsReadOnly,
+} from "./components/inventory/inventoryTypes";
 
 /**
- * Sole builder/parser for the inventory resource editor routes:
+ * Sole builder/parser for the inventory resource routes:
  *
  *   /inventory/resources                       (list; `?entity=<key>` selects)
  *   /inventory/resources/<Entity>/new          (create)
  *   /inventory/resources/<Entity>/<uuid>/edit  (edit)
+ *   /inventory/resources/<Entity>/<uuid>       (persisted read-only detail)
  *
- * `entity` is always validated against {@link CATEGORIZED_ENTITIES}: entities
- * that exist in the API but are not surfaced as navigable inventory tabs yield
- * `null` and callers render a plain value. There is no legacy query deep-link:
- * the path routes are the only editor entry points.
+ * Entity keys are validated against {@link INVENTORY_ENTITY_KEYS}, the full
+ * registry the UI names. Read-only component/catalogue kinds are reachable
+ * through the detail route but never gain an editor link: `inventoryResourceHref`
+ * returns `null` for them. Rail selection stays the narrower
+ * {@link CATEGORIZED_ENTITIES} set. There is no legacy query deep-link: the path
+ * routes are the only entry points.
  */
 
 export const INVENTORY_RESOURCES_PATH = "/inventory/resources";
@@ -34,12 +41,13 @@ export const INVENTORY_PARAM = {
 } as const;
 
 const CATEGORIZED_SET: ReadonlySet<string> = new Set<string>(CATEGORIZED_ENTITIES);
+const ENTITY_SET: ReadonlySet<string> = new Set<string>(INVENTORY_ENTITY_KEYS);
 
-/** Narrow an arbitrary string to a navigable inventory entity key. */
+/** Narrow an arbitrary string to a registered inventory entity key. */
 export function isInventoryEntityKey(
   value: string | null | undefined,
 ): value is InventoryEntityKey {
-  return value != null && CATEGORIZED_SET.has(value);
+  return value != null && ENTITY_SET.has(value);
 }
 
 /**
@@ -52,7 +60,7 @@ export function isRailEntity(
   value: string | null | undefined,
 ): value is RailEntity {
   return (
-    isInventoryEntityKey(value) ||
+    (value != null && CATEGORIZED_SET.has(value)) ||
     value === CONFIG_CONTEXTS_RAIL_KEY ||
     value === IPAM_WORKSPACE_RAIL_KEY ||
     value === CABLING_WORKSTATION_RAIL_KEY
@@ -61,14 +69,15 @@ export function isRailEntity(
 
 /**
  * Canonical href to an inventory resource's edit form. Returns `null` when the
- * id is missing or the entity is not a navigable (categorized) entity, so a
- * dangling FK or a non-surfaced relatedTab degrades to a non-link.
+ * id is missing, the entity is not registered, or the entity is read-only (a
+ * component/catalogue record reached only through the persisted detail route),
+ * so a dangling FK or a non-surfaced relatedTab degrades to a non-link.
  */
 export function inventoryResourceHref(
   entity: string | undefined | null,
   resourceId: string | undefined | null,
 ): string | null {
-  if (!resourceId || !isInventoryEntityKey(entity)) return null;
+  if (!resourceId || !isInventoryEntityKey(entity) || inventoryEntityIsReadOnly(entity)) return null;
   // Callers that need a specific return target append `?return=`; otherwise the
   // editor returns to the list.
   return inventoryResourceEditPath(entity, resourceId);

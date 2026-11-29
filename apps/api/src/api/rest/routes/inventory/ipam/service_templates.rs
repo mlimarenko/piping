@@ -1,3 +1,10 @@
+//! Service templates REST routes — CRUD + bulk (IPAM > Service templates).
+//!
+//! Reads apply the caller's typed `ipam.servicetemplate` row predicate; writes
+//! are decided by the canonical mutation authorizer inside the repository
+//! transaction. The rows carry no references, so a write decides only its own
+//! object identity.
+
 use axum::{
     Extension, Json,
     extract::State,
@@ -6,27 +13,34 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ServiceTemplate;
-use crate::contexts::inventory::domain::ipam::service::validate_port_mappings;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::ServiceTemplate;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::domain::ipam::service::validate_port_mappings;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::service_template_repository::SERVICE_TEMPLATE_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     SERVICE_TEMPLATE_COLUMNS, ServiceTemplateFilter, ServiceTemplateRepository,
 };
-use crate::contexts::shared::list_query::SortSpec;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::errors::AppError;
 
+use super::super::mutation_access::MutationAccess;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
+    bump_host_config_cache_generation, parse_required_string, parse_uuid, push_bulk_error,
+    require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -78,6 +92,32 @@ fn build_service_template(
     }
 }
 
+/// The facets a service template's declared projection exposes, derived from the
+/// canonical content-type registry.
+fn declared_service_template_facets() -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(SERVICE_TEMPLATE_CONTENT_TYPE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed `Read × Inventory` row scope of one service-template read. No
+/// applicable read grant is refused; a hidden row reads as missing.
+async fn service_template_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    match policy_context.compile(
+        SERVICE_TEMPLATE_CONTENT_TYPE,
+        &declared_service_template_facets(),
+    )? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+    }
+}
+
 /// List service templates.
 #[utoipa::path(
     get,
@@ -98,16 +138,10 @@ pub async fn list_service_templates(
     Query(query): Query<ServiceTemplateListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match service_template_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let sort = match SortSpec::parse_columns(
         query.sort.as_deref(),
         query.order.as_deref(),
@@ -119,13 +153,16 @@ pub async fn list_service_templates(
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let filter = ServiceTemplateFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
     };
+    let visibility = (!visibility.is_always()).then_some(&visibility);
     match state
         .repositories
         .service_templates
-        .list_paginated(query.limit, query.offset, filter)
+        .list_paginated(query.limit, query.offset, filter, visibility)
         .await
     {
         Ok((items, total)) => (
@@ -164,24 +201,19 @@ pub async fn get_service_template(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match service_template_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "service_template_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let visibility = (!visibility.is_always()).then_some(&visibility);
     match state
         .repositories
         .service_templates
-        .get_by_id(entity_id)
+        .get_by_id(entity_id, visibility)
         .await
     {
         Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
@@ -211,22 +243,18 @@ pub async fn create_service_template(
     EnvelopeJson(payload): EnvelopeJson<ServiceTemplatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let parsed = match parse_service_template_payload(&payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let item = build_service_template(Uuid::now_v7(), parsed, payload);
-    match state.repositories.service_templates.create(&item).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .service_templates
+        .create(&item, &mut access)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::CREATED, Json(item)).into_response()
@@ -256,9 +284,6 @@ pub async fn bulk_create_service_templates(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<ServiceTemplatePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -267,6 +292,7 @@ pub async fn bulk_create_service_templates(
 
     let mut created = Vec::new();
     let mut errors = Vec::new();
+    let mut access = MutationAccess::new(&state, &request_context);
 
     for (index, payload) in items.into_iter().enumerate() {
         let parsed = match parse_service_template_payload(&payload) {
@@ -278,8 +304,16 @@ pub async fn bulk_create_service_templates(
         };
         let item = build_service_template(Uuid::now_v7(), parsed, payload);
 
-        match state.repositories.service_templates.create(&item).await {
+        match state
+            .repositories
+            .service_templates
+            .create(&item, &mut access)
+            .await
+        {
             Ok(()) => created.push(item),
+            // The established per-item envelope: every failure — including an
+            // authorization refusal for this one candidate — is reported for its
+            // index while the siblings keep their own outcomes.
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
@@ -317,16 +351,6 @@ pub async fn update_service_template(
     EnvelopeJson(payload): EnvelopeJson<ServiceTemplatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "service_template_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -336,25 +360,19 @@ pub async fn update_service_template(
         Err(error) => return handle_app_error(error),
     };
 
+    let item = build_service_template(entity_id, parsed, payload);
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .service_templates
-        .get_by_id(entity_id)
+        .update(&item, &mut access)
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Service template not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
-    let item = build_service_template(entity_id, parsed, payload);
-    match state.repositories.service_templates.update(&item).await {
-        Ok(()) => {
+        Ok(true) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::OK, Json(item)).into_response()
         }
+        Ok(false) => handle_app_error(AppError::NotFound("Service template not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }
@@ -381,37 +399,22 @@ pub async fn delete_service_template(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "service_template_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .service_templates
-        .get_by_id(entity_id)
+        .delete(entity_id, &mut access)
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Service template not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.service_templates.delete(entity_id).await {
-        Ok(()) => {
+        Ok(true) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
+        Ok(false) => handle_app_error(AppError::NotFound("Service template not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }

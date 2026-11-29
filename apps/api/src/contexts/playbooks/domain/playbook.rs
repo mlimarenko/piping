@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::principal::ServicePrincipalStatus;
+use piping_inventory_domain::errors::AppError;
 
 /// Per-host transport the Ansible runner uses to reach a target. A single
 /// launch can target SSH (Linux), WinRM (Windows) or a local connection; the
@@ -40,6 +41,8 @@ pub struct PlaybookExecutionEnvironment {
     pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
+    /// Configured OCI repository with an explicit tag or `@sha256:<64 lowercase hex>`.
+    /// No implicit `latest` is added.
     pub image: String,
     pub pull_policy: String,
     pub runner_group: String,
@@ -199,45 +202,13 @@ pub struct PlaybookAssignment {
     pub metadata: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlaybookServicePrincipalStatus {
-    Active,
-    Disabled,
-    Revoked,
-}
-
-impl PlaybookServicePrincipalStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Disabled => "disabled",
-            Self::Revoked => "revoked",
-        }
-    }
-}
-
-impl fmt::Display for PlaybookServicePrincipalStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
+/// Display fields for a playbook service principal in settings.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct PlaybookServicePrincipal {
+pub struct PlaybookServicePrincipalSummary {
     pub id: Uuid,
     pub name: String,
-    pub slug: String,
     pub description: Option<String>,
-    pub status: PlaybookServicePrincipalStatus,
-    pub created_by_user_id: Option<Uuid>,
-    pub updated_by_user_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub revoked_by_user_id: Option<Uuid>,
-    pub revocation_reason: Option<String>,
-    pub metadata: Value,
+    pub status: ServicePrincipalStatus,
 }
 
 /// Misfire policy for scheduled playbook runs.
@@ -290,8 +261,9 @@ pub struct PlaybookSchedule {
     pub id: Uuid,
     pub template_id: Uuid,
     pub targets: super::workspace::ScheduleTargets,
-    /// Schedule owner; see `docs/playbook-schedule-authority.md`.
-    pub owner_user_id: Uuid,
+    /// Exactly one of the user and service principal owns the schedule.
+    pub owner_user_id: Option<Uuid>,
+    pub service_principal_id: Option<Uuid>,
     /// Run overrides resolved on top of the template's job layer at fire time.
     #[serde(default)]
     pub overrides: super::parameters::ParameterOverrides,
@@ -349,6 +321,22 @@ pub struct PlaybookTargetSetPreview {
     pub total: i64,
     pub limit: i64,
     pub truncated: bool,
+    /// Configuration-only precheck for the requesting account; no remote connection is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_readiness: Option<PlaybookConnectionReadiness>,
+}
+
+/// Secret-free results from the same connection resolver and prepared-payload
+/// validator used by managed runs. Counts cover only the returned preview page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PlaybookConnectionReadiness {
+    pub checked_hosts: i64,
+    pub ready_hosts: i64,
+    pub unprepared_hosts: i64,
+    pub denied_hosts: i64,
+    pub failed_hosts: i64,
+    /// False when the host selection exceeds the preview page.
+    pub complete: bool,
 }
 
 /// Preview of a selector that has not been saved as a target set. It reports
@@ -360,6 +348,8 @@ pub struct PlaybookTargetSelectorPreview {
     pub total: i64,
     pub limit: i64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_readiness: Option<PlaybookConnectionReadiness>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -448,6 +438,7 @@ impl fmt::Display for PlaybookRunStatus {
 pub enum PlaybookRunTriggerKind {
     Manual,
     Schedule,
+    Event,
     Api,
     Mcp,
     Bulk,
@@ -458,6 +449,7 @@ impl PlaybookRunTriggerKind {
         match self {
             Self::Manual => "manual",
             Self::Schedule => "schedule",
+            Self::Event => "event",
             Self::Api => "api",
             Self::Mcp => "mcp",
             Self::Bulk => "bulk",
@@ -664,6 +656,8 @@ pub struct PlaybookRunEvent {
     pub event_type: String,
     pub message: Option<String>,
     pub payload: Value,
+    /// Set only by the server's authenticated collected-facts transaction.
+    pub server_verified_ingest: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -714,19 +708,6 @@ pub fn parse_assignment_scope_kind(value: &str) -> Result<PlaybookAssignmentScop
         "platform" => Ok(PlaybookAssignmentScopeKind::Platform),
         other => Err(AppError::Database(format!(
             "Unknown playbook assignment scope kind: {other}"
-        ))),
-    }
-}
-
-pub fn parse_service_principal_status(
-    value: &str,
-) -> Result<PlaybookServicePrincipalStatus, AppError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "active" => Ok(PlaybookServicePrincipalStatus::Active),
-        "disabled" => Ok(PlaybookServicePrincipalStatus::Disabled),
-        "revoked" => Ok(PlaybookServicePrincipalStatus::Revoked),
-        other => Err(AppError::Database(format!(
-            "Unknown playbook service principal status: {other}"
         ))),
     }
 }
@@ -794,6 +775,7 @@ pub fn parse_run_trigger_kind(value: &str) -> Result<PlaybookRunTriggerKind, App
     match value.trim().to_ascii_lowercase().as_str() {
         "manual" => Ok(PlaybookRunTriggerKind::Manual),
         "schedule" => Ok(PlaybookRunTriggerKind::Schedule),
+        "event" => Ok(PlaybookRunTriggerKind::Event),
         "api" => Ok(PlaybookRunTriggerKind::Api),
         "mcp" => Ok(PlaybookRunTriggerKind::Mcp),
         "bulk" => Ok(PlaybookRunTriggerKind::Bulk),
@@ -833,11 +815,10 @@ mod tests {
     use super::{
         PlaybookAssignmentScopeKind, PlaybookConnection, PlaybookJobTokenStatus,
         PlaybookRunEventKind, PlaybookRunStatus, PlaybookRunTriggerKind,
-        PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy,
-        PlaybookServicePrincipalStatus, PlaybookTargetSetMode, parse_assignment_scope_kind,
-        parse_job_token_status, parse_playbook_connection, parse_run_event_kind, parse_run_status,
-        parse_run_trigger_kind, parse_schedule_concurrency_policy, parse_schedule_misfire_policy,
-        parse_service_principal_status, parse_target_set_mode,
+        PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, PlaybookTargetSetMode,
+        parse_assignment_scope_kind, parse_job_token_status, parse_playbook_connection,
+        parse_run_event_kind, parse_run_status, parse_run_trigger_kind,
+        parse_schedule_concurrency_policy, parse_schedule_misfire_policy, parse_target_set_mode,
     };
 
     #[test]
@@ -907,23 +888,6 @@ mod tests {
         );
         assert!(parse_assignment_scope_kind("device").is_err());
         assert!(parse_assignment_scope_kind("virtual_machine").is_err());
-    }
-
-    #[test]
-    fn parse_service_principal_status_accepts_lifecycle_values() {
-        assert_eq!(
-            parse_service_principal_status("active").unwrap(),
-            PlaybookServicePrincipalStatus::Active
-        );
-        assert_eq!(
-            parse_service_principal_status("DISABLED").unwrap(),
-            PlaybookServicePrincipalStatus::Disabled
-        );
-        assert_eq!(
-            parse_service_principal_status("revoked").unwrap(),
-            PlaybookServicePrincipalStatus::Revoked
-        );
-        assert!(parse_service_principal_status("expired").is_err());
     }
 
     #[test]

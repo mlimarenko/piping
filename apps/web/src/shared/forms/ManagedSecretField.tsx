@@ -53,7 +53,7 @@ export default function ManagedSecretField({ label, consumerType, consumerId, fi
     <FormSelect aria-label={label} value={intent || "preserve"} disabled={disabled}
       onValueChange={next => { onIntent(next === "preserve" ? "" : next); onValue(""); setRevealed(undefined); }}
       options={["preserve", "set", "rotate", "clear"].map(action => ({ value: action, label: t(`managedSecret.${action}`) }))} />
-    {(intent === "set" || intent === "rotate") && <SecretField disabled={disabled} label={label} value={value} onChange={next => onValue(next ?? "")} />}
+    {(intent === "set" || intent === "rotate") && <SecretField disabled={disabled} ariaLabel={label} value={value} onChange={next => onValue(next ?? "")} />}
     {intent === "clear" && <p className="text-xs text-destructive">{t("managedSecret.clearOnSave")}</p>}
     {canReveal && consumerId && hasValue && !denied && <Button type="button" variant="outline" size="sm" className="self-start" disabled={busy}
       onClick={() => void revealValue()}>{t(revealed === undefined ? "customFields.entity.reveal" : "customFields.entity.hide")}</Button>}

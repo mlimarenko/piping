@@ -1,16 +1,13 @@
 import { apiClient, unwrap } from "@/shared/api/client";
 import type { components, operations } from "@/shared/api/schema.gen";
-import type { AuditEntry, AuditLookupOption, AuditObjectRef, AuditQuery, Paginated } from "@/shared/api/types";
+import type { AuditActorOption, AuditEntry, AuditLookupOption, AuditObjectRef, AuditQuery, Paginated } from "@/shared/api/types";
 
 type BackendAuditEvent = components["schemas"]["AuditEventResponse"];
 type BackendAuditEnvelope = components["schemas"]["AuditEventListResponse"];
 type BackendAuditTargetEnvelope = components["schemas"]["AuditTargetLookupResponse"];
-type BackendAuditObjectRef = {
-  kind?: string | null;
-  id?: string | null;
-  label?: string | null;
-  secondary?: string | null;
-};
+type BackendAuditObjectRef = components["schemas"]["AuditObjectRef"];
+type BackendAuditActorEnvelope = components["schemas"]["AuditActorLookupResponse"];
+type BackendAuditEventTypeEnvelope = components["schemas"]["AuditEventTypeListResponse"];
 
 function toAuditDetails(metadata: BackendAuditEvent["metadata"]): Record<string, unknown> | undefined {
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
@@ -47,6 +44,11 @@ function toAuditEntry(raw: BackendAuditEvent): AuditEntry {
 
 export interface AuditLookupQuery {
   targetType?: string;
+  search?: string;
+  limit?: number;
+}
+
+export interface AuditActorLookupQuery {
   search?: string;
   limit?: number;
 }
@@ -134,7 +136,7 @@ export async function listAuditLogs(q?: AuditTableQuery): Promise<Paginated<Audi
 
 /** GET /api/v1/audit/targets — recorded target identities. */
 export async function searchAuditTargets(q?: AuditLookupQuery): Promise<AuditLookupOption[]> {
-  const raw: BackendAuditTargetEnvelope = unwrap(
+  const raw = unwrap<BackendAuditTargetEnvelope>(
     await apiClient.GET("/api/v1/audit/targets", {
       params: {
         query: {
@@ -144,6 +146,38 @@ export async function searchAuditTargets(q?: AuditLookupQuery): Promise<AuditLoo
         },
       },
     }),
+  );
+  return raw.items ?? [];
+}
+
+/**
+ * GET /api/v1/audit/actors — principals recorded on audit rows the caller may
+ * see. A privileged user directory is explicitly out of scope; an empty result
+ * means "no recorded match", not "no such user".
+ */
+export async function searchAuditActors(q?: AuditActorLookupQuery): Promise<AuditActorOption[]> {
+  const raw = unwrap<BackendAuditActorEnvelope>(
+    await apiClient.GET("/api/v1/audit/actors", {
+      params: {
+        query: {
+          search: q?.search,
+          limit: q?.limit,
+        },
+      },
+    }),
+  );
+  return (raw.items ?? []).filter(
+    (item): item is AuditActorOption => Boolean(item?.id && item.label),
+  );
+}
+
+/**
+ * GET /api/v1/audit/event-types — distinct event types recorded on audit rows
+ * the caller may see. Labels stay frontend-owned; this only supplies the values.
+ */
+export async function listAuditEventTypes(): Promise<string[]> {
+  const raw = unwrap<BackendAuditEventTypeEnvelope>(
+    await apiClient.GET("/api/v1/audit/event-types"),
   );
   return raw.items ?? [];
 }

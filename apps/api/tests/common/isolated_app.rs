@@ -24,7 +24,7 @@ pub(crate) async fn harness(prefix: &str, redis_database: u8) -> TestResult<Harn
 pub(crate) async fn harness_with(
     prefix: &str,
     redis_database: u8,
-    configure: impl FnOnce(&mut piping_backend::config::Settings),
+    configure: impl FnOnce(&mut piping_inventory_domain::config::Settings),
 ) -> TestResult<Harness> {
     let mut url = url::Url::parse(&common::database_url())?;
     url.set_path(&format!("/{prefix}_{}", Uuid::now_v7().simple()));
@@ -40,7 +40,7 @@ pub(crate) async fn harness_with(
     .run(&pool)
     .await?;
 
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.clone();
     settings.redis.url = common::redis_url(Some(redis_database))?;
     settings.security.allow_weak_dev_secrets = true;

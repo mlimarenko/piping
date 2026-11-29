@@ -17,13 +17,13 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::helpers::{normalize_metrics_path, normalize_string};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::Action;
+use piping_inventory_domain::access_control::domain::Action;
 
 // ===========================================================================
 // Service Discovery configuration CRUD (exporter catalog)
@@ -133,14 +133,14 @@ fn exporter_catalog_item(record: repository::ExporterRecord) -> ExporterCatalogI
     }
 }
 
-fn trim_non_empty(value: Option<&str>) -> Option<String> {
+pub(super) fn trim_non_empty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
 
-fn normalize_exporter_slug(value: &str) -> Option<String> {
+pub(super) fn normalize_exporter_slug(value: &str) -> Option<String> {
     let mut slug = String::new();
     let mut previous_separator = false;
 
@@ -164,7 +164,7 @@ fn normalize_exporter_slug(value: &str) -> Option<String> {
     if slug.is_empty() { None } else { Some(slug) }
 }
 
-fn validate_assignment_scheme(scheme: Option<&str>) -> Result<Option<String>, AppError> {
+pub(super) fn validate_assignment_scheme(scheme: Option<&str>) -> Result<Option<String>, AppError> {
     match scheme.map(str::trim).filter(|value| !value.is_empty()) {
         Some(scheme) => {
             let scheme = scheme.to_ascii_lowercase();
@@ -290,10 +290,48 @@ pub async fn update_sd_label_settings(
         return handle_app_error(error);
     }
 
+    let groups: crate::contexts::config::domain::MonitoringSdLabelGroups = payload.groups.into();
+    if !groups.custom_field_ids.is_empty() {
+        let mut unique_ids = groups.custom_field_ids.clone();
+        unique_ids.sort();
+        unique_ids.dedup();
+        let rows: Vec<(Uuid, String, String, bool)> = match sqlx::query_as(
+            "SELECT id, name, field_type, is_secret FROM custom_field_definition WHERE id = ANY($1)",
+        )
+        .bind(&unique_ids)
+        .fetch_all(&state.db_pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                return handle_app_error(AppError::Database(format!(
+                    "Failed to validate custom_field_ids: {error}"
+                )));
+            }
+        };
+        let descriptors: Vec<crate::contexts::config::domain::SdCustomFieldDescriptor> = rows
+            .into_iter()
+            .map(|(id, name, field_type, is_secret)| {
+                crate::contexts::config::domain::SdCustomFieldDescriptor {
+                    id,
+                    name,
+                    field_type,
+                    is_secret,
+                }
+            })
+            .collect();
+        if let Err(error) = crate::contexts::config::domain::validate_sd_custom_field_allowlist(
+            &unique_ids,
+            &descriptors,
+        ) {
+            return handle_app_error(error);
+        }
+    }
+
     match state
         .repositories
         .monitoring_sd_label_settings
-        .upsert(payload.groups.into())
+        .upsert(groups)
         .await
     {
         Ok(groups) => Json(SdLabelSettingsResponse {

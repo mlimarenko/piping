@@ -3,7 +3,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::observability::metrics;
+use piping_inventory_domain::observability::metrics;
 
 /// Service health status payload.
 #[derive(Debug, Serialize, utoipa::ToSchema)]

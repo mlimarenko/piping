@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::contexts::access_control::application::{
+use piping_inventory_domain::access_control::application::{
     generate_local_password, validate_local_password,
 };
 

@@ -6,16 +6,6 @@ mod pull_schedule_worker;
 mod worker_backoff;
 mod workers;
 
-// Narrow dispatch-time C3 test seam. `resolve_runtime_secret_env` is the real
-// worker re-check (a `#[ignore]`d DB integration test drives it directly to
-// prove a scheduled run's service principal is re-validated and its secret
-// grant re-checked at dispatch); `SecretRecheckSubject` is its input. These are
-// `pub` only so the external integration-test crate can reach the real worker
-// function — no route, handler, utoipa schema or OpenAPI document references
-// them, so the public transport contract is unchanged.
-pub(crate) use workers::live_launch_principal;
-pub use workers::{SecretRecheckSubject, resolve_runtime_secret_env};
-
 use std::error::Error;
 use std::sync::Arc;
 
@@ -121,8 +111,6 @@ type AccessControlAdminServiceType = AccessControlAdminService<
 >;
 type WizardServiceType = WizardService;
 
-use crate::config::metrics_scrape_disabled_warning;
-use crate::contexts::access_control::application::admin_service::AccessControlAdminDependencies;
 use crate::{
     api::{
         access_control_helpers::{
@@ -136,28 +124,17 @@ use crate::{
         },
         rest::router::{RestRouteLimits, build_rest_router_with_limits},
     },
-    config,
     contexts::{
-        access_control::application::{
-            AccessControlAdminService, AccessControlQueryService, AccessControlService,
-            AuthService, OidcSettingsService, PolicyEvaluationService, SettingsService,
-            UserApiTokenService,
-        },
-        access_control::infrastructure::persistence::{
-            SqlxAuthSessionRepository, SqlxGroupRepository, SqlxOidcSettingsRepository,
-            SqlxPolicyRepository, SqlxRoleAssignmentRepository, SqlxRoleRepository,
-            SqlxSettingsRepository, SqlxUserApiTokenRepository, SqlxUserCredentialRepository,
-            SqlxUserRepository,
-        },
         assistant::{
             application::AssistantService, infrastructure::persistence::SqlxAssistantRepository,
         },
-        audit::application::{AuditQueryService, AuditService},
-        audit::infrastructure::persistence::SqlxAuditRepository,
         config::infrastructure::persistence::{
             SqlxInstanceBrandingRepository, SqlxMonitoringSdLabelSettingsRepository,
         },
-        connection_config::{SqlxConnConfAssignmentRepository, SqlxConnConfRecordRepository},
+        connection_config::{
+            ConnConfRecordCredentialService, RecordCredentialMigration,
+            SqlxConnConfAssignmentRepository, SqlxConnConfRecordRepository,
+        },
         connections::application::connection_service::ConnectionServiceDeps,
         connections::application::{
             ConnectionService, SessionRelayHealthRegistry, SharedSessionRelayHealthRegistry,
@@ -165,55 +142,6 @@ use crate::{
         },
         connections::infrastructure::persistence::{
             SqlxConnectionFilterPresetRepository, SqlxConnectionRepository,
-        },
-        custom_fields::application::{CustomFieldDefinitionService, CustomFieldValueService},
-        custom_fields::infrastructure::{
-            SqlxCustomFieldChoiceSetRepository, SqlxCustomFieldDefinitionRepository,
-        },
-        inventory::application::{
-            BackupService, BulkResourceService, ConfigQueryService, InventoryAdminRepositories,
-            InventoryAdminService, IpamService, LayoutService, MaterializationService,
-            TemplateService,
-        },
-        inventory::infrastructure::caching::HostConfigCache,
-        inventory::infrastructure::persistence::{
-            SqlxAggregateRepository, SqlxAsnRangeRepository, SqlxAsnRepository,
-            SqlxBulkResourceRepository, SqlxCableRepository, SqlxCablingRepository,
-            SqlxCircuitRepository, SqlxCircuitTypeRepository, SqlxClusterGroupRepository,
-            SqlxClusterRepository, SqlxClusterTypeRepository, SqlxCollectedFactsRepository,
-            SqlxConfigContextRepository, SqlxConnectionTargetRepository, SqlxConsolePortRepository,
-            SqlxConsoleServerPortRepository, SqlxContactAssignmentRepository,
-            SqlxContactGroupRepository, SqlxContactRepository, SqlxContactRoleRepository,
-            SqlxDeviceBayRepository, SqlxDeviceRepository, SqlxDeviceRoleRepository,
-            SqlxDeviceTypeRepository, SqlxDiscoveryRepository, SqlxFrontPortRepository,
-            SqlxInterfaceRepository, SqlxInventoryItemRepository, SqlxInventoryItemRoleRepository,
-            SqlxIpAddressRepository, SqlxIpRangeRepository, SqlxIpamRoleRepository,
-            SqlxLayoutRepository, SqlxLocationRepository, SqlxManufacturerRepository,
-            SqlxModuleBayRepository, SqlxModuleRepository, SqlxModuleTypeProfileRepository,
-            SqlxModuleTypeRepository, SqlxObjectRefResolver, SqlxPlatformRepository,
-            SqlxPowerOutletRepository, SqlxPowerPortRepository, SqlxPrefixRepository,
-            SqlxProviderNetworkRepository,
-            SqlxProviderRepository as SqlxInventoryProviderRepository, SqlxRackRepository,
-            SqlxRackRoleRepository, SqlxRackTypeRepository, SqlxRearPortRepository,
-            SqlxRegionRepository, SqlxRirRepository, SqlxRouteTargetRepository,
-            SqlxServiceRepository, SqlxSiteGroupRepository, SqlxSiteRepository,
-            SqlxTemplateRepository, SqlxTemplateStepResourceRepository, SqlxTenantGroupRepository,
-            SqlxTenantRepository, SqlxVirtualChassisRepository, SqlxVirtualDiskRepository,
-            SqlxVirtualMachineRepository, SqlxVlanGroupRepository, SqlxVlanRepository,
-            SqlxVmInterfaceRepository, SqlxVpnIkePolicyRepository, SqlxVpnIkeProposalRepository,
-            SqlxVpnIpsecPolicyRepository, SqlxVpnIpsecProfileRepository,
-            SqlxVpnIpsecProposalRepository, SqlxVpnTunnelGroupRepository, SqlxVpnTunnelRepository,
-            SqlxVpnTunnelTerminationRepository, SqlxVrfRepository,
-        },
-        inventory::infrastructure::persistence::{
-            SqlxCableBundleRepository, SqlxCircuitGroupRepository,
-            SqlxCircuitTerminationRepository, SqlxComponentTemplateRepository,
-            SqlxCoolingRepository, SqlxFhrpGroupAssignmentRepository, SqlxFhrpGroupRepository,
-            SqlxMacAddressRepository, SqlxModuleBayTemplateRepository, SqlxModuleBayTypeRepository,
-            SqlxPowerFeedRepository, SqlxPowerPanelRepository, SqlxProviderAccountRepository,
-            SqlxRackGroupRepository, SqlxRackReservationRepository, SqlxServiceTemplateRepository,
-            SqlxVirtualCircuitRepository, SqlxVirtualCircuitTypeRepository,
-            SqlxVirtualDeviceContextRepository, SqlxVirtualMachineTypeRepository,
         },
         licensing::application::{
             activation_service::LicenseActivationService,
@@ -223,9 +151,8 @@ use crate::{
         playbooks::{
             application::{PlaybookService, RunEventBroadcaster},
             infrastructure::persistence::SqlxPlaybookRepository,
+            infrastructure::persistence::repositories::playbook_repository::PlaybookChildScanAuthority,
         },
-        secrets::application::{SecretFieldIntentService, SecretFieldStateService},
-        secrets::infrastructure::persistence::{DbSecretStore, SqlxSecretRepository},
         setup::{
             application::WizardService,
             infrastructure::persistence::wizard_progress_repository::WizardProgressRepository,
@@ -240,21 +167,87 @@ use crate::{
             SqlxWebhookEventRepository,
         },
     },
-    errors::AppError,
     integrations::proxy::{
         HttpProxyClient, ProxySharedSecretProvider, StaticProxySharedSecretProvider,
     },
-    observability::{EventFields, LogLevel, log_error_event, log_event},
     proxy,
+};
+use piping_inventory_domain::access_control::application::admin_service::AccessControlAdminDependencies;
+use piping_inventory_domain::config::metrics_scrape_disabled_warning;
+use piping_inventory_domain::{
+    access_control::application::{
+        AccessControlAdminService, AccessControlQueryService, AccessControlService, AuthService,
+        OidcSettingsService, PolicyEvaluationService, SettingsService, UserApiTokenService,
+    },
+    access_control::infrastructure::persistence::{
+        SqlxAuthSessionRepository, SqlxGroupRepository, SqlxOidcSettingsRepository,
+        SqlxPolicyRepository, SqlxRoleAssignmentRepository, SqlxRoleRepository,
+        SqlxSettingsRepository, SqlxUserApiTokenRepository, SqlxUserCredentialRepository,
+        SqlxUserRepository,
+    },
+    audit::application::{AuditQueryService, AuditService},
+    audit::infrastructure::persistence::SqlxAuditRepository,
+    config,
+    custom_fields::application::{CustomFieldDefinitionService, CustomFieldValueService},
+    custom_fields::infrastructure::{
+        SqlxCustomFieldChoiceSetRepository, SqlxCustomFieldDefinitionRepository,
+    },
+    errors::AppError,
+    inventory::application::{
+        BackupService, BulkResourceService, ConfigQueryService, InventoryAdminRepositories,
+        InventoryAdminService, IpamService, LayoutService, MaterializationService, TemplateService,
+    },
+    inventory::infrastructure::caching::HostConfigCache,
+    inventory::infrastructure::persistence::{
+        SqlxAggregateRepository, SqlxAsnRangeRepository, SqlxAsnRepository,
+        SqlxBulkResourceRepository, SqlxCableRepository, SqlxCablingRepository,
+        SqlxCircuitRepository, SqlxCircuitTypeRepository, SqlxClusterGroupRepository,
+        SqlxClusterRepository, SqlxClusterTypeRepository, SqlxCollectedFactsRepository,
+        SqlxConfigContextRepository, SqlxConnectionTargetRepository, SqlxConsolePortRepository,
+        SqlxConsoleServerPortRepository, SqlxContactAssignmentRepository,
+        SqlxContactGroupRepository, SqlxContactRepository, SqlxContactRoleRepository,
+        SqlxDeviceBayRepository, SqlxDeviceRepository, SqlxDeviceRoleRepository,
+        SqlxDeviceTypeRepository, SqlxDiscoveryRepository, SqlxFrontPortRepository,
+        SqlxInterfaceRepository, SqlxInventoryItemRepository, SqlxInventoryItemRoleRepository,
+        SqlxIpAddressRepository, SqlxIpRangeRepository, SqlxIpamRoleRepository,
+        SqlxLayoutRepository, SqlxLocationRepository, SqlxManufacturerRepository,
+        SqlxModuleBayRepository, SqlxModuleRepository, SqlxModuleTypeProfileRepository,
+        SqlxModuleTypeRepository, SqlxObjectRefResolver, SqlxPlatformRepository,
+        SqlxPowerOutletRepository, SqlxPowerPortRepository, SqlxPrefixRepository,
+        SqlxProviderNetworkRepository, SqlxProviderRepository as SqlxInventoryProviderRepository,
+        SqlxRackRepository, SqlxRackRoleRepository, SqlxRackTypeRepository, SqlxRearPortRepository,
+        SqlxRegionRepository, SqlxRirRepository, SqlxRouteTargetRepository, SqlxServiceRepository,
+        SqlxSiteGroupRepository, SqlxSiteRepository, SqlxTemplateRepository,
+        SqlxTemplateStepResourceRepository, SqlxTenantGroupRepository, SqlxTenantRepository,
+        SqlxVirtualChassisRepository, SqlxVirtualDiskRepository, SqlxVirtualMachineRepository,
+        SqlxVlanGroupRepository, SqlxVlanRepository, SqlxVmInterfaceRepository,
+        SqlxVpnIkePolicyRepository, SqlxVpnIkeProposalRepository, SqlxVpnIpsecPolicyRepository,
+        SqlxVpnIpsecProfileRepository, SqlxVpnIpsecProposalRepository,
+        SqlxVpnTunnelGroupRepository, SqlxVpnTunnelRepository, SqlxVpnTunnelTerminationRepository,
+        SqlxVrfRepository,
+    },
+    inventory::infrastructure::persistence::{
+        SqlxCableBundleRepository, SqlxCircuitGroupRepository, SqlxCircuitTerminationRepository,
+        SqlxComponentTemplateRepository, SqlxCoolingRepository, SqlxFhrpGroupAssignmentRepository,
+        SqlxFhrpGroupRepository, SqlxMacAddressRepository, SqlxModuleBayTemplateRepository,
+        SqlxModuleBayTypeRepository, SqlxPowerFeedRepository, SqlxPowerPanelRepository,
+        SqlxProviderAccountRepository, SqlxRackGroupRepository, SqlxRackReservationRepository,
+        SqlxServiceTemplateRepository, SqlxVirtualCircuitRepository,
+        SqlxVirtualCircuitTypeRepository, SqlxVirtualDeviceContextRepository,
+        SqlxVirtualMachineTypeRepository,
+    },
+    observability::{EventFields, LogLevel, log_error_event, log_event},
+    secrets::application::{SecretFieldIntentService, SecretFieldStateService},
+    secrets::infrastructure::persistence::{DbSecretStore, SqlxSecretRepository},
 };
 
 const PROXY_DISABLED_MESSAGE: &str = "Proxy routes are disabled";
 const PROXY_WS_PROTOCOL_GUACAMOLE: [&str; 1] = ["guacamole"];
 #[derive(Clone)]
 pub struct AppRepositories {
-    pub owners: crate::contexts::inventory::infrastructure::persistence::SqlxOwnerRepository,
-    pub wireless: crate::contexts::inventory::infrastructure::persistence::repositories::wireless::SqlxWirelessRepository,
-    pub owner_groups: crate::contexts::inventory::infrastructure::persistence::SqlxOwnerGroupRepository,
+    pub owners: piping_inventory_domain::inventory::infrastructure::persistence::SqlxOwnerRepository,
+    pub wireless: piping_inventory_domain::inventory::infrastructure::persistence::repositories::wireless::SqlxWirelessRepository,
+    pub owner_groups: piping_inventory_domain::inventory::infrastructure::persistence::SqlxOwnerGroupRepository,
     pub users: SqlxUserRepository,
     pub user_credentials: SqlxUserCredentialRepository,
     pub auth_sessions: SqlxAuthSessionRepository,
@@ -306,8 +299,8 @@ pub struct AppRepositories {
     pub asns: SqlxAsnRepository,
     pub ip_ranges: SqlxIpRangeRepository,
     pub services: SqlxServiceRepository,
-    pub dataflows: crate::contexts::inventory::infrastructure::persistence::repositories::native::dataflow_repository::SqlxDataflowRepository,
-    pub catalog: crate::contexts::inventory::infrastructure::persistence::repositories::native::catalog_repository::SqlxCatalogRepository,
+    pub dataflows: piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::dataflow_repository::SqlxDataflowRepository,
+    pub catalog: piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::catalog_repository::SqlxCatalogRepository,
     pub virtual_disks: SqlxVirtualDiskRepository,
     pub console_ports: SqlxConsolePortRepository,
     pub console_server_ports: SqlxConsoleServerPortRepository,
@@ -316,15 +309,15 @@ pub struct AppRepositories {
     pub modules: SqlxModuleRepository,
     pub module_types: SqlxModuleTypeRepository,
     pub module_type_profiles: SqlxModuleTypeProfileRepository,
-    pub tags: crate::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::SqlxTagRepository,
+    pub tags: piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::SqlxTagRepository,
     pub circuit_types: SqlxCircuitTypeRepository,
     pub circuit_groups: SqlxCircuitGroupRepository,
-    pub circuit_group_assignments: crate::contexts::inventory::infrastructure::persistence::repositories::circuits::circuit_group_assignment_repository::SqlxCircuitGroupAssignmentRepository,
-    pub vlan_translation_policies: crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationPolicyRepository,
-    pub vlan_translation_rules: crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationRuleRepository,
-    pub virtual_circuit_terminations: crate::contexts::inventory::infrastructure::persistence::repositories::circuits::virtual_circuit_termination_repository::SqlxVirtualCircuitTerminationRepository,
-    pub l2vpns: crate::contexts::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnRepository,
-    pub l2vpn_terminations: crate::contexts::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnTerminationRepository,
+    pub circuit_group_assignments: piping_inventory_domain::inventory::infrastructure::persistence::repositories::circuits::circuit_group_assignment_repository::SqlxCircuitGroupAssignmentRepository,
+    pub vlan_translation_policies: piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationPolicyRepository,
+    pub vlan_translation_rules: piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationRuleRepository,
+    pub virtual_circuit_terminations: piping_inventory_domain::inventory::infrastructure::persistence::repositories::circuits::virtual_circuit_termination_repository::SqlxVirtualCircuitTerminationRepository,
+    pub l2vpns: piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnRepository,
+    pub l2vpn_terminations: piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnTerminationRepository,
     pub provider_accounts: SqlxProviderAccountRepository,
     pub circuit_terminations: SqlxCircuitTerminationRepository,
     pub virtual_circuit_types: SqlxVirtualCircuitTypeRepository,
@@ -386,18 +379,18 @@ pub struct AppRepositories {
     pub connconf_records: SqlxConnConfRecordRepository,
     pub connconf_assignments: SqlxConnConfAssignmentRepository,
     pub custom_field_definitions: SqlxCustomFieldDefinitionRepository,
-    pub inventory_custom_field_data: crate::contexts::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository,
+    pub inventory_custom_field_data: piping_inventory_domain::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository,
     pub custom_field_choice_sets: SqlxCustomFieldChoiceSetRepository,
     pub instance_branding: SqlxInstanceBrandingRepository,
     pub monitoring_sd_label_settings: SqlxMonitoringSdLabelSettingsRepository,
 }
 
 impl AppRepositories {
-    pub fn new(db_pool: &PgPool) -> Self {
+    pub fn new(db_pool: &PgPool, settings: &config::Settings) -> Self {
         Self {
-            owners: crate::contexts::inventory::infrastructure::persistence::SqlxOwnerRepository::new(db_pool.clone()),
-            wireless: crate::contexts::inventory::infrastructure::persistence::repositories::wireless::SqlxWirelessRepository::new(db_pool.clone()),
-            owner_groups: crate::contexts::inventory::infrastructure::persistence::SqlxOwnerGroupRepository::new(db_pool.clone()),
+            owners: piping_inventory_domain::inventory::infrastructure::persistence::SqlxOwnerRepository::new(db_pool.clone()),
+            wireless: piping_inventory_domain::inventory::infrastructure::persistence::repositories::wireless::SqlxWirelessRepository::new(db_pool.clone()),
+            owner_groups: piping_inventory_domain::inventory::infrastructure::persistence::SqlxOwnerGroupRepository::new(db_pool.clone()),
             users: SqlxUserRepository::new(db_pool.clone()),
             user_credentials: SqlxUserCredentialRepository::new(db_pool.clone()),
             auth_sessions: SqlxAuthSessionRepository::new(db_pool.clone()),
@@ -428,7 +421,11 @@ impl AppRepositories {
             virtual_machine_types: SqlxVirtualMachineTypeRepository::new(db_pool.clone()),
             discovery: SqlxDiscoveryRepository::new(db_pool.clone()),
             connection_targets: SqlxConnectionTargetRepository::new(db_pool.clone()),
-            collected_facts: SqlxCollectedFactsRepository::new(db_pool.clone()),
+            collected_facts: SqlxCollectedFactsRepository::new(
+                db_pool.clone(),
+                Arc::new(PlaybookChildScanAuthority),
+            )
+                .with_approved_inventory_runtime_digests(&settings.playbook_runtime.approved_inventory_runtime_digests),
             interfaces: SqlxInterfaceRepository::new(db_pool.clone()),
             ip_addresses: SqlxIpAddressRepository::new(db_pool.clone()),
             ipam_roles: SqlxIpamRoleRepository::new(db_pool.clone()),
@@ -449,8 +446,8 @@ impl AppRepositories {
             asns: SqlxAsnRepository::new(db_pool.clone()),
             ip_ranges: SqlxIpRangeRepository::new(db_pool.clone()),
             services: SqlxServiceRepository::new(db_pool.clone()),
-            dataflows: crate::contexts::inventory::infrastructure::persistence::repositories::native::dataflow_repository::SqlxDataflowRepository::new(db_pool.clone()),
-            catalog: crate::contexts::inventory::infrastructure::persistence::repositories::native::catalog_repository::SqlxCatalogRepository::new(db_pool.clone()),
+            dataflows: piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::dataflow_repository::SqlxDataflowRepository::new(db_pool.clone()),
+            catalog: piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::catalog_repository::SqlxCatalogRepository::new(db_pool.clone()),
             virtual_disks: SqlxVirtualDiskRepository::new(db_pool.clone()),
             console_ports: SqlxConsolePortRepository::new(db_pool.clone()),
             console_server_ports: SqlxConsoleServerPortRepository::new(db_pool.clone()),
@@ -459,15 +456,15 @@ impl AppRepositories {
             modules: SqlxModuleRepository::new(db_pool.clone()),
             module_types: SqlxModuleTypeRepository::new(db_pool.clone()),
             module_type_profiles: SqlxModuleTypeProfileRepository::new(db_pool.clone()),
-            tags: crate::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::SqlxTagRepository::new(db_pool.clone()),
+            tags: piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::SqlxTagRepository::new(db_pool.clone()),
             circuit_types: SqlxCircuitTypeRepository::new(db_pool.clone()),
             circuit_groups: SqlxCircuitGroupRepository::new(db_pool.clone()),
-            circuit_group_assignments: crate::contexts::inventory::infrastructure::persistence::repositories::circuits::circuit_group_assignment_repository::SqlxCircuitGroupAssignmentRepository::new(db_pool.clone()),
-            vlan_translation_policies: crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationPolicyRepository::new(db_pool.clone()),
-            vlan_translation_rules: crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationRuleRepository::new(db_pool.clone()),
-            virtual_circuit_terminations: crate::contexts::inventory::infrastructure::persistence::repositories::circuits::virtual_circuit_termination_repository::SqlxVirtualCircuitTerminationRepository::new(db_pool.clone()),
-            l2vpns: crate::contexts::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnRepository::new(db_pool.clone()),
-            l2vpn_terminations: crate::contexts::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnTerminationRepository::new(db_pool.clone()),
+            circuit_group_assignments: piping_inventory_domain::inventory::infrastructure::persistence::repositories::circuits::circuit_group_assignment_repository::SqlxCircuitGroupAssignmentRepository::new(db_pool.clone()),
+            vlan_translation_policies: piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationPolicyRepository::new(db_pool.clone()),
+            vlan_translation_rules: piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::SqlxVlanTranslationRuleRepository::new(db_pool.clone()),
+            virtual_circuit_terminations: piping_inventory_domain::inventory::infrastructure::persistence::repositories::circuits::virtual_circuit_termination_repository::SqlxVirtualCircuitTerminationRepository::new(db_pool.clone()),
+            l2vpns: piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnRepository::new(db_pool.clone()),
+            l2vpn_terminations: piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::SqlxL2VpnTerminationRepository::new(db_pool.clone()),
             provider_accounts: SqlxProviderAccountRepository::new(db_pool.clone()),
             circuit_terminations: SqlxCircuitTerminationRepository::new(db_pool.clone()),
             virtual_circuit_types: SqlxVirtualCircuitTypeRepository::new(db_pool.clone()),
@@ -531,7 +528,7 @@ impl AppRepositories {
             connconf_records: SqlxConnConfRecordRepository::new(db_pool.clone()),
             connconf_assignments: SqlxConnConfAssignmentRepository::new(db_pool.clone()),
             custom_field_definitions: SqlxCustomFieldDefinitionRepository::new(db_pool.clone()),
-            inventory_custom_field_data: crate::contexts::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository::new(db_pool.clone()),
+            inventory_custom_field_data: piping_inventory_domain::inventory::infrastructure::persistence::repositories::custom_field_data_repository::SqlxCustomFieldDataRepository::new(db_pool.clone()),
             custom_field_choice_sets: SqlxCustomFieldChoiceSetRepository::new(db_pool.clone()),
             instance_branding: SqlxInstanceBrandingRepository::new(db_pool.clone()),
             monitoring_sd_label_settings: SqlxMonitoringSdLabelSettingsRepository::new(
@@ -545,6 +542,7 @@ impl AppRepositories {
 pub struct AppServices {
     pub access_control: Arc<AccessControlServiceType>,
     pub policy_evaluation: Arc<PolicyEvaluationServiceType>,
+    pub principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority>,
     pub auth: Arc<AuthService>,
     pub user_api_tokens: Arc<UserApiTokenService>,
     pub settings: Arc<SettingsService>,
@@ -583,10 +581,6 @@ pub struct AppServices {
     pub inventory_templates: Arc<TemplateService>,
     pub inventory_layouts: Arc<LayoutService>,
     pub inventory_bulk_resources: Arc<BulkResourceService>,
-    /// Per-process cache for `GET
-    /// /api/v1/providers/{id}/sample-record?model=...`. Read on every preview
-    /// keystroke; invalidated by `provider_registry/refresh`.
-    pub sample_record_cache: Arc<crate::contexts::sync::application::SampleRecordCache>,
     pub webhook_subscriptions: Arc<crate::contexts::sync::application::WebhookSubscriptionService>,
 }
 
@@ -654,6 +648,7 @@ mod boot {
     pub(super) fn build_policy_services(
         repositories: &AppRepositories,
         settings: &config::Settings,
+        db_pool: &PgPool,
         redis: ConnectionManager,
         secret_field_intents: Arc<SecretFieldIntentServiceType>,
     ) -> PolicyServices {
@@ -677,6 +672,7 @@ mod boot {
             policies: Arc::new(repositories.policies.clone()),
             auth_config: settings.auth.clone(),
             secret_field_intents,
+            db_pool: db_pool.clone(),
         };
         let access_control_admin = Arc::new(AccessControlAdminService::new_with_cache(
             admin_dependencies,
@@ -702,6 +698,7 @@ mod boot {
         pub db_pool: &'a PgPool,
         pub audit: Arc<AuditService<SqlxAuditRepository>>,
         pub redis: ConnectionManager,
+        pub principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority>,
     }
 
     pub(super) fn build_inventory_and_sync_services(
@@ -713,6 +710,7 @@ mod boot {
             db_pool,
             audit,
             redis,
+            principal_authority,
         } = deps;
         let sync_runtime = &settings.sync_runtime;
         let inventory_admin = Arc::new(InventoryAdminService::new(InventoryAdminRepositories {
@@ -731,7 +729,7 @@ mod boot {
             virtual_machines: Arc::new(repositories.virtual_machines.clone()),
         }));
         let backup = Arc::new(BackupService::new(db_pool.clone()));
-        let ipam = Arc::new(IpamService::new(db_pool.clone()));
+        let ipam = Arc::new(IpamService);
         let config_queries = Arc::new(ConfigQueryService::new(
             Arc::new(repositories.config_contexts.clone()),
             Arc::new(repositories.secrets.clone()),
@@ -767,7 +765,11 @@ mod boot {
                 runtime: Arc::new(repositories.sync_source_runtime.clone()),
                 secret_repository: Arc::new(repositories.secrets.clone()),
                 catalog: Arc::new(crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog::new(db_pool.clone())),
+                capture: Arc::new(crate::contexts::sync::infrastructure::persistence::SqlxCapturedChangeRepository::new()),
+                mappings: Arc::new(repositories.sync_mapping_configurations.clone()),
+                pool: db_pool.clone(),
                 redis,
+                principal_authority,
             },
             OutboundWorkerConfig {
                 worker_batch_size: sync_runtime.outbox_worker_batch_size as usize,
@@ -812,6 +814,7 @@ impl AppServices {
         repositories: &AppRepositories,
         db_pool: PgPool,
         redis: ConnectionManager,
+        inventory_owner_user_id: Option<Uuid>,
     ) -> Result<Self, AppError> {
         let settings_ref = settings.as_ref();
         let auth_settings = &settings_ref.auth;
@@ -826,10 +829,11 @@ impl AppServices {
         // spawned task (failures never block or fail audit recording).
         let webhook_subscription_repository =
             crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::SqlxWebhookSubscriptionRepository::new(db_pool.clone());
-        let webhook_dispatcher: Arc<dyn crate::contexts::audit::application::AuditEventFanout> =
-            Arc::new(crate::contexts::sync::application::WebhookDispatcher::new(
-                webhook_subscription_repository.clone(),
-            ));
+        let webhook_dispatcher: Arc<
+            dyn piping_inventory_domain::audit::application::AuditEventFanout,
+        > = Arc::new(crate::contexts::sync::application::WebhookDispatcher::new(
+            webhook_subscription_repository.clone(),
+        ));
         let audit = Arc::new(AuditService::with_fanout(
             Arc::new(repositories.audit.clone()),
             webhook_dispatcher,
@@ -868,9 +872,20 @@ impl AppServices {
         } = boot::build_policy_services(
             repositories,
             settings_ref,
+            &db_pool,
             redis.clone(),
             secret_field_intents.clone(),
         );
+        let principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority> =
+            Arc::new(
+                crate::contexts::sync::application::PolicyPrincipalAuthority::new(
+                    Arc::new(repositories.users.clone()),
+                    repositories.roles.clone(),
+                    repositories.policies.clone(),
+                    user_api_tokens.clone(),
+                    Arc::new(repositories.playbooks.clone()),
+                ),
+            );
         let boot::InventoryAndSyncServices {
             inventory_admin,
             backup,
@@ -886,6 +901,7 @@ impl AppServices {
             db_pool: &db_pool,
             audit: audit.clone(),
             redis,
+            principal_authority: principal_authority.clone(),
         });
         let proxy_shared_secret_provider: Arc<dyn ProxySharedSecretProvider> =
             Arc::new(StaticProxySharedSecretProvider::ephemeral_embedded()?);
@@ -924,6 +940,36 @@ impl AppServices {
             license_login_gate,
         } = boot::build_license_services(settings.clone(), db_pool.clone());
 
+        // A scheduled run acts as its owner. Prefer the bootstrapped administrator,
+        // then consider existing active users through the same policy evaluator.
+        let mut candidates: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM identity_user WHERE status = 'active' ORDER BY id")
+                .fetch_all(&db_pool)
+                .await
+                .map_err(piping_inventory_domain::errors::classify_sqlx_error_owned)?;
+        if let Some(id) = inventory_owner_user_id {
+            candidates.retain(|candidate| *candidate != id);
+            candidates.insert(0, id);
+        }
+        let mut catalog_owner = None;
+        for id in candidates {
+            use piping_inventory_domain::access_control::domain::{
+                Action, PolicyDecision, Principal, ResourceType,
+            };
+            let decision = access_control
+                .check_access_for_principal(
+                    &Principal::user(id),
+                    Action::Update,
+                    ResourceType::Settings,
+                    None,
+                    None,
+                )
+                .await?;
+            if decision.decision == PolicyDecision::Allow {
+                catalog_owner = Some(id);
+                break;
+            }
+        }
         let builtin_catalog = match crate::contexts::playbooks::application::catalog_loader::load_system_catalog(
             &crate::contexts::playbooks::application::catalog_loader::catalog_root(
                 settings_ref.playbook_runtime.catalog_path.as_deref(),
@@ -932,6 +978,7 @@ impl AppServices {
                 .playbook_runtime
                 .default_execution_environment_id,
             &repositories.playbooks as &dyn crate::contexts::playbooks::infrastructure::persistence::PlaybookRepository,
+            catalog_owner,
         )
         .await
         {
@@ -972,6 +1019,11 @@ impl AppServices {
         };
         let playbooks = Arc::new(
             PlaybookService::new(Arc::new(repositories.playbooks.clone()))
+                .with_runner_client(
+                    crate::contexts::playbooks::infrastructure::AnsibleRunnerClient::from_settings(
+                        &settings,
+                    )?,
+                )
                 .with_launch_authorizer(Arc::new(playbook_secret_gate::PlaybookLaunchGate::new(
                     access_control.clone(),
                     Arc::new(repositories.secrets.clone()),
@@ -979,6 +1031,7 @@ impl AppServices {
                     connection.clone(),
                     db_pool.clone(),
                 )))
+                .with_approved_launch(settings_ref.playbook_runtime.approved_launch.clone())
                 .with_builtin_catalog(
                     builtin_catalog,
                     settings_ref
@@ -1012,9 +1065,6 @@ impl AppServices {
         ));
         let custom_field_choice_sets = Arc::new(repositories.custom_field_choice_sets.clone());
 
-        let sample_record_cache =
-            Arc::new(crate::contexts::sync::application::SampleRecordCache::from_env());
-
         let webhook_subscriptions = Arc::new(
             crate::contexts::sync::application::WebhookSubscriptionService::new(
                 webhook_subscription_repository,
@@ -1024,6 +1074,7 @@ impl AppServices {
         Ok(Self {
             access_control,
             policy_evaluation,
+            principal_authority,
             auth,
             user_api_tokens,
             settings: settings_service,
@@ -1060,7 +1111,6 @@ impl AppServices {
             inventory_templates,
             inventory_layouts,
             inventory_bulk_resources,
-            sample_record_cache,
             webhook_subscriptions,
         })
     }
@@ -1091,6 +1141,11 @@ pub struct AppState {
     /// publish persisted events/completions here; `ws_playbook_run`
     /// subscribers forward them to the browser.
     pub run_event_broadcaster: Arc<RunEventBroadcaster>,
+    /// Single-flight TTL cache for the machine service-discovery snapshot.
+    /// vmagent scrapes `/api/v1/monitoring/sd` on a fixed interval; one entry
+    /// per distinct query keeps that interval off the database pool.
+    pub(crate) discovery_snapshot_cache:
+        Arc<crate::api::rest::routes::monitoring::DiscoverySnapshotCache>,
 }
 
 impl AppState {
@@ -1102,22 +1157,35 @@ impl AppState {
         db_pool: PgPool,
         redis: ConnectionManager,
     ) -> Result<Self, AppError> {
+        let boot_at = chrono::Utc::now();
         let settings_ref = settings.as_ref();
         let secrets_settings = &settings_ref.secrets;
-        crate::contexts::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
+        piping_inventory_domain::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
             &secrets_settings.cipher.key_material_ref,
         )?;
-        let repositories = AppRepositories::new(&db_pool);
+        let repositories = AppRepositories::new(&db_pool, settings_ref);
+        let bootstrap = piping_inventory_domain::access_control::application::ensure_local_admin(
+            &db_pool,
+            &settings_ref.auth,
+        )
+        .await?;
+        let inventory_owner_user_id = match bootstrap {
+            piping_inventory_domain::access_control::application::LocalAdminBootstrapResult::Created {
+                user_id,
+            }
+            | piping_inventory_domain::access_control::application::LocalAdminBootstrapResult::Exists {
+                user_id,
+            } => Some(user_id),
+            piping_inventory_domain::access_control::application::LocalAdminBootstrapResult::Skipped => {
+                None
+            }
+        };
         let services = AppServices::new(
             settings.clone(),
             &repositories,
             db_pool.clone(),
             redis.clone(),
-        )
-        .await?;
-        crate::contexts::access_control::application::ensure_local_admin(
-            &db_pool,
-            &settings_ref.auth,
+            inventory_owner_user_id,
         )
         .await?;
         // Say out loud when /metrics will refuse every scrape. The endpoint
@@ -1136,7 +1204,34 @@ impl AppState {
                     .with_context("warning", warning.to_string()),
             );
         }
-        let normalized_sessions = normalize_bootstrap_sessions(&db_pool).await?;
+        let proxy_runtime = Arc::new(proxy::ProxyState::new_with_provider(
+            &settings_ref.proxy,
+            services.proxy_shared_secret_provider.clone(),
+        )?);
+        let session_relay_health = Arc::new(SessionRelayHealthRegistry::new());
+        let run_event_broadcaster = Arc::new(RunEventBroadcaster::new());
+        let state = Self {
+            settings: settings.clone(),
+            db_pool,
+            redis,
+            repositories,
+            services,
+            proxy_state: Some(proxy_runtime.clone()),
+            session_relay_health,
+            run_event_broadcaster,
+            discovery_snapshot_cache: Arc::new(
+                crate::api::rest::routes::monitoring::DiscoverySnapshotCache::with_defaults(),
+            ),
+        };
+        // Saved plaintext record credentials move into the encrypted store before
+        // the listener binds; a record that cannot be migrated fails startup
+        // instead of being served with a literal still at rest.
+        state.migrate_record_credentials().await?;
+        let normalized_sessions = state
+            .services
+            .connection
+            .reconcile_embedded_restart(boot_at)
+            .await?;
         log_event(
             LogLevel::Info,
             "connections.bootstrap.sessions_normalized",
@@ -1145,49 +1240,41 @@ impl AppState {
                 .with_status("ok")
                 .with_context("normalized_sessions", normalized_sessions.to_string()),
         );
-        let proxy_state = Arc::new(proxy::ProxyState::new_with_provider(
-            &settings_ref.proxy,
-            services.proxy_shared_secret_provider.clone(),
-        )?);
-        // Reap SSH sessions whose client leg stays detached past the grace
-        // window so abandoned PTYs / child `ssh` processes do not leak in the
-        // in-process (backend-mode) proxy runtime.
-        proxy::spawn_ssh_detach_reaper(proxy_state.clone());
-        let proxy_state = Some(proxy_state);
-        let session_relay_health = Arc::new(SessionRelayHealthRegistry::new());
-        let run_event_broadcaster = Arc::new(RunEventBroadcaster::new());
-        Ok(Self {
-            settings: settings.clone(),
-            db_pool,
-            redis,
-            repositories,
-            services,
-            proxy_state,
-            session_relay_health,
-            run_event_broadcaster,
-        })
+        proxy::spawn_ssh_detach_reaper(proxy_runtime);
+        Ok(state)
     }
-}
 
-async fn normalize_bootstrap_sessions(db_pool: &PgPool) -> Result<u64, AppError> {
-    let result = sqlx::query(
-        r#"
-        UPDATE connections_session
-        SET status = 'disconnected'::connection_status,
-            ended_at = COALESCE(ended_at, NOW()),
-            last_activity = NOW()
-        WHERE status IN ('pending'::connection_status, 'active'::connection_status)
-        "#,
-    )
-    .execute(db_pool)
-    .await
-    .map_err(|error| {
-        AppError::Database(format!(
-            "Failed to normalize bootstrap connection sessions: {}",
-            error
-        ))
-    })?;
-    Ok(result.rows_affected())
+    /// The single writer of a connection-config record's stored credentials.
+    ///
+    /// The record routes and the startup migration both call this owner, so the
+    /// projection, the consumer identity and the owner scope have one home.
+    pub fn record_credentials(&self) -> ConnConfRecordCredentialService<'_> {
+        ConnConfRecordCredentialService::new(
+            &self.db_pool,
+            &self.repositories.connconf_records,
+            &self.repositories.secrets,
+            &self.services.secret_field_intents,
+        )
+    }
+
+    /// Move saved plaintext record credentials into the encrypted store.
+    ///
+    /// Runs after the secret cipher and field-intent service exist and before the
+    /// HTTP listener and background workers start; the report is counts only.
+    pub async fn migrate_record_credentials(&self) -> Result<RecordCredentialMigration, AppError> {
+        let migration = self.record_credentials().migrate_plaintext_params().await?;
+        log_event(
+            LogLevel::Info,
+            "connections.bootstrap.record_credentials_migrated",
+            EventFields::default()
+                .with_operation("bootstrap_record_credential_migration")
+                .with_status("ok")
+                .with_context("records_scanned", migration.records_scanned.to_string())
+                .with_context("records_migrated", migration.records_migrated.to_string())
+                .with_context("fields_migrated", migration.fields_migrated.to_string()),
+        );
+        Ok(migration)
+    }
 }
 
 /// Builds and returns the axum Router with all middleware and routes.
@@ -1233,6 +1320,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/proxy/v1/ws/observe/{connection_id}",
                 get(proxy_ws_observe),
+            )
+            .route(
+                "/proxy/v1/ws/forward/{connection_id}",
+                get(proxy_ws_forward),
             );
     }
 
@@ -1406,14 +1497,24 @@ async fn proxy_ws_observe(
     proxy::ws_observe_handler(proxy_state, connection_id, query.token, ws)
 }
 
-/// Starts the axum HTTP server bound to the configured address.
-///
-/// The server will listen for incoming connections and handle:
-/// - REST API requests (various endpoints)
-/// - WebSocket connections (if configured)
-///
-/// The server runs until shutdown signal is received (SIGINT/SIGTERM).
-pub async fn serve(state: AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn proxy_ws_forward(
+    State(state): State<AppState>,
+    Path(connection_id): Path<Uuid>,
+    headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> axum::response::Response {
+    let proxy_state = match require_proxy_state(&state) {
+        Ok(proxy_state) => proxy_state,
+        Err(response) => return response.into_response(),
+    };
+    proxy::ws_forward_handler(proxy_state, connection_id, headers, ws).await
+}
+
+/// Serve until `shutdown` resolves, then join the workers before closing PostgreSQL.
+pub async fn serve(
+    state: AppState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let app = build_router(state.clone());
 
     // Parse bind address from configuration (e.g., "0.0.0.0:8080")
@@ -1433,7 +1534,7 @@ pub async fn serve(state: AppState) -> Result<(), Box<dyn Error + Send + Sync>> 
     // Start serving requests (blocks until server shutdown)
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_signal().await;
+            shutdown.await;
             let _ = shutdown_tx.send(true);
         })
         .await?;
@@ -1481,6 +1582,14 @@ fn spawn_background_workers(
             "system.outbox_worker.join_failed",
             "outbox_worker",
             tokio::spawn(workers::run_outbox_worker(
+                (*state).clone(),
+                shutdown_rx.clone(),
+            )),
+        ),
+        (
+            "system.native_event_dispatch_worker.join_failed",
+            "native_event_dispatch_worker",
+            tokio::spawn(workers::run_native_event_dispatch_worker(
                 (*state).clone(),
                 shutdown_rx.clone(),
             )),
@@ -1534,6 +1643,14 @@ fn spawn_background_workers(
             )),
         ),
         (
+            "system.monitoring_provisioning_worker.join_failed",
+            "monitoring_provisioning_worker",
+            tokio::spawn(workers::run_monitoring_provisioning_worker(
+                (*state).clone(),
+                shutdown_rx.clone(),
+            )),
+        ),
+        (
             "system.playbook_schedule_worker.join_failed",
             "playbook_schedule_worker",
             tokio::spawn(workers::run_playbook_schedule_worker(
@@ -1552,7 +1669,7 @@ fn spawn_background_workers(
     ]
 }
 
-async fn shutdown_signal() {
+pub async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             log_error_event(

@@ -5,13 +5,16 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use redis::aio::ConnectionManager;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// Loopback execution-image resolver for suites that launch a playbook.
+pub(crate) mod execution_image_resolver;
 
 /// Test admin credentials. Must match ensure_test_admin bootstrap.
 pub(crate) const TEST_ADMIN_USERNAME: &str = "test-admin";
@@ -274,19 +277,59 @@ pub(crate) async fn ensure_test_provider(
     .execute(pool)
     .await?;
 
+    upsert_test_netbox_provider(pool, provider_id, "test-provider", &config).await
+}
+
+/// Seeds a transport and its durable inventory domain with the same test identity.
+///
+/// The statement also seeds the domain's inventory_source identity and attaches
+/// it, so it stays valid after `0069` without a read-then-create race. It runs
+/// before the app configures the secret cipher, so it keeps inline credentials
+/// in `config` and never writes a sealed secret: it is a test fixture, not the
+/// production provisioner, and it adds no policy.
+pub(crate) async fn upsert_test_netbox_provider(
+    pool: &sqlx::PgPool,
+    provider_id: Uuid,
+    name: &str,
+    config: &serde_json::Value,
+) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
     sqlx::query(
         r#"
-        INSERT INTO sync_provider (id, name, provider_type, config, is_enabled)
-        VALUES ($1, 'test-provider', 'netbox', $2, true)
+        WITH domain AS (
+            INSERT INTO sync_domain (id, name)
+            VALUES ($1, $2)
+            ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
+            RETURNING id, name
+        ),
+        source_identity AS (
+            INSERT INTO service_principal (name, slug, description, kind, owner_domain_id)
+            SELECT left(COALESCE(NULLIF(btrim(domain.name), ''), 'sync domain'), 150)
+                       || ' [' || replace(domain.id::text, '-', '') || ']',
+                   'sync-' || replace(domain.id::text, '-', ''),
+                   'Inventory source principal for sync domain ' || domain.id::text,
+                   'inventory_source',
+                   domain.id
+            FROM domain
+            ON CONFLICT (owner_domain_id) WHERE kind = 'inventory_source'
+            DO UPDATE SET name = EXCLUDED.name
+            RETURNING id, owner_domain_id
+        )
+        INSERT INTO sync_provider (id, domain_id, name, provider_type, config, is_enabled, service_principal_id)
+        SELECT $1, domain.id, $2, 'netbox', $3, true, source_identity.id
+        FROM domain
+        JOIN source_identity ON source_identity.owner_domain_id = domain.id
         ON CONFLICT (id)
-        DO UPDATE SET name = EXCLUDED.name,
+        DO UPDATE SET domain_id = EXCLUDED.domain_id,
+                      name = EXCLUDED.name,
                       provider_type = EXCLUDED.provider_type,
                       config = EXCLUDED.config,
-                      is_enabled = EXCLUDED.is_enabled
+                      is_enabled = EXCLUDED.is_enabled,
+                      service_principal_id = EXCLUDED.service_principal_id
         "#,
     )
     .bind(provider_id)
-    .bind(&config)
+    .bind(name)
+    .bind(config)
     .execute(pool)
     .await?;
 
@@ -332,9 +375,9 @@ pub(crate) async fn build_test_app_state()
 /// without duplicating the migration/seed/bootstrap scaffolding.
 #[allow(dead_code)]
 pub(crate) async fn build_test_app_state_with(
-    configure: impl FnOnce(&mut piping_backend::config::Settings),
+    configure: impl FnOnce(&mut piping_inventory_domain::config::Settings),
 ) -> Result<piping_backend::app::AppState, Box<dyn std::error::Error + Send + Sync>> {
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     if settings.database.url.trim().is_empty() {
         settings.database.url = database_url();
     }
@@ -363,7 +406,7 @@ pub(crate) async fn build_test_app_state_with(
     dead_code,
     reason = "common is compiled separately by each integration binary"
 )]
-pub(crate) fn configure_test_cipher(settings: &mut piping_backend::config::Settings) {
+pub(crate) fn configure_test_cipher(settings: &mut piping_inventory_domain::config::Settings) {
     let cipher_ref = settings.secrets.cipher.key_material_ref.trim();
     if let Some(env_key) = cipher_ref.strip_prefix("env:") {
         let missing_or_empty =
@@ -439,6 +482,17 @@ pub(crate) async fn login_and_get_cookie(
 pub(crate) fn unique_suffix() -> String {
     let value = Uuid::now_v7().simple().to_string();
     value[value.len().saturating_sub(12)..].to_string()
+}
+
+/// Seed a native proxy node so `proxy_node:credential` secret fields have an owner.
+#[allow(
+    dead_code,
+    clippy::expect_used,
+    reason = "integration fixture helper outside the #[test] fns clippy.toml exempts; a rejected native-proxy insert means the isolated stack is unusable, so the calling test must abort"
+)]
+pub(crate) async fn seed_native_proxy_node(pool: &sqlx::PgPool, id: Uuid) {
+    sqlx::query("INSERT INTO connections_proxy_node (id, name, slug, base_url) VALUES ($1, $2, $2, 'https://synthetic-proxy.invalid')")
+        .bind(id).bind(format!("lifecycle-{id}")).execute(pool).await.expect("native proxy fixture");
 }
 
 /// Send HTTP request and return (status, body).
@@ -520,6 +574,14 @@ pub(crate) async fn seed_device(
     let device_id = Uuid::now_v7();
     let device_name = format!("{prefix}-device-{suffix}");
 
+    // Inventory triggers require explicit mutation provenance; the seeders are a
+    // synthetic native fixture, so they establish the native origin for the one
+    // transaction that writes the rows.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL piping.inventory_origin='native'")
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         r#"
         INSERT INTO dcim_site (
@@ -532,7 +594,7 @@ pub(crate) async fn seed_device(
     .bind(site_id)
     .bind(format!("{prefix}-site-{suffix}"))
     .bind(format!("{prefix}-site-{suffix}"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("seed site: {e}"))?;
 
@@ -548,7 +610,7 @@ pub(crate) async fn seed_device(
     .bind(role_id)
     .bind(format!("{prefix}-role-{suffix}"))
     .bind(format!("{prefix}-role-{suffix}"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("seed device role: {e}"))?;
 
@@ -561,7 +623,7 @@ pub(crate) async fn seed_device(
     .bind(manufacturer_id)
     .bind(format!("{prefix}-mfr-{suffix}"))
     .bind(format!("{prefix}-mfr-{suffix}"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("seed manufacturer: {e}"))?;
 
@@ -585,7 +647,7 @@ pub(crate) async fn seed_device(
     .bind(format!("{prefix}-dt-{suffix}"))
     .bind(format!("{prefix}-dt-{suffix}"))
     .bind(manufacturer_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("seed device type: {e}"))?;
 
@@ -607,9 +669,10 @@ pub(crate) async fn seed_device(
     .bind(role_id)
     .bind(device_type_id)
     .bind(site_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("seed device: {e}"))?;
 
+    tx.commit().await?;
     Ok((device_id, device_name))
 }

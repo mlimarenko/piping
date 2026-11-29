@@ -4,8 +4,8 @@
 //! commit; read-only assessment makes no reservation beyond its snapshot.
 
 use super::*;
-use crate::contexts::inventory::domain::dcim::interface::{InterfaceCableEnd, InterfaceNetworking};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::cabling_repository::{CableAssociation, CableEndpointKind, observe_cable_associations};
+use piping_inventory_domain::inventory::domain::dcim::interface::{InterfaceCableEnd, InterfaceNetworking};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::cabling_repository::{CableAssociation, CableEndpointKind, observe_cable_associations};
 use crate::contexts::sync::domain::SourceIdentity;
 
 #[cfg(test)]
@@ -66,7 +66,7 @@ pub(super) fn assess_observed(
     let mut complete = true;
     for assertion in &batch.cable_sides {
         let resolve = |identity: &SourceIdentity| {
-            (identity.source_provider_id == batch.source_provider_id)
+            (identity.source_domain_id == batch.source_domain_id())
                 .then(|| {
                     ids.get(&(identity.entity.to_string(), identity.external_id.clone()))
                         .copied()
@@ -251,7 +251,7 @@ fn side(value: &Value) -> Option<InterfaceCableEnd> {
 }
 
 fn validate_networking(record: &SourceRecord) -> bool {
-    use crate::contexts::inventory::domain::dcim::interface::InterfaceRfMeasurement;
+    use piping_inventory_domain::inventory::domain::dcim::interface::InterfaceRfMeasurement;
 
     // Use the native enum vocabulary and range validator, rather than accepting
     // arbitrary strings merely because the native storage column is text.
@@ -337,7 +337,7 @@ fn project_terminations(
         let endpoint_id =
             typed_source_id(&record.fields["termination"], "dcim.interface", provider);
         let end = side(&record.fields["cable_end"]);
-        if record.identity.source_provider_id != provider
+        if record.identity.source_domain_id != provider
             || record.fields["termination_type"] != "dcim.interface"
             || cable_id.is_none()
             || endpoint_id.is_none()
@@ -364,7 +364,7 @@ fn project_terminations(
             .records
             .iter()
             .filter(|candidate| {
-                candidate.identity.source_provider_id == provider
+                candidate.identity.source_domain_id == provider
                     && candidate.identity.entity.as_str() == InventoryEntity::Cable.source_key()
                     && candidate.identity.external_id == cable_id
             })
@@ -373,7 +373,7 @@ fn project_terminations(
             .records
             .iter()
             .filter(|candidate| {
-                candidate.identity.source_provider_id == provider
+                candidate.identity.source_domain_id == provider
                     && candidate.identity.entity.as_str() == InventoryEntity::Interface.source_key()
                     && candidate.identity.external_id == endpoint_id
             })
@@ -470,7 +470,7 @@ fn project_terminations(
             // Cable, including an empty opposite side. It cannot hide a raw or
             // transformed Interface attachment without a matching source row.
             for interface in snapshot.records.iter().filter(|record| {
-                record.identity.source_provider_id == provider
+                record.identity.source_domain_id == provider
                     && record.identity.entity.as_str() == InventoryEntity::Interface.source_key()
             }) {
                 if interface.fields.get("cable").and_then(source_id).as_deref()
@@ -639,7 +639,7 @@ pub(super) fn assess(
                     continue;
                 };
                 if !declared.insert(id.clone())
-                    || !endpoints.insert((cable.identity.source_provider_id, id.clone()))
+                    || !endpoints.insert((cable.identity.source_domain_id, id.clone()))
                 {
                     findings.push(finding(cable, name, FindingCode::FieldValueInvalid));
                 }
@@ -647,9 +647,9 @@ pub(super) fn assess(
                     .iter()
                     .filter(|interface| {
                         interface.identity.external_id == id
-                            && interface.identity.source_provider_id
-                                == cable.identity.source_provider_id
-                            && interface.identity.source_provider_id == provider
+                            && interface.identity.source_domain_id
+                                == cable.identity.source_domain_id
+                            && interface.identity.source_domain_id == provider
                     })
                     .collect();
                 if matches.len() != 1 {
@@ -701,7 +701,7 @@ pub(super) fn assess(
                 }
             }
             for interface in &interfaces {
-                if interface.identity.source_provider_id == cable.identity.source_provider_id
+                if interface.identity.source_domain_id == cable.identity.source_domain_id
                     && interface.fields.get("cable").and_then(source_id).as_deref()
                         == Some(cable.identity.external_id.as_str())
                     && interface.fields.get("cable_end").and_then(side)
@@ -735,7 +735,7 @@ pub(super) fn assess(
                 interfaces: interfaces
                     .iter()
                     .filter(|interface| {
-                        interface.identity.source_provider_id == cable.identity.source_provider_id
+                        interface.identity.source_domain_id == cable.identity.source_domain_id
                             && declared.contains(&interface.identity.external_id)
                     })
                     .map(|interface| interface.identity.clone())

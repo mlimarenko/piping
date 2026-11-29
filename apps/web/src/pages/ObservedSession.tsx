@@ -76,7 +76,6 @@ const ObservedSession = () => {
           sessionId={activeHandoff.sessionId}
           protocol={activeHandoff.protocol}
           websocketUrl={activeHandoff.websocketUrl}
-          token=""
           hostId={activeHandoff.hostId}
           isActive
           readOnly

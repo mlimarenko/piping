@@ -13,24 +13,74 @@ use uuid::Uuid;
 use crate::api::access_control_helpers::build_access_control_service;
 use crate::api::connection_authz_attributes::ConnectionTargetFacets;
 use crate::app::AppState;
-use crate::app::live_launch_principal;
-use crate::contexts::access_control::application::access_control_service::AccessControlService;
-use crate::contexts::access_control::domain::{
-    Action, PolicyDecision, Principal, ResourceType, RowFacets, VisibilityPredicate,
-    compile_connection_target_visibility,
+use piping_inventory_domain::access_control::application::access_control_service::AccessControlService;
+use piping_inventory_domain::access_control::domain::{
+    Action, Facet, InventoryVisibilityCompileError, Policy, PolicyDecision, PolicyEffect,
+    Principal, ResourceType, RowFacets, VisibilityPredicate, compile_connection_target_visibility,
+    compile_host_custom_field_visibility, compile_typed_inventory_visibility_with_attributes,
+    evaluate_policies_with_metadata,
 };
-use crate::contexts::access_control::infrastructure::persistence::{
+use piping_inventory_domain::access_control::infrastructure::persistence::{
     SqlxPolicyRepository, SqlxRoleRepository, SqlxUserRepository,
 };
-use crate::contexts::inventory::domain::native::dataflow::{DataflowEndpoint, EndpointType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::native::dataflow::{
+    DataflowEndpoint, EndpointType,
+};
+use piping_inventory_domain::inventory::domain::{
+    DiscoveryIpAddressParentVisibility, DiscoveryServiceParentVisibility, DiscoveryVisibility,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::{
     ConnectionTargetFilters, ConnectionTargetKind, ConnectionTargetRepository,
 };
-use crate::contexts::shared::request_context::{PlaybookJobBinding, RequestContext};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::request_context::{PlaybookJobBinding, RequestContext};
 
 type ConcreteAccessControlService =
     AccessControlService<SqlxUserRepository, SqlxRoleRepository, SqlxPolicyRepository>;
+
+/// Compile the Inventory Read decision for host custom-field values and metadata.
+/// This does not authorize or filter the containing connection-target list.
+pub async fn resolve_host_custom_field_visibility(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    let service = build_access_control_service(state);
+    let policies = service
+        .resolve_policies_for_request(request_context)
+        .await?;
+    let context =
+        service.constraint_context_for_request(request_context, ResourceType::Inventory, None)?;
+    let token_patterns = inventory_token_scope_patterns(request_context);
+    compile_host_custom_field_visibility(&policies, &context, token_patterns.as_deref())
+        .map_err(|_| AppError::Validation("Unsupported custom-field visibility policy".to_owned()))
+}
+
+/// The `Read × Inventory` token-scope ceiling of a request, as the raw stored
+/// patterns. `None` for a session (no ceiling); `Some` for a personal API token
+/// or a playbook job token, where an empty vector denies every row.
+///
+/// Patterns stay raw on purpose: the visibility compiler treats them as a per-row
+/// ceiling, so a token pinned to `inventory:<id>` still narrows the rows it may
+/// see instead of failing the whole request at a coarse `None`-resource check.
+fn inventory_token_scope_patterns(request_context: &RequestContext) -> Option<Vec<String>> {
+    if !matches!(
+        request_context.auth_method.as_str(),
+        "api_token" | "playbook_job_token"
+    ) {
+        return None;
+    }
+    Some(
+        request_context
+            .api_token_scopes
+            .iter()
+            .filter(|scope| {
+                scope.action == Action::Read.as_str()
+                    && scope.resource_type == ResourceType::Inventory.as_str()
+            })
+            .map(|scope| scope.resource_pattern.clone())
+            .collect(),
+    )
+}
 
 /// The compiled visibility decision for one list request.
 pub enum ConnectionTargetVisibility {
@@ -80,17 +130,364 @@ pub async fn resolve_connection_target_visibility(
     resolve_policy_visibility(state, request_context).await
 }
 
-/// Resolve the row visibility for an INVENTORY-typed endpoint. Skips the
-/// `Read × CONNECTION_TARGET` token-scope ceiling: the endpoint's own coarse
-/// `Read × Inventory` gate (which already honors the token scope) has run, and
-/// a `read:inventory`-scoped PAT keeps browsing exactly the inventory its token
-/// scope grants — only the SUBJECT's policies scope the rows. Applying the CT
-/// ceiling here would deny that PAT its inventory browse.
+/// Resolve the connection-target row predicate for an INVENTORY-typed endpoint.
+///
+/// Skips the `Read × CONNECTION_TARGET` token-scope ceiling: the endpoint's own
+/// `Read × Inventory` authorization (which honors the token scope) has already
+/// decided access, and a `read:inventory`-scoped PAT keeps browsing exactly the
+/// inventory its token scope grants — only the SUBJECT's policies scope the
+/// connection-target rows. Applying the CT ceiling here would deny that PAT its
+/// inventory browse. Host lists AND this predicate with the typed Inventory
+/// predicate; neither resource's rights are merged into the other.
 pub async fn resolve_inventory_connection_target_visibility(
     state: &AppState,
     request_context: &RequestContext,
 ) -> Result<ConnectionTargetVisibility, AppError> {
     resolve_policy_visibility(state, request_context).await
+}
+
+/// The Inventory read decision of one request, before a row projection is
+/// chosen.
+pub enum InventoryReadVisibility {
+    /// No applicable `Read × Inventory` grant: a collection endpoint must not
+    /// answer with collection metadata, and a detail endpoint must not confirm
+    /// that a row exists.
+    NoGrant,
+    /// The request is authorized; the predicate selects the visible rows.
+    Filtered(VisibilityPredicate),
+}
+
+/// The compiled discovery read-model visibility for one monitoring preview,
+/// coverage or target-rule request.
+///
+/// Resolution order is the row-level one every host list uses: the subject's
+/// resolved policies decide which rows this request may browse, and the exact
+/// projection is chosen per discovery kind.
+///
+/// - Device and virtual-machine rows keep the leg the monitoring host surfaces
+///   already applied — the [`resolve_connection_target_visibility`] decision,
+///   INCLUDING its token-scope ceiling, so host results of a personal or job
+///   token do not change. The inventory-typed
+///   [`resolve_inventory_connection_target_visibility`] entry deliberately
+///   skips that ceiling for Inventory-browse endpoints; those endpoints are not
+///   these monitoring surfaces.
+/// - A `service` row needs TWO independent legs: the `ipam.service` object
+///   itself (`Read × Inventory`, the same projection the inventory service
+///   routes and the object-ref resolver compile) AND the object it is declared
+///   on. A device/virtual-machine parent keeps the association-ref parent mask
+///   — the typed host Inventory projection ANDed with the connection-target
+///   leg — while an `ipam.fhrpgroup` parent, which carries no site/tenant/role/
+///   status and is not a connection target, uses its own coarse projection.
+/// - An `ip_address` row needs its own `ipam.ipaddress` leg and, when parented,
+///   the leg of the object that owns the assignment: the device of a
+///   `dcim.interface`, the virtual machine of a
+///   `virtualization.vminterface`, or the `ipam.fhrpgroup` itself. A parentless
+///   address has no parent leg, so only its own leg decides it.
+///
+/// The service and address legs are compiled even while no request can name
+/// those kinds yet: the shared candidate scan then has one owner for the
+/// decision, and enabling a kind cannot silently widen it.
+pub async fn resolve_discovery_visibility(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<DiscoveryVisibility, AppError> {
+    let read_context = resolve_inventory_read_context(state, request_context).await?;
+    // Host rows and a service's device/VM parent keep the decision these
+    // monitoring surfaces applied before service rows existed: the
+    // connection-target resolver, whose token-scope ceiling is part of it. A
+    // token scoped away from `Read × CONNECTION_TARGET` keeps seeing no host
+    // here, exactly as `ensure_access` decides per target.
+    let connection_visibility = resolve_connection_target_visibility(state, request_context)
+        .await?
+        .into_filter();
+    compose_discovery_visibility(&read_context, connection_visibility)
+}
+
+/// The projection composition of [`resolve_discovery_visibility`], separated so
+/// it is exercised as one unit over resolved inputs.
+///
+/// `connection_visibility` is the caller's compiled `Read × CONNECTION_TARGET`
+/// row leg (`None` = every row). It stays the WHOLE host leg — the monitoring
+/// host surfaces already scope host rows with it — and becomes one half of a
+/// device/virtual-machine service parent's mask.
+pub(crate) fn compose_discovery_visibility(
+    read_context: &InventoryReadPolicyContext,
+    connection_visibility: Option<VisibilityPredicate>,
+) -> Result<DiscoveryVisibility, AppError> {
+    // Host rows keep the connection-target leg alone.
+    let hosts = connection_visibility
+        .clone()
+        .unwrap_or(VisibilityPredicate::Always);
+    let typed = |object_type: &str| -> Result<VisibilityPredicate, AppError> {
+        let facets = discovery_visibility_facets(object_type);
+        Ok(match read_context.compile(object_type, &facets)? {
+            InventoryReadVisibility::NoGrant => VisibilityPredicate::Never,
+            InventoryReadVisibility::Filtered(predicate) => predicate,
+        })
+    };
+    let host_parent = |object_type: &str| -> Result<VisibilityPredicate, AppError> {
+        // A host parent is also a connection target: keep the same mask the
+        // association-ref resolution applies to a device/VM reference.
+        Ok(combine_inventory_and_connection_visibility(
+            typed(object_type)?,
+            connection_visibility.clone(),
+        )
+        .unwrap_or(VisibilityPredicate::Always))
+    };
+    Ok(DiscoveryVisibility {
+        hosts,
+        services: typed("ipam.service")?,
+        service_parents: DiscoveryServiceParentVisibility {
+            device: host_parent("dcim.device")?,
+            virtual_machine: host_parent("virtualization.virtualmachine")?,
+            // `ipam.fhrpgroup` is not a connection target and has no facet of
+            // its own; its typed projection is the whole decision.
+            fhrp_group: typed("ipam.fhrpgroup")?,
+        },
+        ip_addresses: typed("ipam.ipaddress")?,
+        ip_address_parents: DiscoveryIpAddressParentVisibility {
+            // An interface is not a policy target; the device that owns it is
+            // the actual owner of the address, so it keeps the same
+            // typed-plus-connection-target mask a device parent gets.
+            interface_device: host_parent("dcim.device")?,
+            vm_interface: host_parent("virtualization.virtualmachine")?,
+            // An FHRP group has no facet of its own and is not a connection
+            // target: its coarse typed projection is the whole decision.
+            fhrp_group: typed("ipam.fhrpgroup")?,
+        },
+    })
+}
+
+/// The Inventory facets a service-related row projection supplies, taken from
+/// the canonical content-type registry: a type that declares no attribute key
+/// (an `ipam.service`, an `ipam.fhrpgroup`) contributes no facet comparison.
+fn discovery_visibility_facets(object_type: &str) -> Vec<Facet> {
+    piping_inventory_domain::inventory::domain::content_type::inventory_type_attribute_keys(
+        object_type,
+    )
+    .unwrap_or_default()
+    .iter()
+    .filter_map(|key| Facet::from_attribute_key(key))
+    .collect()
+}
+
+/// A parent grant does not reveal a referenced `ipam.iprange`. Use its typed
+/// Inventory predicate; host members also need connection-target visibility.
+pub async fn resolve_ip_range_member_read_visibility(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    compile_ip_range_member_read_visibility(
+        &resolve_inventory_read_context(state, request_context).await?,
+    )
+}
+
+fn compile_ip_range_member_read_visibility(
+    inventory: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    const RANGE_CONTENT_TYPE: &str = "ipam.iprange";
+    let facets: Vec<Facet> =
+        piping_inventory_domain::inventory::domain::content_type::inventory_type_attribute_keys(
+            RANGE_CONTENT_TYPE,
+        )
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect();
+    Ok(match inventory.compile(RANGE_CONTENT_TYPE, &facets)? {
+        InventoryReadVisibility::NoGrant => VisibilityPredicate::Never,
+        InventoryReadVisibility::Filtered(predicate) => predicate,
+    })
+}
+
+/// Distinguish a missing Inventory read grant from a grant that matches no rows.
+pub async fn resolve_typed_inventory_read_decision(
+    state: &AppState,
+    request_context: &RequestContext,
+    object_type: &str,
+    supported_facets: &[Facet],
+) -> Result<InventoryReadVisibility, AppError> {
+    resolve_inventory_read_context(state, request_context)
+        .await?
+        .compile(object_type, supported_facets)
+}
+
+/// One request's resolved Inventory policies and token ceiling, reusable across
+/// a batch of referenced types without resolving subject policies per object.
+pub struct InventoryReadPolicyContext {
+    policies: Vec<Policy>,
+    context: serde_json::Value,
+    token_patterns: Option<Vec<String>>,
+    granted: bool,
+}
+
+impl InventoryReadPolicyContext {
+    pub(crate) fn for_request_policies(
+        state: &AppState,
+        request: &RequestContext,
+        policies: Vec<Policy>,
+    ) -> Result<Self, AppError> {
+        let token_patterns = inventory_token_scope_patterns(request);
+        let granted = policies.iter().any(is_inventory_read_allow)
+            && token_patterns
+                .as_ref()
+                .is_none_or(|patterns| !patterns.is_empty());
+        let context = build_access_control_service(state).constraint_context_for_request(
+            request,
+            ResourceType::Inventory,
+            None,
+        )?;
+        Ok(Self {
+            policies,
+            context,
+            token_patterns,
+            granted,
+        })
+    }
+
+    pub(crate) fn for_resolved_principal(
+        policies: Vec<Policy>,
+        context: serde_json::Value,
+    ) -> Self {
+        let granted = policies.iter().any(is_inventory_read_allow);
+        Self {
+            policies,
+            context,
+            token_patterns: None,
+            granted,
+        }
+    }
+    pub(crate) fn has_grant(&self) -> bool {
+        self.granted
+    }
+
+    pub(crate) fn policies(&self) -> &[Policy] {
+        &self.policies
+    }
+
+    pub fn compile(
+        &self,
+        object_type: &str,
+        supported_facets: &[Facet],
+    ) -> Result<InventoryReadVisibility, AppError> {
+        if !self.granted {
+            return Ok(InventoryReadVisibility::NoGrant);
+        }
+        let attributes: Vec<&str> =
+            piping_inventory_domain::inventory::domain::content_type::inventory_type_attribute_keys(
+                object_type,
+            )
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .filter(|key| {
+                Facet::from_attribute_key(key)
+                    .is_none_or(|facet| !supported_facets.contains(&facet))
+            })
+            .collect();
+        compile_typed_inventory_visibility_with_attributes(
+            &self.policies,
+            &self.context,
+            self.token_patterns.as_deref(),
+            object_type,
+            supported_facets,
+            &attributes,
+        )
+        .map(InventoryReadVisibility::Filtered)
+        .map_err(typed_inventory_visibility_error)
+    }
+}
+
+pub async fn resolve_inventory_read_context(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<InventoryReadPolicyContext, AppError> {
+    let policies = if request_context.auth_method == "playbook_job_token" {
+        vec![job_token_inventory_read_grant()]
+    } else {
+        build_access_control_service(state)
+            .resolve_policies_for_request(request_context)
+            .await?
+    };
+    // A personal token's scope only narrows the subject's grant: it must carry
+    // an Inventory read scope to reach any row, and the subject must still hold
+    // an Inventory read allow.
+    InventoryReadPolicyContext::for_request_policies(state, request_context, policies)
+}
+
+fn is_inventory_read_allow(policy: &Policy) -> bool {
+    policy.enabled
+        && policy.effect == PolicyEffect::Allow
+        && policy.actions.contains(&Action::Read)
+        && policy.resource_types.contains(&ResourceType::Inventory)
+}
+
+/// The subject grant of a playbook job token: `scope_gate` lets the token's
+/// `Read × Inventory` scope authorize on its own, so the compiled grant is
+/// allow-all and the token-scope ceiling above still decides every row. The id is
+/// never rendered into a diagnostic because this grant carries no constraints.
+fn job_token_inventory_read_grant() -> Policy {
+    Policy {
+        id: Uuid::nil(),
+        name: "playbook job token inventory read scope".to_string(),
+        description: None,
+        effect: PolicyEffect::Allow,
+        actions: vec![Action::Read],
+        resource_types: vec![ResourceType::Inventory],
+        constraints: None,
+        subjects: Vec::new(),
+        resources: vec!["*".to_string()],
+        enabled: true,
+    }
+}
+
+/// A stored policy the typed read projection cannot enforce faithfully denies
+/// the read instead of compiling to `Never`, which would silently answer an
+/// empty page (or, under a deny negation, admit every row). The ambiguity keeps
+/// its policy ids and attribute keys; no constraint value is copied.
+fn typed_inventory_visibility_error(error: InventoryVisibilityCompileError) -> AppError {
+    match &error {
+        InventoryVisibilityCompileError::Ambiguous(_) => {
+            AppError::Forbidden(format!("INVENTORY_TYPED_SCOPE_AMBIGUOUS: {error}"))
+        }
+        InventoryVisibilityCompileError::Unsupported(_) => AppError::Forbidden(
+            "INVENTORY_TYPED_SCOPE_UNSUPPORTED: a stored Inventory policy cannot be represented \
+             for this row projection"
+                .to_string(),
+        ),
+    }
+}
+
+/// AND the typed Inventory row predicate with the connection-target row
+/// predicate the host lists already applied. `None` means "every row passes, skip
+/// filtering"; `Never` in either leg admits no row.
+pub fn combine_inventory_and_connection_visibility(
+    inventory: VisibilityPredicate,
+    connection_target: Option<VisibilityPredicate>,
+) -> Option<VisibilityPredicate> {
+    let connection_target = connection_target.filter(|predicate| !predicate.is_always());
+    match (inventory.is_always(), connection_target) {
+        (true, None) => None,
+        (true, Some(connection_target)) => Some(connection_target),
+        (false, None) => Some(inventory),
+        (false, Some(connection_target)) => {
+            Some(VisibilityPredicate::And(vec![inventory, connection_target]))
+        }
+    }
+}
+
+/// Row facets of one persisted host for a typed Inventory predicate. The host
+/// predicates are compiled with a known row type, so the row carries its
+/// canonical type alongside the facets the policy constraints compare.
+pub fn inventory_row_facets(
+    id: Uuid,
+    object_type: &str,
+    facets: &ConnectionTargetFacets,
+) -> RowFacets {
+    RowFacets {
+        object_type: Some(object_type.to_string()),
+        ..connection_target_row_facets(id, facets)
+    }
 }
 
 /// Shared tail: compile the subject's resolved `Read × CONNECTION_TARGET`
@@ -103,13 +500,22 @@ async fn resolve_policy_visibility(
     let policies = service
         .resolve_policies_for_request(request_context)
         .await?;
-    let context = service.constraint_context_for_request(
+    connection_target_visibility_for_request_policies(state, request_context, &policies)
+}
+
+/// Compile the Inventory host leg from the same snapshot as the Inventory leg.
+pub(crate) fn connection_target_visibility_for_request_policies(
+    state: &AppState,
+    request_context: &RequestContext,
+    policies: &[Policy],
+) -> Result<ConnectionTargetVisibility, AppError> {
+    let context = build_access_control_service(state).constraint_context_for_request(
         request_context,
         ResourceType::ConnectionTarget,
         None,
     )?;
     Ok(visibility_from_predicate(
-        compile_connection_target_visibility(&policies, &context),
+        compile_connection_target_visibility(policies, &context),
     ))
 }
 
@@ -124,40 +530,50 @@ fn visibility_from_predicate(predicate: VisibilityPredicate) -> ConnectionTarget
     }
 }
 
-/// Resolve the row visibility for the ONE concrete host a playbook job token is
-/// bound to, authorizing as the run's live initiator instead of the token.
-///
-/// A job token has no user identity. This endpoint is reachable through it only
-/// when every binding holds:
-///
-/// - the requested `host_type` is a concrete host kind (`dcim.device` or
-///   `virtualization.virtualmachine`);
-/// - the token's bound connection target is the run's actual target;
-/// - that connection target resolves to the requested concrete host, so the
-///   caller cannot ask for another device, another virtual machine, or the other
-///   kind sharing the same id; an id present in both host tables is ambiguous
-///   and refused rather than resolved by precedence;
-/// - the run group's initiator (requesting user, else service principal) still
-///   exists in an active state;
-/// - that initiator still holds the endpoint's coarse `Read × Inventory` grant —
-///   the token's `inventory:read` ceiling narrows a live grant and never
-///   restores a revoked one — plus a `Read × CONNECTION_TARGET` grant that covers
-///   the host and every contributing peer.
-///
-/// Both decisions evaluate in THIS request's condition scope: the actor's
-/// identity comes from the persisted run group, never from request input, and
-/// `RequestContext::user_id` stays `None` for a job token, while the request's
-/// resolved client IP and the current timestamp are combined with the actor's
-/// principal subject. An `ip_range`/`time_window` constraint therefore applies
-/// exactly as it does for the same actor's interactive request: an in-range
-/// IP-constrained DENY still denies (fail-closed), and a grant whose IP range or
-/// time window does not cover this request does not match.
-pub async fn resolve_job_bound_host_visibility(
+pub(crate) struct JobBoundHostRead {
+    pub(crate) actor: Principal,
+    pub(crate) visibility: ConnectionTargetVisibility,
+    inventory: InventoryReadPolicyContext,
+}
+
+impl JobBoundHostRead {
+    pub(crate) fn ip_range_member_visibility(&self) -> Result<VisibilityPredicate, AppError> {
+        compile_ip_range_member_read_visibility(&self.inventory)
+    }
+
+    pub(crate) fn permits(
+        &self,
+        service: &ConcreteAccessControlService,
+        request: &RequestContext,
+        action: Action,
+        resource: ResourceType,
+    ) -> Result<bool, AppError> {
+        let context = service.constraint_context_for_actor_in_request(
+            &self.actor,
+            request,
+            resource.clone(),
+            None,
+        )?;
+        Ok(evaluate_policies_with_metadata(
+            &self.inventory.policies,
+            action,
+            resource,
+            None,
+            &context,
+        )
+        .decision
+            == PolicyDecision::Allow)
+    }
+}
+
+/// This host and its referenced rows use the run owner's live policy in the
+/// current request's condition scope, not the generic job-token inventory grant.
+pub(crate) async fn resolve_job_bound_host_read(
     state: &AppState,
     request_context: &RequestContext,
     host_type: EndpointType,
     host_id: Uuid,
-) -> Result<ConnectionTargetVisibility, AppError> {
+) -> Result<JobBoundHostRead, AppError> {
     let Some(binding) = request_context.playbook_job_binding.as_ref() else {
         return Err(AppError::Forbidden(
             "Playbook job token binding is unavailable".into(),
@@ -182,29 +598,50 @@ pub async fn resolve_job_bound_host_visibility(
     .await?;
 
     let service = build_access_control_service(state);
-    let inventory_decision = service
-        .check_access_for_actor_in_request(
-            &initiator,
-            request_context,
-            Action::Read,
-            ResourceType::Inventory,
-            None,
-            None,
-        )
-        .await?;
+    let policies = service.resolve_policies_for_principal(&initiator).await?;
+    compile_job_bound_host_read(&service, request_context, initiator, policies)
+}
+
+pub(crate) fn compile_job_bound_host_read(
+    service: &ConcreteAccessControlService,
+    request_context: &RequestContext,
+    initiator: Principal,
+    policies: Vec<Policy>,
+) -> Result<JobBoundHostRead, AppError> {
+    let inventory_context = service.constraint_context_for_actor_in_request(
+        &initiator,
+        request_context,
+        ResourceType::Inventory,
+        None,
+    )?;
+    let inventory_decision = evaluate_policies_with_metadata(
+        &policies,
+        Action::Read,
+        ResourceType::Inventory,
+        None,
+        &inventory_context,
+    );
     if inventory_decision.decision != PolicyDecision::Allow {
         return Err(AppError::Forbidden("Access denied".into()));
     }
-    let policies = service.resolve_policies_for_principal(&initiator).await?;
     let context = service.constraint_context_for_actor_in_request(
         &initiator,
         request_context,
         ResourceType::ConnectionTarget,
         None,
     )?;
-    Ok(visibility_from_predicate(
-        compile_connection_target_visibility(&policies, &context),
-    ))
+    Ok(JobBoundHostRead {
+        actor: initiator,
+        visibility: visibility_from_predicate(compile_connection_target_visibility(
+            &policies, &context,
+        )),
+        inventory: InventoryReadPolicyContext {
+            policies,
+            context: inventory_context,
+            token_patterns: None,
+            granted: true,
+        },
+    })
 }
 
 /// Validate the token/run/target binding against the requested concrete host and
@@ -291,7 +728,11 @@ async fn resolve_job_bound_initiator(
             "Playbook job token run group is unavailable".into(),
         ));
     };
-    live_launch_principal(state, &detail.run_group).await
+    state
+        .services
+        .playbooks
+        .resolve_run_principal(&detail.run_group)
+        .await
 }
 
 /// The row-facet view of one already-resolved target, in the exact string forms
@@ -302,6 +743,8 @@ async fn resolve_job_bound_initiator(
 pub fn connection_target_row_facets(id: Uuid, facets: &ConnectionTargetFacets) -> RowFacets {
     RowFacets {
         id: id.to_string(),
+        // Connection-target predicates never carry an `object_type` leaf.
+        object_type: None,
         role_id: facets.role_id.map(|value| value.to_string()),
         site_id: facets.site_id.map(|value| value.to_string()),
         region_id: facets.region_id.map(|value| value.to_string()),
@@ -314,6 +757,9 @@ pub fn connection_target_row_facets(id: Uuid, facets: &ConnectionTargetFacets) -
             .map(str::trim)
             .filter(|status| !status.is_empty())
             .map(str::to_string),
+        // Connection-target enforcement never supplies a JSON row-attribute
+        // object; only an Inventory typed projection carries one.
+        inventory_attributes: Default::default(),
     }
 }
 
@@ -339,11 +785,13 @@ pub async fn connection_target_row_visible(
 
 #[cfg(test)]
 mod tests {
+    use piping_inventory_domain::access_control::domain::compile_typed_inventory_visibility;
     use serde_json::json;
     use uuid::Uuid;
 
     use super::*;
-    use crate::contexts::access_control::domain::policy::{Policy, PolicyEffect};
+    use piping_inventory_domain::access_control::domain::policy::{Policy, PolicyEffect};
+    use piping_inventory_domain::shared::request_context::{ApiTokenScopeContext, RequestAuth};
 
     fn policy(
         effect: PolicyEffect,
@@ -440,5 +888,278 @@ mod tests {
         let unknown = connection_target_row_facets(id, &ConnectionTargetFacets::default());
         assert!(!matching.matches(&unknown));
         assert!(by_id.matches(&unknown));
+    }
+
+    fn typed_row(id: Uuid, tenant: Uuid) -> RowFacets {
+        inventory_row_facets(
+            id,
+            "dcim.device",
+            &ConnectionTargetFacets {
+                tenant_id: Some(tenant),
+                status: Some("active".to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn combined_visibility_keeps_both_legs() {
+        let id = Uuid::now_v7();
+        let tenant = Uuid::now_v7();
+        let row = typed_row(id, tenant);
+        let inventory = VisibilityPredicate::Eq {
+            facet: Facet::TenantId,
+            value: tenant.to_string(),
+        };
+        let connection = VisibilityPredicate::IdMatch {
+            pattern: id.to_string(),
+        };
+        let combined = combine_inventory_and_connection_visibility(
+            inventory.clone(),
+            Some(connection.clone()),
+        )
+        .expect("both legs are restrictive");
+        assert!(combined.matches(&row));
+        assert_eq!(
+            combined,
+            VisibilityPredicate::And(vec![inventory, connection])
+        );
+
+        // A leg that admits nothing still admits nothing once combined.
+        let never = combine_inventory_and_connection_visibility(
+            VisibilityPredicate::Never,
+            Some(VisibilityPredicate::Always),
+        )
+        .expect("a never leg must stay as a filter");
+        assert!(!never.matches(&row));
+        // All ∧ All needs no filter at all.
+        assert_eq!(
+            combine_inventory_and_connection_visibility(
+                VisibilityPredicate::Always,
+                Some(VisibilityPredicate::Always),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn job_token_grant_compiles_to_its_scope_ceiling() {
+        let granted = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let tenant = Uuid::now_v7();
+        let context = json!({"ip": "10.0.0.1", "timestamp": "2026-07-13T12:00:00Z"});
+        let patterns = [format!("inventory:{granted}")];
+        let predicate = compile_typed_inventory_visibility(
+            &[job_token_inventory_read_grant()],
+            &context,
+            Some(&patterns),
+            "dcim.device",
+            &[Facet::TenantId, Facet::Status],
+        )
+        .expect("job token grant compiles");
+        assert!(predicate.matches(&typed_row(granted, tenant)));
+        assert!(!predicate.matches(&typed_row(other, tenant)));
+
+        // A token without an inventory scope keeps no row.
+        let empty = compile_typed_inventory_visibility(
+            &[job_token_inventory_read_grant()],
+            &context,
+            Some(&[]),
+            "dcim.device",
+            &[Facet::TenantId, Facet::Status],
+        )
+        .expect("empty ceiling compiles");
+        assert!(empty.is_never());
+    }
+
+    #[test]
+    fn token_scope_patterns_are_absent_for_a_session_and_raw_for_a_token() {
+        let session = RequestContext::new(
+            Some(Uuid::now_v7()),
+            "session".to_string(),
+            None,
+            "request".to_string(),
+            RequestAuth::default(),
+        );
+        assert!(inventory_token_scope_patterns(&session).is_none());
+
+        let token = RequestContext::new(
+            Some(Uuid::now_v7()),
+            "api_token".to_string(),
+            None,
+            "request".to_string(),
+            RequestAuth {
+                api_token_scopes: vec![
+                    ApiTokenScopeContext {
+                        action: "read".to_string(),
+                        resource_type: "inventory".to_string(),
+                        resource_pattern: "inventory:pinned".to_string(),
+                    },
+                    ApiTokenScopeContext {
+                        action: "connect".to_string(),
+                        resource_type: "inventory".to_string(),
+                        resource_pattern: "*".to_string(),
+                    },
+                ],
+                ..RequestAuth::default()
+            },
+        );
+        assert_eq!(
+            inventory_token_scope_patterns(&token),
+            Some(vec!["inventory:pinned".to_string()])
+        );
+    }
+
+    /// An `Inventory` read allow — the grant a service row needs. No constraint,
+    /// so every typed projection it feeds compiles to `Always`.
+    fn inventory_read_policy() -> Policy {
+        Policy {
+            id: Uuid::now_v7(),
+            name: "inventory read".to_string(),
+            description: None,
+            effect: PolicyEffect::Allow,
+            actions: vec![Action::Read],
+            resource_types: vec![ResourceType::Inventory],
+            constraints: None,
+            subjects: Vec::new(),
+            resources: vec!["*".to_string()],
+            enabled: true,
+        }
+    }
+
+    /// The inventory read context of a subject that holds the Inventory allow.
+    fn granted_read_context() -> InventoryReadPolicyContext {
+        InventoryReadPolicyContext {
+            policies: vec![inventory_read_policy()],
+            context: json!({"ip": "10.0.0.1", "timestamp": "2026-07-13T12:00:00Z"}),
+            token_patterns: None,
+            granted: true,
+        }
+    }
+
+    fn api_token_context(scopes: Vec<(&str, &str)>) -> RequestContext {
+        RequestContext::new(
+            Some(Uuid::now_v7()),
+            "api_token".to_string(),
+            None,
+            "request".to_string(),
+            RequestAuth {
+                api_token_scopes: scopes
+                    .into_iter()
+                    .map(|(action, resource_type)| ApiTokenScopeContext {
+                        action: action.to_string(),
+                        resource_type: resource_type.to_string(),
+                        resource_pattern: "*".to_string(),
+                    })
+                    .collect(),
+                ..RequestAuth::default()
+            },
+        )
+    }
+
+    /// The monitoring preview/coverage/target-rule endpoints keep the ceiling
+    /// their pre-migration call sites had: a personal token scoped to
+    /// `read:monitoring` passes the endpoint gate but carries no
+    /// `Read × CONNECTION_TARGET` scope, so it sees no discovery host — and an
+    /// Inventory read grant must not widen that leg.
+    #[test]
+    fn monitoring_scoped_pat_keeps_the_connection_target_ceiling() {
+        let request_context = api_token_context(vec![("read", "monitoring")]);
+        assert!(
+            ConcreteAccessControlService::api_token_scope_allows(
+                &request_context,
+                &Action::Read,
+                &ResourceType::Monitoring,
+                None,
+            ),
+            "the monitoring endpoint gate permits this token"
+        );
+        assert!(
+            !ConcreteAccessControlService::api_token_scope_allows(
+                &request_context,
+                &Action::Read,
+                &ResourceType::ConnectionTarget,
+                None,
+            ),
+            "the connection-target ceiling denies this token"
+        );
+
+        // The ceiling decision the discovery resolver hands to the composition.
+        let ceiling = ConnectionTargetVisibility::None.into_filter();
+        assert_eq!(ceiling, Some(VisibilityPredicate::Never));
+        let visibility = compose_discovery_visibility(&granted_read_context(), ceiling)
+            .expect("composition over resolved inputs");
+
+        assert!(
+            visibility.hosts.is_never(),
+            "a token without the connection-target scope keeps seeing no host row"
+        );
+        assert!(
+            visibility.service_parents.device.is_never(),
+            "a device parent is a connection target, so the ceiling reaches it"
+        );
+        assert!(
+            visibility.service_parents.virtual_machine.is_never(),
+            "a virtual-machine parent is a connection target, so the ceiling reaches it"
+        );
+        assert!(
+            visibility.service_parents.fhrp_group.is_always(),
+            "an ipam.fhrpgroup is not a connection target: its leg is the coarse typed \
+             projection alone and the connection-target ceiling never enters it"
+        );
+        assert!(
+            visibility.services.is_always(),
+            "the Inventory leg is compiled separately; it must not widen the host or parent legs"
+        );
+        assert!(
+            visibility.ip_addresses.is_always(),
+            "the ipam.ipaddress leg is the Inventory projection alone; the ceiling never enters it"
+        );
+        assert!(
+            visibility.ip_address_parents.interface_device.is_never(),
+            "a device that owns an assigned interface is a connection target, so the ceiling reaches it"
+        );
+        assert!(
+            visibility.ip_address_parents.vm_interface.is_never(),
+            "a virtual machine that owns an assigned vminterface is a connection target, so the ceiling reaches it"
+        );
+        assert!(
+            visibility.ip_address_parents.fhrp_group.is_always(),
+            "an ipam.fhrpgroup parent is not a connection target"
+        );
+    }
+
+    /// A session (no token ceiling) keeps the unfiltered host leg, and the
+    /// service legs it compiles stay separate projections.
+    #[test]
+    fn unconstrained_session_keeps_the_host_leg_unfiltered() {
+        let visibility = compose_discovery_visibility(&granted_read_context(), None)
+            .expect("composition over resolved inputs");
+        assert!(visibility.hosts.is_always());
+        assert!(visibility.service_parents.device.is_always());
+        assert!(visibility.service_parents.virtual_machine.is_always());
+        assert!(visibility.service_parents.fhrp_group.is_always());
+        assert!(visibility.services.is_always());
+        assert!(visibility.ip_addresses.is_always());
+        assert!(visibility.ip_address_parents.interface_device.is_always());
+        assert!(visibility.ip_address_parents.vm_interface.is_always());
+        assert!(visibility.ip_address_parents.fhrp_group.is_always());
+    }
+
+    /// `hosts_only` is the projection a scan that cannot select services or
+    /// addresses keeps: every service and IP leg denies, so neither a service id
+    /// nor an address id can be admitted.
+    #[test]
+    fn hosts_only_projection_denies_every_service_leg() {
+        let visibility = DiscoveryVisibility::hosts_only(VisibilityPredicate::Always);
+        assert!(visibility.hosts.is_always());
+        assert!(visibility.services.is_never());
+        assert!(visibility.service_parents.device.is_never());
+        assert!(visibility.service_parents.virtual_machine.is_never());
+        assert!(visibility.service_parents.fhrp_group.is_never());
+        assert!(visibility.ip_addresses.is_never());
+        assert!(visibility.ip_address_parents.interface_device.is_never());
+        assert!(visibility.ip_address_parents.vm_interface.is_never());
+        assert!(visibility.ip_address_parents.fhrp_group.is_never());
     }
 }

@@ -15,9 +15,8 @@ use piping_backend::contexts::playbooks::domain::{
     PlaybookScheduleMisfirePolicy, PlaybookTargetSetMode, ScheduleTargets,
 };
 use piping_backend::contexts::playbooks::infrastructure::persistence::{
-    CreateAssignmentRecord, CreateScheduleRecord,
-    CreateTargetSetRecord, PlaybookRepository, PlaybookTargetSetListFilter, SqlxPlaybookRepository,
-    StaticTargetMemberRecord,
+    CreateAssignmentRecord, CreateScheduleRecord, CreateTargetSetRecord, PlaybookRepository,
+    PlaybookTargetSetListFilter, SqlxPlaybookRepository, StaticTargetMemberRecord,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -147,7 +146,8 @@ async fn list_target_sets_reports_counts_and_usage_in_one_page() -> TestResult {
                 selector: json!({}),
                 target_set_id: Some(schedule_set_id),
             },
-            owner_user_id: user_id,
+            owner_user_id: Some(user_id),
+            service_principal_id: None,
             name: format!("list-summary-schedule-{suffix}"),
             cron_expression: "0 0 * * *".into(),
             timezone: "UTC".into(),

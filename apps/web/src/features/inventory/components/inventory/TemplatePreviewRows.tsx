@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import type { InventoryEntityKey } from "@/shared/api/types";
 import type { InventoryResourceOption } from "@/features/inventory/resourceOptions";
 import { Badge } from "@/shared/ui-primitives/badge";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { formatTemplateValue, TEMPLATE_RESOURCE_DEFINITION_MAP, TEMPLATE_REFERENCE_ENTITIES, templatePayloadFieldLabel, type PreviewRow, type TemplatePayloadFieldDefinition } from "./templateSchema";
 
 interface Props {
@@ -52,7 +53,9 @@ export default function TemplatePreviewRows({ rows, optionsByEntity }: Props) {
           <dl className="grid gap-1 text-xs">
             {known.map(({ field, value }) => <div key={field.key} className="grid gap-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] sm:gap-2">
               <dt className="break-words text-muted-foreground">{templatePayloadFieldLabel(row.resource_type, field, t)}</dt>
-              <dd className="break-words text-foreground" title={(field.references || field.referencesByName) && typeof value === "string" ? value : undefined}>{displayValue(value, field)}</dd>
+              {(field.references || field.referencesByName) && typeof value === "string"
+                ? <Hint passive content={value}><dd tabIndex={0} className="break-words text-foreground">{displayValue(value, field)}</dd></Hint>
+                : <dd className="break-words text-foreground">{displayValue(value, field)}</dd>}
             </div>)}
           </dl>
           <details className="text-xs text-muted-foreground">

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, useEffect, useState, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -7,10 +7,33 @@ import {
   DEFAULT_TREE_CONFIG,
   computeAutoOrder,
   normalizeTreeConfig,
-  useTreeConfig,
-} from "./treeConfig";
+} from "@/shared/settings/treeConfig";
+import { useTreeConfig } from "@/shared/settings/useTreeConfig";
+import * as settingsApi from "@/shared/settings/api";
 
 describe("connection tree config", () => {
+  it("returns persistence results and resets by deleting the user override", async () => {
+    const key = "connections.tree.config";
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(["settings", "effective", key], { key, value: DEFAULT_TREE_CONFIG, source: "user" });
+    const put = vi.spyOn(settingsApi, "upsertUserSetting").mockRejectedValue(new Error("failed"));
+    const remove = vi.spyOn(settingsApi, "deleteUserSetting").mockResolvedValue();
+    const { result, unmount } = renderHook(() => useTreeConfig(), {
+      wrapper: ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      let saved: boolean | undefined;
+      await act(async () => { saved = await result.current.setConfig({ ...DEFAULT_TREE_CONFIG, mode: "custom" }); });
+      expect(saved).toBe(false);
+      expect(put).toHaveBeenCalledOnce();
+      await act(async () => { saved = await result.current.resetConfig(); });
+      expect(saved).toBe(true);
+      expect(remove).toHaveBeenCalledExactlyOnceWith(key);
+      expect(put).toHaveBeenCalledOnce();
+    } finally {
+      unmount(); client.clear(); put.mockRestore(); remove.mockRestore();
+    }
+  });
   it("does not rehydrate consumers on unrelated renders and still applies saved layout changes", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
     const key = ["settings", "effective", "connections.tree.config"];
@@ -40,10 +63,10 @@ describe("connection tree config", () => {
       client.clear();
     }
   });
-  it("defaults to region, site, role and actual device type while retaining custom order", () => {
+  it("computes auto order separately from the registry default and retains custom order", () => {
     const host = { region: "Europe", site: "Berlin", role: "Router", deviceType: "MX", tenant: "Tenant", platform: "Linux", cluster: "Cluster", targetKind: "virtual_machine" };
     expect(computeAutoOrder([host])).toEqual(["region", "site", "role", "deviceType"]);
-    expect(normalizeTreeConfig(undefined).order).toEqual(["region", "site", "role", "deviceType"]);
+    expect(normalizeTreeConfig(undefined).order).toEqual(["site", "tenant", "role"]);
     expect(normalizeTreeConfig({ mode: "custom", order: ["platform", "tenant", "deviceType"] }).order).toEqual(["platform", "tenant", "deviceType"]);
   });
   it("falls back to defaults for malformed preference values", () => {
@@ -102,7 +125,20 @@ describe("connection tree config", () => {
       quickAccess: {
         enabled: false,
         protocols: ["ssh", "rdp"],
+        connectionPlacement: "hover",
       },
     });
+  });
+
+  it("normalizes connection placement without changing other quick access preferences", () => {
+    const quickAccess = { enabled: false, protocols: ["rdp"] };
+    for (const connectionPlacement of [undefined, null, "invalid", 1]) {
+      expect(normalizeTreeConfig({ quickAccess: { ...quickAccess, connectionPlacement } }).quickAccess)
+        .toEqual({ ...quickAccess, connectionPlacement: "hover" });
+    }
+    for (const connectionPlacement of ["hover", "inspector"]) {
+      expect(normalizeTreeConfig({ quickAccess: { ...quickAccess, connectionPlacement } }).quickAccess)
+        .toEqual({ ...quickAccess, connectionPlacement });
+    }
   });
 });

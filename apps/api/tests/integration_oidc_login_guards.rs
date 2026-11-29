@@ -32,9 +32,9 @@ use openidconnect::{
     AccessToken, Audience, EmptyAdditionalClaims, EndUserEmail, IssuerUrl, JsonWebKeyId, Nonce,
     PrivateSigningKey, StandardClaims, SubjectIdentifier,
 };
-use piping_backend::config::AuthConfig;
-use piping_backend::errors::AppError;
-use piping_backend::integrations::oidc;
+use piping_inventory_domain::config::AuthConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::oidc;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 

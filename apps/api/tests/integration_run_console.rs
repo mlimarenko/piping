@@ -9,9 +9,6 @@
 //! `cargo test -p piping-backend --test integration_run_console -- --ignored --test-threads=1`
 
 use chrono::{DateTime, Duration, Utc};
-use piping_backend::contexts::audit::application::AuditPostCommit;
-use piping_backend::contexts::audit::domain::AuditEvent;
-use piping_backend::contexts::audit::domain::{AuditContext, AuditCorrelation};
 use piping_backend::contexts::playbooks::domain::{
     JobTokenAudience, PlaybookCancelOutcome, PlaybookRunEventKind, PlaybookRunStatus,
 };
@@ -21,8 +18,11 @@ use piping_backend::contexts::playbooks::infrastructure::persistence::{
     FinalizeRunGroupCancelRecord, LeaseQueuedRunsRecord, PlaybookRepository,
     SqlxPlaybookRepository, StartLeasedRunsRecord, TimeoutStuckRunsRecord,
 };
-use piping_backend::errors::AppError;
 use piping_contracts::playbook_runner::{ConsoleChunk, ConsoleStream, RunnerConsoleBatch};
+use piping_inventory_domain::audit::application::AuditPostCommit;
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::audit::domain::{AuditContext, AuditCorrelation};
+use piping_inventory_domain::errors::AppError;
 use serde_json::json;
 use sqlx::migrate::MigrateDatabase;
 use sqlx::postgres::PgPoolOptions;

@@ -15,11 +15,11 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthentic
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::secrets::application::secret_store::SecretStore;
-use crate::contexts::secrets::infrastructure::persistence::SecretRepository;
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::secrets::application::secret_store::SecretStore;
+use piping_inventory_domain::secrets::infrastructure::persistence::SecretRepository;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SetSecretValuePayload {
@@ -59,10 +59,9 @@ pub async fn set_secret_value(
     if let Err(error) = ensure_secret_value_access(&state, &request_context, secret_id).await {
         return handle_app_error(error);
     }
-    let value = match parse_required_string(&payload.value, "value") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
+    if let Err(error) = validate_present_secret_value(&payload.value) {
+        return handle_app_error(error);
+    }
 
     match state
         .repositories
@@ -92,7 +91,7 @@ pub async fn set_secret_value(
     }
 
     let store = state.services.secret_store.clone();
-    if let Err(error) = store.set_secret(secret_id, &value).await {
+    if let Err(error) = store.set_secret(secret_id, &payload.value).await {
         return handle_app_error(error);
     }
 
@@ -162,7 +161,7 @@ pub async fn delete_secret_value(
 
 async fn ensure_secret_value_access(
     state: &AppState,
-    request_context: &crate::contexts::shared::request_context::RequestContext,
+    request_context: &piping_inventory_domain::shared::request_context::RequestContext,
     secret_id: Uuid,
 ) -> Result<(), AppError> {
     // Gate on the canonical prefixed resource id so per-secret allow/deny
@@ -180,10 +179,10 @@ async fn ensure_secret_value_access(
         .await
 }
 
-fn parse_required_string(value: &str, label: &str) -> Result<String, AppError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::Validation(format!("{label} cannot be empty")));
+/// Rejects an absent secret value while keeping the accepted bytes intact.
+fn validate_present_secret_value(value: &str) -> Result<(), AppError> {
+    if value.trim().is_empty() {
+        return Err(AppError::Validation("value cannot be empty".to_string()));
     }
-    Ok(trimmed.to_string())
+    Ok(())
 }

@@ -1,13 +1,81 @@
 //! Native PostgreSQL/REST behavior: compact selectors, defaults, realms and auth.
 mod common;
 use axum::http::StatusCode;
-use piping_backend::{
-    app::AppState,
-    contexts::access_control::domain::{Action, ResourceType},
-};
+use piping_backend::app::AppState;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use serde_json::{Value, json};
 use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 and Redis"]
+async fn empty_sides_survive_create_get_and_update() -> TestResult {
+    use sqlx::{Postgres, migrate::MigrateDatabase};
+    let mut url = url::Url::parse(&common::database_url())?;
+    url.set_path(&format!("/empty_flow_{}", Uuid::now_v7().simple()));
+    let url = url.to_string();
+    <Postgres as MigrateDatabase>::create_database(&url).await?;
+    let result = async {
+        let state = projection_app_state(&url).await?;
+        let app = piping_backend::app::build_router(state.clone());
+        let cookie = common::login_and_get_cookie(
+            &app,
+            common::TEST_ADMIN_USERNAME,
+            common::TEST_ADMIN_PASSWORD,
+        )
+        .await
+        .ok_or("login failed")?;
+        let (status, created) = call(
+            &app,
+            "POST",
+            BASE,
+            Some(json!({"sources": [], "destinations": [], "source_ports": [], "destination_ports": []})),
+            Some(&cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["sources"], json!([]));
+        assert_eq!(created["destinations"], json!([]));
+        let path = format!("{BASE}/{}", created["id"].as_str().ok_or("missing id")?);
+        let (status, fetched) = call(&app, "GET", &path, None, Some(&cookie)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["sources"], json!([]));
+        let id = Uuid::parse_str(created["id"].as_str().ok_or("missing id")?)?;
+        let (status, updated) = call(
+            &app,
+            "PUT",
+            &path,
+            Some(json!({"description": "updated", "source_ports": [], "destination_ports": []})),
+            Some(&cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(updated["destinations"], json!([]));
+        assert!(updated["source_ports"].is_null());
+        assert!(updated["destination_ports"].is_null());
+        let canonical: bool = sqlx::query_scalar(
+            "SELECT source_ports IS NULL AND destination_ports IS NULL FROM inventory_dataflow WHERE id=$1",
+        ).bind(id).fetch_one(&state.db_pool).await?;
+        assert!(canonical);
+        let (status, _) = call(&app, "DELETE", &path, None, Some(&cookie)).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let remains: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM inventory_dataflow WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&state.db_pool)
+                .await?;
+        assert!(!remains, "the successful delete must commit");
+        let (status, _) = call(&app, "GET", &path, None, Some(&cookie)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        state.db_pool.close().await;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    let cleanup = <Postgres as MigrateDatabase>::force_drop_database(&url).await;
+    result?;
+    cleanup?;
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18 and Redis"]
@@ -52,7 +120,10 @@ async fn exercise_page_projections(url: &str) -> TestResult {
         state
             .repositories
             .dataflows
-            .projections(&[])
+            .projections(
+                &[],
+                &piping_inventory_domain::access_control::domain::VisibilityPredicate::Always
+            )
             .await?
             .is_empty()
     );
@@ -70,7 +141,7 @@ async fn projection_app_state(url: &str) -> TestResult<AppState> {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     settings.security.allow_weak_dev_secrets = true;
@@ -602,7 +673,7 @@ async fn assert_projection_missing_and_null_labels(
     host: Uuid,
     expected: &[Value],
 ) -> TestResult {
-    use piping_backend::contexts::inventory::domain::native::dataflow::{
+    use piping_inventory_domain::inventory::domain::native::dataflow::{
         Dataflow, DataflowEndpointInput,
     };
     let pool = &state.db_pool;
@@ -617,7 +688,14 @@ async fn assert_projection_missing_and_null_labels(
     let mut missing: Dataflow = flow.clone();
     missing.sources[0] =
         serde_json::from_value::<DataflowEndpointInput>(reference("dcim.device", Uuid::now_v7()))?;
-    let projected = state.repositories.dataflows.projections(&[missing]).await?;
+    let projected = state
+        .repositories
+        .dataflows
+        .projections(
+            &[missing],
+            &piping_inventory_domain::access_control::domain::VisibilityPredicate::Always,
+        )
+        .await?;
     assert_eq!(projected[0].0[0].label, None);
     sqlx::query("UPDATE dcim_device SET name=NULL WHERE id=$1")
         .bind(host)
@@ -627,7 +705,14 @@ async fn assert_projection_missing_and_null_labels(
         .bind(host)
         .execute(pool)
         .await?;
-    let projected = state.repositories.dataflows.projections(&[flow]).await?;
+    let projected = state
+        .repositories
+        .dataflows
+        .projections(
+            &[flow],
+            &piping_inventory_domain::access_control::domain::VisibilityPredicate::Always,
+        )
+        .await?;
     assert_eq!(projected[0].0[0].label.as_deref(), Some("Host"));
     assert_eq!(projected[0].1[0].label.as_deref(), Some(""));
     Ok(())
@@ -1237,7 +1322,7 @@ async fn scope_vm(
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn scopes_membership_composition_permissions_and_native_references() -> TestResult {
-    use piping_backend::contexts::inventory::domain::native::dataflow::EndpointType;
+    use piping_inventory_domain::inventory::domain::native::dataflow::EndpointType;
     let state = common::build_test_app_state().await?;
     let pool = &state.db_pool;
     let name = format!("scopes-{}", common::unique_suffix());
@@ -2134,7 +2219,6 @@ async fn compact_defaults_selectors_builtins_and_endpoint_choices() -> TestResul
         json!({"sources": [{"object_type": "dcim.device", "object_id": a, "address_mode": "selected", "ipaddresses": []}]}),
         json!({"sources": [{"object_type": "dcim.device", "object_id": a, "address_mode": "selected", "ipaddresses": [b4]}]}),
         json!({"sources": [{"object_type": "dcim.device", "object_id": a, "address_mode": "selected", "ipaddresses": [Uuid::now_v7()]}]}),
-        json!({"destination_ports": []}),
         json!({"destination_ports": [0]}),
         json!({"transport": "icmp"}),
         json!({"unexpected": true}),

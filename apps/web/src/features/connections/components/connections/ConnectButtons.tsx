@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, KeyRound, Circle, Users } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
@@ -22,6 +24,8 @@ import {
   launchConnectionAccount,
   notifyAppLaunchResult,
   presentLaunchAccounts,
+  personalDefaultLaunchAccount,
+  uniqueLaunchAccounts,
   sessionAccountInput,
   type OpenableProtocol,
 } from "./launchPresentation";
@@ -76,6 +80,10 @@ const ConnectButtons = ({ host, onConnect, onOpenAdHoc }: ConnectButtonsProps) =
           host={host}
           onConnect={onConnect}
           onOpenAdHoc={onOpenAdHoc}
+          refreshOptions={async () => {
+            const result = await launchQuery.refetch();
+            return result?.isError ? undefined : result?.data;
+          }}
         />
       ))}
       {Boolean(host.family) && !host.isCctv && (
@@ -100,18 +108,15 @@ interface ProtocolButtonsProps {
   host: ConnectionTarget;
   onConnect: (host: ConnectionTarget, protocol: OpenableProtocol, entryId?: string, username?: string) => void;
   onOpenAdHoc?: (context: AdHocCredentialsContext) => void;
+  refreshOptions: () => Promise<{ protocols: ConnectionLaunchProtocol[] } | undefined>;
 }
 
-const ProtocolButtons = ({ proto, host, onConnect, onOpenAdHoc }: ProtocolButtonsProps) => {
+const ProtocolButtons = ({ proto, host, onConnect, onOpenAdHoc, refreshOptions }: ProtocolButtonsProps) => {
   const { t } = useTranslation();
+  const [resolving, setResolving] = useState(false);
+  const [primaryError, setPrimaryError] = useState("");
   const protocol = proto.protocol;
 
-  // De-duplicate accounts for display: the same login (username) on the same
-  // host is one button, even if the resolver surfaces it from several
-  // scope-matched records (root/rscreen can each come back more than once).
-  // Accounts without a username (e.g. VNC) are kept distinct by entryId.
-  // App accounts are deduped by their launcher target, and any app account
-  // without a target is dropped — nothing to open.
   const accounts = presentLaunchAccounts(proto);
   const baseColor = LAUNCH_PROTOCOL_COLOR[protocol] ?? "text-muted-foreground";
 
@@ -140,6 +145,38 @@ const ProtocolButtons = ({ proto, host, onConnect, onOpenAdHoc }: ProtocolButton
   // UI can offer here without it.
   if (accounts.length === 0) return null;
 
+  const primary = personalDefaultLaunchAccount(proto);
+  if (primary) {
+    const alternatives = uniqueLaunchAccounts(proto).filter(account => account !== primary);
+    const launchCurrentPrimary = async () => {
+      setResolving(true);
+      setPrimaryError("");
+      try {
+        const options = await refreshOptions();
+        const current = options?.protocols.find(candidate => candidate.protocol === protocol);
+        const selected = current && personalDefaultLaunchAccount(current);
+        if (selected) launch(selected);
+        else setPrimaryError(t("connections.connectAs.alternatives"));
+      } catch {
+        setPrimaryError(t("connections.connectAs.loadError"));
+      } finally {
+        setResolving(false);
+      }
+    };
+    return (
+      <div>
+      <div className="flex">
+        <AccountButton account={primary} protocol={protocol} baseColor={baseColor} onLaunch={() => void launchCurrentPrimary()} disabled={resolving} flushRight={alternatives.length > 0} />
+        {alternatives.length > 0 && (
+          <ConnectionAccountsMenu accounts={alternatives} protocol={protocol} baseColor={baseColor} attached onLaunch={launch}
+            label={t("connections.connectAs.alternatives")} />
+        )}
+      </div>
+      {primaryError && <p role="alert" className="text-sm text-muted-foreground">{primaryError}</p>}
+      </div>
+    );
+  }
+
   // Layout: shared/inherited accounts are direct connect buttons (always
   // visible); personal accounts collapse into a caret dropdown next to them.
   // Both groups stay reachable. App protocol has no personal accounts, so it
@@ -162,7 +199,7 @@ const ProtocolButtons = ({ proto, host, onConnect, onOpenAdHoc }: ProtocolButton
         />
       ))}
       {personalAccounts.length > 0 && (
-        <PersonalAccountsMenu
+        <ConnectionAccountsMenu
           accounts={personalAccounts}
           protocol={protocol}
           baseColor={baseColor}
@@ -183,9 +220,10 @@ interface AccountButtonProps {
   onLaunch: (account: ConnectionLaunchAccount) => void;
   /** Square the right edge to butt against a following caret dropdown. */
   flushRight?: boolean;
+  disabled?: boolean;
 }
 
-const AccountButton = ({ account, protocol, baseColor, onLaunch, flushRight = false }: AccountButtonProps) => {
+const AccountButton = ({ account, protocol, baseColor, onLaunch, flushRight = false, disabled }: AccountButtonProps) => {
   const { t } = useTranslation();
   const accentStyle = account.color ? { borderLeftColor: account.color, borderLeftWidth: "2px" } : undefined;
   // An account that requires input opens the fill-in dialog (still actionable),
@@ -194,7 +232,7 @@ const AccountButton = ({ account, protocol, baseColor, onLaunch, flushRight = fa
     ? `${connectionAccountTitle(account)} - ${t("connections.connectAs.requiresInput")}`
     : connectionAccountTitle(account);
   return (
-    <Button
+    <Hint content={protocol === "app" ? `${title} · ${t("connections.panes.externalLaunch")}` : title}><Button
       variant="outline"
       size="sm"
       className={cn(
@@ -204,26 +242,28 @@ const AccountButton = ({ account, protocol, baseColor, onLaunch, flushRight = fa
       )}
       style={accentStyle}
       onClick={() => onLaunch(account)}
+      disabled={disabled}
       aria-label={`${LAUNCH_PROTOCOL_LABEL[protocol]} ${connectionAccountText(account, protocol)}`}
-      title={protocol === "app" ? `${title} · ${t("connections.panes.externalLaunch")}` : title}
     >
       <SessionProtocolIcon protocol={protocol} />
       {connectionAccountText(account, protocol)}
-    </Button>
+    </Button></Hint>
   );
 };
 
-interface PersonalAccountsMenuProps {
+interface ConnectionAccountsMenuProps {
   accounts: ConnectionLaunchAccount[];
   protocol: string;
   baseColor: string;
   /** True when shared buttons precede it (square the left edge). */
   attached: boolean;
   onLaunch: (account: ConnectionLaunchAccount) => void;
+  label?: string;
 }
 
-const PersonalAccountsMenu = ({ accounts, protocol, baseColor, attached, onLaunch }: PersonalAccountsMenuProps) => {
+const ConnectionAccountsMenu = ({ accounts, protocol, baseColor, attached, onLaunch, label }: ConnectionAccountsMenuProps) => {
   const { t } = useTranslation();
+  const menuLabel = label ?? t("connections.connectAs.personal");
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -231,7 +271,7 @@ const PersonalAccountsMenu = ({ accounts, protocol, baseColor, attached, onLaunc
           variant="outline"
           size="sm"
           className={cn("h-9 px-1.5 text-xs", attached ? "rounded-l-none" : "gap-1.5", baseColor)}
-          aria-label={t("connections.connectAs.personal")}
+          aria-label={menuLabel}
         >
           {!attached && <Circle className="h-3 w-3" />}
           <ChevronDown className="h-3 w-3" />
@@ -239,7 +279,7 @@ const PersonalAccountsMenu = ({ accounts, protocol, baseColor, attached, onLaunc
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-[11rem]">
         <DropdownMenuLabel className="text-xs font-medium text-muted-foreground px-2 py-1">
-          {t("connections.connectAs.personal")}
+          {menuLabel}
         </DropdownMenuLabel>
         <DropdownMenuGroup>
           {accounts.map((account) => (

@@ -261,34 +261,6 @@ async fn configure_exec_askpass(
     Ok(())
 }
 
-fn append_exec_authentication(
-    command: &mut Command,
-    launch: &SshLaunchConfig,
-    material: &ExecMaterial,
-    mux_only: bool,
-) {
-    if mux_only {
-        return;
-    }
-    if material.password.is_some() {
-        command
-            .arg("-o")
-            .arg("PreferredAuthentications=password,keyboard-interactive")
-            .arg("-o")
-            .arg("PubkeyAuthentication=no")
-            .arg("-o")
-            .arg("NumberOfPasswordPrompts=1");
-    }
-    if let Some(path) = material
-        .private_key_path
-        .as_deref()
-        .filter(|_| launch.jump.is_empty())
-    {
-        command.arg("-i").arg(path);
-    }
-    append_identities_only_when_keyed(command, material.private_key_path.is_some());
-}
-
 pub(super) async fn prepare_exec(
     connection_id: Uuid,
     payload: &Value,
@@ -302,14 +274,21 @@ pub(super) async fn prepare_exec(
     let mut material =
         prepare_exec_material(connection_id, payload, &launch, mux_only, &operation_id).await?;
     let connect_timeout_secs = match super::super::extract_connect_timeout_seconds(payload) {
-        Ok(timeout) => timeout.round() as u64,
+        Ok(timeout) => timeout.ceil() as u64,
         Err(error) => {
             cleanup_ssh_transfer_material(&material.material_dir, &material.material_paths).await;
             return Err(AppError::Validation(error.to_string()));
         }
     };
     let mut command = Command::new("ssh");
-    if !mux_only && !launch.jump.is_empty() {
+    if !mux_only {
+        if let Err(error) = piping_contracts::ssh_options::validate_openssh_options_in_context(
+            &launch.options,
+            piping_contracts::ssh_options::SshOptionContext::OneShotExec,
+        ) {
+            cleanup_ssh_transfer_material(&material.material_dir, &material.material_paths).await;
+            return Err(AppError::Validation(error.to_string()));
+        }
         let config = match write_ssh_route_config(
             &material.material_dir,
             &launch,
@@ -343,26 +322,26 @@ pub(super) async fn prepare_exec(
         .env("TERM", "xterm")
         .env("COLORTERM", "truecolor")
         .env("LANG", "C.UTF-8")
-        .env("LC_ALL", "C.UTF-8")
-        .arg("-o")
-        .arg("LogLevel=ERROR")
-        .arg("-o")
-        .arg(format!("ConnectTimeout={connect_timeout_secs}"))
-        .arg("-p")
-        .arg(launch.port.to_string());
-    if mux_only || launch.jump.is_empty() {
+        .env("LC_ALL", "C.UTF-8");
+    if mux_only {
+        command
+            .arg("-o")
+            .arg("LogLevel=ERROR")
+            .arg("-o")
+            .arg(format!("ConnectTimeout={connect_timeout_secs}"))
+            .arg("-p")
+            .arg(launch.port.to_string());
         append_pinned_host_key_options(&mut command, &material.known_hosts);
+        append_ssh_control_options(&mut command, control_path);
+    } else {
+        append_interactive_ssh_password_options(
+            &mut command,
+            material.password.as_deref(),
+            &launch.options,
+        );
     }
-    append_ssh_control_options(&mut command, control_path);
-    append_exec_authentication(&mut command, &launch, &material, mux_only);
     command
-        .arg("-l")
-        .arg(&launch.username)
-        .arg(if mux_only || launch.jump.is_empty() {
-            &launch.host
-        } else {
-            "piping-target"
-        })
+        .arg("piping-target")
         .arg(&request.command)
         .stdin(if request.stdin.is_some() {
             Stdio::piped()

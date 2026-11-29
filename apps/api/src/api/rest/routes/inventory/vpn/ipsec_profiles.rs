@@ -12,20 +12,20 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::VpnIpsecProfile;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::VpnIpsecProfile;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     VPN_IPSEC_PROFILE_COLUMNS, VpnIpsecProfileFilter, VpnIpsecProfileRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
     bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
     parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -99,7 +99,9 @@ pub async fn list_ipsec_profiles(
         Err(error) => return handle_app_error(error),
     };
     let filter = VpnIpsecProfileFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         mode: parse_csv_strings(query.mode.as_deref()),
         ike_policy_id,
         ipsec_policy_id,

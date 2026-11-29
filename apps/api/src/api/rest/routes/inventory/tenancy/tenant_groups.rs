@@ -10,21 +10,36 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::TenantGroup;
-use crate::contexts::inventory::infrastructure::persistence::repositories::tenancy::tenant_group_repository::TENANT_GROUP_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::errors::AppError;
+use crate::api::connection_target_visibility::{InventoryReadVisibility, resolve_inventory_read_context};
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::TenantGroup;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::tenancy::tenant_group_repository::TENANT_GROUP_COLUMNS;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::errors::AppError;
 
+use super::super::mutation_access::MutationAccess;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, TenantGroupPayload,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error_with_hint,
-    require_bulk_items,
+    bump_host_config_cache_generation, parse_optional_uuid, parse_required_string, parse_uuid,
+    push_bulk_error_with_hint, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+
+async fn read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    match resolve_inventory_read_context(state, context)
+        .await?
+        .compile("tenancy.tenantgroup", &[])?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".into())),
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+    }
+}
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -57,16 +72,10 @@ pub async fn list_tenant_groups(
     Query(query): Query<TenantGroupListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match read_visibility(&state, &request_context).await {
+        Ok(predicate) => predicate,
+        Err(error) => return handle_app_error(error),
+    };
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let search = query
@@ -90,13 +99,14 @@ pub async fn list_tenant_groups(
     let service = state.services.inventory_admin.clone();
     match service
         .list_tenant_groups(
-            crate::contexts::inventory::application::InventoryListQuery::new(
+            piping_inventory_domain::inventory::application::InventoryListQuery::new(
                 query.limit,
                 query.offset,
                 search,
             )
             .with_parent_id(parent_id)
             .with_sort(sort),
+            &visibility,
         )
         .await
     {
@@ -137,22 +147,20 @@ pub async fn get_tenant_group(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match read_visibility(&state, &request_context).await {
+        Ok(predicate) => predicate,
+        Err(error) => return handle_app_error(error),
+    };
     let tenant_group_id = match parse_uuid(&id, "tenant_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let service = state.services.inventory_admin.clone();
-    match service.get_tenant_group(tenant_group_id).await {
+    match state
+        .repositories
+        .tenant_groups
+        .get_visible_by_id(tenant_group_id, &visibility)
+        .await
+    {
         Ok(Some(group)) => (StatusCode::OK, Json(group)).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Tenant group not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -179,16 +187,7 @@ pub async fn create_tenant_group(
     EnvelopeJson(payload): EnvelopeJson<TenantGroupPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut authorize = MutationAccess::new(&state, &request_context);
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -208,7 +207,10 @@ pub async fn create_tenant_group(
         ..Default::default()
     };
     let service = state.services.inventory_admin.clone();
-    match service.create_tenant_group(tenant_group.clone()).await {
+    match service
+        .create_tenant_group(tenant_group.clone(), &mut authorize)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::CREATED, Json(tenant_group)).into_response()
@@ -237,9 +239,7 @@ pub async fn bulk_create_tenant_groups(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<TenantGroupPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
+    let mut authorize = MutationAccess::new(&state, &request_context);
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -280,7 +280,10 @@ pub async fn bulk_create_tenant_groups(
             ..Default::default()
         };
 
-        match service.create_tenant_group(tenant_group.clone()).await {
+        match service
+            .create_tenant_group(tenant_group.clone(), &mut authorize)
+            .await
+        {
             Ok(()) => created.push(tenant_group),
             Err(error) => push_bulk_error_with_hint(&mut errors, index, key_hint, error),
         }
@@ -318,16 +321,7 @@ pub async fn update_tenant_group(
     EnvelopeJson(payload): EnvelopeJson<TenantGroupPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut authorize = MutationAccess::new(&state, &request_context);
     let tenant_group_id = match parse_uuid(&id, "tenant_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -359,7 +353,10 @@ pub async fn update_tenant_group(
         piping_synced_at: None,
         ..Default::default()
     };
-    match service.update_tenant_group(tenant_group.clone()).await {
+    match service
+        .update_tenant_group(tenant_group.clone(), &mut authorize)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::OK, Json(tenant_group)).into_response()
@@ -386,21 +383,12 @@ pub async fn update_tenant_group(
 pub async fn delete_tenant_group(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let mut authorize = MutationAccess::new(&state, &request_context);
     let tenant_group_id = match parse_uuid(&id, "tenant_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -414,11 +402,16 @@ pub async fn delete_tenant_group(
         Err(error) => return handle_app_error(error),
     };
 
-    match service.delete_tenant_group(tenant_group_id).await {
+    match service
+        .delete_tenant_group(tenant_group_id, &mut authorize)
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

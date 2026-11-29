@@ -44,7 +44,8 @@ describe("dataflow demo API", () => {
     const flows = await listDataflows();
     expect(flows).toHaveLength(24);
     expect(new Set(flows.map(flow => flow.id)).size).toBe(flows.length);
-    expect(new Set(flows.map(flow => flow.status))).toEqual(new Set(["active", "draft", "disabled"]));
+    expect(new Set(flows.map(flow => flow.effective_status))).toEqual(new Set(["active", "draft", "disabled"]));
+    expect(flows.some(flow => flow.status !== flow.effective_status && !!flow.blocked_by_group_id)).toBe(true);
     expect(flows.some(flow => flow.sources.some(source => flow.destinations.some(destination => source.object_id === destination.object_id)))).toBe(true);
   });
 

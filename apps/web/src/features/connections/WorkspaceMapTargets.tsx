@@ -3,10 +3,14 @@ import { useTranslation } from "react-i18next";
 import { Monitor, Search, Server } from "lucide-react";
 import type { ConnectionTarget, Resource } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { TablePagination } from "@/shared/ui-shared/Pagination";
 import { matchesTargetSearch } from "./components/connections/filters-utils";
+import { useQuickAccessIntent, type QuickAccessIntent } from "./components/connections/useQuickAccessIntent";
 import type { UnplacedWorkspaceTarget } from "./workspace-map-model";
+
+export type RenderMapTargetActions = (target: ConnectionTarget, intent: QuickAccessIntent | null, intentExplicit: boolean) => ReactNode;
 
 interface Props {
   targets: readonly ConnectionTarget[];
@@ -14,12 +18,12 @@ interface Props {
   onSelect: (target: ConnectionTarget) => void;
   reasons?: readonly UnplacedWorkspaceTarget[];
   sites?: readonly Resource[];
-  renderActions?: (target: ConnectionTarget) => ReactNode;
-  onIntent?: (target: ConnectionTarget) => void;
+  renderActions?: RenderMapTargetActions;
 }
 
-export default function WorkspaceMapTargets({ targets, selectedTarget, onSelect, reasons, sites, renderActions, onIntent }: Props) {
+export default function WorkspaceMapTargets({ targets, selectedTarget, onSelect, reasons, sites, renderActions }: Props) {
   const { t } = useTranslation();
+  const { intentFor, intentExplicit, rowIntentHandlers } = useQuickAccessIntent();
   const searchLabel = reasons ? t("connections.map.searchUnplacedList", { defaultValue: "Search unplaced targets" }) : t("connections.map.searchLocationList", { defaultValue: "Search targets in this location" });
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
@@ -56,7 +60,18 @@ export default function WorkspaceMapTargets({ targets, selectedTarget, onSelect,
       {filtered.slice(start, start + pageSize).map(target => {
         const reason = reasonById.get(target.id);
         const Icon = target.targetKind === "device" ? Server : Monitor;
-        return <li key={target.id} className="flex min-w-0 items-center" onPointerEnter={() => onIntent?.(target)} onFocusCapture={() => onIntent?.(target)}><button type="button" aria-pressed={selectedTarget?.id === target.id} onClick={() => onSelect(target)} className="flex min-h-14 min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-secondary"><Icon className="size-4 shrink-0 text-muted-foreground" /><span className="flex min-w-0 flex-1 flex-col gap-1"><span title={target.name} className="line-clamp-2 break-words text-sm font-medium">{target.name}</span><span className="line-clamp-2 break-words text-xs text-muted-foreground">{reason ? t(`connections.map.reasons.${reason}`) : [target.primaryIp, sites?.length === 1 || siteId ? null : target.site].filter(Boolean).join(" · ") || t(`connections.map.kinds.${target.targetKind}`)}</span></span></button>{renderActions?.(target)}</li>;
+        return <li key={target.id} className="flex min-w-0 flex-wrap items-center" {...rowIntentHandlers(target.id)}>
+          <button type="button" aria-pressed={selectedTarget?.id === target.id} onClick={() => onSelect(target)} className="flex min-h-14 min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-secondary">
+            <Icon className="size-4 shrink-0 text-muted-foreground" />
+            <span className="flex min-w-0 flex-1 flex-col gap-1">
+              <TooltipText className="line-clamp-2 whitespace-normal break-words text-sm font-medium">{target.name}</TooltipText>
+              <span className="line-clamp-2 break-words text-xs text-muted-foreground">
+                {reason ? t(`connections.map.reasons.${reason}`) : [target.primaryIp, sites?.length === 1 || siteId ? null : target.site].filter(Boolean).join(" · ") || t(`connections.map.kinds.${target.targetKind}`)}
+              </span>
+            </span>
+          </button>
+          {renderActions && <div className="w-full min-w-0">{renderActions(target, intentFor(target.id), intentExplicit(target.id))}</div>}
+        </li>;
       })}
       {filtered.length === 0 && <li className="flex flex-col items-center gap-2 p-6 text-center"><Search className="size-6 text-muted-foreground" /><p className="text-sm">{t("connections.map.noResults")}</p><Button variant="outline" size="sm" className="min-h-11" onClick={clear}>{t("connections.map.clearSearch")}</Button></li>}
     </ul>

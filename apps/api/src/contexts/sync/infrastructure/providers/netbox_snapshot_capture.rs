@@ -17,7 +17,7 @@ use crate::contexts::sync::domain::inventory_export::{
 };
 use crate::contexts::sync::domain::inventory_sync::normalize_netbox_id;
 use crate::contexts::sync::domain::{SourceEntity, SourceRecord};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::immutable_inventory_source::{ImmutableInventorySource, snapshot_expectations};
 use super::netbox_inventory_capture::NetboxInventoryCapture;
@@ -79,6 +79,26 @@ fn payload(
 
 fn encoded(value: &impl Serialize) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(value).map_err(|_| invalid("encoding"))
+}
+
+fn validate_vlan_ranges(record: &SourceRecord) -> Result<(), AppError> {
+    let ranges = record
+        .fields
+        .get("vid_ranges")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("vlan_id_ranges"))?;
+    for range in ranges {
+        let pair = range
+            .as_array()
+            .filter(|pair| pair.len() == 2)
+            .ok_or_else(|| invalid("vlan_id_ranges"))?;
+        let lower = pair[0].as_u64().ok_or_else(|| invalid("vlan_id_ranges"))?;
+        let upper = pair[1].as_u64().ok_or_else(|| invalid("vlan_id_ranges"))?;
+        if lower == 0 || lower > upper || upper > 4094 {
+            return Err(invalid("vlan_id_ranges"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_generic_projection(
@@ -189,11 +209,13 @@ fn normalize_tag_relations(record: &mut SourceRecord, model: &Value) -> Result<(
 pub fn capture_snapshot(
     bytes: &[u8],
     provider_id: Uuid,
+    source_domain_id: Uuid,
     operator_id: Uuid,
     endorsed_provenance_sha256: &str,
 ) -> Result<NetboxInventoryCapture, AppError> {
     if bytes.len() as u64 > MAX_SNAPSHOT_TRANSPORT_BYTES
         || provider_id.is_nil()
+        || source_domain_id.is_nil()
         || operator_id.is_nil()
         || digest(bytes) != endorsed_provenance_sha256
     {
@@ -281,7 +303,10 @@ pub fn capture_snapshot(
             })
             .ok_or_else(|| invalid("resource_census"))?;
         for row in resource.rows {
-            let mut record = record_from_value(provider_id, &entity, row)?;
+            let mut record = record_from_value(source_domain_id, &entity, row)?;
+            if resource.resource_key == "ipam.vlan-groups" {
+                validate_vlan_ranges(&record)?;
+            }
             // Source schema, including templates not present in an older local
             // catalog, owns the one canonical ORM-to-transport pair shape.
             validate_generic_projection(&record, model, &exported_types)?;
@@ -355,6 +380,7 @@ pub fn capture_snapshot(
     let mut manifest = ExportManifest {
         format_version: EXPORT_FORMAT_VERSION,
         source_provider_id: provider_id,
+        source_domain_id,
         observed_netbox_version: transport.netbox_version,
         exporter_source_sha: transport.exporter_source_sha,
         authority: SourceAuthority::live_capture(),
@@ -405,6 +431,7 @@ pub(crate) fn verify_snapshot_provenance(
     let rebuilt = capture_snapshot(
         bytes,
         manifest.source_provider_id,
+        manifest.source_domain_id,
         attestation.operator_id,
         &attestation.provenance.sha256,
     )?;
@@ -464,17 +491,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn vlan_range_projection_requires_bounded_inclusive_pairs() {
+        let provider = Uuid::now_v7();
+        let entity = SourceEntity::new("ipam.vlan-groups").expect("entity");
+        for (ranges, valid) in [
+            (json!([[100, 150], [1, 4094]]), true),
+            (json!([]), true),
+            (json!(null), false),
+            (json!([[0, 1]]), false),
+            (json!([[1, 4095]]), false),
+            (json!([[2, 1]]), false),
+            (json!([[true, 1]]), false),
+            (json!([[1]]), false),
+        ] {
+            let row = json!({"id": 1, "vid_ranges": ranges});
+            let record = record_from_value(provider, &entity, row).expect("record");
+            assert_eq!(validate_vlan_ranges(&record).is_ok(), valid);
+        }
+        let record = record_from_value(provider, &entity, json!({"id": 1})).expect("record");
+        assert!(validate_vlan_ranges(&record).is_err());
+    }
+
+    #[test]
     fn exact_operator_endorsed_transport_seals_and_replays_unknown_empty_collections() {
         let provider = Uuid::now_v7();
         let operator = Uuid::now_v7();
         let bytes = encoded(&transport(provider)).expect("transport");
-        let capture =
-            capture_snapshot(&bytes, provider, operator, &digest(&bytes)).expect("capture");
+        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), operator, &digest(&bytes))
+            .expect("capture");
         let private = tempfile::tempdir().expect("private root");
         let bundle = private.path().join("snapshot");
         let anchor = capture.seal(&bundle).expect("seal v2");
-        let replay = ImmutableInventorySource::open(&bundle, &anchor, provider, 100)
-            .expect("verified replay");
+        let replay = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .expect("verified replay");
         let identity = replay
             .manifest()
             .authority
@@ -501,9 +556,29 @@ pub(crate) mod tests {
         let provider = Uuid::now_v7();
         let operator = Uuid::now_v7();
         let bytes = encoded(&transport(provider)).expect("transport");
-        assert!(capture_snapshot(&bytes, provider, operator, &"0".repeat(64)).is_err());
-        assert!(capture_snapshot(&bytes, Uuid::now_v7(), operator, &digest(&bytes)).is_err());
-        assert!(capture_snapshot(&bytes, provider, Uuid::nil(), &digest(&bytes)).is_err());
+        assert!(
+            capture_snapshot(&bytes, provider, Uuid::now_v7(), operator, &"0".repeat(64)).is_err()
+        );
+        assert!(
+            capture_snapshot(
+                &bytes,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                operator,
+                &digest(&bytes)
+            )
+            .is_err()
+        );
+        assert!(
+            capture_snapshot(
+                &bytes,
+                provider,
+                Uuid::now_v7(),
+                Uuid::nil(),
+                &digest(&bytes)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -518,13 +593,25 @@ pub(crate) mod tests {
             }
         }
         let bytes = encoded(&value).expect("transport");
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-            .expect("capture tag references");
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .expect("capture tag references");
         let private = tempfile::tempdir().expect("synthetic root");
         let bundle = private.path().join("tags");
         let anchor = capture.seal(&bundle).expect("seal");
-        let replay = ImmutableInventorySource::open(&bundle, &anchor, provider, 100)
-            .expect("replay expectations");
+        let replay = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .expect("replay expectations");
         verify_snapshot_provenance(&replay).expect("rebuild exact provenance");
         assert_eq!(
             replay.verified_metadata("snapshot-transport.json"),
@@ -548,7 +635,16 @@ pub(crate) mod tests {
                 .unwrap();
             site["rows"][0]["tags"] = tags;
             let bytes = encoded(&bad).unwrap();
-            assert!(capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).is_err());
+            assert!(
+                capture_snapshot(
+                    &bytes,
+                    provider,
+                    Uuid::now_v7(),
+                    Uuid::now_v7(),
+                    &digest(&bytes)
+                )
+                .is_err()
+            );
         }
     }
 
@@ -585,11 +681,25 @@ pub(crate) mod tests {
             }
         }
         let bytes = encoded(&value).unwrap();
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).unwrap();
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .unwrap();
         let root = tempfile::tempdir().unwrap();
         let bundle = root.path().join("graph");
         let anchor = capture.seal(&bundle).unwrap();
-        let source = ImmutableInventorySource::open(&bundle, &anchor, provider, 100).unwrap();
+        let source = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .unwrap();
         let evidence = source
             .verified_tag_relationships()
             .expect("canonical provenance");
@@ -601,23 +711,25 @@ pub(crate) mod tests {
                 .iter()
                 .any(|r| r.identity.entity.as_str() == InventoryEntity::TaggedObject.source_key())
         );
-        assert!(evidence.matches(&snapshot, provider));
+        assert!(evidence.matches(&snapshot, capture.manifest.source_domain_id));
         let mut altered = snapshot.clone();
         altered.records.pop();
-        assert!(!evidence.matches(&altered, provider));
+        assert!(!evidence.matches(&altered, capture.manifest.source_domain_id));
         assert!(!evidence.matches(&snapshot, Uuid::now_v7()));
 
         let logical = Uuid::from_u128(22);
         let mut config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical, 1),
             name: "synthetic".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: capture.manifest.source_domain_id,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: Utc::now(),
             retired_at: None,
@@ -710,10 +822,10 @@ pub(crate) mod tests {
                 .iter()
                 .any(|f| f.field_path.as_deref() == Some("tags.graph.actual"))
         );
-        let mut wrong_provider = config.clone();
-        wrong_provider.source_provider_id = Uuid::now_v7();
+        let mut wrong_domain = config.clone();
+        wrong_domain.source_domain_id = Uuid::now_v7();
         assert!(
-            assess_preparation_from_source(&wrong_provider, &source)
+            assess_preparation_from_source(&wrong_domain, &source)
                 .batch
                 .is_none()
         );
@@ -746,8 +858,14 @@ pub(crate) mod tests {
             }
         }
         let bytes = encoded(&value).expect("transport");
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-            .expect("populated source-only cable relations are supported");
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .expect("populated source-only cable relations are supported");
         let expectations: SnapshotExpectations =
             serde_json::from_slice(&capture.payloads["snapshot-expectations.json"])
                 .expect("exact typed census");
@@ -770,8 +888,14 @@ pub(crate) mod tests {
         let private = tempfile::tempdir().expect("synthetic bundle root");
         let bundle = private.path().join("cable-relations");
         let anchor = capture.seal(&bundle).expect("seal exact cable graph");
-        let replay = ImmutableInventorySource::open(&bundle, &anchor, provider, 100)
-            .expect("verified cable graph replay");
+        let replay = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .expect("verified cable graph replay");
         verify_snapshot_provenance(&replay).expect("exact producer and contract binding");
         let snapshot = replay.snapshot();
         let relation = snapshot
@@ -818,13 +942,25 @@ pub(crate) mod tests {
             }
         }
         let bytes = encoded(&value).expect("transport");
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-            .expect("CF values have captured definitions");
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .expect("CF values have captured definitions");
         let private = tempfile::tempdir().expect("private root");
         let bundle = private.path().join("custom-fields");
         let anchor = capture.seal(&bundle).expect("seal typed CF snapshot");
-        let source = ImmutableInventorySource::open(&bundle, &anchor, provider, 100)
-            .expect("replay typed CF snapshot");
+        let source = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .expect("replay typed CF snapshot");
         verify_snapshot_provenance(&source).expect("provenance matches CF definitions and values");
         let snapshot = source.snapshot();
         let site = snapshot
@@ -875,8 +1011,14 @@ pub(crate) mod tests {
             row[type_field] = json!(token);
             resource["rows"] = json!([row]);
             let bytes = encoded(&value).expect("transport");
-            let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-                .expect("derive generic edge");
+            let capture = capture_snapshot(
+                &bytes,
+                provider,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                &digest(&bytes),
+            )
+            .expect("derive generic edge");
             let expectations: SnapshotExpectations =
                 serde_json::from_slice(&capture.payloads["snapshot-expectations.json"])
                     .expect("expectations");
@@ -908,9 +1050,15 @@ pub(crate) mod tests {
             "object_types": ["dcim.site"], "related_object_type": null
         }]);
         let bytes = encoded(&value).expect("transport");
-        let error = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-            .err()
-            .expect("unsupported choice reference must block");
+        let error = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .err()
+        .expect("unsupported choice reference must block");
         assert!(
             matches!(error, AppError::Validation(code) if code == "inventory_export:authority_edge_type")
         );
@@ -931,7 +1079,16 @@ pub(crate) mod tests {
                 .find(|resource| resource["resource_key"] == "ipam.ip-addresses")
                 .expect("IP collection")["rows"] = json!([row]);
             let bytes = encoded(&value).expect("transport");
-            assert!(capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).is_err());
+            assert!(
+                capture_snapshot(
+                    &bytes,
+                    provider,
+                    Uuid::now_v7(),
+                    Uuid::now_v7(),
+                    &digest(&bytes)
+                )
+                .is_err()
+            );
         }
     }
 
@@ -982,7 +1139,7 @@ pub(crate) mod tests {
         ] {
             let provider = Uuid::now_v7();
             let record = record_from_value(provider, &entity, row).expect("source record");
-            assert_eq!(record.identity.source_provider_id, provider);
+            assert_eq!(record.identity.source_domain_id, provider);
             assert_eq!(
                 validate_generic_projection(&record, model, &exported_types).is_ok(),
                 valid
@@ -1012,8 +1169,14 @@ pub(crate) mod tests {
                 }
             }
             let bytes = encoded(&value).expect("transport");
-            let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes))
-                .expect("integrated template catalog types the component edge");
+            let capture = capture_snapshot(
+                &bytes,
+                provider,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                &digest(&bytes),
+            )
+            .expect("integrated template catalog types the component edge");
             let expectations: SnapshotExpectations =
                 serde_json::from_slice(&capture.payloads["snapshot-expectations.json"])
                     .expect("expectations");
@@ -1032,15 +1195,17 @@ pub(crate) mod tests {
             let private = tempfile::tempdir().expect("private root");
             let bundle = private.path().join("typed-template-component");
             let anchor = capture.seal(&bundle).expect("reconciled component target");
-            let source = ImmutableInventorySource::open(&bundle, &anchor, provider, 100)
-                .expect("source-qualified template records");
-            assert!(
-                source
-                    .snapshot()
-                    .records
-                    .iter()
-                    .all(|record| record.identity.source_provider_id == provider)
-            );
+            let source = ImmutableInventorySource::open(
+                &bundle,
+                &anchor,
+                provider,
+                capture.manifest.source_domain_id,
+                100,
+            )
+            .expect("source-qualified template records");
+            assert!(source.snapshot().records.iter().all(
+                |record| record.identity.source_domain_id == capture.manifest.source_domain_id
+            ));
         }
     }
 
@@ -1056,8 +1221,14 @@ pub(crate) mod tests {
             .expect("sites");
         sites["rows"] = json!([{"id": 1, "name": "endorsed-name", "slug": "endorsed-name"}]);
         let bytes = encoded(&value).expect("transport");
-        let mut capture =
-            capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).expect("capture");
+        let mut capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .expect("capture");
         let mut records_by_entity = BTreeMap::new();
         for resource in &mut capture.manifest.resources {
             let descriptor = resource.payload.as_mut().expect("record payload");
@@ -1093,7 +1264,7 @@ pub(crate) mod tests {
             .seal(&bundle)
             .expect("structurally consistent bundle");
         assert!(matches!(
-            ImmutableInventorySource::open(&bundle, &anchor, provider, 100),
+            ImmutableInventorySource::open(&bundle, &anchor, provider, capture.manifest.source_domain_id, 100),
             Err(AppError::Validation(code)) if code == "netbox_snapshot:provenance_mismatch"
         ));
     }
@@ -1117,7 +1288,8 @@ pub(crate) mod tests {
             }
             let bytes = encoded(&value).expect("transport");
             assert!(
-                capture_snapshot(&bytes, provider, operator, &digest(&bytes)).is_err(),
+                capture_snapshot(&bytes, provider, Uuid::now_v7(), operator, &digest(&bytes))
+                    .is_err(),
                 "mutation {mutation}"
             );
         }

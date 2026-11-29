@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-close-port-forward"
+description = "Enables the close_port_forward command without any pre-configured scope."
+commands.allow = ["close_port_forward"]
+
+[[permission]]
+identifier = "deny-close-port-forward"
+description = "Denies the close_port_forward command without any pre-configured scope."
+commands.deny = ["close_port_forward"]

@@ -1,9 +1,9 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::AppError;
 use crate::integrations::proxy::metrics::ProxyMetricsSample;
 use crate::integrations::proxy::shared_secret_provider::ProxyCredential;
+use piping_inventory_domain::errors::AppError;
 
 /// Proxy session handle returned by proxy integration.
 #[derive(Debug, Clone)]

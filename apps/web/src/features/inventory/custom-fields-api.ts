@@ -25,6 +25,7 @@ export type ChoiceSetCreatePayload = components["schemas"]["ChoiceSetCreatePaylo
 export type ChoiceSetUpdatePayload = components["schemas"]["ChoiceSetUpdatePayload"];
 export type Choice = components["schemas"]["ChoiceDto"];
 export type ContentType = components["schemas"]["ContentTypeResponse"];
+export type CustomFieldSubject = components["schemas"]["CustomFieldSubject"];
 
 export interface CustomFieldDefinitionListParams extends ListQuery {
   sort?: string;
@@ -38,6 +39,7 @@ export interface CustomFieldDefinitionListParams extends ListQuery {
   choice_set_id?: string;
   related_object_type_id?: string;
   object_type_id?: string;
+  subject?: string;
 }
 
 export interface ChoiceSetListParams extends ListQuery {
@@ -71,6 +73,8 @@ export const UI_VISIBLE_OPTIONS = ["always", "if-set", "hidden"] as const;
 
 export const UI_EDITABLE_OPTIONS = ["yes", "no", "hidden"] as const;
 
+export const FILTER_LOGIC_OPTIONS = ["disabled", "loose", "exact"] as const;
+
 /** Field types that draw their value from a choice set. */
 export function isChoiceFieldType(type: string): boolean {
   return type === "select" || type === "multiselect";
@@ -94,6 +98,105 @@ export function supportsRegexValidation(type: string): boolean {
 /** Field types that hold multiple values. */
 export function isMultiFieldType(type: string): boolean {
   return type === "multiselect" || type === "multiobject";
+}
+
+export function parseTypedDefaultValue(
+  fieldType: FieldType,
+  raw: string,
+  choiceSet?: ChoiceSet,
+): { ok: true; value: unknown } | { ok: false } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: true, value: null };
+
+  if (fieldType === "boolean") {
+    if (trimmed === "true") return { ok: true, value: true };
+    if (trimmed === "false") return { ok: true, value: false };
+    return { ok: false };
+  }
+  if (fieldType === "integer") {
+    const n = Number(trimmed);
+    return Number.isInteger(n) ? { ok: true, value: n } : { ok: false };
+  }
+  if (fieldType === "decimal") {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? { ok: true, value: n } : { ok: false };
+  }
+  if (fieldType === "json") {
+    try {
+      return { ok: true, value: JSON.parse(trimmed) as unknown };
+    } catch {
+      return { ok: false };
+    }
+  }
+  const allowedChoices = choiceSet?.extra_choices ?? [];
+  if (fieldType === "select") {
+    if (allowedChoices.length > 0) {
+      const allowed = new Set(allowedChoices.map((c) => c.value));
+      if (!allowed.has(trimmed)) return { ok: false };
+    }
+    return { ok: true, value: trimmed };
+  }
+  if (fieldType === "multiselect") {
+    let values: string[];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
+          return { ok: false };
+        }
+        values = parsed;
+      } catch {
+        return { ok: false };
+      }
+    } else {
+      values = trimmed
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (allowedChoices.length > 0) {
+      const allowed = new Set(allowedChoices.map((c) => c.value));
+      if (values.some((v) => !allowed.has(v))) return { ok: false };
+    }
+    return { ok: true, value: values };
+  }
+  if (fieldType === "multiobject") {
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
+          return { ok: false };
+        }
+        return { ok: true, value: parsed };
+      } catch {
+        return { ok: false };
+      }
+    }
+    return {
+      ok: true,
+      value: trimmed
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function parseJsonValidationSchema(
+  raw: string,
+): { ok: true; value: Record<string, unknown> | null } | { ok: false } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: true, value: null };
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false };
+    }
+    return { ok: true, value: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
 }
 
 // ── Definitions ──────────────────────────────────────────────────────────────
@@ -227,6 +330,9 @@ export type CustomFieldEntityKind =
   | "wireless_lans"
   | "wireless_links"
   | "sites"
+  | "site_types"
+  | "device_roles"
+  | "device_types"
   | "devices"
   | "regions"
   | "clusters"

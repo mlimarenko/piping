@@ -6,13 +6,15 @@ import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import InventoryResources from "./InventoryResources";
+import type * as InventoryApi from "@/features/inventory/api";
 import { ApiError } from "@/shared/api/client";
-import { fieldsByTab } from "@/features/inventory/components/inventory/inventoryTypes";
+import { CATEGORIZED_ENTITIES, inventoryCategories } from "@/features/inventory/components/inventory/inventoryCategories";
 import { AllPermissions } from "@/test/permissions";
 import en from "@/shared/i18n/locales/en";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { useLocation } from "react-router";
+import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 
 const apiMocks = vi.hoisted(() => ({
   listResources: vi.fn(),
@@ -24,28 +26,39 @@ const apiMocks = vi.hoisted(() => ({
   deleteResource: vi.fn(),
   bulkUpdateResources: vi.fn(),
   listContentTypes: vi.fn(),
+  listCustomFields: vi.fn(),
+  listFields: vi.fn(),
 }));
 
 beforeEach(() => {
   apiMocks.listAllResources.mockResolvedValue([]);
   apiMocks.listContentTypes.mockResolvedValue([]);
+  apiMocks.listCustomFields.mockResolvedValue({ items: [] });
+  apiMocks.listFields.mockImplementation((context: string) => Promise.resolve({ context, fields: ["name", "status"].map((field) => ({ field, label_key: field, label: field, value_type: "string", category_entity: null, sortable: true, filterable: true, searchable: true })), ordering: [{ field: "name", direction: "asc" }] }));
 });
+
+vi.mock("@/features/inventory/list-fields-api", () => ({ listInventoryFields: apiMocks.listFields }));
 
 vi.mock("@/features/inventory/custom-fields-api", async (original) => ({
   ...(await original()),
   listContentTypes: apiMocks.listContentTypes,
+  listCustomFields: apiMocks.listCustomFields,
 }));
 
-vi.mock("@/features/inventory/api", () => ({
-  listResources: apiMocks.listResources,
-  listAllResources: apiMocks.listAllResources,
-  listResourcesForTable: apiMocks.listResourcesForTable,
-  getResource: apiMocks.getResource,
-  updateResource: apiMocks.updateResource,
-  createResource: apiMocks.createResource,
-  deleteResource: apiMocks.deleteResource,
-  bulkUpdateResources: apiMocks.bulkUpdateResources,
-}));
+vi.mock("@/features/inventory/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof InventoryApi>();
+  return {
+    ...actual,
+    listResources: apiMocks.listResources,
+    listAllResources: apiMocks.listAllResources,
+    listResourcesForTable: apiMocks.listResourcesForTable,
+    getResource: apiMocks.getResource,
+    updateResource: apiMocks.updateResource,
+    createResource: apiMocks.createResource,
+    deleteResource: apiMocks.deleteResource,
+    bulkUpdateResources: apiMocks.bulkUpdateResources,
+  };
+});
 
 vi.mock("@/shared/hooks/useTablePageSize", () => ({
   useTablePageSize: () => ({ value: 25, setValue: vi.fn() }),
@@ -71,13 +84,13 @@ vi.mock("@/features/inventory/components/cabling-workstation/CablingWorkstation"
   default: () => <div>Cabling workstation pane</div>,
 }));
 
-function renderWithClient(ui: ReactElement) {
-  const client = new QueryClient({
+function renderWithClient(ui: ReactElement, suppliedClient?: QueryClient) {
+  const client = suppliedClient ?? new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <AllPermissions>{ui}</AllPermissions>
+      <TooltipProvider><AllPermissions>{ui}</AllPermissions></TooltipProvider>
     </QueryClientProvider>,
   );
 }
@@ -143,7 +156,7 @@ function collectCheckedColumnSettingNames(dialog: HTMLElement): string[] {
   return within(dialog)
     .getAllByRole("menuitemcheckbox")
     .filter((entry) => entry.getAttribute("aria-checked") === "true")
-    .map((entry) => entry.textContent?.replace("Fixed", "").trim())
+    .map((entry) => entry.querySelector(".truncate")?.textContent?.trim())
     .filter((value): value is string => Boolean(value));
 }
 
@@ -152,7 +165,99 @@ function expectUnique(values: string[], scope: string) {
   expect(new Set(values).size, `${scope}: ${values.join(", ")}`).toBe(values.length);
 }
 
+/** Count requests are the table fetch narrowed to a single row. */
+function countRequests() {
+  return apiMocks.listResourcesForTable.mock.calls.filter(([, query]) => query.limit === 1);
+}
+
+function entityCountRequests(entity: string) {
+  return countRequests().filter(([requestEntity]) => requestEntity === entity);
+}
+
+/** Mirrors the app QueryClient policy (`app/App.tsx`) for freshness tests. */
+function freshnessClient() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
+}
+
 describe("InventoryResources list", () => {
+  it("uses the custom field name for an empty label in headers and column settings", async () => {
+    apiMocks.listContentTypes.mockResolvedValue([{ id: "site-type", token: "dcim.site" }]);
+    apiMocks.listCustomFields.mockResolvedValue({ items: [{ name: "rack_capacity", label: "", field_type: "boolean", ui_visible: "visible", filter_logic: "exact", is_secret: false }] });
+    apiMocks.listResourcesForTable.mockResolvedValue({ items: [{ id: "site-1", name: "Main site", type: "site", customFields: { rack_capacity: true } }], total: 1, limit: 25, offset: 0 });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    expect(await screen.findByRole("columnheader", { name: /rack_capacity/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /filter: rack_capacity/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^columns$/i }));
+    expect(within(await screen.findByRole("dialog")).getByRole("menuitemcheckbox", { name: /rack_capacity/i })).toBeInTheDocument();
+  });
+  it("keeps a multi-key override across pages and promotes a header without losing its tail", async () => {
+    apiMocks.listResources.mockResolvedValue({ items: [], total: 0 });
+    apiMocks.listResourcesForTable.mockResolvedValue({ items: [{ id: "device-1", name: "Device 1", type: "device", status: "active" }], total: 60, limit: 25, offset: 0 });
+    const ordering = [{ field: "name", direction: "asc" }, { field: "status", direction: "desc" }];
+    const url = `/inventory/resources?entity=Devices&ordering=${encodeURIComponent(JSON.stringify(ordering))}`;
+    renderWithClient(<MemoryRouter initialEntries={[url]}><InventoryResources /></MemoryRouter>);
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith("Devices", expect.objectContaining({ offset: 0, ordering })));
+    await screen.findByRole("cell", { name: "Device 1" });
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 25, ordering })));
+    fireEvent.click(within(screen.getByRole("columnheader", { name: /status/i })).getByRole("button", { name: "Status" }));
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 0, ordering: [{ field: "status", direction: "asc" }, { field: "name", direction: "asc" }] })));
+  });
+
+  it("honors explicit empty ordering and does not request rows before matching metadata", async () => {
+    apiMocks.listResources.mockResolvedValue({ items: [], total: 0 });
+    apiMocks.listResourcesForTable.mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
+    let resolve!: (value: unknown) => void;
+    apiMocks.listFields.mockReturnValue(new Promise((done) => { resolve = done; }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Devices&ordering=%5B%5D"]}><InventoryResources /></MemoryRouter>);
+    expect(apiMocks.listResourcesForTable).not.toHaveBeenCalled();
+    resolve({ context: "dcim.device", fields: [], ordering: [{ field: "name", direction: "asc" }] });
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith("Devices", expect.objectContaining({ ordering: [] })));
+  });
+  it("does not use metadata from a different context", async () => {
+    apiMocks.listResources.mockResolvedValue({ items: [], total: 0 });
+    apiMocks.listFields.mockResolvedValue({ context: "dcim.site", fields: [], ordering: [] });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Devices"]}><InventoryResources /></MemoryRouter>);
+    await waitFor(() => expect(apiMocks.listFields).toHaveBeenCalledWith("dcim.device"));
+    fireEvent.click(screen.getByText("Ordering"));
+    expect(screen.getByRole("combobox", { name: "Add ordering key" })).toBeDisabled();
+    expect(apiMocks.listResourcesForTable).not.toHaveBeenCalled();
+  });
+  it("reports failed ordering metadata as an error and recovers on retry", async () => {
+    let metadataCalls = 0;
+    apiMocks.listFields.mockImplementation((context: string) => {
+      metadataCalls += 1;
+      if (metadataCalls === 1) return Promise.reject(new Error("Ordering metadata unavailable"));
+      return Promise.resolve({ context, fields: [{ field: "name", label_key: "name", label: "name", value_type: "string", category_entity: null, sortable: true, filterable: true, searchable: true }], ordering: [{ field: "name", direction: "asc" }] });
+    });
+    apiMocks.listResourcesForTable.mockImplementation((_entity, query) =>
+      Promise.resolve({ items: [], total: query.limit === 1 ? 3 : 4, limit: query.limit, offset: 0 }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Devices"]}><InventoryResources /></MemoryRouter>);
+    expect(await screen.findByRole("link", { name: "Devices Unknown error" })).toBeVisible();
+    // Without its metadata the page query stays idle, so no row request exists
+    // and the failed metadata state must reach the table's error branch.
+    expect(apiMocks.listResourcesForTable).not.toHaveBeenCalledWith("Devices", expect.objectContaining({ limit: 25 }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    const categories = screen.getByRole("navigation", { name: "Inventory Resources" });
+    expect(await within(categories).findByRole("link", { name: "DCIM Unknown error" })).toBeVisible();
+    const entityRail = screen.getByRole("navigation", { name: "DCIM" });
+    expect(within(entityRail).getByRole("link", { name: "Devices Unknown error" })).toBeVisible();
+    expect(countRequests().some(([entity]) => entity === "Devices")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "Devices 4" })).toBeVisible();
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith("Devices", expect.objectContaining({ limit: 25 })));
+    expect(within(categories).queryByRole("link", { name: "DCIM Unknown error" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+  it("uses the server preference without sending an explicit override", async () => {
+    apiMocks.listResources.mockResolvedValue({ items: [], total: 0 });
+    apiMocks.listResourcesForTable.mockResolvedValue({ items: [{ id: "device-1", name: "Device 1", type: "device" }], total: 1, limit: 25, offset: 0 });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Devices"]}><InventoryResources /></MemoryRouter>);
+    await screen.findByRole("cell", { name: "Device 1" });
+    expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith("Devices", expect.objectContaining({ ordering: undefined }));
+    expect(screen.getByRole("columnheader", { name: /name/i })).toHaveAttribute("aria-sort", "ascending");
+  });
   it("hydrates a wireless group cell without inventing an unsupported FK filter", async () => {
     apiMocks.listResourcesForTable.mockResolvedValue({ items: [{ id: "lan", name: "Campus Staff", ssid: "Campus Staff", type: "wireless_lan", groupId: "group-uuid" }], total: 1, limit: 25, offset: 0 });
     apiMocks.listAllResources.mockImplementation((entity: string) => Promise.resolve(entity === "Wireless LAN Groups" ? [{ id: "group-uuid", name: "Campus Wi-Fi", type: "wireless_lan_group" }] : []));
@@ -170,7 +275,7 @@ describe("InventoryResources list", () => {
     expect(group.name).toBe("");
   });
   it.each([false, true])("PWA-116 target repair gives permission-aware empty guidance (create=%s)", async create => {
-    const permissions = { roles: [], isAdmin: false, can: (action: string) => action === "READ" || (create && action === "CREATE"), canAny: () => false, hasRole: () => false };
+    const permissions = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action: string) => action === "READ" || (create && action === "CREATE"), canAny: () => false, hasRole: () => false };
     renderWithClient(<PermissionsContext.Provider value={permissions}><MemoryRouter initialEntries={["/inventory/resources?entity=Devices"]}><InventoryResources /><CurrentPath /></MemoryRouter></PermissionsContext.Provider>);
     await screen.findByText("No Devices");
     if (create) {
@@ -186,7 +291,7 @@ describe("InventoryResources list", () => {
   });
 
   it("PWA-116 target repair preserves the existing READ route guard", () => {
-    const permissions = { roles: [], isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false };
+    const permissions = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false };
     renderWithClient(<PermissionsContext.Provider value={permissions}><MemoryRouter><RequireCapability check={p => p.can("READ", "INVENTORY")}><InventoryResources /></RequireCapability></MemoryRouter></PermissionsContext.Provider>);
     expect(screen.queryByRole("heading", { name: "Sites" })).not.toBeInTheDocument();
     expect(apiMocks.listResourcesForTable).not.toHaveBeenCalled();
@@ -217,12 +322,12 @@ describe("InventoryResources list", () => {
     fireEvent.change(search, { target: { value: "no-match" } });
     await screen.findByRole("button", { name: "Reset search and filters" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 25, sort: "name", order: "asc", limit: 25 })));
-    fireEvent.click(screen.getByRole("button", { name: "Reset search and filters" }));
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 25, ordering: [{ field: "name", direction: "desc" }], limit: 25 })));
+    fireEvent.click(await screen.findByRole("button", { name: "Reset search and filters" }));
     await screen.findByText("Fixture device");
     expect(search).toHaveFocus();
     expect(collectVisibleHeaderNames()).toEqual(headers);
-    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 0, sort: "name", order: "asc", limit: 25, search: undefined, filters: {} })));
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Devices", expect.objectContaining({ offset: 0, ordering: [{ field: "name", direction: "desc" }], limit: 25, search: undefined, filters: {} })));
   });
   beforeEach(() => {
     apiMocks.listResources.mockResolvedValue({ items: [], total: 0 });
@@ -250,23 +355,263 @@ describe("InventoryResources list", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Clusters" })).toBeInTheDocument();
   });
 
-  it("exposes entities as direct links with counts", async () => {
-    apiMocks.listResources.mockImplementation((entity) => Promise.resolve({ items: [], total: entity === "Sites" ? 4 : 0 }));
+  it("takes the active count from the page envelope and counts nothing else", async () => {
+    apiMocks.listResourcesForTable.mockResolvedValue({ items: [], total: 4, limit: 25, offset: 0 });
     renderWithClient(
       <MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}>
         <InventoryResources />
       </MemoryRouter>,
     );
     expect(await screen.findByRole("link", { name: "Sites 4" })).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("link", { name: "Devices 0" })).toBeVisible();
-    const link = screen.getByRole("link", { name: "Locations 0" });
+    expect(countRequests()).toHaveLength(0);
+    expect(apiMocks.listResources).not.toHaveBeenCalled();
+    expect(screen.queryByRole("link", { name: "Devices 0" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Locations 0" })).not.toBeInTheDocument();
+    const categories = screen.getByRole("navigation", { name: "Inventory Resources" });
+    expect(within(categories).getByRole("link", { name: "DCIM" })).toBeVisible();
+    const link = screen.getByRole("link", { name: "Locations" });
     link.focus();
     expect(link).toHaveFocus();
     fireEvent.click(link);
     expect(await screen.findByRole("heading", { level: 1, name: "Locations" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Locations 0" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Locations 4" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByPlaceholderText("Search Locations...")).toBeVisible();
-    expect(apiMocks.listResources).toHaveBeenCalledWith("Devices", { limit: 1 });
+    expect(countRequests()).toHaveLength(0);
+  });
+
+  it("loads exact counts only for the category the operator asks for", async () => {
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) =>
+      Promise.resolve(query.limit === 1
+        ? { items: [], total: entity === "Devices" ? 2 : 0, limit: 1, offset: 0 }
+        : { items: [], total: 5, limit: 25, offset: 0 }));
+    renderWithClient(
+      <MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}>
+        <InventoryResources />
+      </MemoryRouter>,
+    );
+    await screen.findByRole("link", { name: "Sites 5" });
+    const show = screen.getByRole("button", { name: "Show DCIM counts" });
+    show.focus();
+    expect(show).toHaveFocus();
+    fireEvent.click(show);
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Hide DCIM counts" })).toHaveAttribute("aria-pressed", "true");
+    const dcim = inventoryCategories.find((category) => category.key === "dcim");
+    const expected = (dcim?.entities ?? []).filter((entity) => entity !== "Sites");
+    await waitFor(() => expect(countRequests()).toHaveLength(expected.length));
+    const counted = new Set(countRequests().map(([entity]) => entity as string));
+    for (const entity of expected) expect(counted.has(entity)).toBe(true);
+    for (const entity of counted) expect(expected).toContain(entity);
+    expect(counted.has("Sites")).toBe(false);
+    expect(screen.queryByRole("link", { name: /^IPAM \d/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps requested counts distinct as loading, failed and known zero", async () => {
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) => {
+      if (query.limit !== 1) return Promise.resolve({ items: [], total: 4, limit: 25, offset: 0 });
+      if (entity === "Locations") return new Promise(() => {});
+      if (entity === "Devices") return Promise.reject(new Error("Count unavailable"));
+      return Promise.resolve({ items: [], total: 0, limit: 1, offset: 0 });
+    });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    await screen.findByRole("link", { name: "Sites 4" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices Unknown error" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Locations Loading..." })).toBeVisible();
+    expect(await screen.findByRole("link", { name: "Racks 0" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Devices 0" })).not.toBeInTheDocument();
+    const categories = screen.getByRole("navigation", { name: "Inventory Resources" });
+    expect(within(categories).getByRole("link", { name: "DCIM Unknown error" })).toBeVisible();
+    expect(within(categories).getByRole("link", { name: "Provisioning" })).toBeVisible();
+  });
+
+  it("stops claiming a collection count once the page total is narrowed", async () => {
+    apiMocks.listResourcesForTable.mockImplementation((_entity, query) =>
+      Promise.resolve({ items: [], total: query.search ? 1 : 60, limit: 25, offset: 0 }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    expect(await screen.findByRole("link", { name: "Sites 60" })).toBeVisible();
+    fireEvent.change(screen.getByPlaceholderText("Search Sites..."), { target: { value: "main" } });
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith("Sites", expect.objectContaining({ search: "main" })));
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Sites 60" })).not.toBeInTheDocument());
+    expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("aria-current", "page");
+    expect(countRequests()).toHaveLength(0);
+  });
+
+  it("rejects a contact-scoped page total and loads unfiltered counts", async () => {
+    const objectId = "00000000-0000-4000-8000-000000000212";
+    apiMocks.listContentTypes.mockResolvedValue([{ id: "type-app", token: "inventory.application", app_label: "inventory", model: "application", label: "Application" }]);
+    apiMocks.listResourcesForTable.mockImplementation((_entity, query) =>
+      Promise.resolve({ items: [], total: query.limit === 1 ? 1 : 2, limit: query.limit, offset: 0 }));
+    renderWithClient(
+      <MemoryRouter initialEntries={[`/inventory/resources?entity=Contact+Assignments&content_type=inventory.application&object_id=${objectId}`]}>
+        <InventoryResources />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith("Contact Assignments", expect.objectContaining({ filters: { content_type: ["type-app"], object_id: [objectId] } })));
+    expect(screen.queryByRole("link", { name: "Contact Assignments 2" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show Tenancy & Contacts counts" }));
+    expect(await screen.findByRole("link", { name: "Contact Assignments 1" })).toBeVisible();
+    const requests = countRequests();
+    expect(requests.length).toBeGreaterThan(0);
+    for (const [, query] of requests) expect(query.filters).toBeUndefined();
+  });
+
+  it("never carries the previous entity total across an entity switch", async () => {
+    let resolveLocations!: (page: { items: []; total: number; limit: number; offset: number }) => void;
+    const locationsPage = new Promise<{ items: []; total: number; limit: number; offset: number }>(
+      (resolve) => { resolveLocations = resolve; },
+    );
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) => {
+      if (entity === "Sites" && query.limit !== 1) return Promise.resolve({ items: [], total: 60, limit: 25, offset: 0 });
+      return locationsPage;
+    });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    expect(await screen.findByRole("link", { name: "Sites 60" })).toBeVisible();
+    fireEvent.click(screen.getByRole("link", { name: "Locations" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Locations" })).toBeInTheDocument();
+    const pendingLocation = screen.getByRole("link", { name: /^Locations\b/, current: "page" });
+    expect(pendingLocation).not.toHaveTextContent(/\b60\b/);
+    resolveLocations({ items: [], total: 7, limit: 25, offset: 0 });
+    expect(await screen.findByRole("link", { name: "Locations 7", current: "page" })).toBeVisible();
+    expect(countRequests()).toHaveLength(0);
+  });
+
+  it("refreshes requested counts through the page refresh action", async () => {
+    let devices = 2;
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) =>
+      Promise.resolve(query.limit === 1
+        ? { items: [], total: entity === "Devices" ? devices : 0, limit: 1, offset: 0 }
+        : { items: [], total: 5, limit: 25, offset: 0 }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    await screen.findByRole("link", { name: "Sites 5" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    devices = 1;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("link", { name: "Devices 1" })).toBeVisible();
+  });
+
+  it("keeps the active total with its page request through a refetch", async () => {
+    let pageCalls = 0;
+    let resolvePage!: (value: unknown) => void;
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) => {
+      if (query.limit === 1) return Promise.resolve({ items: [], total: entity === "Devices" ? 2 : 0, limit: 1, offset: 0 });
+      pageCalls += 1;
+      if (pageCalls === 1) return Promise.resolve({ items: [], total: 5, limit: 25, offset: 0 });
+      return new Promise((resolve) => { resolvePage = resolve; });
+    });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    await screen.findByRole("link", { name: "Sites 5" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    expect(countRequests().some(([entity]) => entity === "Sites")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(pageCalls).toBe(2));
+    expect(screen.getByRole("link", { name: "Sites Loading..." })).toBeVisible();
+    expect(countRequests().some(([entity]) => entity === "Sites")).toBe(false);
+    resolvePage({ items: [], total: 5, limit: 25, offset: 0 });
+    expect(await screen.findByRole("link", { name: "Sites 5" })).toBeVisible();
+  });
+
+  it("marks a requested count as loading while it refetches", async () => {
+    let devices = 0;
+    let gateDevices = false;
+    let resolveDevices!: (value: unknown) => void;
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) => {
+      if (query.limit !== 1) return Promise.resolve({ items: [], total: 5, limit: 25, offset: 0 });
+      if (entity === "Devices" && gateDevices) return new Promise((resolve) => { resolveDevices = resolve; });
+      return Promise.resolve({ items: [], total: entity === "Devices" ? devices : 0, limit: 1, offset: 0 });
+    });
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
+    await screen.findByRole("link", { name: "Sites 5" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 0" })).toBeVisible();
+    gateDevices = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByRole("link", { name: "Devices Loading..." })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Devices 0" })).not.toBeInTheDocument();
+    const categories = screen.getByRole("navigation", { name: "Inventory Resources" });
+    expect(within(categories).getByRole("link", { name: "DCIM Loading..." })).toBeVisible();
+    devices = 3;
+    resolveDevices({ items: [], total: 3, limit: 1, offset: 0 });
+    expect(await screen.findByRole("link", { name: "Devices 3" })).toBeVisible();
+  });
+
+  it("refetches a demanded count that outlived the app freshness window", async () => {
+    const client = freshnessClient();
+    let devices = 2;
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) =>
+      Promise.resolve(query.limit === 1
+        ? { items: [], total: entity === "Devices" ? devices : 0, limit: 1, offset: 0 }
+        : { items: [], total: 5, limit: 25, offset: 0 }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>, client);
+    await screen.findByRole("link", { name: "Sites 5" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    expect(entityCountRequests("Devices")).toHaveLength(1);
+    // The cached count was written past the app's 30 s window; another user has
+    // added devices since.
+    client.setQueryData(
+      ["inventory", "resources", "Devices", "count"],
+      { items: [], total: 2, limit: 1, offset: 0 },
+      { updatedAt: Date.now() - 31_000 },
+    );
+    devices = 7;
+    const callsBeforeReopen = apiMocks.listResourcesForTable.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Hide DCIM counts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 7" })).toBeVisible();
+    await waitFor(() => expect(apiMocks.listResourcesForTable.mock.calls).toHaveLength(callsBeforeReopen + 1));
+    // Only the aged member refetches: every fresh member and the page stay put.
+    expect(apiMocks.listResourcesForTable.mock.calls.slice(callsBeforeReopen)).toEqual([
+      ["Devices", { limit: 1, offset: 0 }],
+    ]);
+    expect(screen.getByRole("link", { name: "Sites 5" })).toBeVisible();
+  });
+
+  it("reuses a demanded count inside the app freshness window", async () => {
+    const client = freshnessClient();
+    apiMocks.listResourcesForTable.mockImplementation((entity, query) =>
+      Promise.resolve(query.limit === 1
+        ? { items: [], total: entity === "Devices" ? 2 : 0, limit: 1, offset: 0 }
+        : { items: [], total: 5, limit: 25, offset: 0 }));
+    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>, client);
+    await screen.findByRole("link", { name: "Sites 5" });
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    const cached = client.getQueryState(["inventory", "resources", "Devices", "count"]);
+    const callsBeforeReopen = apiMocks.listResourcesForTable.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Hide DCIM counts" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show DCIM counts" }));
+    expect(await screen.findByRole("link", { name: "Devices 2" })).toBeVisible();
+    // A fresh category reopens from cache without a single new request.
+    expect(apiMocks.listResourcesForTable.mock.calls.slice(callsBeforeReopen)).toEqual([]);
+    const reopened = client.getQueryState(["inventory", "resources", "Devices", "count"]);
+    expect(reopened?.fetchStatus).toBe("idle");
+    expect(reopened?.dataUpdatedAt).toBe(cached?.dataUpdatedAt);
+  });
+
+  it("refreshes the active count from the envelope after a delete", async () => {
+    let total = 4;
+    apiMocks.listResourcesForTable.mockImplementation((_entity, query) =>
+      Promise.resolve(query.limit === 1
+        ? { items: [], total: 0, limit: 1, offset: 0 }
+        : { items: total > 3 ? [{ id: "site-a", name: "Site A", type: "site" }] : [], total, limit: 25, offset: 0 }));
+    apiMocks.deleteResource.mockImplementation(() => {
+      total = 3;
+      return Promise.resolve(undefined);
+    });
+    renderWithClient(
+      <MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}>
+        <InventoryResources />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("link", { name: "Sites 4" })).toBeVisible();
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Actions: Site A" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+    expect(await screen.findByRole("link", { name: "Sites 3" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Sites 4" })).not.toBeInTheDocument();
   });
 
   it("keeps both navigation levels and search visible while updating the bookmark and history", async () => {
@@ -284,22 +629,6 @@ describe("InventoryResources list", () => {
     fireEvent.click(screen.getByRole("button", { name: "Forward" }));
     expect(screen.getByRole("link", { name: /^Virtual Machines/ })).toHaveAttribute("aria-current", "page");
     expect(screen.getByPlaceholderText("Search Virtual Machines...")).toHaveValue("");
-  });
-
-  it("does not report missing or failed count queries as known zero", async () => {
-    apiMocks.listResources.mockImplementation((entity) => {
-      if (entity === "Locations") return new Promise(() => {});
-      if (entity === "Devices") return Promise.reject(new Error("Count unavailable"));
-      return Promise.resolve({ items: [], total: entity === "Sites" ? 4 : 0 });
-    });
-    renderWithClient(<MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter>);
-    expect(await screen.findByRole("link", { name: "Devices Unknown error" })).toBeVisible();
-    expect(screen.getByRole("link", { name: "Locations Loading..." })).toBeVisible();
-    expect(screen.getByRole("link", { name: "Sites 4" })).toBeVisible();
-    expect(screen.queryByRole("link", { name: "Devices 0" })).not.toBeInTheDocument();
-    const categories = screen.getByRole("navigation", { name: "Inventory Resources" });
-    expect(within(categories).getByRole("link", { name: "DCIM Unknown error" })).toBeVisible();
-    expect(within(categories).getByRole("link", { name: "Provisioning" })).toBeVisible();
   });
 
   it("names a bookmarked pseudo-entity without exposing generic resource actions", async () => {
@@ -336,7 +665,7 @@ describe("InventoryResources list", () => {
 
   it("withholds resource data and row actions when READ is denied", async () => {
     apiMocks.listResourcesForTable.mockResolvedValue({ items: [{ id: "site-a", name: "Site A", type: "site" }], total: 1 });
-    const permissions = { roles: [], isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false };
+    const permissions = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false };
     renderWithClient(<PermissionsContext.Provider value={permissions}><MemoryRouter initialEntries={["/inventory/resources?entity=Sites"]}><InventoryResources /></MemoryRouter></PermissionsContext.Provider>);
     await screen.findByText(/Your role doesn't grant/);
     expect(apiMocks.listResourcesForTable).not.toHaveBeenCalled();
@@ -443,21 +772,73 @@ describe("InventoryResources column filters", () => {
     expect(await scope.findByText(/serial/i)).toBeInTheDocument();
   });
 
-  it("does not expose sorting for the prefix utilization meter", async () => {
+  it("renders no occupancy number or meter when scoped list rows omit it", async () => {
+    // Row shape after the mapper: the backend sends utilized/usable/percent null
+    // for scoped reads and `toResource` drops them. `mark_utilized` must not
+    // become a 100% bar.
+    apiMocks.listResourcesForTable.mockResolvedValue({
+      items: [{
+        id: "prefix-1",
+        name: "10.0.0.0/24",
+        type: "prefix",
+        prefix: "10.0.0.0/24",
+        status: "active",
+        markUtilized: "true",
+      }],
+      total: 1,
+      limit: 25,
+      offset: 0,
+    });
     renderWithClient(
       <MemoryRouter initialEntries={["/inventory/resources?entity=Prefixes"]}>
         <InventoryResources />
       </MemoryRouter>,
     );
 
-    await waitFor(() => {
-      expect(apiMocks.listResourcesForTable).toHaveBeenCalledWith(
-        "Prefixes",
-        expect.objectContaining({ sort: undefined }),
-      );
-    });
+    expect(await screen.findAllByText("10.0.0.0/24")).not.toHaveLength(0);
+    const header = await screen.findByRole("columnheader", { name: /^Utilization$/i });
+    expect(within(header).queryByRole("button")).toBeNull();
+    expect(header).not.toHaveAttribute("aria-sort");
 
-    expect(screen.queryByRole("button", { name: /sort by utilization/i })).toBeNull();
+    expect(screen.getByText("Marked utilized")).toBeInTheDocument();
+    expect(screen.queryByText("0%")).toBeNull();
+    expect(screen.queryByText("100%")).toBeNull();
+    expect(screen.queryByText("0 used")).toBeNull();
+    expect(screen.queryByText(/^0 \/ \d+ used$/)).toBeNull();
+    expect(within(screen.getByRole("table")).queryAllByRole("progressbar")).toHaveLength(0);
+  });
+
+  it("sorts prefixes by utilization only while the rows publish occupancy", async () => {
+    apiMocks.listResourcesForTable.mockResolvedValue({
+      items: [{
+        id: "prefix-1",
+        name: "10.0.0.0/24",
+        type: "prefix",
+        prefix: "10.0.0.0/24",
+        status: "active",
+        prefixUtilizedAddresses: 5,
+        prefixUsableAddresses: 254,
+        prefixUtilizationPercent: 2,
+      }],
+      total: 1,
+      limit: 25,
+      offset: 0,
+    });
+    renderWithClient(
+      <MemoryRouter initialEntries={["/inventory/resources?entity=Prefixes"]}>
+        <InventoryResources />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("5 / 254 used")).toBeInTheDocument();
+    expect(screen.getByText("2%")).toBeInTheDocument();
+    expect(screen.getByText("249 free")).toBeInTheDocument();
+
+    const header = screen.getByRole("columnheader", { name: /^Utilization$/i });
+    fireEvent.click(within(header).getByRole("button", { name: "Utilization" }));
+    await waitFor(() => expect(apiMocks.listResourcesForTable).toHaveBeenLastCalledWith(
+      "Prefixes", expect.objectContaining({ sort: "utilization", order: "asc" }),
+    ));
   });
 
   it("sorts Module Type Profiles by Owner through the supported column", async () => {
@@ -603,7 +984,9 @@ describe("InventoryResources column filters", () => {
     expect(within(dialog).queryByRole("menuitemcheckbox", { name: /^actions$/i })).toBeNull();
   });
 
-  it.each(Object.keys(fieldsByTab))(
+  // Rail entities are the ones the resources page resolves from `?entity=`;
+  // read-only native catalogues open through search and their detail route.
+  it.each(CATEGORIZED_ENTITIES)(
     "%s keeps visible headers, checked column-settings entries, and labels in sync",
     async (entity) => {
       renderWithClient(

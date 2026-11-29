@@ -7,8 +7,8 @@ use crate::contexts::connections::domain::{
     NewProxyNodeAssignment, ProxyNode, ProxyNodeAssignment, TargetProxyAssignment,
     UpdateProxyNodeAssignment, UserCredentialSet,
 };
-use crate::contexts::shared::list_query::{ListColumn, SortSpec};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::{ListColumn, SortSpec};
 
 pub const CONNECTION_SESSION_COLUMNS: &[ListColumn] = &[
     ListColumn::sortable(
@@ -172,6 +172,12 @@ pub enum ConnectionSessionView {
     History,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SessionRuntimeScope {
+    Any,
+    EmbeddedBefore(DateTime<Utc>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProxyNodeFilter {
     /// Multi-value boolean-as-enum filter (`true` / `false`, matches any).
@@ -238,9 +244,10 @@ pub trait ConnectionRepository: Send + Sync {
             "Runtime candidate scan is not implemented".to_string(),
         ))
     }
-    /// Bounded, UUID-ordered scan of active sessions for runtime reconciliation.
+    /// Bounded, UUID-ordered scan of nonterminal sessions for runtime reconciliation.
     async fn list_reconcilable_sessions(
         &self,
+        _scope: SessionRuntimeScope,
         _after: Option<Uuid>,
         _limit: u32,
     ) -> Result<Vec<ConnectionSession>, AppError> {
@@ -248,14 +255,15 @@ pub trait ConnectionRepository: Send + Sync {
             "Runtime scan is not implemented".to_string(),
         ))
     }
-    /// Persist only an end reported for the exact pinned proxy generation.
+    /// Persist the end and its audit only for a matching scope and pinned runtime.
     async fn reconcile_runtime_end(
         &self,
+        _scope: SessionRuntimeScope,
         _session_id: Uuid,
         _proxy_id: Uuid,
         _generation: Uuid,
         _ended_at: DateTime<Utc>,
-        _event: &crate::contexts::audit::domain::AuditEvent,
+        _event: &piping_inventory_domain::audit::domain::AuditEvent,
     ) -> Result<bool, AppError> {
         // A repository that does not implement the atomic guard must not write.
         Err(AppError::Internal(

@@ -50,7 +50,7 @@ export function parseParameterValues(text: string, format: "json" | "yaml" = "js
     value = document.toJS({ maxAliasCount: 0 });
   }
   if (!isObject(value) || !isJsonValue(value)) throw new Error("object-required");
-  return value as Extravars;
+  return value;
 }
 
 export function formatParameterValues(value: Extravars, format: "json" | "yaml"): string {
@@ -63,7 +63,7 @@ export function parseVarsSchema(schema: unknown): VarSpec[] {
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
   return Object.entries(schema.properties).flatMap(([name, property]) => {
     if (!isObject(property)) return [];
-    const types = Array.isArray(property.type) ? property.type : [property.type];
+    const types: unknown[] = Array.isArray(property.type) ? property.type : [property.type];
     const type = types.find((item) => item !== "null") ?? "null";
     return [{
       name,

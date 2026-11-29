@@ -17,13 +17,14 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::application::{
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::{
     BulkOperationInput, BulkOperationOutcome, BulkResultItem,
 };
-use crate::errors::AppError;
 
-use super::super::{ensure_access, parse_required_string};
+use super::super::mutation_access::MutationAccess;
+use super::super::parse_required_string;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ResourceBulkPayload {
@@ -112,31 +113,24 @@ pub async fn execute_resource_bulk_operation(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let required_action = match action_for_bulk_operation(&operation) {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        required_action,
-        ResourceType::Inventory,
-    )
-    .await
-    {
+    if let Err(error) = action_for_bulk_operation(&operation) {
         return handle_app_error(error);
     }
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let mut authorizer = MutationAccess::new(&state, &request_context);
 
     match state
         .services
         .inventory_bulk_resources
-        .execute(BulkOperationInput {
-            entity_type,
-            operation,
-            items: payload.items,
-            params: payload.params,
-        })
+        .execute(
+            BulkOperationInput {
+                entity_type,
+                operation,
+                items: payload.items,
+                params: payload.params,
+            },
+            &mut authorizer,
+        )
         .await
     {
         Ok(outcome) => (StatusCode::OK, Json(map_outcome(outcome))).into_response(),
@@ -147,7 +141,7 @@ pub async fn execute_resource_bulk_operation(
 #[cfg(test)]
 mod tests {
     use super::action_for_bulk_operation;
-    use crate::contexts::access_control::domain::Action;
+    use piping_inventory_domain::access_control::domain::Action;
 
     #[test]
     fn bulk_operation_action_mapping_is_scope_specific() {

@@ -9,15 +9,15 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
-use crate::contexts::secrets::domain::SECRET_KIND_NAMED;
-use crate::contexts::shared::list_query::{
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::secrets::domain::SECRET_KIND_NAMED;
+use piping_inventory_domain::shared::list_query::{
     FilterKind, ListColumn, SortSpec, WhereState, parse_csv_strings, parse_csv_uuids,
     push_order_by, push_string_in, push_uuid_in,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
 
 pub(crate) const EXPORTER_COLUMNS: &[ListColumn] = &[
     ListColumn::sortable("slug", "slug", "observability.exporter.columns.slug"),
@@ -487,7 +487,10 @@ pub(super) async fn list_exporters(
     rows.iter().map(map_exporter_row).collect()
 }
 
-async fn fetch_exporter_by_id(pool: &PgPool, id: Uuid) -> Result<Option<ExporterRecord>, AppError> {
+pub(super) async fn fetch_exporter_by_id(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<ExporterRecord>, AppError> {
     let row = sqlx::query(
         r#"
         SELECT id, slug, name, exporter_type, description, default_job,
@@ -747,7 +750,7 @@ pub(super) async fn list_query_sources(
     rows.iter().map(map_query_source_row).collect()
 }
 
-async fn fetch_query_source_by_id(
+pub(super) async fn fetch_query_source_by_id(
     pool: &PgPool,
     id: Uuid,
 ) -> Result<Option<QuerySourceRecord>, AppError> {
@@ -947,7 +950,16 @@ pub(super) async fn update_query_source(
     .bind(input.enabled)
     .execute(&mut *tx)
     .await
-    .map_err(classify_sqlx_error_owned)?;
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database)
+            if database.constraint() == Some("monitoring_zabbix_source_endpoint_immutable") =>
+        {
+            AppError::Conflict(
+                "Zabbix endpoint identity is immutable; create a new source and reassign objects and alerts".to_string(),
+            )
+        }
+        _ => classify_sqlx_error_owned(error),
+    })?;
 
     if result.rows_affected() == 0 {
         tx.rollback().await.map_err(classify_sqlx_error_owned)?;
@@ -1226,7 +1238,8 @@ pub(super) struct AlertSourceRecord {
     pub id: Uuid,
     pub name: String,
     pub source_type: String,
-    pub query_url: String,
+    pub query_source_id: Option<Uuid>,
+    pub query_url: Option<String>,
     pub credential_secret_id: Option<Uuid>,
     pub timeout_ms: i32,
     pub options: Value,
@@ -1240,7 +1253,8 @@ pub(super) struct AlertSourceRecord {
 pub(super) struct AlertSourceInput {
     pub name: String,
     pub source_type: String,
-    pub query_url: String,
+    pub query_source_id: Option<Uuid>,
+    pub query_url: Option<String>,
     pub credential_secret_id: Option<Uuid>,
     pub timeout_ms: i32,
     pub options: Value,
@@ -1253,6 +1267,9 @@ fn map_alert_source_row(row: &sqlx::postgres::PgRow) -> Result<AlertSourceRecord
         name: row.try_get("name").map_err(classify_sqlx_error_owned)?,
         source_type: row
             .try_get("source_type")
+            .map_err(classify_sqlx_error_owned)?,
+        query_source_id: row
+            .try_get("query_source_id")
             .map_err(classify_sqlx_error_owned)?,
         query_url: row
             .try_get("query_url")
@@ -1286,7 +1303,7 @@ pub(super) async fn list_alert_sources(
 ) -> Result<Vec<AlertSourceRecord>, AppError> {
     let mut builder = QueryBuilder::new(
         r#"
-        SELECT s.id, s.name, s.source_type, s.query_url,
+        SELECT s.id, s.name, s.source_type, s.query_source_id, s.query_url,
                credential_binding.secret_id AS credential_secret_id,
                s.timeout_ms, s.options, s.enabled, s.created_at, s.updated_at
         FROM monitoring_alert_source s
@@ -1318,7 +1335,7 @@ async fn fetch_alert_source_by_id(
 ) -> Result<Option<AlertSourceRecord>, AppError> {
     let row = sqlx::query(
         r#"
-        SELECT s.id, s.name, s.source_type, s.query_url,
+        SELECT s.id, s.name, s.source_type, s.query_source_id, s.query_url,
                credential_binding.secret_id AS credential_secret_id,
                s.timeout_ms, s.options, s.enabled, s.created_at, s.updated_at
         FROM monitoring_alert_source s
@@ -1446,17 +1463,147 @@ async fn delete_alert_source_usage_bindings_tx(
     Ok(())
 }
 
+async fn validate_alert_mapping_source_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    source_id: Option<Uuid>,
+    enabled: bool,
+) -> Result<(), AppError> {
+    let Some(source_id) = source_id else {
+        return Ok(());
+    };
+    let exists = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM monitoring_query_source WHERE id = $1 AND source_type = 'zabbix' AND (enabled OR NOT $2) FOR KEY SHARE",
+    )
+    .bind(source_id)
+    .bind(enabled)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    if exists.is_none() {
+        return Err(AppError::Validation(
+            "query_source_id must identify a Zabbix metric source; it must be enabled when the alert source is enabled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod alert_mapping_tests {
+    use super::*;
+    use piping_monitoring::infrastructure::persistence::{
+        HostScopeIds, fetch_alert_source_assignments_for_hosts,
+    };
+
+    #[sqlx::test(migrations = "./migrations")]
+    #[ignore = "requires a disposable PostgreSQL server"]
+    async fn zabbix_alert_endpoint_and_disabled_link_are_source_owned(pool: PgPool) {
+        let mut metric = QuerySourceInput {
+            name: "Metric A".into(),
+            slug: "metric-a".into(),
+            source_type: "zabbix".into(),
+            query_url: "https://a.example/api_jsonrpc.php".into(),
+            credential_secret_id: None,
+            timeout_ms: 3000,
+            options: serde_json::json!({"zabbix_hostid": "42"}),
+            enabled: true,
+        };
+        let source = create_query_source(&pool, &metric).await.unwrap();
+        let mut alert = AlertSourceInput {
+            name: "Alert".into(),
+            source_type: "zabbix".into(),
+            query_source_id: Some(source.id),
+            query_url: None,
+            credential_secret_id: None,
+            timeout_ms: 3000,
+            options: serde_json::json!({}),
+            enabled: true,
+        };
+        let created = create_alert_source(&pool, &alert).await.unwrap();
+        sqlx::query("UPDATE monitoring_alert_source SET query_url = $1 WHERE id = $2")
+            .bind("https://b.example/api_jsonrpc.php")
+            .bind(created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO monitoring_alert_source_assignment (alert_source_id, scope_type) VALUES ($1, 'global')")
+            .bind(created.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let scopes = HostScopeIds {
+            host_ids: &[],
+            site_ids: &[],
+            tenant_ids: &[],
+            role_ids: &[],
+        };
+        let assignments = fetch_alert_source_assignments_for_hosts(&pool, scopes)
+            .await
+            .unwrap();
+        let resolved = &assignments
+            .iter()
+            .find(|item| item.source.query_source_id == Some(source.id))
+            .unwrap()
+            .source;
+        assert_eq!(
+            resolved.query_url.as_deref(),
+            Some("https://a.example/api_jsonrpc.php")
+        );
+        assert_eq!(resolved.options["zabbix_hostid"], "42");
+
+        metric.query_url = "https://b.example/api_jsonrpc.php".into();
+        assert!(matches!(
+            update_query_source(&pool, source.id, &metric).await,
+            Err(AppError::Conflict(_))
+        ));
+        metric.query_url = "https://a.example/api_jsonrpc.php".into();
+        metric.enabled = false;
+        update_query_source(&pool, source.id, &metric)
+            .await
+            .unwrap();
+        alert.enabled = false;
+        let saved = update_alert_source(&pool, created.id, &alert)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.query_source_id, Some(source.id));
+        assert!(!saved.enabled);
+        alert.enabled = true;
+        assert!(
+            update_alert_source(&pool, created.id, &alert)
+                .await
+                .is_err()
+        );
+        alert.enabled = false;
+        alert.query_source_id = Some(Uuid::now_v7());
+        assert!(
+            update_alert_source(&pool, created.id, &alert)
+                .await
+                .is_err()
+        );
+        metric.source_type = "prometheus".into();
+        metric.slug = "prom".into();
+        let wrong_family = create_query_source(&pool, &metric).await.unwrap();
+        alert.query_source_id = Some(wrong_family.id);
+        assert!(
+            update_alert_source(&pool, created.id, &alert)
+                .await
+                .is_err()
+        );
+    }
+}
+
 /// Insert a new alert source and return the stored record.
 pub(super) async fn create_alert_source(
     pool: &PgPool,
     input: &AlertSourceInput,
 ) -> Result<AlertSourceRecord, AppError> {
     let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    validate_alert_mapping_source_tx(&mut tx, input.query_source_id, input.enabled).await?;
     let row = sqlx::query(
         r#"
         INSERT INTO monitoring_alert_source
-            (name, source_type, query_url, timeout_ms, options, enabled)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (name, source_type, query_url, timeout_ms, options, enabled, query_source_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         RETURNING id
         "#,
     )
@@ -1466,6 +1613,7 @@ pub(super) async fn create_alert_source(
     .bind(input.timeout_ms)
     .bind(&input.options)
     .bind(input.enabled)
+    .bind(input.query_source_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(classify_sqlx_error_owned)?;
@@ -1487,6 +1635,7 @@ pub(super) async fn update_alert_source(
     input: &AlertSourceInput,
 ) -> Result<Option<AlertSourceRecord>, AppError> {
     let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    validate_alert_mapping_source_tx(&mut tx, input.query_source_id, input.enabled).await?;
     let result = sqlx::query(
         r#"
         UPDATE monitoring_alert_source
@@ -1496,6 +1645,7 @@ pub(super) async fn update_alert_source(
             timeout_ms = $5,
             options = $6,
             enabled = $7,
+            query_source_id = $8,
             updated_at = now()
         WHERE id = $1
         "#,
@@ -1507,6 +1657,7 @@ pub(super) async fn update_alert_source(
     .bind(input.timeout_ms)
     .bind(&input.options)
     .bind(input.enabled)
+    .bind(input.query_source_id)
     .execute(&mut *tx)
     .await
     .map_err(classify_sqlx_error_owned)?;
@@ -3690,12 +3841,12 @@ async fn validate_profile_scrape_conflicts_tx(
             .map_err(classify_sqlx_error_owned)?;
         let scope_id: Option<Uuid> = row.try_get("scope_id").map_err(classify_sqlx_error_owned)?;
         let mut labels =
-            crate::contexts::monitoring::infrastructure::persistence::labels_from_value(
+            piping_monitoring::infrastructure::persistence::labels_from_value(
                 row.try_get("exporter_labels")
                     .map_err(classify_sqlx_error_owned)?,
             );
         labels.extend(
-            crate::contexts::monitoring::infrastructure::persistence::labels_from_value(
+            piping_monitoring::infrastructure::persistence::labels_from_value(
                 row.try_get("item_labels")
                     .map_err(classify_sqlx_error_owned)?,
             ),
@@ -3887,6 +4038,8 @@ pub(super) struct ProfileAssignmentRecord {
     pub scope_type: String,
     pub scope_id: Option<Uuid>,
     pub weight: i32,
+    pub mode: String,
+    pub priority: i32,
     pub enabled: bool,
     pub target: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -3899,6 +4052,8 @@ pub(super) struct ProfileAssignmentInput {
     pub scope_type: String,
     pub scope_id: Option<Uuid>,
     pub weight: i32,
+    pub mode: String,
+    pub priority: i32,
     pub enabled: bool,
     pub target: Option<String>,
 }
@@ -3948,7 +4103,7 @@ const PROFILE_ITEM_SELECT: &str = r#"
 
 const PROFILE_ASSIGNMENT_SELECT: &str = r#"
     SELECT a.id, a.profile_id, p.slug AS profile_slug, p.name AS profile_name,
-           a.scope_type, a.scope_id, a.weight, a.enabled, a.target,
+           a.scope_type, a.scope_id, a.weight, a.mode, a.priority, a.enabled, a.target,
            a.created_at, a.updated_at
     FROM monitoring_profile_assignment a
     JOIN monitoring_profile p ON p.id = a.profile_id
@@ -4052,6 +4207,10 @@ fn map_profile_assignment_row(
             .map_err(classify_sqlx_error_owned)?,
         scope_id: row.try_get("scope_id").ok(),
         weight: row.try_get("weight").map_err(classify_sqlx_error_owned)?,
+        mode: row
+            .try_get::<String, _>("mode")
+            .unwrap_or_else(|_| "include".to_string()),
+        priority: row.try_get::<i32, _>("priority").unwrap_or(0),
         enabled: row.try_get("enabled").map_err(classify_sqlx_error_owned)?,
         target: row.try_get("target").ok(),
         created_at: row
@@ -4154,6 +4313,65 @@ pub(super) async fn list_profile_items(
     .await
     .map_err(classify_sqlx_error_owned)?;
     rows.iter().map(map_profile_item_row).collect()
+}
+
+/// Batch-read stored profiles by id on the caller's connection.
+///
+/// One statement for the whole requested set — a draft reader must not issue a
+/// query per profile. The projection and row reader are the canonical
+/// `PROFILE_SELECT` / [`map_profile_row`], so this returns exactly what
+/// [`fetch_profile_by_id`] returns for the same id. The caller owns the
+/// requested-order assembly and the unknown-id verdict.
+pub(super) async fn fetch_profiles_by_ids(
+    connection: &mut PgConnection,
+    profile_ids: &[Uuid],
+) -> Result<Vec<ProfileRecord>, AppError> {
+    if profile_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{PROFILE_SELECT} WHERE p.id = ANY($1)"
+    )))
+    .bind(profile_ids)
+    .fetch_all(connection)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    rows.iter().map(map_profile_row).collect()
+}
+
+/// Read the items of an explicit profile set under a hard row budget.
+///
+/// Requests `max_rows + 1` rows, so an overflow is observed rather than
+/// inferred: `Ok(None)` means the set materializes more items than the caller's
+/// budget and the whole request must be refused. `Ok(Some(items))` is the
+/// complete, canonically ordered set; nothing outside `profile_ids` is read.
+pub(super) async fn list_profile_items_bounded(
+    connection: &mut PgConnection,
+    profile_ids: &[Uuid],
+    max_rows: usize,
+) -> Result<Option<Vec<ProfileItemRecord>>, AppError> {
+    if profile_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let probe_limit = i64::try_from(max_rows.saturating_add(1)).map_err(|_| {
+        AppError::Internal("Monitoring profile item budget does not fit a row limit".to_string())
+    })?;
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{PROFILE_ITEM_SELECT} WHERE i.profile_id = ANY($1) ORDER BY i.profile_id, i.sort_order, i.id LIMIT $2"
+    )))
+    .bind(profile_ids)
+    .bind(probe_limit)
+    .fetch_all(connection)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    if rows.len() > max_rows {
+        return Ok(None);
+    }
+    let items = rows
+        .iter()
+        .map(map_profile_item_row)
+        .collect::<Result<Vec<_>, AppError>>()?;
+    Ok(Some(items))
 }
 
 async fn insert_profile_items_tx(
@@ -4402,8 +4620,8 @@ pub(super) async fn create_profile_assignment(
     let row = sqlx::query(
         r#"
         INSERT INTO monitoring_profile_assignment
-            (profile_id, scope_type, scope_id, weight, enabled, target)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (profile_id, scope_type, scope_id, weight, mode, priority, enabled, target)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
         "#,
     )
@@ -4411,6 +4629,8 @@ pub(super) async fn create_profile_assignment(
     .bind(&input.scope_type)
     .bind(input.scope_id)
     .bind(input.weight)
+    .bind(&input.mode)
+    .bind(input.priority)
     .bind(input.enabled)
     .bind(input.target.as_deref())
     .fetch_one(&mut *tx)
@@ -4438,8 +4658,10 @@ pub(super) async fn update_profile_assignment(
             scope_type = $3,
             scope_id = $4,
             weight = $5,
-            enabled = $6,
-            target = $7,
+            mode = $6,
+            priority = $7,
+            enabled = $8,
+            target = $9,
             updated_at = now()
         WHERE id = $1
         "#,
@@ -4449,6 +4671,8 @@ pub(super) async fn update_profile_assignment(
     .bind(&input.scope_type)
     .bind(input.scope_id)
     .bind(input.weight)
+    .bind(&input.mode)
+    .bind(input.priority)
     .bind(input.enabled)
     .bind(input.target.as_deref())
     .execute(&mut *tx)
@@ -4695,8 +4919,8 @@ pub(super) async fn apply_profile_to_scope(
     let row = sqlx::query(
         r#"
         INSERT INTO monitoring_profile_assignment
-            (profile_id, scope_type, scope_id, weight, enabled, target)
-        VALUES ($1, $2, $3, $4, $5, $6)
+            (profile_id, scope_type, scope_id, weight, mode, priority, enabled, target)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
         "#,
     )
@@ -4704,6 +4928,8 @@ pub(super) async fn apply_profile_to_scope(
     .bind(&input.scope_type)
     .bind(input.scope_id)
     .bind(input.weight)
+    .bind(&input.mode)
+    .bind(input.priority)
     .bind(input.enabled)
     .bind(input.target.as_deref())
     .fetch_one(&mut *tx)
@@ -4720,4 +4946,518 @@ pub(super) async fn apply_profile_to_scope(
         .await?
         .ok_or_else(|| AppError::Internal("Applied assignment disappeared".to_string()))?;
     Ok((record, true))
+}
+
+// ===========================================================================
+// Static target groups: external endpoints rendered without host expansion
+// ===========================================================================
+
+pub(super) const STATIC_TARGET_GROUP_COLUMNS: &[ListColumn] = &[
+    ListColumn::sortable("slug", "g.slug", "observability.staticTargets.columns.slug"),
+    ListColumn::sortable("name", "g.name", "observability.staticTargets.columns.name"),
+    ListColumn::fk_filter(
+        "exporter",
+        "e.name",
+        "exporter_id",
+        "g.exporter_id",
+        "monitoringExporters",
+        "observability.staticTargets.columns.exporter",
+    ),
+    ListColumn::enum_filter(
+        "enabled",
+        "g.enabled",
+        "g.enabled::text",
+        "observability.columns.enabled",
+    ),
+    ListColumn::sortable(
+        "created_at",
+        "g.created_at",
+        "observability.columns.createdAt",
+    ),
+    ListColumn::sortable(
+        "updated_at",
+        "g.updated_at",
+        "observability.columns.updatedAt",
+    ),
+];
+
+/// A row from `monitoring_static_target_group` joined with its exporter.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetGroupRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub exporter_id: Uuid,
+    pub exporter_slug: String,
+    pub exporter_name: String,
+    pub description: Option<String>,
+    pub owner: Option<String>,
+    pub scheme: String,
+    pub default_port: Option<i32>,
+    pub metrics_path: String,
+    pub job: Option<String>,
+    pub labels: Value,
+    pub enabled: bool,
+    pub targets_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A row from `monitoring_static_target`.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetRecord {
+    pub id: Uuid,
+    pub address: String,
+    pub labels: Value,
+    pub enabled: bool,
+    pub sort_order: i32,
+}
+
+/// Mutable group fields accepted on create/update. Values are validated by the
+/// caller before reaching the repository.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetGroupInput {
+    pub name: String,
+    pub slug: String,
+    pub exporter_id: Uuid,
+    pub description: Option<String>,
+    pub owner: Option<String>,
+    pub scheme: String,
+    pub default_port: Option<i32>,
+    pub metrics_path: String,
+    pub job: Option<String>,
+    pub labels: Value,
+    pub enabled: bool,
+}
+
+/// One validated group member. `sort_order` is the position in the request.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetInput {
+    pub address: String,
+    pub labels: Value,
+    pub enabled: bool,
+    pub sort_order: i32,
+}
+
+/// An enabled group together with the exporter defaults the renderer needs.
+/// `id` is `None` for a draft preview that was never stored.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetGroupRender {
+    pub id: Option<Uuid>,
+    pub slug: String,
+    pub scheme: String,
+    pub metrics_path: String,
+    pub job: Option<String>,
+    pub default_port: Option<i32>,
+    pub labels: Value,
+    pub exporter_labels: Value,
+    pub exporter_default_job: String,
+    pub targets: Vec<StaticTargetRender>,
+}
+
+/// An enabled target of a rendered group.
+#[derive(Debug, Clone)]
+pub(super) struct StaticTargetRender {
+    pub address: String,
+    pub labels: Value,
+}
+
+const STATIC_TARGET_GROUP_SELECT: &str = r#"
+        SELECT
+            g.id,
+            g.name,
+            g.slug,
+            g.exporter_id,
+            e.slug AS exporter_slug,
+            e.name AS exporter_name,
+            g.description,
+            g.owner,
+            g.scheme,
+            g.default_port,
+            g.metrics_path,
+            g.job,
+            g.labels,
+            g.enabled,
+            (SELECT count(*) FROM monitoring_static_target t WHERE t.group_id = g.id) AS targets_count,
+            g.created_at,
+            g.updated_at,
+            COUNT(*) OVER() AS total_count
+        FROM monitoring_static_target_group g
+        JOIN monitoring_exporter e ON e.id = g.exporter_id
+"#;
+
+fn map_static_target_group_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<StaticTargetGroupRecord, AppError> {
+    Ok(StaticTargetGroupRecord {
+        id: row.try_get("id").map_err(classify_sqlx_error_owned)?,
+        name: row.try_get("name").map_err(classify_sqlx_error_owned)?,
+        slug: row.try_get("slug").map_err(classify_sqlx_error_owned)?,
+        exporter_id: row
+            .try_get("exporter_id")
+            .map_err(classify_sqlx_error_owned)?,
+        exporter_slug: row
+            .try_get("exporter_slug")
+            .map_err(classify_sqlx_error_owned)?,
+        exporter_name: row
+            .try_get("exporter_name")
+            .map_err(classify_sqlx_error_owned)?,
+        description: row.try_get("description").ok(),
+        owner: row.try_get("owner").ok(),
+        scheme: row.try_get("scheme").map_err(classify_sqlx_error_owned)?,
+        default_port: row.try_get("default_port").ok(),
+        metrics_path: row
+            .try_get("metrics_path")
+            .map_err(classify_sqlx_error_owned)?,
+        job: row.try_get("job").ok(),
+        labels: row
+            .try_get("labels")
+            .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+        enabled: row.try_get("enabled").map_err(classify_sqlx_error_owned)?,
+        targets_count: row
+            .try_get("targets_count")
+            .map_err(classify_sqlx_error_owned)?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(classify_sqlx_error_owned)?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(classify_sqlx_error_owned)?,
+    })
+}
+
+fn map_static_target_row(row: &sqlx::postgres::PgRow) -> Result<StaticTargetRecord, AppError> {
+    Ok(StaticTargetRecord {
+        id: row.try_get("id").map_err(classify_sqlx_error_owned)?,
+        address: row.try_get("address").map_err(classify_sqlx_error_owned)?,
+        labels: row
+            .try_get("labels")
+            .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+        enabled: row.try_get("enabled").map_err(classify_sqlx_error_owned)?,
+        sort_order: row
+            .try_get("sort_order")
+            .map_err(classify_sqlx_error_owned)?,
+    })
+}
+
+/// List one page of static target groups plus the total number of matches.
+pub(super) async fn list_static_target_groups(
+    pool: &PgPool,
+    filter: &MonitoringListFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<StaticTargetGroupRecord>, i64), AppError> {
+    let mut builder = QueryBuilder::new(STATIC_TARGET_GROUP_SELECT);
+    push_list_filters(&mut builder, STATIC_TARGET_GROUP_COLUMNS, filter);
+    push_order_by(
+        &mut builder,
+        STATIC_TARGET_GROUP_COLUMNS,
+        filter.sort.as_ref(),
+        "g.slug, g.id",
+    );
+    builder.push(" LIMIT ");
+    builder.push_bind(limit);
+    builder.push(" OFFSET ");
+    builder.push_bind(offset);
+    let rows = builder
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+
+    // The window function repeats the unpaged match count on every row; an
+    // empty page means there is nothing to count.
+    let total = match rows.first() {
+        Some(row) => row.try_get("total_count").map_err(|error| {
+            AppError::Database(format!(
+                "Failed to read static target group total_count: {error}"
+            ))
+        })?,
+        None => 0,
+    };
+    let items = rows
+        .iter()
+        .map(map_static_target_group_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((items, total))
+}
+
+async fn fetch_static_targets(
+    pool: &PgPool,
+    group_id: Uuid,
+) -> Result<Vec<StaticTargetRecord>, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, group_id, address, labels, enabled, sort_order
+        FROM monitoring_static_target
+        WHERE group_id = $1
+        ORDER BY sort_order, address
+        "#,
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    rows.iter().map(map_static_target_row).collect()
+}
+
+/// Load one group with its ordered targets, or `None` when it does not exist.
+pub(super) async fn fetch_static_target_group(
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Option<(StaticTargetGroupRecord, Vec<StaticTargetRecord>)>, AppError> {
+    let mut builder = QueryBuilder::new(STATIC_TARGET_GROUP_SELECT);
+    builder.push(" WHERE g.id = ");
+    builder.push_bind(id);
+    let row = builder
+        .build()
+        .fetch_optional(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let group = map_static_target_group_row(&row)?;
+    let targets = fetch_static_targets(pool, id).await?;
+    Ok(Some((group, targets)))
+}
+
+async fn insert_static_targets_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    group_id: Uuid,
+    targets: &[StaticTargetInput],
+) -> Result<(), AppError> {
+    for target in targets {
+        sqlx::query(
+            r#"
+            INSERT INTO monitoring_static_target
+                (group_id, address, labels, enabled, sort_order)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(group_id)
+        .bind(&target.address)
+        .bind(&target.labels)
+        .bind(target.enabled)
+        .bind(target.sort_order)
+        .execute(&mut **tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    }
+    Ok(())
+}
+
+/// Insert a group and its targets in one transaction.
+pub(super) async fn create_static_target_group(
+    pool: &PgPool,
+    input: &StaticTargetGroupInput,
+    targets: &[StaticTargetInput],
+) -> Result<(StaticTargetGroupRecord, Vec<StaticTargetRecord>), AppError> {
+    let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    let row = sqlx::query(
+        r#"
+        INSERT INTO monitoring_static_target_group
+            (name, slug, exporter_id, description, owner, scheme,
+             default_port, metrics_path, job, labels, enabled)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        RETURNING id
+        "#,
+    )
+    .bind(&input.name)
+    .bind(&input.slug)
+    .bind(input.exporter_id)
+    .bind(input.description.as_deref())
+    .bind(input.owner.as_deref())
+    .bind(&input.scheme)
+    .bind(input.default_port)
+    .bind(&input.metrics_path)
+    .bind(input.job.as_deref())
+    .bind(&input.labels)
+    .bind(input.enabled)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    let id: Uuid = row.try_get("id").map_err(classify_sqlx_error_owned)?;
+
+    insert_static_targets_tx(&mut tx, id, targets).await?;
+    tx.commit().await.map_err(classify_sqlx_error_owned)?;
+
+    fetch_static_target_group(pool, id).await?.ok_or_else(|| {
+        AppError::Internal("Created static target group could not be reloaded".to_string())
+    })
+}
+
+/// Replace every mutable group field and its whole target list in one
+/// transaction. Returns `None` when no group with `id` exists.
+pub(super) async fn replace_static_target_group(
+    pool: &PgPool,
+    id: Uuid,
+    input: &StaticTargetGroupInput,
+    targets: &[StaticTargetInput],
+) -> Result<Option<(StaticTargetGroupRecord, Vec<StaticTargetRecord>)>, AppError> {
+    let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    let result = sqlx::query(
+        r#"
+        UPDATE monitoring_static_target_group
+        SET name = $2,
+            slug = $3,
+            exporter_id = $4,
+            description = $5,
+            owner = $6,
+            scheme = $7,
+            default_port = $8,
+            metrics_path = $9,
+            job = $10,
+            labels = $11,
+            enabled = $12,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .bind(&input.name)
+    .bind(&input.slug)
+    .bind(input.exporter_id)
+    .bind(input.description.as_deref())
+    .bind(input.owner.as_deref())
+    .bind(&input.scheme)
+    .bind(input.default_port)
+    .bind(&input.metrics_path)
+    .bind(input.job.as_deref())
+    .bind(&input.labels)
+    .bind(input.enabled)
+    .execute(&mut *tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    if result.rows_affected() == 0 {
+        tx.rollback().await.map_err(classify_sqlx_error_owned)?;
+        return Ok(None);
+    }
+
+    sqlx::query("DELETE FROM monitoring_static_target WHERE group_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    insert_static_targets_tx(&mut tx, id, targets).await?;
+    tx.commit().await.map_err(classify_sqlx_error_owned)?;
+
+    fetch_static_target_group(pool, id).await
+}
+
+/// Delete a group; its targets are removed by the cascade. Returns `true` when
+/// a row was removed.
+pub(super) async fn delete_static_target_group(pool: &PgPool, id: Uuid) -> Result<bool, AppError> {
+    let result = sqlx::query("DELETE FROM monitoring_static_target_group WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+/// Every enabled group with its enabled targets, for the service-discovery
+/// renderer. Disabled groups and targets are excluded here only, never from the
+/// CRUD reads.
+pub(super) async fn list_static_target_groups_for_render(
+    pool: &PgPool,
+) -> Result<Vec<StaticTargetGroupRender>, AppError> {
+    let group_rows = sqlx::query(
+        r#"
+        SELECT
+            g.id,
+            g.slug,
+            g.scheme,
+            g.metrics_path,
+            g.job,
+            g.default_port,
+            g.labels,
+            e.labels AS exporter_labels,
+            e.default_job AS exporter_default_job
+        FROM monitoring_static_target_group g
+        JOIN monitoring_exporter e ON e.id = g.exporter_id
+        WHERE g.enabled
+        ORDER BY g.slug, g.id
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    if group_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut rendered = group_rows
+        .iter()
+        .map(|row| {
+            let id: Uuid = row.try_get("id").map_err(classify_sqlx_error_owned)?;
+            Ok((
+                id,
+                StaticTargetGroupRender {
+                    id: Some(id),
+                    slug: row.try_get("slug").map_err(classify_sqlx_error_owned)?,
+                    scheme: row.try_get("scheme").map_err(classify_sqlx_error_owned)?,
+                    metrics_path: row
+                        .try_get("metrics_path")
+                        .map_err(classify_sqlx_error_owned)?,
+                    job: row.try_get("job").ok(),
+                    default_port: row.try_get("default_port").ok(),
+                    labels: row
+                        .try_get("labels")
+                        .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+                    exporter_labels: row
+                        .try_get("exporter_labels")
+                        .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+                    exporter_default_job: row
+                        .try_get("exporter_default_job")
+                        .map_err(classify_sqlx_error_owned)?,
+                    targets: Vec::new(),
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+
+    let group_ids = rendered
+        .iter()
+        .map(|(group_id, _)| *group_id)
+        .collect::<Vec<_>>();
+    let target_rows = sqlx::query(
+        r#"
+        SELECT group_id, address, labels
+        FROM monitoring_static_target
+        WHERE enabled AND group_id = ANY($1::uuid[])
+        ORDER BY group_id, sort_order, address
+        "#,
+    )
+    .bind(group_ids.as_slice())
+    .fetch_all(pool)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    let mut targets_by_group: HashMap<Uuid, Vec<StaticTargetRender>> = HashMap::new();
+    for row in &target_rows {
+        let group_id: Uuid = row.try_get("group_id").map_err(classify_sqlx_error_owned)?;
+        targets_by_group
+            .entry(group_id)
+            .or_default()
+            .push(StaticTargetRender {
+                address: row.try_get("address").map_err(classify_sqlx_error_owned)?,
+                labels: row
+                    .try_get("labels")
+                    .unwrap_or_else(|_| Value::Object(serde_json::Map::new())),
+            });
+    }
+    for (group_id, group) in &mut rendered {
+        group.targets = targets_by_group.remove(group_id).unwrap_or_default();
+    }
+
+    Ok(rendered
+        .into_iter()
+        .map(|(_, group)| group)
+        .collect::<Vec<_>>())
 }

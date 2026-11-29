@@ -2246,29 +2246,40 @@ pub(super) fn optional_u64(arguments: &Value, key: &str) -> Result<Option<u64>, 
         )),
     }
 }
-pub(super) fn host_ssh_app_error(error: crate::errors::AppError) -> HostSshToolError {
+pub(super) fn host_ssh_app_error(
+    error: piping_inventory_domain::errors::AppError,
+) -> HostSshToolError {
     // The raw text classifies the failure server-side; it is never what the
     // client is told. `client_safe_message` applies the same redaction the REST
     // envelope does, so a `Database` failure reaches an MCP caller as "Database
     // error" instead of the sqlx text naming tables and constraints.
     let raw = error.to_string();
     let (code, category, retryable, retry_after_ms) = match &error {
-        crate::errors::AppError::Auth(_) => ("AUTHENTICATION_REQUIRED", "auth_failed", false, None),
-        crate::errors::AppError::Forbidden(_) => ("FORBIDDEN", "permission_denied", false, None),
-        crate::errors::AppError::NotFound(_) => ("NOT_FOUND", "not_found", false, None),
-        crate::errors::AppError::Validation(_)
-        | crate::errors::AppError::ValidationJson(_)
-        | crate::errors::AppError::ValidationUuid(_) => {
+        piping_inventory_domain::errors::AppError::Auth(_) => {
+            ("AUTHENTICATION_REQUIRED", "auth_failed", false, None)
+        }
+        piping_inventory_domain::errors::AppError::Forbidden(_) => {
+            ("FORBIDDEN", "permission_denied", false, None)
+        }
+        piping_inventory_domain::errors::AppError::NotFound(_) => {
+            ("NOT_FOUND", "not_found", false, None)
+        }
+        piping_inventory_domain::errors::AppError::Validation(_)
+        | piping_inventory_domain::errors::AppError::ValidationJson(_)
+        | piping_inventory_domain::errors::AppError::ValidationUuid(_) => {
             ("INVALID_ARGUMENTS", "invalid_arguments", false, None)
         }
-        crate::errors::AppError::Conflict(_) => ("CONFLICT", "conflict", false, None),
-        crate::errors::AppError::PayloadTooLarge(_) => {
+        piping_inventory_domain::errors::AppError::Conflict(_) => {
+            ("CONFLICT", "conflict", false, None)
+        }
+        piping_inventory_domain::errors::AppError::PayloadTooLarge(_) => {
             ("PAYLOAD_TOO_LARGE", "payload_too_large", false, None)
         }
-        crate::errors::AppError::TooManyRequests(_) => {
+        piping_inventory_domain::errors::AppError::TooManyRequests(_) => {
             ("TOO_MANY_REQUESTS", "rate_limited", true, Some(1_000))
         }
-        crate::errors::AppError::External(_) | crate::errors::AppError::ExternalSource(_) => {
+        piping_inventory_domain::errors::AppError::External(_)
+        | piping_inventory_domain::errors::AppError::ExternalSource(_) => {
             classify_ssh_external_error(raw.as_str())
         }
         _ => ("HOST_SSH_FAILED", "ssh_failed", false, None),

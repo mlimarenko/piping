@@ -18,7 +18,7 @@ import type { InventoryEntityKey, Resource } from "@/shared/api/types";
 import { ApiError } from "@/shared/api/client";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import { getTemplateVariableFields, isRequiredTemplateVariableWithoutDefault, parseTemplateObjectRows, TEMPLATE_REFERENCE_ENTITIES, type TemplateReferenceResource, templateVariablePresentation } from "./templateSchema";
 import { resourceRefDefaultFor, resolvedReferenceDefault } from "./templateReferenceDefaults";
 import TemplateRunDialogObjectFields from "./TemplateRunDialogObjectFields";
@@ -582,12 +582,17 @@ const TemplateRunDialog = ({ open, onOpenChange, template, onRun }: Props) => {
                 return variables.length ? <section key={group} className="flex flex-col gap-3" aria-label={t(`inventory.templates.run.${group}`)}>
                   <h3 className="text-sm font-semibold">{t(`inventory.templates.run.${group}`)}</h3>
                   {variables.map(({ variable, presentation }) => {
-                    return <div key={variable.key} id={`run-field-${variable.key}`} className="flex flex-col gap-1.5">
-                      <FieldLabel htmlFor={`${referenceByVariable.has(variable.key) ? "run-ref" : "run-var"}-${variable.key}`} required={variable.required}>{presentation.label}</FieldLabel>
+                    return <FormField
+                      key={variable.key}
+                      id={`run-field-${variable.key}`}
+                      label={presentation.label}
+                      htmlFor={`${referenceByVariable.has(variable.key) ? "run-ref" : "run-var"}-${variable.key}`}
+                      required={variable.required}
+                    >
                       {renderInput(variable)}
                       {presentation.help && <p id={`run-help-${variable.key}`} className="text-xs text-muted-foreground">{presentation.help}</p>}
                       {errors[variable.key] && <p id={`run-error-${variable.key}`} role="alert" className="text-xs text-status-negative">{errors[variable.key]}</p>}
-                    </div>;
+                    </FormField>;
                   })}
                 </section> : null;
               })}

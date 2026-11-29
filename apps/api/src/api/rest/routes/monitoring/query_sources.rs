@@ -17,17 +17,18 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::helpers::normalize_string;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::Action;
+use piping_inventory_domain::access_control::domain::Action;
 
-use crate::contexts::monitoring::application::{
+use piping_monitoring::application::{
     redacted_url, validate_monitoring_query_source_url,
 };
+use piping_monitoring::domain::source::validate_zabbix_source_options;
 
 // --- query sources ---------------------------------------------------------
 
@@ -141,6 +142,9 @@ pub(crate) fn validate_query_source(
         ));
     }
     let options = validate_json_object("options", payload.options)?;
+    if source_type == "zabbix" {
+        validate_zabbix_source_options(&options).map_err(AppError::Validation)?;
+    }
     // Create/update source shape check: keep the strict guard (literal
     // private-IP hosts stay rejected; hostnames that resolve privately are
     // permitted and trusted at fetch time via source provenance).
@@ -289,6 +293,21 @@ pub async fn update_query_source(
     {
         return handle_app_error(error);
     }
+    let existing = match repository::fetch_query_source_by_id(&state.db_pool, id).await {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            return handle_app_error(AppError::NotFound("Query source not found".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
+    // Changing the endpoint also redirects the separately bound provisioning
+    // writer; permission to edit a source must not disclose that credential.
+    if existing.source_type == "zabbix"
+        && let Err(error) =
+            super::provisioning::ensure_provisioning_writer_use(&state, &request_context, id).await
+    {
+        return handle_app_error(error);
+    }
 
     match repository::update_query_source(&state.db_pool, id, &input).await {
         Ok(Some(record)) => (StatusCode::OK, Json(query_source_item(record))).into_response(),
@@ -401,10 +420,13 @@ fn query_source_assignment_item(
     }
 }
 
-fn validate_query_source_assignment(
+async fn validate_query_source_assignment(
+    state: &AppState,
+    request_context: &RequestContext,
     payload: QuerySourceAssignmentRequest,
 ) -> Result<repository::QuerySourceAssignmentInput, AppError> {
     let scope_type = validate_monitoring_scope(&payload.scope_type, payload.scope_id)?;
+    validate_monitoring_scope_target(state, request_context, &scope_type, payload.scope_id).await?;
     let options = validate_json_object("options", payload.options)?;
     Ok(repository::QuerySourceAssignmentInput {
         query_source_id: payload.query_source_id,
@@ -491,7 +513,7 @@ pub async fn create_query_source_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_query_source_assignment(payload) {
+    let input = match validate_query_source_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -536,7 +558,7 @@ pub async fn update_query_source_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_query_source_assignment(payload) {
+    let input = match validate_query_source_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };

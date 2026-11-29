@@ -603,6 +603,7 @@ fn pinned_snapshot_client(
 ) -> Result<reqwest::Client, DriverError> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, addrs)
         .build()

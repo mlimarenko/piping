@@ -14,8 +14,10 @@ const catalog = vi.hoisted(() => ({
   bulkDataflows: vi.fn(),
 }));
 const api = vi.hoisted(() => ({ listAllResources: vi.fn() }));
+const customFieldsApi = vi.hoisted(() => ({ listContentTypes: vi.fn(), listCustomFields: vi.fn(), listChoiceSets: vi.fn() }));
 vi.mock("./dataflowCatalog-api", () => catalog);
 vi.mock("./api", () => api);
+vi.mock("./custom-fields-api", async original => ({ ...(await original()), ...customFieldsApi }));
 
 const application = { id: "app-1", name: "Payments", role_id: "role-1", description: "Card payments", comments: "note", owner_id: "owner-1", tenant_id: "tenant-1", tags: ["tag-1"] };
 const role = { id: "role-1", name: "Core", description: "", comments: "", owner_id: null };
@@ -37,9 +39,26 @@ beforeEach(() => {
   catalog.updateApplication.mockResolvedValue(application);
   catalog.createApplication.mockResolvedValue(application);
   api.listAllResources.mockResolvedValue([{ id: "owner-1", name: "Alice" }, { id: "tenant-1", name: "Acme" }, { id: "tag-1", name: "prod" }]);
+  customFieldsApi.listContentTypes.mockResolvedValue([]);
+  customFieldsApi.listCustomFields.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
+  customFieldsApi.listChoiceSets.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
 });
 
 describe("application editor", () => {
+  it("loads applicable application fields on create and submits their values", async () => {
+    customFieldsApi.listContentTypes.mockResolvedValue([{ id: "ct-app", token: "inventory.application", supported_for_custom_fields: true, capabilities: { custom_fields: true } }]);
+    customFieldsApi.listCustomFields.mockResolvedValue({ items: [{
+      id: "cf-1", name: "approval", label: "Approval", field_type: "text", required: true,
+      is_secret: false, ui_editable: "yes", ui_visible: "always", weight: 100, group_name: "", default_value: null,
+    }], total: 1, limit: 100, offset: 0 });
+    mount("/inventory/dataflows/applications/new");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Approval" }), { target: { value: "CAB-42" } });
+    expect(customFieldsApi.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 0, subject: JSON.stringify({ content_type: "inventory.application" }) });
+    fireEvent.change(screen.getByRole("textbox", { name: /^Application name/ }), { target: { value: "Billing" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(catalog.createApplication).toHaveBeenCalledWith(expect.objectContaining({ custom_field_data: { approval: "CAB-42" } })));
+  });
+
   it("loads an application and updates it with the catalog payload", async () => {
     mount("/inventory/dataflows/applications/app-1/edit");
     expect(await screen.findByRole("heading", { level: 1, name: "Application — Payments" })).toBeInTheDocument();

@@ -7,12 +7,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use piping_contracts::execution_image::{
+    ConfiguredImage, ImagePullPolicy, ImageSelector, ResolveImageRequest, ResolveImageResponse,
+    parse_image_reference,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -25,6 +29,9 @@ const OWNER: &str = "piping-ansible-runner";
 const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_OUTPUT_LIMIT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+const CA_LIMIT: u64 = 1024 * 1024;
+const CA_JOB_PATH: &str = "/job/controller/installation-ca.pem";
+pub(crate) const TRUST_ENV: [&str; 3] = ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO"];
 /// Fixed Docker container process limit. The Kubernetes adapter takes its
 /// ceiling from the trusted pool contract instead.
 const DOCKER_PIDS_LIMIT: u32 = 256;
@@ -46,6 +53,7 @@ pub(crate) struct SandboxConfig {
     pub task_label: Option<String>,
     /// Explicit operator-approved Docker network, or none for no network.
     pub network: Option<String>,
+    pub ca_bundle: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +66,7 @@ pub(crate) struct SandboxLimits {
 }
 
 // argv and env may contain private job data.
+#[derive(Clone)]
 pub(crate) struct SandboxSpec {
     pub dispatch_id: String,
     pub phase: String,
@@ -84,6 +93,18 @@ pub(crate) enum SandboxState {
 
 struct SandboxOutput {
     stdout: Vec<u8>,
+}
+
+struct DockerCommandOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    success: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DockerImageMetadata {
+    id: String,
+    repo_digests: Option<Vec<String>>,
 }
 
 pub(crate) struct SandboxFrame {
@@ -132,6 +153,8 @@ impl Drop for PrivateEnvFile {
 pub(crate) enum SandboxError {
     #[error("invalid sandbox configuration")]
     InvalidConfig,
+    #[error("installation CA bundle is not supported by the Kubernetes sandbox transport")]
+    KubernetesCaUnsupported,
     #[error("invalid sandbox specification")]
     InvalidSpec,
     #[error("sandbox runtime adapter is unavailable")]
@@ -181,12 +204,18 @@ impl SandboxConfig {
             network,
             installation_id,
             task_label,
+            ca_bundle: std::env::var_os("PIPING_SANDBOX_CA_BUNDLE").map(PathBuf::from),
         };
         config.validate()?;
         Ok(config)
     }
 
     fn validate(&self) -> Result<(), SandboxError> {
+        // The current Kubernetes Secret transport has a shared serialized-tree
+        // budget. No positive bundle size can guarantee room for every job.
+        if self.runtime == Runtime::Kubernetes && self.ca_bundle.is_some() {
+            return Err(SandboxError::KubernetesCaUnsupported);
+        }
         let metadata =
             std::fs::metadata(&self.runtime_dir).map_err(|_| SandboxError::InvalidConfig)?;
         if !valid_label(&self.installation_id, 24)
@@ -228,11 +257,103 @@ impl SandboxConfig {
 pub(crate) struct Sandbox {
     config: SandboxConfig,
     kubernetes: Option<crate::kubernetes::Kubernetes>,
+    ca_bundle: Option<Vec<u8>>,
+}
+
+fn read_ca_bundle(path: &Path, config: &SandboxConfig) -> Result<Vec<u8>, SandboxError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| SandboxError::InvalidConfig)?;
+    let resolved = std::fs::canonicalize(path).map_err(|_| SandboxError::InvalidConfig)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > CA_LIMIT
+        || resolved.starts_with(&config.workspace_root)
+        || resolved.starts_with(&config.runtime_dir)
+    {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| SandboxError::InvalidConfig)?
+        .take(CA_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SandboxError::InvalidConfig)?;
+    if bytes.len() as u64 > CA_LIMIT {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| SandboxError::InvalidConfig)?;
+    let mut rest = text.trim();
+    let mut count = 0;
+    while !rest.is_empty() {
+        rest = rest
+            .strip_prefix("-----BEGIN CERTIFICATE-----")
+            .ok_or(SandboxError::InvalidConfig)?;
+        let (body, after) = rest
+            .split_once("-----END CERTIFICATE-----")
+            .ok_or(SandboxError::InvalidConfig)?;
+        if body.is_empty()
+            || !body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=\r\n".contains(&b))
+        {
+            return Err(SandboxError::InvalidConfig);
+        }
+        count += 1;
+        rest = after.trim();
+    }
+    let certs =
+        reqwest::Certificate::from_pem_bundle(&bytes).map_err(|_| SandboxError::InvalidConfig)?;
+    if count == 0 || certs.len() != count {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let mut builder = reqwest::Client::builder();
+    for cert in certs {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().map_err(|_| SandboxError::InvalidConfig)?;
+    Ok(bytes)
+}
+
+fn project_ca(spec: &mut SandboxSpec, bundle: Option<&[u8]>) -> Result<(), SandboxError> {
+    if let Some(bundle) = bundle {
+        if TRUST_ENV.iter().any(|name| spec.env.contains_key(*name)) {
+            return Err(SandboxError::InvalidSpec);
+        }
+        let controller = spec.workspace.join("controller");
+        let metadata =
+            std::fs::symlink_metadata(&controller).map_err(|_| SandboxError::InvalidSpec)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(SandboxError::InvalidSpec);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(controller.join("installation-ca.pem"))
+            .map_err(|_| SandboxError::Runtime)?;
+        file.write_all(bundle).map_err(|_| SandboxError::Runtime)?;
+        for name in TRUST_ENV {
+            spec.env.insert(name.into(), CA_JOB_PATH.into());
+        }
+    }
+    Ok(())
 }
 
 impl Sandbox {
     pub(crate) fn new(config: SandboxConfig) -> Result<Self, SandboxError> {
         config.validate()?;
+        let ca_bundle = config
+            .ca_bundle
+            .as_deref()
+            .map(|path| read_ca_bundle(path, &config))
+            .transpose()?;
         let kubernetes = if config.runtime == Runtime::Kubernetes {
             Some(
                 crate::kubernetes::Kubernetes::from_env(&config.runtime_dir)
@@ -241,7 +362,11 @@ impl Sandbox {
         } else {
             None
         };
-        Ok(Self { config, kubernetes })
+        Ok(Self {
+            config,
+            kubernetes,
+            ca_bundle,
+        })
     }
 
     fn docker(&self) -> Result<(), SandboxError> {
@@ -251,8 +376,57 @@ impl Sandbox {
         }
     }
 
+    pub(crate) async fn resolve_image(
+        &self,
+        request: &ResolveImageRequest,
+    ) -> Result<ResolveImageResponse, SandboxError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let configured =
+            parse_image_reference(&request.image).map_err(|_| SandboxError::InvalidSpec)?;
+        if self.config.runtime == Runtime::Kubernetes {
+            return Err(SandboxError::Unavailable);
+        }
+        let reference = configured.reference();
+        if request.pull_policy == ImagePullPolicy::Always {
+            pull_image(&reference, deadline).await?;
+        }
+        let metadata = match inspect_image(&configured, deadline).await? {
+            Some(metadata) => metadata,
+            None if request.pull_policy == ImagePullPolicy::IfNotPresent => {
+                pull_image(&reference, deadline).await?;
+                inspect_image(&configured, deadline)
+                    .await?
+                    .ok_or(SandboxError::Runtime)?
+            }
+            None => return Err(SandboxError::Runtime),
+        };
+        let digest = matching_manifest_digest(&configured, &metadata)?;
+        let pinned = ConfiguredImage {
+            repository: configured.repository.clone(),
+            selector: ImageSelector::Digest(digest.clone()),
+        };
+        let pinned_metadata = inspect_image(&pinned, deadline)
+            .await?
+            .ok_or(SandboxError::Runtime)?;
+        if metadata.id.is_empty() || pinned_metadata.id != metadata.id {
+            return Err(SandboxError::Runtime);
+        }
+        let response = ResolveImageResponse {
+            requested_image: request.image.clone(),
+            image: configured.repository,
+            image_digest: digest,
+        };
+        response
+            .validate_for(request)
+            .map_err(|_| SandboxError::Runtime)?;
+        Ok(response)
+    }
+
     pub(crate) async fn create(&self, spec: &SandboxSpec) -> Result<SandboxHandle, SandboxError> {
         let workspace_name = self.validate(spec)?;
+        let mut projected = spec.clone();
+        project_ca(&mut projected, self.ca_bundle.as_deref())?;
+        let spec = &projected;
         if let Some(kubernetes) = &self.kubernetes {
             let id = kubernetes
                 .create(spec)
@@ -262,6 +436,15 @@ impl Sandbox {
                 id,
                 runtime: Runtime::Kubernetes,
             });
+        }
+        let configured =
+            parse_image_reference(&spec.image).map_err(|_| SandboxError::InvalidSpec)?;
+        let metadata = inspect_image(&configured, tokio::time::Instant::now() + CLI_TIMEOUT)
+            .await?
+            .ok_or(SandboxError::Runtime)?;
+        matching_manifest_digest(&configured, &metadata)?;
+        if metadata.id.is_empty() {
+            return Err(SandboxError::Runtime);
         }
         let name = format!(
             "piping-{}-{}-{}",
@@ -297,7 +480,12 @@ impl Sandbox {
         if write_result.is_err() {
             return Err(SandboxError::Runtime);
         }
-        let mut args: Vec<OsString> = vec!["create".into(), "--name".into(), name.clone().into()];
+        let mut args: Vec<OsString> = vec![
+            "create".into(),
+            "--pull=never".into(),
+            "--name".into(),
+            name.clone().into(),
+        ];
         for label in [
             format!("piping.owner={OWNER}"),
             format!("piping.installation={}", self.config.installation_id),
@@ -349,7 +537,7 @@ impl Sandbox {
             env_path.as_os_str().into(),
             "--entrypoint".into(),
             spec.argv[0].clone().into(),
-            spec.image.clone().into(),
+            metadata.id.clone().into(),
         ]);
         args.extend(spec.argv.iter().skip(1).map(OsString::from));
         // A read-only submount prevents a job from replacing its credential
@@ -390,6 +578,21 @@ impl Sandbox {
             id: id.to_owned(),
             runtime: Runtime::Docker,
         };
+        let verification = match self.inspect(&handle).await {
+            Ok(created)
+                if created.get("Image").and_then(Value::as_str) == Some(metadata.id.as_str()) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(SandboxError::Runtime),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = verification {
+            if self.terminate(&handle).await.is_err() {
+                tracing::error!("created sandbox failed verification and owned cleanup failed");
+            }
+            return Err(error);
+        }
         Ok(handle)
     }
 
@@ -989,6 +1192,20 @@ fn deadline(object: &Value) -> Result<u64, SandboxError> {
 }
 
 async fn docker_command(args: Vec<OsString>, limit: usize) -> Result<SandboxOutput, SandboxError> {
+    let output = docker_command_output(args, limit, CLI_TIMEOUT).await?;
+    if !output.success {
+        return Err(SandboxError::Runtime);
+    }
+    Ok(SandboxOutput {
+        stdout: output.stdout,
+    })
+}
+
+async fn docker_command_output(
+    args: Vec<OsString>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<DockerCommandOutput, SandboxError> {
     let mut command = Command::new("/usr/bin/docker");
     command
         .args(args)
@@ -1001,7 +1218,7 @@ async fn docker_command(args: Vec<OsString>, limit: usize) -> Result<SandboxOutp
     let mut child = command.spawn().map_err(|_| SandboxError::Runtime)?;
     let stdout = child.stdout.take().ok_or(SandboxError::Runtime)?;
     let stderr = child.stderr.take().ok_or(SandboxError::Runtime)?;
-    let result = tokio::time::timeout(CLI_TIMEOUT, async {
+    let result = tokio::time::timeout(timeout, async {
         let (a, b, status) = tokio::join!(
             read_bounded(stdout, limit),
             read_bounded(stderr, limit),
@@ -1013,14 +1230,106 @@ async fn docker_command(args: Vec<OsString>, limit: usize) -> Result<SandboxOutp
         if out_overflow || err_overflow || out.len().saturating_add(err.len()) > limit {
             return Err(SandboxError::OutputLimit);
         }
-        if !status.success() {
-            return Err(SandboxError::Runtime);
-        }
-        Ok(SandboxOutput { stdout: out })
+        Ok(DockerCommandOutput {
+            stdout: out,
+            stderr: err,
+            success: status.success(),
+        })
     })
-    .await
-    .map_err(|_| SandboxError::Timeout)?;
-    result
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) => {
+            child.kill().await.map_err(|_| SandboxError::Runtime)?;
+            Err(SandboxError::Timeout)
+        }
+    }
+}
+
+async fn pull_image(reference: &str, deadline: tokio::time::Instant) -> Result<(), SandboxError> {
+    let output = docker_command_output(
+        vec![
+            "image".into(),
+            "pull".into(),
+            "--quiet".into(),
+            reference.into(),
+        ],
+        CONTROL_OUTPUT_LIMIT,
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or(SandboxError::Timeout)?,
+    )
+    .await?;
+    if !output.success {
+        return Err(SandboxError::Runtime);
+    }
+    Ok(())
+}
+
+async fn inspect_image(
+    configured: &ConfiguredImage,
+    deadline: tokio::time::Instant,
+) -> Result<Option<DockerImageMetadata>, SandboxError> {
+    let output = docker_command_output(
+        vec![
+            "image".into(),
+            "inspect".into(),
+            "--format".into(),
+            "{\"id\":{{json .Id}},\"repo_digests\":{{json .RepoDigests}}}".into(),
+            configured.reference().into(),
+        ],
+        CONTROL_OUTPUT_LIMIT,
+        deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or(SandboxError::Timeout)?,
+    )
+    .await?;
+    if output.success {
+        return serde_json::from_slice(&output.stdout)
+            .map(Some)
+            .map_err(|_| SandboxError::Runtime);
+    }
+    // Docker shortens Docker Hub names in this native not-found diagnostic.
+    // Only that exact error class permits an if-not-present pull.
+    let missing = std::str::from_utf8(&output.stderr)
+        .ok()
+        .and_then(|text| {
+            text.trim()
+                .strip_prefix("Error response from daemon: No such image: ")
+        })
+        .and_then(|reference| parse_image_reference(reference).ok())
+        .is_some_and(|reference| reference == *configured);
+    if missing {
+        Ok(None)
+    } else {
+        Err(SandboxError::Runtime)
+    }
+}
+
+fn matching_manifest_digest(
+    configured: &ConfiguredImage,
+    metadata: &DockerImageMetadata,
+) -> Result<String, SandboxError> {
+    let mut matches = std::collections::BTreeSet::new();
+    for reference in metadata.repo_digests.as_deref().unwrap_or_default() {
+        let candidate = parse_image_reference(reference).map_err(|_| SandboxError::Runtime)?;
+        let ImageSelector::Digest(digest) = candidate.selector else {
+            return Err(SandboxError::Runtime);
+        };
+        if candidate.repository == configured.repository {
+            matches.insert(digest);
+        }
+    }
+    if matches.len() != 1 {
+        return Err(SandboxError::Runtime);
+    }
+    let digest = matches.into_iter().next().ok_or(SandboxError::Runtime)?;
+    if let ImageSelector::Digest(requested) = &configured.selector
+        && requested != &digest
+    {
+        return Err(SandboxError::Runtime);
+    }
+    Ok(digest)
 }
 
 async fn read_bounded(
@@ -1048,6 +1357,142 @@ async fn read_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installation_ca_runtime_transport_boundary() {
+        let (root, sandbox) = docker_fixture();
+        let certificate = include_bytes!("test-ca.pem");
+        let mut bundle = Vec::new();
+        while bundle.len() <= 700 * 1024 {
+            bundle.extend_from_slice(certificate);
+        }
+        assert!(bundle.len() <= CA_LIMIT as usize);
+        let path = root.path().join("public-ca.pem");
+        std::fs::write(&path, &bundle).expect("write public bundle");
+        let mut config = sandbox.config.clone();
+        config.ca_bundle = Some(path);
+        assert_eq!(
+            read_ca_bundle(config.ca_bundle.as_deref().expect("path"), &config)
+                .expect("valid public certificate bundle"),
+            bundle
+        );
+        assert!(
+            Sandbox::new(config.clone()).is_ok(),
+            "Docker accepts the bounded public bundle"
+        );
+        config.runtime = Runtime::Kubernetes;
+        assert!(matches!(
+            config.validate(),
+            Err(SandboxError::KubernetesCaUnsupported)
+        ));
+        config.ca_bundle = None;
+        assert!(
+            config.validate().is_ok(),
+            "Kubernetes without a bundle keeps system trust"
+        );
+    }
+
+    #[test]
+    fn installation_ca_projection_and_refusal() {
+        let (root, sandbox) = docker_fixture();
+        let controller = sandbox.config.workspace_root.join("job/controller");
+        std::fs::create_dir(&controller).expect("controller");
+        let mut spec = SandboxSpec {
+            dispatch_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            phase: "execute".into(),
+            image: format!("example/image@sha256:{}", "a".repeat(64)),
+            workspace: sandbox.config.workspace_root.join("job"),
+            argv: vec!["execute".into()],
+            env: BTreeMap::new(),
+            workdir: "/job".into(),
+            limits: SandboxLimits {
+                memory_bytes: 8 * 1024 * 1024,
+                pids: 8,
+                cpus_millis: 500,
+                timeout: Duration::from_secs(1),
+                output_bytes: 1024,
+            },
+        };
+        project_ca(&mut spec, None).expect("no configured bundle");
+        assert!(spec.env.is_empty());
+        assert!(!controller.join("installation-ca.pem").exists());
+        let bytes = b"public certificate bytes";
+        project_ca(&mut spec, Some(bytes)).expect("project");
+        assert_eq!(
+            std::fs::read(controller.join("installation-ca.pem")).expect("projected"),
+            bytes
+        );
+        assert_eq!(
+            std::fs::metadata(controller.join("installation-ca.pem"))
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        for name in TRUST_ENV {
+            assert_eq!(spec.env.get(name).map(String::as_str), Some(CA_JOB_PATH));
+        }
+        let input = root.path().join("bundle.pem");
+        std::fs::write(
+            &input,
+            b"-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
+        )
+        .expect("write");
+        assert!(read_ca_bundle(&input, &sandbox.config).is_err());
+        std::fs::write(
+            &input,
+            b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write");
+        assert!(read_ca_bundle(&input, &sandbox.config).is_err());
+    }
+
+    #[test]
+    fn image_tag_requires_one_manifest_from_the_requested_repository() {
+        let configured = parse_image_reference("registry.example/team/ee:release").unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let other = format!("sha256:{}", "b".repeat(64));
+        let mut metadata = DockerImageMetadata {
+            id: format!("sha256:{}", "c".repeat(64)),
+            repo_digests: Some(vec![
+                format!("registry.example/foreign/ee@{other}"),
+                format!("registry.example/team/ee@{digest}"),
+            ]),
+        };
+        assert_eq!(
+            matching_manifest_digest(&configured, &metadata).unwrap(),
+            digest
+        );
+        metadata
+            .repo_digests
+            .as_mut()
+            .unwrap()
+            .push(format!("registry.example/team/ee@{other}"));
+        assert!(matching_manifest_digest(&configured, &metadata).is_err());
+        metadata.repo_digests = Some(vec![format!("registry.example/foreign/ee@{digest}")]);
+        assert!(matching_manifest_digest(&configured, &metadata).is_err());
+        metadata.repo_digests = None;
+        assert!(matching_manifest_digest(&configured, &metadata).is_err());
+    }
+
+    #[test]
+    fn image_digest_selection_cannot_substitute_another_manifest_or_native_id() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let other = format!("sha256:{}", "b".repeat(64));
+        let configured = parse_image_reference(&format!("busybox@{digest}")).unwrap();
+        let mut metadata = DockerImageMetadata {
+            id: digest.clone(),
+            repo_digests: Some(vec![format!("busybox@{other}")]),
+        };
+        assert!(matching_manifest_digest(&configured, &metadata).is_err());
+        metadata
+            .repo_digests
+            .as_mut()
+            .unwrap()
+            .push(format!("busybox@{digest}"));
+        assert!(matching_manifest_digest(&configured, &metadata).is_err());
+    }
 
     #[test]
     fn rejects_unpinned_and_escaping_jobs() {
@@ -1116,6 +1561,7 @@ mod tests {
             installation_id: "test-installation".into(),
             task_label: None,
             network: None,
+            ca_bundle: None,
         })
         .expect("valid configuration");
         (root, sandbox)

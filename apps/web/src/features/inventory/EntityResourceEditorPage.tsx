@@ -12,6 +12,7 @@ import EntityFormBody from "@/shared/forms/EntityFormBody";
 import EntityCreateFormBody from "@/shared/forms/EntityCreateFormBody";
 import { buildCreateCustomFields } from "./components/custom-fields/entityCustomFieldDraft";
 import { customFieldValidationMessage } from "./components/custom-fields/customFieldErrors";
+import { customFieldSubject } from "./customFieldSubject";
 import {
   DEPTH_GUARD_THRESHOLD,
   useEntityCreateStack,
@@ -393,7 +394,7 @@ const EntityEditEditor = ({
       resource.primaryIp6Id = primaryIp6Id || undefined;
     }
     try {
-      if (cfEntityKind) resource.customFields = customFieldsHandle.current?.buildPayload();
+      if (cfEntityKind) resource.customFields = buildCreateCustomFields(customFieldsHandle.current);
       if (ccEntityKind) resource.localContextData = localContextHandle.current?.buildPayload();
     } catch (err) {
       if (err instanceof CustomFieldValidationError) {
@@ -523,6 +524,7 @@ const EntityEditEditor = ({
                 <EntityCustomFieldsSection
                   entityKind={cfEntityKind}
                   entityId={editing.id}
+                  subject={customFieldSubject(entity, draft)}
                   customFields={customFieldsMap}
                   onRegister={(handle) => { customFieldsHandle.current = handle; }}
                 />
@@ -637,12 +639,10 @@ const EntityResourceEditorPage = () => {
   );
 };
 
-/** Existing /edit bookmarks without write authority use the same saved read
- * body as /:id, never disabled authoring/custom-context widgets. */
+/** Read-only entity kinds have a detail surface but no writer route. */
 export default function EntityResourceRoute() {
   const { entity, id } = useParams();
-  const { can } = usePermissions();
-  if (id && (!can("UPDATE", "INVENTORY") || (isInventoryEntityKey(entity) && inventoryEntityIsReadOnly(entity)))) {
+  if (id && isInventoryEntityKey(entity) && inventoryEntityIsReadOnly(entity)) {
     return <InventoryResourceDetailPage />;
   }
   return <EntityResourceEditorPage />;

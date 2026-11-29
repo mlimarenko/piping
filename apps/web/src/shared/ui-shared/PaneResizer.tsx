@@ -23,7 +23,8 @@ const PaneResizer = ({ orientation, size, min = 120, max = 2000, onResize, class
   useEffect(() => () => resizeCleanup.current?.(), []);
 
   const onPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || event.isPrimary === false) return;
+    const isPrimary: unknown = event.isPrimary;
+    if (event.button !== 0 || isPrimary === false) return;
     resizeCleanup.current?.();
     resizeCleanup.current = beginPanelPointerResize(event, orientation === "vertical" ? "y" : "x", delta => {
       onResize(Math.max(min, Math.min(max, size + delta * (reverse ? -1 : 1))));

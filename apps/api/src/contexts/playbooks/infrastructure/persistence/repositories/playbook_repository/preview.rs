@@ -5,7 +5,7 @@ use crate::contexts::playbooks::domain::{
     PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview, PlaybookTargetSet,
     PlaybookTargetSetMode, PlaybookTargetSetPreview,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 /// Upper bound for an ad-hoc dynamic selector resolution. Larger requests must
@@ -53,6 +53,7 @@ pub(super) async fn preview_dynamic_target_set(
     let (items, total) = resolve_dynamic_target_rows(pool, &target_set.selector, limit).await?;
     Ok(PlaybookTargetSetPreview {
         target_set,
+        connection_readiness: None,
         truncated: total > limit,
         total,
         limit,
@@ -68,6 +69,7 @@ pub(super) async fn preview_target_selector(
     let (items, total) = resolve_dynamic_target_rows(pool, selector, limit).await?;
     Ok(PlaybookTargetSelectorPreview {
         items,
+        connection_readiness: None,
         total,
         limit,
         truncated: total > limit,
@@ -240,6 +242,7 @@ pub(super) async fn preview_static_target_set(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(PlaybookTargetSetPreview {
         target_set,
+        connection_readiness: None,
         truncated: total > limit,
         total,
         limit,

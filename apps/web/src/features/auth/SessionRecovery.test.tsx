@@ -102,5 +102,5 @@ it("checks the server at an unchanged absolute deadline without a refresh loop",
 });
 
 it.each(["https://attacker.example/", "//attacker.example/", "/\\attacker.example/", "/auth/login", "javascript:alert(1)", "/..//attacker", "/%2e%2e//attacker", "/a/..//b"])("rejects external or looping login return path %s", (path) => {
-  expect(safeLoginReturnTo(path)).toBe("/connections");
+  expect(safeLoginReturnTo(path)).toBe("/");
 });

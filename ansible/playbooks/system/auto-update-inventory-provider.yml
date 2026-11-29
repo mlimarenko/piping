@@ -1,0 +1,43 @@
+---
+- name: Verify the provider privilege decision
+  ansible.builtin.assert:
+    that:
+      - (ansible_become | bool) == ((piping_inventory_become | default(false)) and not piping_inventory_windows)
+    quiet: true
+  vars:
+    ansible_become: "{{ (piping_inventory_become | default(false)) and not piping_inventory_windows }}"
+
+- name: Collect the selected Linux provider
+  ansible.builtin.setup:
+    gather_subset: "{{ ['!all', '!min', piping_provider.linux] }}"
+    gather_timeout: "{{ piping_inventory_gather_timeout_effective }}"
+  become: "{{ piping_inventory_become | default(false) }}"
+  vars:
+    ansible_become: "{{ piping_inventory_become | default(false) }}"
+  register: piping_linux_provider_result
+  ignore_errors: true
+  when: not piping_inventory_windows
+
+- name: Collect the selected Windows provider
+  ansible.windows.setup:
+    gather_subset: "{{ ['!all', '!min', piping_provider.windows] }}"
+    gather_timeout: "{{ piping_inventory_gather_timeout_effective }}"
+  register: piping_windows_provider_result
+  vars:
+    ansible_become: false
+  ignore_errors: true
+  when: piping_inventory_windows
+
+- name: Retain the provider outcome without provider diagnostics
+  ansible.builtin.set_fact:
+    piping_inventory_provider_failed: >-
+      {{ piping_inventory_provider_failed | combine({piping_provider.name:
+           (piping_windows_provider_result is failed) if piping_inventory_windows
+           else (piping_linux_provider_result is failed)}) }}
+
+- name: Retain only this provider invocation's returned observations
+  ansible.builtin.include_tasks: auto-update-inventory-observations.yml
+  vars:
+    piping_provider_facts: >-
+      {{ (piping_windows_provider_result.ansible_facts | default({})) if piping_inventory_windows
+         else (piping_linux_provider_result.ansible_facts | default({})) }}

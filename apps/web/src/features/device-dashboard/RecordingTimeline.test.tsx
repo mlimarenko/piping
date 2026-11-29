@@ -73,9 +73,10 @@ describe("RecordingTimeline", () => {
 
     const { onSelectSpan } = renderTimeline();
 
-    const segment = await screen.findByTitle(
-      `${spanStart.toLocaleTimeString()} → ${spanEnd.toLocaleTimeString()}`,
-    );
+    const segment = await screen.findByRole("button", {
+      name: `${spanStart.toLocaleTimeString()} → ${spanEnd.toLocaleTimeString()}`,
+    });
+    expect(segment).not.toHaveAttribute("title");
     fireEvent.click(segment);
 
     expect(onSelectSpan).toHaveBeenCalledTimes(1);

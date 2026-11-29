@@ -448,7 +448,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![
                     ApiTokenScopeContext {
@@ -519,7 +519,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![
                     ApiTokenScopeContext {
@@ -566,7 +566,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![
                     ApiTokenScopeContext {
@@ -644,7 +644,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![
                     ApiTokenScopeContext {
@@ -788,8 +788,12 @@ mod tests {
         let raw = "relation \"license_seat_assignment\" violates constraint \"fk_user\"";
 
         for error in [
-            super::host_ssh_app_error(crate::errors::AppError::Database(raw.to_string())),
-            super::host_visual_app_error(crate::errors::AppError::Database(raw.to_string())),
+            super::host_ssh_app_error(piping_inventory_domain::errors::AppError::Database(
+                raw.to_string(),
+            )),
+            super::host_visual_app_error(piping_inventory_domain::errors::AppError::Database(
+                raw.to_string(),
+            )),
         ] {
             assert!(
                 !error.message.contains("license_seat_assignment")
@@ -810,7 +814,7 @@ mod tests {
 
     #[test]
     fn host_tool_errors_keep_external_failure_text() {
-        let error = super::host_ssh_app_error(crate::errors::AppError::External(
+        let error = super::host_ssh_app_error(piping_inventory_domain::errors::AppError::External(
             "ssh: connect to host 10.0.0.9 port 22: Connection refused".to_string(),
         ));
         assert!(

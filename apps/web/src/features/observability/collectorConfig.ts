@@ -21,7 +21,7 @@ export interface CollectorArtifact {
   fileName: string;
 }
 
-export type CollectorMode = "http_sd" | "direct";
+export type CollectorMode = "http_sd" | "direct" | "mtls_gateway" | "blackbox";
 
 const CONFIG_FILE_NAME = "piping-scrape-configs.yaml";
 const DEFAULT_SCRAPE_INTERVAL = "30s";
@@ -102,8 +102,8 @@ export function buildHttpSdConfig(
 /**
  * Static file for collectors that cannot reach the discovery endpoint.
  *
- * Targets are grouped by the scrape settings they share, so a blackbox probe
- * keeps its `/probe` path and `module` parameter instead of collapsing into a
+ * Targets are grouped by the scrape settings they share, so a probe exporter
+ * keeps its own path and `module` parameter instead of collapsing into a
  * node-exporter style scrape.
  */
 export function buildDirectConfig(
@@ -162,13 +162,88 @@ export function buildDirectConfig(
   return render(body, footer, subject);
 }
 
+/**
+ * Prometheus/vmagent configuration for a single mTLS exporter gateway job
+ * (`https://<host>:9440/<job>/metrics`) serving multiple exporters through
+ * `__metrics_path__` and `piping_job` relabeling. TLS credentials are always
+ * external file path references, never secret values (`PIP-259`).
+ */
+export function buildMtlsGatewayConfig(
+  collectorUrl: string,
+  subject: string | null = null,
+): CollectorArtifact {
+  const body = {
+    global: { scrape_interval: DEFAULT_SCRAPE_INTERVAL },
+    scrape_configs: [
+      {
+        job_name: "piping-mtls-gateway",
+        scheme: "https",
+        tls_config: {
+          ca_file: "/etc/prometheus/tls/ca.crt",
+          cert_file: "/etc/prometheus/tls/client.crt",
+          key_file: "/etc/prometheus/tls/client.key",
+        },
+        http_sd_configs: [{ url: collectorUrl }],
+        relabel_configs: [
+          { source_labels: ["piping_job"], regex: "(.+)", target_label: "job" },
+          {
+            source_labels: ["piping_job"],
+            regex: "(.+)",
+            target_label: "__metrics_path__",
+            replacement: "/$1/metrics",
+          },
+          { source_labels: ["piping_scheme"], regex: "(https?)", target_label: "__scheme__" },
+        ],
+      },
+    ],
+  };
+  const footer = [
+    "# Point ca_file/cert_file/key_file at collector-local files; never inline private keys.",
+    "# Add http_sd_configs[].authorization.credentials_file when SD requires a bearer token.",
+  ];
+  return render(body, footer, subject);
+}
+
+/**
+ * Prometheus/vmagent configuration for Blackbox Exporter probes fed by Piping
+ * HTTP SD: passes target via `__param_target` and module via `__param_module`
+ * (`PIP-259`).
+ */
+export function buildBlackboxConfig(
+  collectorUrl: string,
+  subject: string | null = null,
+): CollectorArtifact {
+  const body = {
+    global: { scrape_interval: DEFAULT_SCRAPE_INTERVAL },
+    scrape_configs: [
+      {
+        job_name: "piping-blackbox",
+        metrics_path: "/probe",
+        http_sd_configs: [{ url: collectorUrl }],
+        relabel_configs: [
+          { source_labels: ["__address__"], target_label: "__param_target" },
+          { source_labels: ["__param_target"], target_label: "instance" },
+          { source_labels: ["piping_blackbox_module"], regex: "(.+)", target_label: "__param_module" },
+          { source_labels: ["piping_job"], regex: "(.+)", target_label: "job" },
+          { target_label: "__address__", replacement: "blackbox-exporter:9115" },
+        ],
+      },
+    ],
+  };
+  const footer = [
+    "# Replace blackbox-exporter:9115 with your collector-reachable blackbox_exporter address.",
+  ];
+  return render(body, footer, subject);
+}
+
 export function buildCollectorArtifact(
   mode: CollectorMode,
   collectorUrl: string,
   targets: CollectorTarget[],
   subject: string | null = null,
 ): CollectorArtifact {
-  return mode === "http_sd"
-    ? buildHttpSdConfig(collectorUrl, subject)
-    : buildDirectConfig(targets, subject);
+  if (mode === "http_sd") return buildHttpSdConfig(collectorUrl, subject);
+  if (mode === "mtls_gateway") return buildMtlsGatewayConfig(collectorUrl, subject);
+  if (mode === "blackbox") return buildBlackboxConfig(collectorUrl, subject);
+  return buildDirectConfig(targets, subject);
 }

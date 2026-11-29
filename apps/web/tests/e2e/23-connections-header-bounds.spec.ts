@@ -8,7 +8,7 @@ test("desktop pane controls fit the supported 128px pane width", async ({ page }
   await page.addInitScript(() => {
     (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = [{
       sessionId: "header-proof-1", hostId: "header-proof-1", hostName: "Local terminal",
-      protocol: "ssh", websocketUrl: "ws://127.0.0.1:4277/header-proof/1", token: "fixture",
+      protocol: "ssh", websocketUrl: "ws://127.0.0.1:4277/header-proof/1",
     }];
   });
   await page.setViewportSize({ width: 1000, height: 700 });
@@ -53,17 +53,16 @@ test(`long target identity cannot starve ${view} inspector content in a short vi
     };
     // MSW installs its fetch interceptor during boot; preserve this fixture at
     // the API response boundary before and after that installation.
-    let current = wrap(window.fetch);
+    let current = wrap(window.fetch.bind(window));
     Object.defineProperty(window, "fetch", { configurable: true, get: () => current, set: value => { current = wrap(value); } });
   }, longName);
   await page.setViewportSize({ width: 390, height: 300 });
   await page.goto("/connections");
   if (view === "tree") {
-    await page.getByRole("button", { name: "Catalogue view and actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Tree", exact: true }).click();
+    await page.getByRole("button", { name: "Tree", exact: true }).click();
   }
-  await page.getByRole("button", { name: new RegExp(longName) }).first().click();
-  const inspector = page.getByRole("complementary", { name: /selected target details/i });
+  await page.getByRole("button", { name: new RegExp(longName) }).click();
+  const inspector = page.getByRole("dialog", { name: longName, exact: true });
   await expect(inspector).toBeVisible();
   const section = inspector.locator("section").first();
   const body = section.locator(":scope > .overflow-y-auto");

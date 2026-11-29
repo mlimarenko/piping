@@ -54,7 +54,6 @@ const sessions: LiveSession[] = [
     protocol: "vnc",
     status: "connected",
     websocketUrl: "/api/v1/ws/vnc/vnc-1",
-    token: "token",
     username: "alice",
   },
   {
@@ -64,7 +63,6 @@ const sessions: LiveSession[] = [
     protocol: "ssh",
     status: "connected",
     websocketUrl: "/api/v1/ws/ssh/ssh-1",
-    token: "token",
     username: "bob",
   },
   {
@@ -74,7 +72,6 @@ const sessions: LiveSession[] = [
     protocol: "ssh",
     status: "connected",
     websocketUrl: "/api/v1/ws/ssh/ssh-alice",
-    token: "token",
     username: "alice",
   },
   {
@@ -84,7 +81,6 @@ const sessions: LiveSession[] = [
     protocol: "ssh",
     status: "connected",
     websocketUrl: "/api/v1/ws/ssh/ssh-other",
-    token: "token",
   },
 ];
 

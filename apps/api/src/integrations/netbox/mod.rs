@@ -4,7 +4,10 @@ pub mod registry;
 pub mod repository;
 pub mod schema_provider;
 
-pub use client::{NetboxClient, NetboxObjectType};
+pub use client::{
+    NetboxClient, NetboxObjectType, NetboxPrecondition, NetboxPreconditionRefusal,
+    NetboxRequestError, NetboxResponse, NetboxValidator,
+};
 pub use registry::{
     FieldMeta, FilterParam, NetboxResourceDescriptor, NetboxResourceMeta, NetboxResourceRegistry,
 };

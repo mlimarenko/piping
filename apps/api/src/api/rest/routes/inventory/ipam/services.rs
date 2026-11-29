@@ -1,7 +1,11 @@
 //! Services REST routes — full CRUD + bulk (IPAM > Services).
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `ServiceRepository` on `AppState`.
+//! `ServiceRepository` on `AppState`. Reads apply the caller's typed
+//! `ipam.service` row predicate (no grant is a refusal, a hidden row is a
+//! missing row) and writes are decided by the canonical
+//! [`InventoryMutationAuthorizer`](piping_inventory_domain::inventory::application::InventoryMutationAuthorizer)
+//! inside the repository transaction.
 
 use axum::{
     Extension, Json,
@@ -12,60 +16,34 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::{ensure_access_with_resource, ensure_inventory_collection_access};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ObjectRef;
-use crate::contexts::inventory::domain::content_type::SERVICE_PARENT_OBJECT_TYPES;
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::service_repository::ServiceFilter;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::ObjectRef;
+use piping_inventory_domain::inventory::domain::content_type::{self, SERVICE_PARENT_OBJECT_TYPES};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::service_repository::{
+    SERVICE_CONTENT_TYPE, ServiceListParams, WrittenService,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkCreateResult, NewService, SERVICE_COLUMNS, ServiceRecord, ServiceRepository, UpdateService,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::association_access::{
-    ensure_association_target_access, resolve_association_refs,
-};
+use super::super::association_access::resolve_association_refs;
+use super::super::mutation_access::MutationAccess;
 use super::super::{
     InventoryListEnvelope, ObjectRefInput, parse_required_string, parse_uuid, resolve_object_type,
 };
-use crate::contexts::shared::request_context::RequestContext;
-
-async fn ensure_service_targets_access(
-    state: &AppState,
-    context: &RequestContext,
-    parent_type_id: Uuid,
-    parent_id: Uuid,
-    ipaddresses: &[Uuid],
-) -> Result<(), AppError> {
-    let parent = state
-        .repositories
-        .object_ref_resolver
-        .resolve_one(parent_type_id, parent_id)
-        .await?;
-    if parent.object_type == "ipam.fhrpgroup" {
-        ensure_association_target_access(
-            state,
-            context,
-            Action::Update,
-            &parent.object_type,
-            parent_id,
-        )
-        .await?;
-    }
-    for id in ipaddresses {
-        ensure_association_target_access(state, context, Action::Update, "ipam.ipaddress", *id)
-            .await?;
-    }
-    Ok(())
-}
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// Query parameters for service listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -153,7 +131,31 @@ fn map_service(record: ServiceRecord, parent_object: ObjectRef) -> ServiceRespon
     }
 }
 
-/// Resolve a single record into a response (get/create/update path).
+/// The facets a service's declared projection exposes, derived from the
+/// canonical content-type registry rather than restated here.
+fn declared_service_facets() -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(SERVICE_CONTENT_TYPE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed `Read × Inventory` row scope of one service read. No applicable
+/// read grant is refused like the native collections; a hidden row reads as
+/// missing.
+async fn service_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    match policy_context.compile(SERVICE_CONTENT_TYPE, &declared_service_facets())? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+    }
+}
+
+/// Resolve a single record into a response (read path).
 async fn map_one_service(
     state: &AppState,
     context: &RequestContext,
@@ -201,15 +203,16 @@ async fn map_services(
     Ok(responses)
 }
 
-async fn map_bulk_service_result(
+/// Render a mutation result: the stored record and the parent label the writer
+/// resolved with its own current authority.
+async fn map_written_service(
     state: &AppState,
-    context: &RequestContext,
-    result: BulkCreateResult<ServiceRecord>,
-) -> Result<BulkServiceResponse, AppError> {
-    Ok(BulkServiceResponse {
-        created: map_services(state, context, result.created).await?,
-        errors: result.errors,
-    })
+    written: WrittenService,
+) -> Result<ServiceResponse, AppError> {
+    let mut response = map_service(written.record, written.parent_object);
+    super::super::mask_inventory_projection_page(state, std::slice::from_mut(&mut response))
+        .await?;
+    Ok(response)
 }
 
 /// List services.
@@ -232,11 +235,10 @@ pub async fn list_services(
     Query(query): Query<ServiceListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match service_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -257,18 +259,18 @@ pub async fn list_services(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let filter = ServiceFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+    let params = ServiceListParams {
+        limit: query.limit,
+        offset: query.offset,
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         parent_object_id,
         owner_id,
         sort,
+        visibility: (!visibility.is_always()).then_some(&visibility),
     };
-    match state
-        .repositories
-        .services
-        .list(filter, query.limit, query.offset)
-        .await
-    {
+    match state.repositories.services.list(params).await {
         Ok((records, total)) => match map_services(&state, &request_context, records).await {
             Ok(items) => (
                 StatusCode::OK,
@@ -313,18 +315,12 @@ pub async fn get_service(
         Err(error) => return handle_app_error(error),
     };
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    match state.repositories.services.get_by_id(id).await {
+    let visibility = match service_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = (!visibility.is_always()).then_some(&visibility);
+    match state.repositories.services.get_by_id(id, visibility).await {
         Ok(Some(record)) => match map_one_service(&state, &request_context, record).await {
             Ok(body) => (StatusCode::OK, Json(body)).into_response(),
             Err(error) => handle_app_error(error),
@@ -354,11 +350,6 @@ pub async fn create_service(
     EnvelopeJson(payload): EnvelopeJson<ServiceCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -386,19 +377,14 @@ pub async fn create_service(
         owner_id: None,
     };
 
-    if let Err(error) = ensure_service_targets_access(
-        &state,
-        &request_context,
-        new_service.parent_object_type_id,
-        new_service.parent_object_id,
-        &new_service.ipaddresses,
-    )
-    .await
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .services
+        .create(&new_service, &mut access)
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.services.create(&new_service).await {
-        Ok(record) => match map_one_service(&state, &request_context, record).await {
+        Ok(written) => match map_written_service(&state, written).await {
             Ok(body) => (StatusCode::CREATED, Json(body)).into_response(),
             Err(error) => handle_app_error(error),
         },
@@ -435,17 +421,6 @@ pub async fn update_service(
         Err(error) => return handle_app_error(error),
     };
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let (parent_object_type_id, parent_object_id) = match payload.parent_object {
         Some(input) => {
@@ -464,31 +439,7 @@ pub async fn update_service(
         None => (None, None),
     };
 
-    let existing = match state.repositories.services.get_by_id(id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return handle_app_error(AppError::NotFound("Service not found".into())),
-        Err(error) => return handle_app_error(error),
-    };
-    let authorized_parent_object = (
-        parent_object_type_id.unwrap_or(existing.parent_object_type_id),
-        parent_object_id.unwrap_or(existing.parent_object_id),
-    );
-    let authorized_ipaddresses = payload.ipaddresses.clone().unwrap_or(existing.ipaddresses);
-    if let Err(error) = ensure_service_targets_access(
-        &state,
-        &request_context,
-        authorized_parent_object.0,
-        authorized_parent_object.1,
-        &authorized_ipaddresses,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-
     let changes = UpdateService {
-        authorized_parent_object,
-        authorized_ipaddresses,
         ipaddresses: payload.ipaddresses,
         name: payload.name,
         port_mappings: payload.port_mappings,
@@ -497,8 +448,14 @@ pub async fn update_service(
         description: payload.description,
     };
 
-    match state.repositories.services.update(id, &changes).await {
-        Ok(Some(record)) => match map_one_service(&state, &request_context, record).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .services
+        .update(id, &changes, &mut access)
+        .await
+    {
+        Ok(Some(written)) => match map_written_service(&state, written).await {
             Ok(body) => (StatusCode::OK, Json(body)).into_response(),
             Err(error) => handle_app_error(error),
         },
@@ -533,18 +490,8 @@ pub async fn delete_service(
         Err(error) => return handle_app_error(error),
     };
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    match state.repositories.services.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.services.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -570,11 +517,6 @@ pub async fn bulk_create_services(
     EnvelopeJson(payload): EnvelopeJson<ServiceBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -596,17 +538,6 @@ pub async fn bulk_create_services(
                 return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
             }
         };
-        if let Err(error) = ensure_service_targets_access(
-            &state,
-            &request_context,
-            parent_object_type_id,
-            p.parent_object.object_id,
-            &p.ipaddresses,
-        )
-        .await
-        {
-            return handle_app_error(error);
-        }
         items.push(NewService {
             ipaddresses: p.ipaddresses,
             id: Uuid::now_v7(),
@@ -619,11 +550,31 @@ pub async fn bulk_create_services(
         });
     }
 
-    match state.repositories.services.bulk_create(&items).await {
-        Ok(result) => match map_bulk_service_result(&state, &request_context, result).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .services
+        .bulk_create(&items, &mut access)
+        .await
+    {
+        Ok(result) => match map_bulk_service_result(&state, result).await {
             Ok(body) => (StatusCode::OK, Json(body)).into_response(),
             Err(error) => handle_app_error(error),
         },
         Err(error) => handle_app_error(error),
     }
+}
+
+async fn map_bulk_service_result(
+    state: &AppState,
+    result: BulkCreateResult<WrittenService>,
+) -> Result<BulkServiceResponse, AppError> {
+    let mut created = Vec::with_capacity(result.created.len());
+    for written in result.created {
+        created.push(map_written_service(state, written).await?);
+    }
+    Ok(BulkServiceResponse {
+        created,
+        errors: result.errors,
+    })
 }

@@ -100,7 +100,7 @@ export function TokenMenu({
           {t("inventory.templates.editor.insertToken")}
         </TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align="end" className="w-64 max-h-72 overflow-y-auto">
+      <DropdownMenuContent align="end" className="w-64">
         {variableTokens.length > 0 && (
           <>
             <DropdownMenuLabel className="text-xs uppercase tracking-wide text-muted-foreground">

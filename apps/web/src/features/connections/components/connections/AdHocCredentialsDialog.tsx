@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { AlertCircle, Loader2 } from "lucide-react";
@@ -6,12 +6,14 @@ import { AlertCircle, Loader2 } from "lucide-react";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
 } from "@/shared/ui-primitives/dialog";
 import { Button } from "@/shared/ui-primitives/button";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Input } from "@/shared/ui-primitives/input";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import SecretField from "@/shared/ui-shared/SecretField";
 import { cn } from "@/shared/lib/utils";
 import { me } from "@/features/auth/api";
@@ -46,6 +48,7 @@ export interface AdHocCredentialsContext {
     entryId: string;
     name: string;
     username?: string;
+    usernameOnly?: boolean;
   };
 }
 
@@ -82,7 +85,10 @@ interface FormState {
   makeDefault: boolean;
 }
 
-type FieldError = "password" | "privateKey";
+type FieldError = "username" | "password" | "privateKey";
+
+/** Compact dialog typography; the label row geometry itself comes from FormField. */
+const COMPACT_LABEL = "text-xs font-medium text-muted-foreground";
 
 /**
  * Validate the form against the backend credential contract for the protocol.
@@ -93,8 +99,13 @@ type FieldError = "password" | "privateKey";
 function validate(
   protocol: SessionLaunchProtocol,
   form: FormState,
+  usernameOnly = false,
 ): Partial<Record<FieldError, true>> {
   const errors: Partial<Record<FieldError, true>> = {};
+  if (usernameOnly) {
+    if (!form.username.trim()) errors.username = true;
+    return errors;
+  }
   if (protocol === "ssh") {
     if (form.sshMethod === "password" && !form.password.trim()) errors.password = true;
     if (form.sshMethod === "private_key" && !form.privateKey.trim()) errors.privateKey = true;
@@ -109,8 +120,10 @@ function validate(
 function buildCredentials(
   protocol: SessionLaunchProtocol,
   form: FormState,
+  usernameOnly = false,
 ): AdHocCredentials {
   const username = form.username.trim() || undefined;
+  if (usernameOnly) return { username };
   if (protocol === "ssh") {
     return form.sshMethod === "password"
       ? { username, password: form.password }
@@ -169,6 +182,7 @@ export const AdHocCredentialsForm = ({
   const { t } = useTranslation();
   const { protocol, account } = context;
   const protocolLabel = LAUNCH_PROTOCOL_LABEL[protocol];
+  const usernameId = useId();
 
   // Fetch the session user as username fallback (cache hit — no network round-trip
   // if the app shell already fetched it). Only used for the initial state below.
@@ -176,7 +190,7 @@ export const AdHocCredentialsForm = ({
 
   const [form, setForm] = useState<FormState>(() => ({
     // Priority: account carries a literal username → else current session user.
-    username: account.username ?? meQuery.data?.username ?? "",
+    username: account.username ?? (account.usernameOnly ? "" : meQuery.data?.username) ?? "",
     password: "",
     privateKey: "",
     sshMethod: "password",
@@ -186,7 +200,7 @@ export const AdHocCredentialsForm = ({
   const [submitting, setSubmitting] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
 
-  const errors = useMemo(() => validate(protocol, form), [protocol, form]);
+  const errors = useMemo(() => validate(protocol, form, account.usernameOnly), [protocol, form, account.usernameOnly]);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -194,7 +208,7 @@ export const AdHocCredentialsForm = ({
   };
 
   const handleSubmit = async () => {
-    const validationErrors = validate(protocol, form);
+    const validationErrors = validate(protocol, form, account.usernameOnly);
     if (Object.keys(validationErrors).length > 0) {
       setShowErrors(true);
       return;
@@ -208,8 +222,8 @@ export const AdHocCredentialsForm = ({
         entryId: account.entryId,
         // Use the (potentially overridden) username from the form for the tab title.
         username: form.username.trim() || account.username,
-        credentials: buildCredentials(protocol, form),
-        makeDefault: form.makeDefault,
+        credentials: buildCredentials(protocol, form, account.usernameOnly),
+        makeDefault: account.usernameOnly ? false : form.makeDefault,
       });
       onOpenChange(false);
     } catch (err) {
@@ -219,7 +233,7 @@ export const AdHocCredentialsForm = ({
   };
 
   const title =
-    protocol === "ssh"
+    account.usernameOnly ? t("connections.adHocCredentials.titleUsernameOnly") : protocol === "ssh"
       ? t("connections.adHocCredentials.titleFillInKey")
       : t("connections.adHocCredentials.titleFillIn");
 
@@ -227,7 +241,8 @@ export const AdHocCredentialsForm = ({
     <DialogContent
       onCloseAutoFocus={onCloseAutoFocus}
       className="max-w-md"
-      description={t("connections.adHocCredentials.subtitleFillIn")}
+      description={account.usernameOnly ? undefined : t("connections.adHocCredentials.subtitleFillIn")}
+      aria-describedby={account.usernameOnly ? "ssh-username-only-description" : undefined}
       onInteractOutside={(e) => {
         if (submitting) e.preventDefault();
       }}
@@ -242,6 +257,7 @@ export const AdHocCredentialsForm = ({
           </span>
           <span>{title}</span>
         </DialogTitle>
+        {account.usernameOnly && <DialogDescription id="ssh-username-only-description">{t("connections.adHocCredentials.subtitleUsernameOnly")}</DialogDescription>}
       </DialogHeader>
 
       {/* Context banner: host + account name. */}
@@ -273,99 +289,95 @@ export const AdHocCredentialsForm = ({
             current session user. The user may override it; the trimmed value is
             sent as credentials.username and merged by the backend. */}
         {(protocol === "ssh" || protocol === "rdp") && (
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              {t("connectionConfig.fields.username")}
-            </label>
+          <FormField
+            label={t("connectionConfig.fields.username")}
+            htmlFor={usernameId}
+            labelClassName={COMPACT_LABEL}
+            error={showErrors && errors.username ? t("connections.adHocCredentials.usernameRequired") : undefined}
+          >
             <Input
+              id={usernameId}
               value={form.username}
               onChange={(e) => update("username", e.target.value)}
-              placeholder={t("connectionConfig.fields.usernamePlaceholder")}
+              placeholder={t(account.usernameOnly ? "connections.adHocCredentials.usernameRequired" : "connectionConfig.fields.usernamePlaceholder")}
               autoComplete="username"
               className="h-8 text-sm"
             />
-          </div>
+          </FormField>
         )}
 
         {/* SSH method toggle (pill buttons). The account fixes the username but
             launch-options carries no auth-method signal, so the user picks
             whether they are providing a password or a private key. */}
-        {protocol === "ssh" && (
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              {t("connections.adHocCredentials.authMethod")}
-            </label>
-            <div className="grid grid-cols-2 gap-1">
-              {(["password", "private_key"] as const).map((method) => {
-                const active = form.sshMethod === method;
-                return (
-                  <button
-                    key={method}
-                    type="button"
-                    className={cn(
-                      "flex h-9 items-center justify-center rounded-md border px-1.5 text-sm font-semibold uppercase transition-colors",
-                      active
-                        ? "border-primary/50 bg-primary/15 text-primary"
-                        : "border-input/30 text-muted-foreground hover:border-input/60 hover:text-foreground",
-                    )}
-                    onClick={() => update("sshMethod", method)}
-                    aria-pressed={active}
-                  >
-                    {method === "password"
-                      ? t("connections.adHocCredentials.authPassword")
-                      : t("connections.adHocCredentials.authPrivateKey")}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+        {protocol === "ssh" && !account.usernameOnly && (
+          <FormField label={t("connections.adHocCredentials.authMethod")} labelClassName={COMPACT_LABEL}>
+            <FormFieldControl>
+              <div role="group" aria-label={t("connections.adHocCredentials.authMethod")} className="grid grid-cols-2 gap-1">
+                {(["password", "private_key"] as const).map((method) => {
+                  const active = form.sshMethod === method;
+                  return (
+                    <button
+                      key={method}
+                      type="button"
+                      className={cn(
+                        "flex h-9 items-center justify-center rounded-md border px-1.5 text-sm font-semibold uppercase transition-colors",
+                        active
+                          ? "border-primary/50 bg-primary/15 text-primary"
+                          : "border-input/30 text-muted-foreground hover:border-input/60 hover:text-foreground",
+                      )}
+                      onClick={() => update("sshMethod", method)}
+                      aria-pressed={active}
+                    >
+                      {method === "password"
+                        ? t("connections.adHocCredentials.authPassword")
+                        : t("connections.adHocCredentials.authPrivateKey")}
+                    </button>
+                  );
+                })}
+              </div>
+            </FormFieldControl>
+          </FormField>
         )}
 
         {/* Secret field: SSH password OR private key (per toggle); RDP/VNC
-            password. Errors render as a red border + inline hint below. */}
-        {protocol === "ssh" && form.sshMethod === "private_key" ? (
-          <div>
-            <SecretField
-              label={t("connectionConfig.fields.privateKey")}
-              value={form.privateKey || undefined}
-              multiline
-              canReveal
-              loading={false}
-              onChange={(next) => update("privateKey", next ?? "")}
-              placeholder={t("connectionConfig.fields.privateKeyPlaceholder")}
-            />
-            {showErrors && errors.privateKey && (
-              <p className="mt-1 text-xs text-destructive">
-                {t("connections.adHocCredentials.validation.privateKeyRequired")}
-              </p>
-            )}
-          </div>
+            password. */}
+        {!account.usernameOnly && (protocol === "ssh" && form.sshMethod === "private_key" ? (
+          <SecretField
+            label={t("connectionConfig.fields.privateKey")}
+            labelClassName={COMPACT_LABEL}
+            value={form.privateKey || undefined}
+            multiline
+            canReveal
+            loading={false}
+            onChange={(next) => update("privateKey", next ?? "")}
+            placeholder={t("connectionConfig.fields.privateKeyPlaceholder")}
+            error={showErrors && errors.privateKey
+              ? t("connections.adHocCredentials.validation.privateKeyRequired")
+              : undefined}
+          />
         ) : (
-          <div>
-            <SecretField
-              label={t("connectionConfig.fields.password")}
-              value={form.password || undefined}
-              canReveal
-              loading={false}
-              onChange={(next) => update("password", next ?? "")}
-              placeholder={t("connectionConfig.fields.passwordPlaceholder")}
-            />
-            {showErrors && errors.password && (
-              <p className="mt-1 text-xs text-destructive">
-                {t("connections.adHocCredentials.validation.passwordRequired")}
-              </p>
-            )}
-          </div>
-        )}
+          <SecretField
+            label={t("connectionConfig.fields.password")}
+            labelClassName={COMPACT_LABEL}
+            value={form.password || undefined}
+            canReveal
+            loading={false}
+            onChange={(next) => update("password", next ?? "")}
+            placeholder={t("connectionConfig.fields.passwordPlaceholder")}
+            error={showErrors && errors.password
+              ? t("connections.adHocCredentials.validation.passwordRequired")
+              : undefined}
+          />
+        ))}
 
         {/* Optional: save as the caller's per-protocol default. */}
-        <label className="flex items-center gap-2 pt-1 text-xs text-muted-foreground">
+        {!account.usernameOnly && <label className="flex items-center gap-2 pt-1 text-xs text-muted-foreground">
           <Checkbox
             checked={form.makeDefault}
             onCheckedChange={(checked) => update("makeDefault", checked === true)}
           />
           {t("connections.adHocCredentials.makeDefault", { protocol: protocolLabel })}
-        </label>
+        </label>}
       </div>
 
       {/* Footer actions. */}

@@ -6,11 +6,11 @@ mod inventory_fixtures;
 
 use std::sync::Arc;
 use std::time::Duration;
-use piping_backend::contexts::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{CustomFieldDefinitionRepository, SqlxCustomFieldDefinitionRepository};
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
-use piping_backend::contexts::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService};
-use piping_backend::contexts::secrets::domain::SecretBinding;
-use piping_backend::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{CustomFieldDefinitionRepository, SqlxCustomFieldDefinitionRepository};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
+use piping_inventory_domain::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService};
+use piping_inventory_domain::secrets::domain::SecretBinding;
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -242,7 +242,9 @@ async fn explicit_protection_and_rebind_competing_with_retirement_are_bounded() 
             assert!(secrets.get_variable_by_id(secret).await?.is_some());
             assert_eq!(secrets.list_bindings_for_secret(secret).await?.len(), 1);
         }
-        Err(piping_backend::errors::AppError::NotFound(_)) => absent(&pool, secret).await?,
+        Err(piping_inventory_domain::errors::AppError::NotFound(_)) => {
+            absent(&pool, secret).await?
+        }
         Err(error) => return Err(error.into()),
     }
 
@@ -328,7 +330,7 @@ async fn explicit_protection_and_rebind_competing_with_retirement_are_bounded() 
                 1
             );
         }
-        Err(piping_backend::errors::AppError::NotFound(_)) => {
+        Err(piping_inventory_domain::errors::AppError::NotFound(_)) => {
             absent(&pool, replacement).await?;
             assert_eq!(
                 secrets

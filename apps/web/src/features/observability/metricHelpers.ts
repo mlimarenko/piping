@@ -6,8 +6,30 @@ import type {
 
 type MetricSourceInfo = ServiceDiscoveryHostPreview["metric_sources"][number];
 
-export const metricKey = (metric: MonitoringMetricDescriptor) =>
-  `${metric.source_type ?? "prometheus"}:${metric.name}:${metric.query}`;
+interface MetricIdentity {
+  metric_query_id?: string | null;
+  source_type?: string | null;
+  query_type?: string | null;
+  value_type?: string | null;
+  name?: string | null;
+  query: string;
+}
+
+export function metricKey(metric: MetricIdentity): string {
+  if (metric.metric_query_id) return JSON.stringify(["metric", metric.metric_query_id]);
+  const provider = (metric.source_type ?? "prometheus").toLowerCase();
+  const source = isPrometheusCompatible(provider) ? "promql" : provider;
+  return JSON.stringify([
+    "expression", source, metric.query_type ?? (source === "zabbix" ? "zabbix_item_key" : "promql"),
+    metric.name ?? "", metric.query, metric.value_type ?? "auto",
+  ]);
+}
+
+export function metricRequestKey(metric: MetricIdentity): string {
+  return JSON.stringify([
+    metricKey(metric), metric.source_type, metric.query_type, metric.query, metric.value_type,
+  ]);
+}
 
 function isPrometheusCompatible(sourceType: string): boolean {
   return sourceType === "prometheus" || sourceType === "victoriametrics";
@@ -123,15 +145,19 @@ function formatPercent(value: number): string {
 }
 
 function formatDurationSeconds(value: number): string {
-  const totalSeconds = Math.max(0, Math.floor(value));
+  const absolute = Math.abs(value);
+  if (absolute > 0 && absolute < 0.001) return `${formatDecimal(value * 1_000_000)} µs`;
+  if (absolute > 0 && absolute < 1) return `${formatDecimal(value * 1000)} ms`;
+  if (absolute < 60) return `${formatDecimal(value)}s`;
+  const prefix = value < 0 ? "-" : "";
+  const totalSeconds = Math.floor(absolute);
   const days = Math.floor(totalSeconds / 86_400);
   const hours = Math.floor((totalSeconds % 86_400) / 3_600);
   const minutes = Math.floor((totalSeconds % 3_600) / 60);
   const seconds = totalSeconds % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
+  if (days > 0) return `${prefix}${days}d ${hours}h`;
+  if (hours > 0) return `${prefix}${hours}h ${minutes}m`;
+  return `${prefix}${minutes}m ${seconds}s`;
 }
 
 function valueTypeFromUnit(unit: string | null | undefined): string | null {
@@ -232,6 +258,114 @@ export function metricHasValue(item: LatestMetricItem | undefined): boolean {
   return raw !== undefined && raw !== null && raw !== "";
 }
 
+// Date, time and an explicit zone are all required: a bare date or a naive local
+// timestamp has no clock the UI may interpret, so it degrades to "unknown".
+const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+
+export type MetricFreshness = "fresh" | "stale" | "unknown" | "noData";
+
+function parseIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== "string" || !ISO_TIMESTAMP.test(value)) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Native observation time reported by the metric source, or `null` when the
+ * source has no measurement clock (Prometheus instant queries, missing or
+ * malformed metadata). Never derived from a provider payload or the fetch time.
+ */
+export function metricObservationTime(item: LatestMetricItem | undefined): number | null {
+  return item ? parseIsoTimestamp(item.observed_at) : null;
+}
+
+/** Source-owned expiry of the observation, or `null` when the source has no policy. */
+export function metricExpiryTime(item: LatestMetricItem | undefined): number | null {
+  return item ? parseIsoTimestamp(item.expires_at) : null;
+}
+
+/**
+ * Freshness is a property of the sample clock alone: it stays independent of the
+ * health/cache flags a caller passes alongside. Without a value the row is
+ * "noData" (a dash, never a numeric zero); without both native timestamps, or
+ * with a future observation or an expiry before the observation, it is
+ * "unknown" — the UI never promotes missing metadata to "fresh".
+ */
+export function metricFreshness(item: LatestMetricItem | undefined, now: number): MetricFreshness {
+  if (!metricHasValue(item)) return "noData";
+  const observed = metricObservationTime(item);
+  const expires = metricExpiryTime(item);
+  if (observed === null || expires === null) return "unknown";
+  if (observed > now || expires < observed) return "unknown";
+  return now >= expires ? "stale" : "fresh";
+}
+
+/**
+ * Append the newest sample of the current poll to the retained series.
+ *
+ * Each sample is stamped with the metric's own native observation clock, so a
+ * re-poll of an unchanged source value does not add a duplicate point at the new
+ * fetch time, and a metric without a native clock (Prometheus instant query)
+ * contributes no samples at all rather than plotting query time.
+ *
+ * The retained series only ever grows forward in source time: a late or repeated
+ * sample whose clock is not newer than the newest retained point is ignored, so
+ * the live sparkline cannot run backwards and an already-plotted clock keeps its
+ * first value. A poll that reports no value for a still-configured descriptor
+ * keeps its retained history, while descriptors that left the selection are
+ * pruned even when the poll returned nothing. The caller caps nothing itself and
+ * resets the whole store when the scope (host/selection) changes.
+ */
+const MAX_METRIC_SAMPLE_POINTS = 60;
+
+export function mergeMetricSampleSeries({
+  previous,
+  items,
+  metrics,
+  now,
+}: {
+  previous: Record<string, Array<{ timestamp: number; value: number }>>;
+  items: LatestMetricItem[];
+  metrics: MonitoringMetricDescriptor[];
+  now: number;
+}): Record<string, Array<{ timestamp: number; value: number }>> {
+  const itemsByMetric = new Map<string, LatestMetricItem>();
+  for (const item of items) itemsByMetric.set(metricKey(item), item);
+
+  const next = { ...previous };
+  const activeKeys = new Set<string>();
+  let changed = false;
+
+  for (const metric of metrics) {
+    const key = metricKey(metric);
+    activeKeys.add(key);
+    const item = itemsByMetric.get(key);
+    // A no-data poll leaves the retained history in place; only a real sample
+    // with a usable clock may extend it.
+    if (!item || !metricHasValue(item)) continue;
+    const numeric = parseMetricNumericValue(rawMetricValue(item));
+    const sampledAt = metricObservationTime(item);
+    if (numeric === null || sampledAt === null || sampledAt > now) continue;
+
+    const existing = next[key] ?? [];
+    const newest = existing.at(-1);
+    if (newest && sampledAt <= newest.timestamp) continue;
+    next[key] = [...existing, { timestamp: sampledAt, value: numeric }].slice(
+      -MAX_METRIC_SAMPLE_POINTS,
+    );
+    changed = true;
+  }
+
+  for (const key of Object.keys(next)) {
+    if (!activeKeys.has(key)) {
+      delete next[key];
+      changed = true;
+    }
+  }
+
+  return changed ? next : previous;
+}
+
 export function metricValueSummary(
   item: LatestMetricItem,
   metric?: Pick<MonitoringMetricDescriptor, "value_type" | "unit">,
@@ -251,7 +385,9 @@ export function metricValueSummary(
     case "bytes":
       return numeric === null ? unknownValueSummary(raw) : formatBytes(numeric);
     case "duration":
-      return numeric === null ? unknownValueSummary(raw) : formatDurationSeconds(numeric);
+      return numeric === null
+        ? unknownValueSummary(raw)
+        : formatDurationSeconds(valueTypeFromUnit(unit) === "milliseconds" ? numeric / 1000 : numeric);
     case "percent":
       return numeric === null ? unknownValueSummary(raw) : formatPercent(numeric);
     case "state":

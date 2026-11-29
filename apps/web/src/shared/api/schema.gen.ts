@@ -21,6 +21,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/account/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List durable in-app notifications for the authenticated user (gated by current Read policy). */
+        get: operations["list_my_notifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/notifications/read-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark all notifications for the authenticated user as read. */
+        post: operations["mark_all_notifications_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/notifications/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark one notification as read. */
+        post: operations["mark_notification_read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the authenticated user's object subscriptions. */
+        get: operations["list_my_subscriptions"];
+        put?: never;
+        /** Follow an inventory object to receive durable in-app notifications. */
+        post: operations["create_my_subscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/account/subscriptions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unfollow an inventory object. */
+        delete: operations["delete_my_subscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/access-control/access-evaluations": {
         parameters: {
             query?: never;
@@ -673,6 +759,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/audit/actors": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search the actor identities recorded on the audit rows this caller may read.
+         *     Options come only from those rows; this is not a user directory and needs no
+         *     separate directory read. A principal whose every visible event points at a
+         *     hidden target is not suggested, and a recorded principal without a
+         *     recoverable name falls back to its identifier instead of inventing one.
+         */
+        get: operations["list_audit_actors"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/event-types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the event types recorded on the audit rows this caller may read. This is
+         *     the action filter's own catalog, taken from the same visible set as the page
+         *     and its total rather than a client-side list of current event names.
+         */
+        get: operations["list_audit_event_types"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audit/events": {
         parameters: {
             query?: never;
@@ -680,7 +810,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List audit events. Free-text search includes validated recorded display labels, not arbitrary metadata. */
+        /**
+         * List audit events. Free-text search includes validated recorded display labels, not arbitrary metadata.
+         *     Events whose recorded inventory target this caller may not read are excluded from the page, its total,
+         *     its search matches and the target lookup; a direct read of one answers 404.
+         */
         get: operations["list_audit_events"];
         put?: never;
         post?: never;
@@ -697,7 +831,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Read one event, authorized against its own ID before lookup. */
+        /**
+         * Read one event, authorized against its own ID before lookup. An event whose
+         *     recorded inventory target this caller may not read is reported as missing.
+         */
         get: operations["get_audit_event"];
         put?: never;
         post?: never;
@@ -714,7 +851,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Search recorded targets by identity and display name. */
+        /**
+         * Search recorded targets by identity and display name. Targets outside the
+         *     caller's inventory scope are not suggested.
+         */
         get: operations["list_audit_targets"];
         put?: never;
         post?: never;
@@ -734,7 +874,15 @@ export interface paths {
         /** Begin OIDC login by redirecting to the provider. */
         get: operations["oidc_login_handler"];
         put?: never;
-        /** Log in with username and password and open a session. */
+        /**
+         * Log in with username and password and open a session.
+         * @description The endpoint is bounded in two independent ways. The route accepts a small
+         *     request body only, so an oversized payload is rejected while the JSON body is
+         *     buffered — before any password hash or audit write. Every attempt that does
+         *     reach the handler is counted by [`login_throttle`] before the password is
+         *     verified, so guesses against one account, one client and the whole endpoint
+         *     are bounded; an exhausted bucket answers `429` without touching a credential.
+         */
         post: operations["login_handler"];
         delete?: never;
         options?: never;
@@ -1144,6 +1292,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/config-context-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List config context profiles. */
+        get: operations["list_config_context_profiles"];
+        put?: never;
+        /** Create a config context profile using the shared offline JSON Schema compiler. */
+        post: operations["create_config_context_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/config-context-profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one config context profile. */
+        get: operations["get_config_context_profile"];
+        put?: never;
+        post?: never;
+        /** Delete a config context profile (bound contexts have `profile_id` set to NULL). */
+        delete: operations["delete_config_context_profile"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a config context profile with optional CAS `expected_revision` and
+         *     preflight validation against all referencing `config_context` rows (no auto-rewrite).
+         */
+        patch: operations["update_config_context_profile"];
+        trace?: never;
+    };
     "/api/v1/config-contexts": {
         parameters: {
             query?: never;
@@ -1179,6 +1367,63 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/config-templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List config templates. */
+        get: operations["list_config_templates"];
+        put?: never;
+        /** Create a config template after syntax validation via the shared bounded renderer. */
+        post: operations["create_config_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/config-templates/render-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview rendering a template with sample JSON context via the shared bounded renderer. */
+        post: operations["preview_config_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/config-templates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one config template. */
+        get: operations["get_config_template"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete a config template. Rejects deletion with 409 Conflict if still referenced
+         *     by any device, device role, platform, or virtual machine (`PIP-373`).
+         */
+        delete: operations["delete_config_template"];
+        options?: never;
+        head?: never;
+        /** Update a config template with optional CAS `expected_revision` and syntax validation. */
+        patch: operations["update_config_template"];
         trace?: never;
     };
     "/api/v1/connection-config/assignments": {
@@ -1309,6 +1554,23 @@ export interface paths {
          *     `get_connconf_record`, which never carries secrets.
          */
         get: operations["reveal_connconf_record_credentials"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connection-config/ssh-options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the catalog of supported OpenSSH options. */
+        get: operations["get_connconf_ssh_options_catalog"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1552,6 +1814,22 @@ export interface paths {
         get: operations["get_connection_session_health"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/connections/sessions/{id}/port-forward-ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["create_ticket"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1914,6 +2192,198 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/event-outbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect recent transactional outbox events. */
+        get: operations["list_event_outbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List event rules. */
+        get: operations["list_event_rules"];
+        put?: never;
+        /** Create an event rule after fail-closed condition validation. */
+        post: operations["create_event_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List event rule action deliveries (webhook & restricted native job runs). */
+        get: operations["list_event_deliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/deliveries/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a queued delivery before execution. */
+        post: operations["cancel_event_delivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/deliveries/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Retry an eligible failed delivery. Native jobs must have attempts remaining. */
+        post: operations["retry_event_delivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dry-run event rule conditions against a safe sample payload without executing any action. */
+        post: operations["dry_run_event_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an event rule. */
+        delete: operations["delete_event_rule"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/event-rules/{id}/native-job": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Reauthorize a native job rule for future events, or deactivate it. */
+        patch: operations["configure_native_job_rule"];
+        trace?: never;
+    };
+    "/api/v1/export-templates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List export templates. */
+        get: operations["list_export_templates"];
+        put?: never;
+        /** Create an export template validated by the shared bounded renderer. */
+        post: operations["create_export_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/export-templates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an export template. */
+        delete: operations["delete_export_template"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/export-templates/{id}/render": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Render an export template over a caller-supplied selection of items with
+         *     deterministic bytes, SHA-256 digest, safe attachment filename, and output policy.
+         */
+        post: operations["render_export_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/instance/branding": {
         parameters: {
             query?: never;
@@ -1925,6 +2395,23 @@ export interface paths {
         get: operations["get_instance_branding"];
         /** Update the instance branding. */
         put: operations["update_instance_branding"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List object change diffs and manual journal entries for one inventory object. */
+        get: operations["get_object_activity"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -2205,6 +2692,142 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inventory/bgp-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List inventory BGP sessions. */
+        get: operations["list_inventory_bgp_sessions"];
+        put?: never;
+        /** Create an inventory BGP session (static or listen_prefix). */
+        post: operations["create_inventory_bgp_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bgp-sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one inventory BGP session. */
+        get: operations["get_inventory_bgp_session"];
+        /** Update an inventory BGP session (including atomic static <-> listen_prefix transitions). */
+        put: operations["update_inventory_bgp_session"];
+        post?: never;
+        /** Delete an inventory BGP session. */
+        delete: operations["delete_inventory_bgp_session"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bookmarks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List private inventory bookmarks for the authenticated user. */
+        get: operations["list_inventory_bookmarks"];
+        /** Idempotently add or update a private inventory object bookmark. */
+        put: operations["upsert_inventory_bookmark"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bookmarks/{object_type}/{object_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Idempotently remove a private inventory object bookmark. */
+        delete: operations["delete_inventory_bookmark"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bulk-mutations/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_bulk_capabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bulk-mutations/operations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_bulk_operation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bulk-mutations/operations/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancel_bulk_operation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/bulk-mutations/patch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["execute_typed_bulk_patch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/inventory/cable-bundles": {
         parameters: {
             query?: never;
@@ -2459,7 +3082,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create circuit terminations. */
+        /**
+         * Bulk-create circuit terminations.
+         * @description The batch keeps its existing per-item contract: each row is created by the
+         *     same transactional writer, a rejected row is reported at its one-based index,
+         *     the accepted siblings persist, and the response is `200` with both lists.
+         */
         post: operations["bulk_create_inventory_circuit_terminations"];
         delete?: never;
         options?: never;
@@ -2601,10 +3229,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List cluster groups. */
+        /** List cluster types. */
         get: operations["list_cluster_groups"];
         put?: never;
-        /** Create a cluster group. */
+        /** Create a cluster type. */
         post: operations["create_cluster_group"];
         delete?: never;
         options?: never;
@@ -2621,7 +3249,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create cluster groups. */
+        /** Bulk-create cluster types. */
         post: operations["bulk_create_cluster_groups"];
         delete?: never;
         options?: never;
@@ -2636,12 +3264,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get a cluster group. */
+        /** Get a cluster type. */
         get: operations["get_cluster_group"];
-        /** Update a cluster group. */
+        /** Update a cluster type. */
         put: operations["update_cluster_group"];
         post?: never;
-        /** Delete a cluster group. */
+        /** Delete a cluster type. */
         delete: operations["delete_cluster_group"];
         options?: never;
         head?: never;
@@ -3375,6 +4003,148 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inventory/custom-links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List inventory custom link definitions. */
+        get: operations["list_custom_links"];
+        put?: never;
+        /** Create a custom link definition. */
+        post: operations["create_custom_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/custom-links/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview rendering of a custom link without saving or fetching externally. */
+        post: operations["preview_custom_link"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/custom-links/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update a custom link definition. */
+        put: operations["update_custom_link"];
+        post?: never;
+        /** Delete a custom link definition. */
+        delete: operations["delete_custom_link"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/data-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List inventory data sources. */
+        get: operations["list_data_sources"];
+        put?: never;
+        /** Create an inventory data source (HTTPS or Git HTTPS) with SSRF/credential checks. */
+        post: operations["create_data_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/data-sources/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete an inventory data source. */
+        delete: operations["delete_data_source"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/data-sources/{id}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List immutable revisions for one data source. */
+        get: operations["list_data_source_revisions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/data-sources/{id}/revisions/{rev_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a staged revision; returns 409 Conflict if already promoted (`PIP-379`). */
+        post: operations["cancel_data_source_revision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/data-sources/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Validate and atomically promote an immutable file snapshot for a data source.
+         *     Failed validation records the failed attempt WITHOUT altering `active_revision_id`.
+         */
+        post: operations["sync_data_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/inventory/dataflow-groups": {
         parameters: {
             query?: never;
@@ -3765,6 +4535,216 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inventory/devices/{id}/rendered-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Render effective configuration for a Device (`direct > role > platform`). */
+        get: operations["render_device_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Deterministic permission-aware DNS model export (`PIP-442`). */
+        get: operations["export_dns_model"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/import/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply a preflighted DNS model import atomically with digest drift guard (`PIP-441`). */
+        post: operations["apply_dns_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/import/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preflight DNS model import with zero writes (`PIP-441`). */
+        post: operations["preview_dns_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/plan/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply a verified forward/reverse DNS plan atomically with drift guard (`PIP-440`). */
+        post: operations["apply_dns_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/plan/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview forward/reverse DNS plan (A/AAAA + PTR) with zero writes (`PIP-440`). */
+        post: operations["preview_dns_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/records": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List DNS records. */
+        get: operations["list_dns_records"];
+        put?: never;
+        /**
+         * Create a DNS record (A, AAAA, CNAME, PTR) enforcing zone membership,
+         *     RR-type family validation, TTL bounds, and CNAME exclusivity (`PIP-437`).
+         */
+        post: operations["create_dns_record"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/records/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a DNS record. */
+        delete: operations["delete_dns_record"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/views": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List DNS views. */
+        get: operations["list_dns_views"];
+        put?: never;
+        /** Create a DNS view. */
+        post: operations["create_dns_view"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/views/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a DNS view (fails with 409 Conflict if zones exist in this view). */
+        delete: operations["delete_dns_view"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/zones": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List DNS zones. */
+        get: operations["list_dns_zones"];
+        put?: never;
+        /** Create a DNS zone inside a view (same zone name allowed across distinct views). */
+        post: operations["create_dns_zone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/dns/zones/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a DNS zone. Rejects nonempty zone deletion with 409 Conflict (`PIP-438`). */
+        delete: operations["delete_dns_zone"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/inventory/fhrp-group-assignments": {
         parameters: {
             query?: never;
@@ -4066,6 +5046,86 @@ export interface paths {
         post?: never;
         /** Delete an IKE proposal. */
         delete: operations["delete_inventory_ike_proposal"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/imports/plans/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_import_plan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/imports/plans/{id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["apply_import_plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/imports/preflight": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preflight_inventory_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/imports/receipts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_import_receipt"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/imports/receipts/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cancel_import_receipt"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4604,6 +5664,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inventory/journal-entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a manual journal entry on an inventory object. */
+        post: operations["create_journal_entry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/journal-entries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a journal entry (only the author may delete their own entry). */
+        delete: operations["delete_journal_entry"];
+        options?: never;
+        head?: never;
+        /**
+         * Update an existing journal entry. Editing another author's entry is forbidden;
+         *     prior comments are preserved in `edit_history`.
+         */
+        patch: operations["update_journal_entry"];
+        trace?: never;
+    };
     "/api/v1/inventory/l2vpn-terminations": {
         parameters: {
             query?: never;
@@ -4717,6 +5815,22 @@ export interface paths {
         post?: never;
         /** Delete the current user's saved layout. */
         delete: operations["delete_user_layout"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/list-fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_inventory_fields"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -5722,7 +6836,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create provider accounts. */
+        /**
+         * Bulk-create provider accounts.
+         * @description The batch is not atomic: every item runs the canonical writer in its own
+         *     transaction with its own authority decision and reference check, so an
+         *     authorized sibling keeps its row while a denied, conflicting or invalid item
+         *     reports its own indexed outcome.
+         */
         post: operations["bulk_create_inventory_provider_accounts"];
         delete?: never;
         options?: never;
@@ -5776,7 +6896,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create provider networks. */
+        /**
+         * Bulk-create provider networks.
+         * @description Every candidate and its attached provider is decided before the first insert,
+         *     so an authority refusal rolls the whole batch back; a row conflict stays a
+         *     per-item error that reports its own outcome while its siblings persist.
+         */
         post: operations["bulk_create_provider_networks"];
         delete?: never;
         options?: never;
@@ -5810,10 +6935,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List sync providers. */
+        /** List circuit providers. */
         get: operations["list_inventory_providers"];
         put?: never;
-        /** Create a sync provider. */
+        /** Create a circuit provider. */
         post: operations["create_inventory_provider"];
         delete?: never;
         options?: never;
@@ -5830,7 +6955,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create providers. */
+        /**
+         * Bulk-create circuit providers.
+         * @description The batch is not atomic: every item runs the canonical writer in its own
+         *     transaction, so an authorized sibling keeps its row while a denied,
+         *     conflicting or invalid item reports its own outcome.
+         */
         post: operations["bulk_create_inventory_providers"];
         delete?: never;
         options?: never;
@@ -5845,12 +6975,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get a sync provider. */
+        /** Get a circuit provider. */
         get: operations["get_inventory_provider"];
-        /** Update a sync provider. */
+        /** Update a circuit provider. */
         put: operations["update_inventory_provider"];
         post?: never;
-        /** Delete a sync provider. */
+        /** Delete a circuit provider. */
         delete: operations["delete_inventory_provider"];
         options?: never;
         head?: never;
@@ -6278,6 +7408,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/inventory/responsibility": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get owner/owner-group and contact assignments for one inventory object. */
+        get: operations["get_object_responsibility"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/responsibility/contacts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Assign a contact (with role & priority) to any supported inventory object,
+         *     preventing duplicate `(object_type_id, object_id, contact_id, role_id)`.
+         */
+        post: operations["add_object_contact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/responsibility/contacts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a contact assignment. */
+        delete: operations["delete_object_contact"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/responsibility/owner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Set or clear `owner_id` on any inventory object whose table supports ownership. */
+        patch: operations["set_object_owner"];
+        trace?: never;
+    };
     "/api/v1/inventory/rirs": {
         parameters: {
             query?: never;
@@ -6381,6 +7582,60 @@ export interface paths {
         post?: never;
         /** Delete a route target. */
         delete: operations["delete_route_target"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/saved-filters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List saved filters visible to the authenticated user (own private + shared). */
+        get: operations["list_saved_filters"];
+        put?: never;
+        /** Create a private or shared saved filter. */
+        post: operations["create_saved_filter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/saved-filters/validate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate a saved-filter query AST draft without persisting it. */
+        post: operations["validate_saved_filter"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/saved-filters/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one saved filter by id (returns 404 for foreign private filters). */
+        get: operations["get_saved_filter"];
+        /** Update an existing saved filter (owner or admin for shared). */
+        put: operations["update_saved_filter"];
+        post?: never;
+        /** Delete a saved filter (owner or admin for shared). */
+        delete: operations["delete_saved_filter"];
         options?: never;
         head?: never;
         patch?: never;
@@ -6543,6 +7798,38 @@ export interface paths {
         post?: never;
         /** Delete a site group. */
         delete: operations["delete_site_group"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/site_types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_site_types"];
+        put?: never;
+        post: operations["create_site_type"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/inventory/site_types/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_site_type"];
+        put: operations["update_site_type"];
+        post?: never;
+        delete: operations["delete_site_type"];
         options?: never;
         head?: never;
         patch?: never;
@@ -7231,7 +8518,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Bulk-create virtual circuits. */
+        /**
+         * Bulk-create virtual circuits.
+         * @description The batch is not atomic: every item runs the canonical writer in its own
+         *     transaction with its own authority decision and reference checks, so an
+         *     authorized sibling keeps its row while a denied, conflicting or invalid item
+         *     reports its own indexed outcome.
+         */
         post: operations["bulk_create_inventory_virtual_circuits"];
         delete?: never;
         options?: never;
@@ -7419,6 +8712,23 @@ export interface paths {
         head?: never;
         /** Update a virtual machine type's fields. */
         patch: operations["patch_inventory_virtual_machine_type"];
+        trace?: never;
+    };
+    "/api/v1/inventory/virtual-machines/{id}/rendered-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Render effective configuration for a Virtual Machine (`direct > role > platform`). */
+        get: operations["render_vm_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/inventory/virtual_machines": {
@@ -8026,6 +9336,60 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/monitoring/access-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List monitoring access profiles. */
+        get: operations["list_monitoring_access_profiles"];
+        put?: never;
+        /** Create a monitoring access profile. */
+        post: operations["create_monitoring_access_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/access-profiles/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview the resolved scrape URL and collector scrape_configs YAML for a draft access profile. */
+        post: operations["preview_monitoring_access_profile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/access-profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one monitoring access profile. */
+        get: operations["get_monitoring_access_profile"];
+        /** Update a monitoring access profile. */
+        put: operations["update_monitoring_access_profile"];
+        post?: never;
+        /** Delete a monitoring access profile. */
+        delete: operations["delete_monitoring_access_profile"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/monitoring/alert-source-assignments": {
         parameters: {
             query?: never;
@@ -8180,7 +9544,7 @@ export interface paths {
         /**
          * Apply a built-in exporter preset to the given scope.
          * @description The path `{slug}` is the **exporter slug** (e.g. `node`, `docker`,
-         *     `blackbox`, `postgres`). The endpoint runs in a single transaction:
+         *     `postgres`). The endpoint runs in a single transaction:
          *       * resolves the exporter catalog profile (fails 404 if absent);
          *       * validates `query_source_id` references an enabled query source;
          *       * ensures every preset metric query exists for that exporter
@@ -8279,6 +9643,39 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/monitoring/host-selections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the effective monitoring selection of up to
+         *     [`HOST_METRIC_SELECTIONS_MAX_TARGETS`] targets.
+         * @description Contract: this is the Connections catalogue's read, so it is deliberately
+         *     host-only (device + virtual machine, [`DiscoveryHostFilters::host_only`]).
+         *     A typed `ip_address`/`service` target keeps its existing per-target
+         *     inspector path (`ensure_monitoring_read` + `fetch_host_monitoring_config`)
+         *     and is never described by this batch: a typed target is out of this
+         *     endpoint's scope, not an unconfigured host.
+         *
+         *     Row visibility is the composed discovery predicate, applied in the SAME
+         *     multi-id SQL statement that produces the monitoring configuration, so a
+         *     hidden row cannot authorise another kind through a shared UUID. A hidden,
+         *     absent or out-of-kind id is answered as the same unconfigured placeholder,
+         *     so the response cannot disclose row existence, names or counts. A read
+         *     failure is a request error — the caller fails closed and shows no monitoring.
+         */
+        get: operations["host_metric_selections_handler"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/monitoring/latest": {
         parameters: {
             query?: never;
@@ -8334,6 +9731,23 @@ export interface paths {
          *     who tested which URL against which source family.
          */
         post: operations["test_metric_query"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/metric-queries/zabbix-items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Catalog access has the same target, named-secret and SSRF boundaries as a live test. */
+        post: operations["list_zabbix_metric_catalog"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8727,11 +10141,122 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Preview the services discovered for connection targets. */
+        /** Preview the monitoring scrape targets discovered from inventory assignments. */
         get: operations["service_discovery_preview_handler"];
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/static-target-groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List static target groups with their exporter and target count. */
+        get: operations["list_static_target_groups"];
+        put?: never;
+        /** Create a static target group with its targets. */
+        post: operations["create_static_target_group"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/static-target-groups/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate a draft group and return the Prometheus targets it would render. */
+        post: operations["preview_static_target_group"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/static-target-groups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one static target group with its ordered targets. */
+        get: operations["get_static_target_group"];
+        /** Replace a static target group and its whole target list. */
+        put: operations["update_static_target_group"];
+        post?: never;
+        /** Delete a static target group and its targets. */
+        delete: operations["delete_static_target_group"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/target-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List monitoring target rules. */
+        get: operations["list_target_rules"];
+        put?: never;
+        /** Create a monitoring target rule. */
+        post: operations["create_target_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/target-rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a draft target rule: matched hosts, canonical per-field explain and
+         *     the targets the saved rule would emit.
+         */
+        post: operations["preview_target_rule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/target-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one monitoring target rule. */
+        get: operations["get_target_rule"];
+        /** Replace a monitoring target rule, its ordered profile set included. */
+        put: operations["update_target_rule"];
+        post?: never;
+        /** Delete a monitoring target rule; its profile associations cascade. */
+        delete: operations["delete_target_rule"];
         options?: never;
         head?: never;
         patch?: never;
@@ -8766,6 +10291,213 @@ export interface paths {
          *     expanded items, targets and conflicts.
          */
         get: operations["target_profiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List provisioning bindings and their last observed state. */
+        get: operations["list_provisioning_bindings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/bindings/adopt": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Adopt an existing Zabbix host into Piping management after an explicit check. */
+        post: operations["adopt_provisioning_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/bindings/{id}/{action}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Apply one lifecycle action to a binding. */
+        post: operations["provision_binding_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/journal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Provisioning journal, newest first. */
+        get: operations["list_provisioning_journal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List provisioning policies. */
+        get: operations["list_provisioning_policies"];
+        put?: never;
+        /** Create a provisioning policy. The writer stays disabled until activation. */
+        post: operations["create_provisioning_policy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/policies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update a provisioning policy. */
+        put: operations["update_provisioning_policy"];
+        post?: never;
+        /** Delete a provisioning policy. Bindings and their history remain. */
+        delete: operations["delete_provisioning_policy"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/policies/{id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Activate the writer for a policy after a preview at the same revision. */
+        post: operations["activate_provisioning_policy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/sources/{id}/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read the cached remote catalog for a Zabbix source. */
+        get: operations["get_provisioning_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/sources/{id}/catalog/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh the remote catalog (groups, templates, proxies, proxy groups). */
+        post: operations["refresh_provisioning_catalog"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/sources/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview the desired state and diff for one inventory object. */
+        get: operations["preview_provisioning"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/sources/{id}/writer-credential": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read whether the separate provisioning writer credential is bound. */
+        get: operations["get_writer_credential"];
+        /** Bind or clear the separate provisioning writer credential. */
+        put: operations["set_writer_credential"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/monitoring/zabbix/provisioning/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Provisioning state summary. */
+        get: operations["provisioning_summary"];
         put?: never;
         post?: never;
         delete?: never;
@@ -8919,6 +10651,69 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/playbooks/job-templates/{id}/launch-approved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue one managed target only if the prepared snapshot matches the approval.
+         * @description The request accepts neither overrides nor metadata. An unknown POST outcome
+         *     is not permission to retry; the digest is not an idempotency key.
+         */
+        post: operations["launch_approved_job_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/job-templates/{id}/launch-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview the current single-target snapshot without queuing a run.
+         * @description Only the configured user and PAT can preview. The digest attests to the
+         *     snapshot; the calling approval system owns operator consent.
+         */
+        post: operations["preview_approved_job_template"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/job-templates/{id}/run-groups/{group_id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the status of one manual run launched by the current API token.
+         * @description The view refuses relevant regex or conditional policies. Template grants must
+         *     be unqualified and representation-stable; qualified denies still apply.
+         */
+        get: operations["get_owned_run_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playbooks/job-templates/{id}/vars-schema": {
         parameters: {
             query?: never;
@@ -9030,7 +10825,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Acquire a Git project in the isolated runner and import its immutable revision. */
+        /**
+         * Resolve the selected execution image, then acquire a Git project in the
+         *     isolated runner and import its immutable revision.
+         */
         post: operations["sync_project"];
         delete?: never;
         options?: never;
@@ -9289,7 +11087,7 @@ export interface paths {
         /** List schedules. */
         get: operations["list_schedules"];
         put?: never;
-        /** Create a schedule owned by the authenticated user. */
+        /** Create a schedule owned by the authenticated user or an authorized playbook service principal. */
         post: operations["create_schedule"];
         delete?: never;
         options?: never;
@@ -9314,6 +11112,27 @@ export interface paths {
         head?: never;
         /** Update a schedule without changing its owner. */
         patch: operations["update_schedule"];
+        trace?: never;
+    };
+    "/api/v1/playbooks/service-principals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read-only list of service principals: the settings identity an operator can
+         *     see, never a token, a secret, the metadata document, a revocation reason or an
+         *     actor id.
+         */
+        get: operations["list_service_principals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/playbooks/target-sets": {
@@ -9638,40 +11457,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/providers/{id}/registry/resources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List the resource types in the provider registry. */
-        get: operations["list_registry_resources"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/providers/{id}/registry/resources/{resource_key}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get metadata for a provider-registry resource type. */
-        get: operations["get_registry_resource_meta"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/providers/{id}/sample-record": {
         parameters: {
             query?: never;
@@ -9681,10 +11466,65 @@ export interface paths {
         };
         /**
          * Get a sample source record for a provider model.
-         * @description Fetches the model from the live NetBox provider and returns the first record
-         *     as-is.
+         * @description Reads one bounded collection page and projects the record against its live response schema.
          */
         get: operations["get_sample_record"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{id}/service-principal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the machine identity a sync provider acts as.
+         * @description Requires Read on `inventory:source:<provider UUID>` and on
+         *     `service_principal:<principal UUID>` for that source's attached identity.
+         */
+        get: operations["get_provider_service_principal"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Change the attached identity's status. Revocation cannot be undone. */
+        patch: operations["update_provider_service_principal"];
+        trace?: never;
+    };
+    "/api/v1/providers/{id}/source-catalogue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the provider's neutral source catalogue. */
+        get: operations["list_source_catalogue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{id}/source-catalogue/{entity}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get one resource declaration from the provider's neutral source catalogue. */
+        get: operations["get_source_catalogue_resource"];
         put?: never;
         post?: never;
         delete?: never;
@@ -9721,6 +11561,22 @@ export interface paths {
         put?: never;
         /** Validate provider connection settings. */
         post: operations["validate_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["search_query"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -9918,7 +11774,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/sync/jobs": {
+    "/api/v1/sync/conflicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List durable sync conflicts of one source */
+        get: operations["list_conflicts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/conflicts/object-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a reachable discrepancy link for one native object */
+        get: operations["get_conflict_object_link"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/conflicts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read one durable sync conflict of one source */
+        get: operations["get_conflict"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/conflicts/{id}/decisions": {
         parameters: {
             query?: never;
             header?: never;
@@ -9926,6 +11833,41 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        put?: never;
+        /** Apply a typed conflict decision for one source */
+        post: operations["decide_conflict"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/conflicts/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview allowed conflict decisions for one source */
+        post: operations["preview_conflict"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the jobs of one provider, newest UUIDv7 first. */
+        get: operations["list_sync_jobs"];
         put?: never;
         /** Start a sync job. */
         post: operations["create_sync_job"];
@@ -10015,8 +11957,8 @@ export interface paths {
         put?: never;
         /**
          * Preview a mapping-configuration draft against a sample record.
-         * @description Evaluates the draft against the sample record and returns per-field results
-         *     with per-field errors and warnings.
+         * @description Evaluates transforms against a caller-supplied record. This sample cannot
+         *     establish selection or dependency bindings for a configured source pull.
          */
         post: operations["preview_mapping_configuration"];
         delete?: never;
@@ -10076,6 +12018,26 @@ export interface paths {
         head?: never;
         /** Update a sync mapping configuration. */
         patch: operations["update_sync_mapping_configuration"];
+        trace?: never;
+    };
+    "/api/v1/sync/mapping-configurations/{id}/selection-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Observe selection for bound and readable virtual machines in one saved rule.
+         *     This response never authorizes an apply or attests a source census.
+         */
+        post: operations["preview_bound_selection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/sync/operators": {
@@ -10274,7 +12236,20 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Change the current user's local password. */
+        /**
+         * Change the current user's local password.
+         * @description A successful change stores the new hash and retires every session of the
+         *     account in one transaction, including the session that made this request:
+         *     a session opened under the previous password must not survive it. The
+         *     response therefore also clears the session cookie, so the caller returns to
+         *     the sign-in screen instead of presenting a revoked session.
+         *
+         *     Only an interactive browser session may call this. Current-password
+         *     verification is a guessable operation, so every attempt is counted by the
+         *     same account/client/global limiter that bounds sign-in, before the password
+         *     hash is touched; a Redis failure refuses the change rather than skipping the
+         *     bound.
+         */
         put: operations["change_own_password"];
         post?: never;
         delete?: never;
@@ -10405,6 +12380,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ws/ssh/{session_id}/forward": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ws_forward"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/health": {
         parameters: {
             query?: never;
@@ -10426,6 +12417,17 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description How a completed traversal treats a source-side absence.
+         *
+         *     The mapping version owns the value; it is never a job option, and it never
+         *     enables a removal on its own. Under [`Self::DeleteSourceOwned`] every other
+         *     gate — creation ownership, native lifecycle, local drift, dependency budget
+         *     and Delete authority — still applies. Under [`Self::RetainAndReport`] absence
+         *     is reported and no absence-driven removal happens.
+         * @enum {string}
+         */
+        AbsencePolicy: "retain_and_report" | "delete_source_owned";
         /**
          * @description Pagination envelope for access-control list endpoints.
          *
@@ -10551,6 +12553,68 @@ export interface components {
             matched_deny: components["schemas"]["PolicyTraceRefResponse"][];
             reasons: string[];
         };
+        AccessProfileEntry: {
+            created_at: string;
+            description: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            labels: {
+                [key: string]: string;
+            };
+            metrics_path_template: string;
+            mode: string;
+            name: string;
+            /** Format: int32 */
+            port?: number | null;
+            scheme: string;
+            slug: string;
+            target_source: string;
+            tls_ca_file?: string | null;
+            tls_cert_file?: string | null;
+            tls_insecure_skip_verify: boolean;
+            tls_key_file?: string | null;
+            tls_server_name?: string | null;
+            updated_at: string;
+        };
+        AccessProfileListResponse: {
+            items: components["schemas"]["AccessProfileEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        AccessProfilePayload: {
+            description?: string | null;
+            enabled?: boolean | null;
+            labels?: {
+                [key: string]: string;
+            };
+            metrics_path_template: string;
+            mode: string;
+            name: string;
+            /** Format: int32 */
+            port?: number | null;
+            scheme: string;
+            slug: string;
+            target_source: string;
+            tls_ca_file?: string | null;
+            tls_cert_file?: string | null;
+            tls_insecure_skip_verify?: boolean | null;
+            tls_key_file?: string | null;
+            tls_server_name?: string | null;
+        };
+        AccessProfilePreviewRequest: {
+            profile: components["schemas"]["AccessProfilePayload"];
+            sample_host?: string | null;
+            sample_ip?: string | null;
+            sample_job?: string | null;
+            sd_url?: string | null;
+        };
+        AccessProfilePreviewResponse: {
+            collector_scrape_config: string;
+            resolved_path: string;
+            resolved_target: string;
+            resolved_url: string;
+        };
         AccessVocabularyResource: {
             /**
              * @description Object-attribute keys a policy constraint may scope on for this resource
@@ -10570,6 +12634,11 @@ export interface components {
         AccessVocabularyResponse: {
             /** @description Every action in the model, in canonical order. */
             actions: components["schemas"]["Action"][];
+            /**
+             * @description Inventory row types and the policy conditions accepted by their current
+             *     enforcement sites. Coarse access is not removed by a false scoping flag.
+             */
+            inventory_types: components["schemas"]["InventoryTypeVocabulary"][];
             /** @description Every resource type with its governance flags. */
             resources: components["schemas"]["AccessVocabularyResource"][];
         };
@@ -10583,6 +12652,21 @@ export interface components {
          * @enum {string}
          */
         Action: "CREATE" | "READ" | "UPDATE" | "DELETE" | "CONNECT" | "OBSERVE" | "EXECUTE" | "EXECUTE_NATIVE" | "DELEGATE_CREDENTIALS" | "CCTV_VIEW" | "CCTV_RECORDINGS" | "CCTV_EXPORT" | "DEVICE_USERS" | "CCTV_SETTINGS" | "CCTV_PTZ" | "MANAGE_ROLES" | "MANAGE_POLICIES" | "VIEW_AUDIT" | "SECRET";
+        ActivatePolicyRequest: {
+            confirm: boolean;
+            /** Format: int64 */
+            preview_revision: number;
+        };
+        AddObjectContactPayload: {
+            /** Format: uuid */
+            contact_id: string;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+            priority?: string | null;
+            /** Format: uuid */
+            role_id?: string | null;
+        };
         /** @description Reusable address group with its ordered member set. */
         AddressGroup: {
             comments?: string | null;
@@ -10648,6 +12732,15 @@ export interface components {
         AdminSettingsDefaultsResponse: {
             settings: components["schemas"]["SettingOverride"][];
         };
+        AdoptHostRequest: {
+            confirm: boolean;
+            hostid: string;
+            /** Format: uuid */
+            object_id: string;
+            object_kind: string;
+            /** Format: uuid */
+            query_source_id: string;
+        };
         AggregateBulkCreatePayload: {
             items: components["schemas"]["AggregateCreatePayload"][];
         };
@@ -10663,8 +12756,8 @@ export interface components {
             tenant_id?: string | null;
         };
         /**
-         * @description Hydrated aggregate list item — extends `AggregateResponse` with rir/tenant
-         *     names for the collection list endpoint.
+         * @description Hydrated aggregate list item — extends `AggregateResponse` with the RIR and
+         *     tenant names for the collection list endpoint.
          */
         AggregateListItemResponse: {
             comments?: string | null;
@@ -10763,11 +12856,10 @@ export interface components {
             id: string;
             name: string;
             options: unknown;
-            /**
-             * @description Endpoint-only URL. Alert sources reject URL userinfo, query parameters,
-             *     and fragments; the value is returned by this API.
-             */
-            query_url: string;
+            /** Format: uuid */
+            query_source_id?: string | null;
+            /** @description Endpoint for non-Zabbix sources. Zabbix uses the linked metric source. */
+            query_url?: string | null;
             source_type: string;
             /** Format: int32 */
             timeout_ms: number;
@@ -10787,11 +12879,13 @@ export interface components {
             enabled?: boolean | null;
             name: string;
             options?: unknown;
+            /** Format: uuid */
+            query_source_id?: string | null;
             /**
-             * @description Endpoint-only URL. URL userinfo, query parameters, and fragments are
-             *     rejected; bind credentials through `credential_ref` instead.
+             * @description Required for non-Zabbix sources and forbidden for Zabbix sources.
+             *     URL userinfo, query parameters and fragments are rejected.
              */
-            query_url: string;
+            query_url?: string | null;
             source_type?: string | null;
             /** Format: int32 */
             timeout_ms?: number | null;
@@ -10894,6 +12988,26 @@ export interface components {
             secret_id?: string | null;
             value?: string | null;
         };
+        ApprovedLaunchPreview: {
+            /** @description Opaque snapshot fingerprint for the authenticated principal and PAT. */
+            launch_digest: string;
+        };
+        ApprovedLaunchPreviewRequest: {
+            /**
+             * Format: uuid
+             * @description The single managed connection target.
+             */
+            target_id: string;
+        };
+        ApprovedLaunchRequest: {
+            /** @description The digest retained at approval. Do not substitute a fresh preview. */
+            expected_launch_digest: string;
+            /**
+             * Format: uuid
+             * @description The same managed connection target used for preview.
+             */
+            target_id: string;
+        };
         AsnBulkCreatePayload: {
             items: components["schemas"]["AsnCreatePayload"][];
         };
@@ -10908,8 +13022,9 @@ export interface components {
             tenant_id?: string | null;
         };
         /**
-         * @description Hydrated ASN list item — extends `AsnResponse` with rir/tenant names for the
-         *     collection list endpoint.
+         * @description Hydrated ASN list item — extends `AsnResponse` with the RIR and tenant names
+         *     for the collection list endpoint, each rendered only while the caller may
+         *     read that referenced row.
          */
         AsnListItemResponse: {
             /** Format: int64 */
@@ -11099,6 +13214,19 @@ export interface components {
         };
         /** @enum {string} */
         AssistantSessionStatus: "idle" | "running" | "error";
+        AuditActorLookupResponse: {
+            items: components["schemas"]["AuditActorOption"][];
+        };
+        /**
+         * @description One recorded audit actor identity of the caller's visible rows. `id` is
+         *     always a recorded principal UUID; `secondary` is the authentication channel
+         *     and is absent when the same principal was recorded under several channels.
+         */
+        AuditActorOption: {
+            id: string;
+            label: string;
+            secondary?: string | null;
+        };
         /**
          * @description Values correspond to the playbook run status vocabulary.
          * @enum {string}
@@ -11185,6 +13313,9 @@ export interface components {
             target_id?: string | null;
             target_type?: string | null;
         };
+        AuditEventTypeListResponse: {
+            items: string[];
+        };
         AuditLifecycleState: {
             /** @enum {string} */
             domain: "session";
@@ -11236,13 +13367,29 @@ export interface components {
         };
         AuthSessionResponse: {
             auth_source: string;
-            /** @description Type-level capability grid the SPA uses to gate navigation and controls. */
+            /**
+             * @description Type-level capability grid the SPA uses to gate navigation and controls.
+             *
+             *     Any-object availability: a resource-scoped grant still surfaces here and
+             *     per-row authority remains an API-side check.
+             */
             capabilities: components["schemas"]["CapabilityDto"][];
             email: string;
             expires_at: string;
             /** @description Role names the authenticated principal resolves to (direct + group). */
             roles: string[];
             status: string;
+            /**
+             * @description Exact server entry decisions for non-filtered and single-instance UI
+             *     surfaces (access-control collections, instance settings, audit log,
+             *     backup, webhooks, monitoring, proxy-node list).
+             *
+             *     Unlike `capabilities`, an entry is present only when the current request
+             *     passes the owning route's guard for that surface. Object-scoped CRUD stays
+             *     on `capabilities`; consumers must fail closed for an entry-only check
+             *     rather than fall back to the any-object grid.
+             */
+            ui_capabilities: components["schemas"]["CapabilityDto"][];
             user_id: string;
             username: string;
         };
@@ -11266,6 +13413,59 @@ export interface components {
         BTreeMap: {
             [key: string]: string[];
         };
+        BgpSessionEntry: {
+            address_family: string;
+            comments: string;
+            created_at: string;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            local_asn_id: string;
+            /** Format: uuid */
+            local_device_id?: string | null;
+            /** Format: uuid */
+            local_ip_id: string;
+            /** Format: uuid */
+            local_vm_id?: string | null;
+            mode: string;
+            name: string;
+            /** Format: uuid */
+            remote_asn_id: string;
+            /** Format: uuid */
+            remote_ip_id?: string | null;
+            /** Format: uuid */
+            remote_prefix_id?: string | null;
+            status: string;
+            updated_at: string;
+        };
+        BgpSessionListResponse: {
+            items: components["schemas"]["BgpSessionEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        BgpSessionPayload: {
+            address_family?: string | null;
+            comments?: string | null;
+            description?: string | null;
+            /** Format: uuid */
+            local_asn_id: string;
+            /** Format: uuid */
+            local_device_id?: string | null;
+            /** Format: uuid */
+            local_ip_id: string;
+            /** Format: uuid */
+            local_vm_id?: string | null;
+            mode?: string | null;
+            name: string;
+            /** Format: uuid */
+            remote_asn_id: string;
+            /** Format: uuid */
+            remote_ip_id?: string | null;
+            /** Format: uuid */
+            remote_prefix_id?: string | null;
+            status?: string | null;
+        };
         BootstrapLastErrorResponse: {
             last_error?: string | null;
             provider_id: string;
@@ -11283,6 +13483,33 @@ export interface components {
             last_error?: string | null;
             provider_id: string;
             status: string;
+        };
+        BoundPreviewResponse: {
+            items: components["schemas"]["BoundPreviewRow"][];
+            limit: number;
+            mapping_version: string;
+            offset: number;
+            scope: components["schemas"]["PreviewScope"];
+            /** @description Number of visible bound VM decisions, not the source record count. */
+            total: number;
+        };
+        /** @description One previewed local object. */
+        BoundPreviewRow: {
+            /**
+             * Format: uuid
+             * @description Proposed cluster, when the rule maps `cluster` and the relation is
+             *     confirmed. Absent for excluded/unknown outcomes and scalar-only rules.
+             */
+            cluster_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Local native id the source record is bound to.
+             */
+            local_id: string;
+            /** @description Selection decision for the record. */
+            outcome: components["schemas"]["SelectionOutcome"];
+            /** @description Value-free explanation. Field names are limited to the mapped scalars. */
+            reason: components["schemas"]["SelectionReason"];
         };
         BrandingPayload: {
             app_name: string;
@@ -11382,6 +13609,9 @@ export interface components {
             created: components["schemas"]["CableResponse"][];
             errors: string[];
         };
+        BulkCapabilitiesResponse: {
+            entities: components["schemas"]["BulkEntityCapability"][];
+        };
         BulkCircuitResponse: {
             created: components["schemas"]["CircuitResponse"][];
             errors: string[];
@@ -11447,6 +13677,8 @@ export interface components {
                 port_speed?: number | null;
                 pp_info?: string | null;
                 term_side: string;
+                termination_id?: string | null;
+                termination_type?: string | null;
                 /** Format: int32 */
                 upstream_speed?: number | null;
                 xconnect_id?: string | null;
@@ -11517,6 +13749,7 @@ export interface components {
             items: {
                 comments?: string | null;
                 cooling_method?: string | null;
+                custom_fields?: unknown;
                 description?: string | null;
                 /** Format: date */
                 end_of_life?: string | null;
@@ -11774,6 +14007,8 @@ export interface components {
         };
         BulkCreateRequest_ProviderPayload: {
             items: {
+                /** @description Linked ASN UUIDs (`circuits_provider_asns`). Omit to keep existing links; pass `[]` to clear. */
+                asn_ids?: string[] | null;
                 comments?: string | null;
                 description?: string | null;
                 name: string;
@@ -11818,6 +14053,11 @@ export interface components {
         };
         BulkCreateRequest_SitePayload: {
             items: {
+                /**
+                 * @description Canonical ASN UUID links persisted in `dcim_site_asns` (`PIP-444`).
+                 *     Omitted on update preserves existing links; `[]` clears them.
+                 */
+                asn_ids?: string[] | null;
                 comments?: string | null;
                 custom_fields?: unknown;
                 description?: string | null;
@@ -11831,6 +14071,7 @@ export interface components {
                 region_id?: string | null;
                 shipping_address?: string | null;
                 site_group_id?: string | null;
+                site_type_id?: string | null;
                 slug?: string | null;
                 status?: string | null;
                 tenant_id?: string | null;
@@ -12050,6 +14291,9 @@ export interface components {
                 port_speed?: number | null;
                 pp_info: string;
                 term_side: string;
+                /** Format: uuid */
+                termination_id?: string | null;
+                termination_type?: string | null;
                 /** Format: int32 */
                 upstream_speed?: number | null;
                 xconnect_id: string;
@@ -12135,6 +14379,7 @@ export interface components {
             created: {
                 airflow?: string | null;
                 asset_tag?: string | null;
+                collected_host_fields?: components["schemas"]["CollectedHostField"][] | null;
                 comments?: string | null;
                 /** Format: int64 */
                 cooling_intake_count: number;
@@ -12505,6 +14750,7 @@ export interface components {
         };
         BulkCreateResponse_Provider: {
             created: {
+                asn_ids?: string[];
                 comments: string;
                 custom_fields?: unknown;
                 description: string;
@@ -12586,8 +14832,8 @@ export interface components {
         };
         BulkCreateResponse_Site: {
             created: {
-                /** @description NetBox `asns` field — flat list of ASN integer ids. */
-                asns: number[];
+                /** @description Canonical ASN UUIDs linked via `dcim_site_asns` (`PIP-444`). */
+                asn_ids: string[];
                 comments?: string | null;
                 /** @description NetBox `custom_fields`. */
                 custom_fields?: unknown;
@@ -12616,6 +14862,9 @@ export interface components {
                 shipping_address?: string | null;
                 /** Format: uuid */
                 site_group_id?: string | null;
+                /** Format: uuid */
+                site_type_id?: string | null;
+                site_type_name?: string | null;
                 slug?: string | null;
                 status?: string | null;
                 /** @description Flat tag list mirroring NetBox's `tags` polymorphic projection. */
@@ -12794,6 +15043,7 @@ export interface components {
             created: {
                 /** Format: uuid */
                 cluster_id?: string | null;
+                collected_host_fields?: components["schemas"]["CollectedHostField"][] | null;
                 comments?: string | null;
                 custom_fields?: unknown;
                 description?: string | null;
@@ -13071,9 +15321,27 @@ export interface components {
             created: components["schemas"]["DeviceBayResponse"][];
             errors: string[];
         };
+        BulkEntityCapability: {
+            content_type: string;
+            entity_type: string;
+            fields: components["schemas"]["BulkFieldCapability"][];
+            max_targets: number;
+            supports_cas: boolean;
+            supports_custom_fields: boolean;
+        };
         BulkError: {
             error: string;
             id?: string | null;
+        };
+        BulkFieldCapability: {
+            allowed_values: string[];
+            kind: string;
+            name: string;
+            nullable: boolean;
+        };
+        BulkFieldPatch: {
+            op: components["schemas"]["BulkPatchOp"];
+            value?: unknown;
         };
         BulkFrontPortResponse: {
             created: components["schemas"]["FrontPortResponse"][];
@@ -13110,6 +15378,49 @@ export interface components {
         BulkModuleResponse: {
             created: components["schemas"]["ModuleResponse"][];
             errors: string[];
+        };
+        BulkOperationItemResponse: {
+            after_snapshot?: unknown;
+            before_snapshot?: unknown;
+            error_code?: string | null;
+            error_message?: string | null;
+            /** Format: int32 */
+            item_index: number;
+            /** Format: uuid */
+            object_id: string;
+            object_name?: string | null;
+            status: string;
+        };
+        BulkOperationReceiptResponse: {
+            cancel_requested: boolean;
+            /** Format: int32 */
+            cancelled_count: number;
+            /** Format: int32 */
+            committed_count: number;
+            /** Format: date-time */
+            created_at: string;
+            dry_run: boolean;
+            entity_type: string;
+            /** Format: int32 */
+            failed_count: number;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            idempotency_key?: string | null;
+            items: components["schemas"]["BulkOperationItemResponse"][];
+            patch_summary: unknown;
+            status: string;
+            /** Format: int32 */
+            total_items: number;
+        };
+        /** @enum {string} */
+        BulkPatchOp: "keep" | "set" | "clear";
+        BulkPatchTarget: {
+            /** Format: date-time */
+            expected_updated_at?: string | null;
+            /** Format: uuid */
+            id: string;
         };
         BulkPlatformResponse: {
             created: components["schemas"]["PlatformResponse"][];
@@ -13432,8 +15743,10 @@ export interface components {
             color?: string | null;
             /** Format: uuid */
             id: string;
-            label: string;
-            status: string;
+            /** @description The cable's label, or `None` when the caller may not read `dcim.cable`. */
+            label?: string | null;
+            /** @description The cable's status, or `None` when the caller may not read `dcim.cable`. */
+            status?: string | null;
         };
         CablingEndpointItem: {
             cable?: components["schemas"]["CablingCableSummary"] | null;
@@ -13463,7 +15776,11 @@ export interface components {
             entity: string;
             /** Format: uuid */
             id: string;
-            label: string;
+            /**
+             * @description The referenced row's name, or `None` when the caller may not read that
+             *     class: the id above is structural and always rendered.
+             */
+            label?: string | null;
         };
         CablingTrace: {
             /** Format: date-time */
@@ -13516,6 +15833,45 @@ export interface components {
             action: components["schemas"]["Action"];
             resource_type: components["schemas"]["ResourceType"];
         };
+        /**
+         * @description Server-issued evidence that launch inputs were checked against the shipped
+         *     collector. Runtime endorsement is a separate server policy checked at ingest.
+         */
+        CatalogCapability: {
+            /** @enum {string} */
+            kind: "full_child_scan_v1";
+            tree_sha256: string;
+        };
+        CatalogEntryItem: {
+            id: string;
+            name: string;
+        };
+        CatalogResponse: {
+            api_version: string;
+            fetched_at?: string | null;
+            groups: components["schemas"]["CatalogEntryItem"][];
+            proxies: components["schemas"]["CatalogEntryItem"][];
+            proxy_groups: components["schemas"]["CatalogEntryItem"][];
+            /** Format: uuid */
+            query_source_id: string;
+            templates: components["schemas"]["CatalogEntryItem"][];
+        };
+        /**
+         * @description The effective ceilings of the deciding principal. `link` is derived: changing
+         *     or removing a binding requires both write and delete authority, so a caller
+         *     cannot re-link data it may not delete.
+         */
+        Ceilings: {
+            delete: boolean;
+            link: boolean;
+            read: boolean;
+            write: boolean;
+        };
+        /**
+         * @description How much the census field of one response proves.
+         * @enum {string}
+         */
+        CensusEvidenceState: "confirmed" | "none" | "unavailable";
         ChangeOwnPasswordRequest: {
             current_password: string;
             new_password: string;
@@ -13627,7 +15983,11 @@ export interface components {
             external_id?: number | null;
             /** Format: uuid */
             group_id: string;
-            group_name: string;
+            /**
+             * @description The owning circuit-group name, or `None` when the caller may not read the
+             *     referenced group. The structural `group_id` stays visible either way.
+             */
+            group_name?: string | null;
             /** Format: uuid */
             id: string;
             /** Format: date-time */
@@ -13752,6 +16112,9 @@ export interface components {
             port_speed?: number | null;
             pp_info: string;
             term_side: string;
+            /** Format: uuid */
+            termination_id?: string | null;
+            termination_type?: string | null;
             /** Format: int32 */
             upstream_speed?: number | null;
             xconnect_id: string;
@@ -13764,6 +16127,8 @@ export interface components {
             port_speed?: number | null;
             pp_info?: string | null;
             term_side: string;
+            termination_id?: string | null;
+            termination_type?: string | null;
             /** Format: int32 */
             upstream_speed?: number | null;
             xconnect_id?: string | null;
@@ -13937,25 +16302,37 @@ export interface components {
             /** Format: int32 */
             size_mb?: number | null;
         };
+        CollectedFactsCollectionOutcome: {
+            reason?: components["schemas"]["CollectedFactsCollectionReason"] | null;
+            status: components["schemas"]["CollectedFactsCollectionStatus"];
+        };
         /**
-         * @description Per-group outcome of one ingest. A skipped group is a decision (policy off,
-         *     no data, manual override or stale observation), not a failure. An error is a
-         *     failed write for that group only; the remaining groups still commit.
+         * @description Bounded producer reasons; no provider output or secrets are accepted here.
+         * @enum {string}
          */
+        CollectedFactsCollectionReason: "disabled" | "provider_unavailable" | "permission_denied" | "incomplete_observation" | "projection_loss" | "invalid_record" | "ambiguous_record";
+        /** @enum {string} */
+        CollectedFactsCollectionStatus: "unreported" | "complete" | "partial" | "skipped" | "error";
         CollectedFactsGroupOutcome: {
+            collection: components["schemas"]["CollectedFactsCollectionOutcome"];
             group: string;
-            reason?: string | null;
-            skipped: number;
-            status: components["schemas"]["CollectedFactsGroupStatus"];
-            updated: number;
+            write: components["schemas"]["CollectedFactsWriteOutcome"];
         };
         /** @enum {string} */
         CollectedFactsGroupStatus: "success" | "skipped" | "error";
         CollectedFactsIngestRequest: {
+            /**
+             * @description Optional producer observations, keyed by the existing result group names.
+             *     These are descriptive only and never grant authority to reconcile absence.
+             */
+            collection?: {
+                [key: string]: components["schemas"]["CollectedFactsCollectionOutcome"];
+            };
             /** Format: uuid */
             connection_target_id: string;
             hardware?: components["schemas"]["CollectedHardwareFacts"] | null;
-            interfaces?: components["schemas"]["CollectedInterfaceFacts"][];
+            /** @description Omitted means unobserved; an explicit empty list is an observed empty set. */
+            interfaces?: components["schemas"]["CollectedInterfaceFacts"][] | null;
             /** Format: uuid */
             inventory_id: string;
             inventory_kind: components["schemas"]["CollectedFactsInventoryKind"];
@@ -13971,7 +16348,8 @@ export interface components {
             /** Format: uuid */
             run_id: string;
             target_name?: string | null;
-            virtual_disks?: components["schemas"]["CollectedDiskFacts"][];
+            /** @description Mounted-filesystem/Windows-volume observations, with the same presence rule. */
+            virtual_disks?: components["schemas"]["CollectedDiskFacts"][] | null;
             write_policy?: components["schemas"]["CollectedFactsWritePolicy"];
         };
         CollectedFactsIngestResponse: {
@@ -13999,6 +16377,13 @@ export interface components {
         };
         /** @enum {string} */
         CollectedFactsInventoryKind: "device" | "virtual_machine";
+        /** @description Actual write outcome, independent of collection completeness. */
+        CollectedFactsWriteOutcome: {
+            reason?: string | null;
+            skipped: number;
+            status: components["schemas"]["CollectedFactsGroupStatus"];
+            updated: number;
+        };
         CollectedFactsWritePolicy: {
             write_ansible_custom_fields?: boolean;
             write_device_type?: boolean;
@@ -14022,6 +16407,16 @@ export interface components {
             product_uuid?: string | null;
             serial?: string | null;
         };
+        /** @description Provenance of one host field, compared with its current inventory value. */
+        CollectedHostField: {
+            field: string;
+            /** Format: date-time */
+            observed_at: string;
+            owned: boolean;
+            /** Format: uuid */
+            source_id: string;
+            source_kind: string;
+        };
         CollectedInterfaceFacts: {
             /**
              * @description Every observed interface address as one CIDR per entry, IPv4 and IPv6 in
@@ -14042,6 +16437,16 @@ export interface components {
             name?: string | null;
             slug?: string | null;
         };
+        CollectedPresence: {
+            /** Format: date-time */
+            observed_at: string;
+            /** Format: uuid */
+            source_id: string;
+            source_kind: string;
+            state: components["schemas"]["CollectedPresenceState"];
+        };
+        /** @enum {string} */
+        CollectedPresenceState: "present" | "absent";
         CollectionCoverage: {
             containers: string;
             listener_owners: string;
@@ -14074,6 +16479,26 @@ export interface components {
         CollectionSources: {
             endpoint_probe?: boolean;
             host_inspection?: boolean;
+        };
+        CollectionSpec: {
+            add?: string[];
+            remove?: string[];
+        };
+        /**
+         * @description Where Zabbix monitors the host. Exactly one choice is active; a more
+         *     specific policy replaces the broader one atomically.
+         */
+        CollectorChoice: {
+            /** @enum {string} */
+            kind: "server";
+        } | {
+            /** @enum {string} */
+            kind: "proxy";
+            proxy: string;
+        } | {
+            /** @enum {string} */
+            kind: "proxy_group";
+            proxy_group: string;
         };
         CompleteRunGroupBatchItemRequest: {
             error_message?: string | null;
@@ -14120,6 +16545,8 @@ export interface components {
             id: string;
             is_active: boolean;
             name: string;
+            /** Format: uuid */
+            profile_id?: string | null;
             /** Format: date-time */
             updated_at?: string | null;
             /** Format: int32 */
@@ -14165,11 +16592,116 @@ export interface components {
             description?: string | null;
             is_active?: boolean | null;
             name: string;
+            /** Format: uuid */
+            profile_id?: string | null;
             /**
              * Format: int32
              * @default 1000
              */
             weight?: number;
+        };
+        ConfigContextProfile: {
+            created_at: string;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: int64 */
+            revision: number;
+            schema: unknown;
+            updated_at: string;
+        };
+        ConfigContextProfileListResponse: {
+            items: components["schemas"]["ConfigContextProfile"][];
+            /** Format: int64 */
+            total: number;
+        };
+        ConfigContextProfilePayload: {
+            description?: string | null;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            name: string;
+            schema: unknown;
+        };
+        ConfigTemplateEntry: {
+            created_at: string;
+            description: string;
+            environment_params: unknown;
+            file_extension: string;
+            /** Format: uuid */
+            id: string;
+            mime_type: string;
+            name: string;
+            output_policy: string;
+            /** Format: int64 */
+            revision: number;
+            template_code: string;
+            updated_at: string;
+        };
+        ConfigTemplateListResponse: {
+            items: components["schemas"]["ConfigTemplateEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        ConfigTemplatePayload: {
+            description?: string | null;
+            environment_params?: unknown;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            file_extension?: string | null;
+            mime_type?: string | null;
+            name: string;
+            output_policy?: string | null;
+            template_code: string;
+        };
+        ConfigTemplatePreviewRequest: {
+            context: unknown;
+            includes?: {
+                [key: string]: string;
+            } | null;
+            output_policy?: string | null;
+            template_code: string;
+        };
+        ConflictDetail: {
+            active_mapping?: string | null;
+            allowed_decisions: components["schemas"]["Decision"][];
+            /** @description The acknowledged per-field baseline at the time of the read. */
+            baseline: Record<string, never>[];
+            binding?: Record<string, never> | null;
+            conflict: components["schemas"]["ConflictSummary"];
+            observation: Record<string, never>[];
+            preview_token: string;
+            refused_decisions: components["schemas"]["RefusedDecision"][];
+            state?: Record<string, never> | null;
+        };
+        /** @description The only information a native card needs to open a recorded discrepancy. */
+        ConflictObjectLink: {
+            /** Format: uuid */
+            conflict_id: string;
+            /** Format: uuid */
+            provider_id: string;
+        };
+        ConflictSummary: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            decision_command_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Durable source domain. This is not necessarily the transport row id.
+             */
+            domain_id: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            local_id: string;
+            mapping_fingerprint: string;
+            /** Format: int64 */
+            observation_revision: number;
+            provider_name: string;
+            reason: string;
+            resolved: boolean;
+            source_entity: string;
         };
         ConnConfAssignmentListResponse: {
             items: components["schemas"]["ConnConfAssignmentResponse"][];
@@ -14234,6 +16766,10 @@ export interface components {
             id: string;
             name: string;
             owner_user_id?: string | null;
+            /**
+             * @description Parameter tree with bound references instead of credential values.
+             *     Credential values require the explicit credentials endpoint.
+             */
             params: unknown;
             protocol: string;
             updated_at: string;
@@ -14284,11 +16820,7 @@ export interface components {
              *     falling back to the record name / protocol.
              */
             label: string;
-            /**
-             * @description Best-effort: true when the account has no resolvable stored credential
-             *     (password / private_key) and the protocol needs auth, so the UI should
-             *     prompt for credentials before launch.
-             */
+            /** @description True when the account needs additional input before launch. */
             requires_input: boolean;
             /** @description Where the account came from (shared scope/record or personal set name). */
             source: components["schemas"]["ConnectionLaunchAccountSourceResponse"];
@@ -14303,6 +16835,8 @@ export interface components {
              *     secret reference or absent.
              */
             username?: string | null;
+            /** @description SSH has a usable saved secret but needs a username; no secret should be submitted. */
+            username_only: boolean;
         };
         ConnectionLaunchAccountSourceResponse: {
             /** @description The personal credential set name (personal only). */
@@ -14434,6 +16968,12 @@ export interface components {
             limit: number;
             /** Format: int64 */
             offset: number;
+            /**
+             * @description Authoritative effective user ordering applied (before any `group_order`
+             *     prefixing), allowing callers to synchronize sort state without a separate
+             *     `/api/v1/inventory/list-fields` round-trip.
+             */
+            ordering: components["schemas"]["OrderingKey"][];
             /** Format: int64 */
             total: number;
         };
@@ -14468,9 +17008,10 @@ export interface components {
             platform_name?: string | null;
             region_id?: string | null;
             region_name?: string | null;
-            role_custom_fields?: unknown;
+            role_icon?: components["schemas"]["ConnectionTargetRoleIcon"] | null;
             role_id?: string | null;
             role_name?: string | null;
+            search_hit?: components["schemas"]["InventorySearchHit"] | null;
             site_id?: string | null;
             site_name?: string | null;
             status?: string | null;
@@ -14484,6 +17025,10 @@ export interface components {
             groups: components["schemas"]["ServiceDiscoveryTargetGroup"][];
             target: components["schemas"]["ServiceDiscoveryHostPreview"];
             targets_count: number;
+        };
+        ConnectionTargetRoleIcon: {
+            data_url?: string | null;
+            name?: string | null;
         };
         ConnectionTemplateListResponse: {
             items: components["schemas"]["ConnectionTemplateResponse"][];
@@ -14686,6 +17231,18 @@ export interface components {
             priority?: string | null;
             /** Format: uuid */
             role_id: string;
+        };
+        ContactAssignmentSummary: {
+            contact_email: string;
+            /** Format: uuid */
+            contact_id: string;
+            contact_name: string;
+            /** Format: uuid */
+            id: string;
+            priority: string;
+            /** Format: uuid */
+            role_id?: string | null;
+            role_name?: string | null;
         };
         ContactAssignmentUpdatePayload: {
             contact_id?: string | null;
@@ -15148,12 +17705,21 @@ export interface components {
             /** Format: uuid */
             host_id: string;
             host_name: string;
-            /** @description Inventory kind of the host: `device` or `virtual_machine`. */
+            /**
+             * @description Inventory kind of the candidate: `device`, `virtual_machine`, `service`
+             *     or `ip_address`.
+             */
             kind: string;
             /**
              * @description Stable snake_case explanation: `no_assignment`, `disabled_assignment`,
-             *     `status_filtered`, `site_status_filtered` or `no_target`. Null for
-             *     covered and duplicate hosts.
+             *     `status_filtered`, `site_status_filtered`, `no_target` or
+             *     `no_metrics_port`. `no_metrics_port` names an addressable service or an
+             *     explicitly selected `ip_address` whose effective assignment declares no
+             *     metrics port. `no_target` covers the render owner's other refusals (no
+             *     usable address, no own `dns_name` for a name source, an unsupported
+             *     source or a conflicting explicit target). A service or address row whose
+             *     parent is dangling or unknown is dropped before coverage sees it. Null
+             *     for covered and duplicate rows.
              */
             reason?: string | null;
             scrapes: number;
@@ -15161,6 +17727,33 @@ export interface components {
             state: string;
             status?: string | null;
             targets: components["schemas"]["CoverageTargetResponse"][];
+        };
+        /**
+         * @description Why one run's coverage is not `complete`.
+         *
+         *     The vocabulary is closed and stable. A reason names a condition the run
+         *     persisted; none of them restates a measurement with a guessed value.
+         * @enum {string}
+         */
+        CoverageReason: "optional_namespace_withheld" | "read_not_completed" | "access_denied" | "offline_or_unverified_receipt" | "traversal_receipt_missing";
+        /**
+         * @description Stable per-reason counts over every visible candidate host.
+         *
+         *     One field per canonical [`CoverageReason`]; hosts with a scrape are counted
+         *     under none of them.
+         */
+        CoverageReasonTotalsResponse: {
+            disabled_assignment: number;
+            no_assignment: number;
+            /**
+             * @description Addressable `service` or explicitly selected `ip_address` candidates
+             *     whose effective assignment declares no metrics port, so they emit no
+             *     target.
+             */
+            no_metrics_port: number;
+            no_target: number;
+            site_status_filtered: number;
+            status_filtered: number;
         };
         CoverageTargetResponse: {
             /** Format: uuid */
@@ -15256,6 +17849,10 @@ export interface components {
             description?: string | null;
             enabled?: boolean | null;
             env?: unknown;
+            /**
+             * @description OCI repository with an explicit tag or `@sha256:<64 lowercase hex>`.
+             *     An omitted tag does not imply `latest`.
+             */
             image: string;
             metadata?: unknown;
             name: string;
@@ -15271,6 +17868,7 @@ export interface components {
             users: components["schemas"]["DeviceNewUserRequest"][];
         };
         CreateJobTemplateRequest: {
+            enabled?: boolean | null;
             /** Format: uuid */
             execution_environment_id: string;
             inventory: components["schemas"]["InventorySelection"];
@@ -15282,6 +17880,13 @@ export interface components {
             revision: components["schemas"]["RevisionSelection"];
             vars_schema?: components["schemas"]["VarsSchemaSource"];
             workdir: string;
+        };
+        CreateJournalEntryPayload: {
+            comments: string;
+            kind?: string | null;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
         };
         CreatePlaybookAssignmentRequest: {
             default_input?: unknown;
@@ -15367,6 +17972,11 @@ export interface components {
             /** Format: date-time */
             next_run_at?: string | null;
             overrides?: components["schemas"]["ParameterOverrides"] | null;
+            /**
+             * Format: uuid
+             * @description Own the schedule with this playbook service principal instead of the authenticated user.
+             */
+            service_principal_id?: string | null;
             targets: components["schemas"]["ScheduleTargets"];
             /** Format: uuid */
             template_id: string;
@@ -15378,6 +17988,12 @@ export interface components {
             is_enabled?: boolean | null;
             name: string;
             provider_type: string;
+        };
+        CreateSubscriptionPayload: {
+            event_types?: string[] | null;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
         };
         CreateSyncJobRequest: {
             mapping_version: string;
@@ -15420,8 +18036,19 @@ export interface components {
             mode: string;
             password?: string | null;
         };
+        CustomFieldApplicability: {
+            device_role_ids?: string[];
+            device_type_ids?: string[];
+            site_type_ids?: string[];
+        };
+        CustomFieldApplicabilityPatch: {
+            device_role_ids?: string[] | null;
+            device_type_ids?: string[] | null;
+            site_type_ids?: string[] | null;
+        };
         /** @description Create payload for a custom-field definition. */
         CustomFieldDefinitionCreatePayload: {
+            applicability?: components["schemas"]["CustomFieldApplicability"];
             /** Format: uuid */
             choice_set_id?: string | null;
             default_value?: unknown;
@@ -15466,6 +18093,7 @@ export interface components {
         };
         /** @description A custom-field definition as returned to clients. */
         CustomFieldDefinitionResponse: {
+            applicability: components["schemas"]["CustomFieldApplicability"];
             /** Format: uuid */
             choice_set_id?: string | null;
             /** Format: date-time */
@@ -15509,6 +18137,7 @@ export interface components {
         };
         /** @description Patch payload for a custom-field definition. Absent fields are unchanged. */
         CustomFieldDefinitionUpdatePayload: {
+            applicability?: components["schemas"]["CustomFieldApplicabilityPatch"] | null;
             /** Format: uuid */
             choice_set_id?: string | null;
             default_value?: unknown;
@@ -15549,6 +18178,123 @@ export interface components {
              */
             custom_fields: unknown;
         };
+        CustomFieldSubject: {
+            content_type: string;
+            /** Format: uuid */
+            device_role_id?: string | null;
+            /** Format: uuid */
+            device_type_id?: string | null;
+            /** Format: uuid */
+            site_id?: string | null;
+            /** Format: uuid */
+            site_type_id?: string | null;
+        };
+        CustomLinkListResponse: {
+            items: components["schemas"]["CustomLinkResponse"][];
+            total: number;
+        };
+        CustomLinkPreviewRequest: {
+            label_template: string;
+            origin: string;
+            path_template?: string | null;
+            query_template?: {
+                [key: string]: string;
+            };
+            variables?: {
+                [key: string]: string;
+            };
+        };
+        CustomLinkPreviewResponse: {
+            error?: string | null;
+            label?: string | null;
+            missing_variables: string[];
+            origin?: string | null;
+            url?: string | null;
+            valid: boolean;
+        };
+        CustomLinkResponse: {
+            created_at: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            label_template: string;
+            name: string;
+            new_window: boolean;
+            object_types: string[];
+            origin: string;
+            path_template: string;
+            query_template: {
+                [key: string]: string;
+            };
+            slug: string;
+            updated_at: string;
+            /** Format: int32 */
+            weight: number;
+        };
+        CustomLinkWriteRequest: {
+            enabled?: boolean | null;
+            label_template: string;
+            name: string;
+            new_window?: boolean | null;
+            object_types: string[];
+            origin: string;
+            path_template?: string | null;
+            query_template?: {
+                [key: string]: string;
+            };
+            slug?: string | null;
+            /** Format: int32 */
+            weight?: number | null;
+        };
+        DataSourceEntry: {
+            /** Format: uuid */
+            active_revision_id?: string | null;
+            created_at: string;
+            description: string;
+            enabled: boolean;
+            git_ref: string;
+            /** Format: uuid */
+            id: string;
+            last_attempt_at?: string | null;
+            last_attempt_error: string;
+            last_attempt_request_id?: string | null;
+            last_attempt_status: string;
+            name: string;
+            source_type: string;
+            source_url: string;
+            updated_at: string;
+        };
+        DataSourceListResponse: {
+            items: components["schemas"]["DataSourceEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        DataSourcePayload: {
+            description?: string | null;
+            enabled?: boolean | null;
+            git_ref?: string | null;
+            name: string;
+            source_type: string;
+            source_url: string;
+        };
+        DataSourceRevisionEntry: {
+            commit_sha: string;
+            created_at: string;
+            /** Format: uuid */
+            data_source_id: string;
+            error_message: string;
+            /** Format: uuid */
+            id: string;
+            manifest_sha256: string;
+            promoted_at?: string | null;
+            request_id?: string | null;
+            status: string;
+        };
+        DataSourceRevisionListResponse: {
+            items: components["schemas"]["DataSourceRevisionEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
         /** @enum {string} */
         DataflowAddressMode: "default" | "selected" | "all" | "oob";
         DataflowBulkActionPayload: {
@@ -15578,7 +18324,7 @@ export interface components {
             custom_field_data?: unknown;
             /** @description null/omission means an empty description. */
             description?: string | null;
-            /** @description null/omission means any ports; [] is invalid. */
+            /** @description null, omission or an empty array means any ports. */
             destination_ports?: number[] | null;
             destinations: components["schemas"]["DataflowEndpointInput"][];
             /** Format: uuid */
@@ -15775,6 +18521,31 @@ export interface components {
             /** Format: uuid */
             tenant_id?: string | null;
             transport?: components["schemas"]["DataflowTransport"] | null;
+        };
+        /** @enum {string} */
+        Decision: "rebaseline" | "keep_local" | "keep_remote" | "unlink" | "confirm_delete";
+        DecisionReceipt: {
+            code?: string | null;
+            /** Format: uuid */
+            command_id: string;
+            /** Format: uuid */
+            conflict_id: string;
+            decision: components["schemas"]["Decision"];
+            /** Format: uuid */
+            outbound_event_id?: string | null;
+            /** @description `queued` records a decision, not confirmation of the remote write. */
+            outcome: string;
+            preview_token: string;
+            resolved: boolean;
+        };
+        DecisionRequest: {
+            /** Format: uuid */
+            command_id: string;
+            decision: components["schemas"]["Decision"];
+            expected_fingerprint: string;
+            /** Format: int64 */
+            expected_revision: number;
+            preview_token: string;
         };
         /** @description Removal request: the login names to delete from the device. */
         DeleteDeviceUsersRequest: {
@@ -16082,6 +18853,7 @@ export interface components {
         DeviceResponse: {
             airflow?: string | null;
             asset_tag?: string | null;
+            collected_host_fields?: components["schemas"]["CollectedHostField"][] | null;
             comments?: string | null;
             /** Format: int64 */
             cooling_intake_count: number;
@@ -16201,6 +18973,7 @@ export interface components {
             cooling_method?: string | null;
             /** Format: int64 */
             cooling_outflow_template_count: number;
+            custom_fields?: unknown;
             /** Format: uuid */
             default_platform_id?: string | null;
             description?: string | null;
@@ -16229,6 +19002,7 @@ export interface components {
         DeviceTypePayload: {
             comments?: string | null;
             cooling_method?: string | null;
+            custom_fields?: unknown;
             description?: string | null;
             /** Format: date */
             end_of_life?: string | null;
@@ -16388,6 +19162,161 @@ export interface components {
         DismissWizardResponse: {
             status: string;
         };
+        DnsForwardReversePlanRequest: {
+            expected_plan_digest?: string | null;
+            /** Format: uuid */
+            forward_zone_id: string;
+            /** Format: uuid */
+            ip_address_id: string;
+            name: string;
+            /** Format: uuid */
+            reverse_zone_id?: string | null;
+            /** Format: int32 */
+            ttl?: number | null;
+        };
+        DnsForwardReversePlanResponse: {
+            applied: boolean;
+            has_conflicts: boolean;
+            plan_digest: string;
+            steps: components["schemas"]["DnsPlanStep"][];
+        };
+        DnsImportRequest: {
+            expected_plan_digest?: string | null;
+            records: components["schemas"]["DnsModelExportRecord"][];
+        };
+        DnsImportResponse: {
+            applied: boolean;
+            has_errors: boolean;
+            plan_digest: string;
+            rows: components["schemas"]["DnsImportRowPlan"][];
+        };
+        DnsImportRowPlan: {
+            action: string;
+            detail: string;
+            fqdn?: string | null;
+            record_type: string;
+            row_index: number;
+            view: string;
+            zone: string;
+        };
+        DnsModelExportRecord: {
+            /** Format: uuid */
+            ip_address_id?: string | null;
+            name: string;
+            record_type: string;
+            status?: string | null;
+            /** Format: int32 */
+            ttl?: number | null;
+            value: string;
+            view: string;
+            zone: string;
+        };
+        DnsModelSnapshot: {
+            records: components["schemas"]["DnsModelExportRecord"][];
+            sha256: string;
+            views: string[];
+            zones: [
+                string,
+                string
+            ][];
+        };
+        DnsPlanStep: {
+            action: string;
+            detail: string;
+            fqdn: string;
+            kind: string;
+            record_type: string;
+            value: string;
+            /** Format: uuid */
+            zone_id: string;
+            zone_name: string;
+        };
+        DnsRecordEntry: {
+            created_at: string;
+            description: string;
+            fqdn: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            ip_address_id?: string | null;
+            name: string;
+            normalized_value: string;
+            record_type: string;
+            status: string;
+            /** Format: int32 */
+            ttl?: number | null;
+            updated_at: string;
+            value: string;
+            /** Format: uuid */
+            zone_id: string;
+        };
+        DnsRecordListResponse: {
+            items: components["schemas"]["DnsRecordEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        DnsRecordPayload: {
+            description?: string | null;
+            /** Format: uuid */
+            ip_address_id?: string | null;
+            name: string;
+            record_type: string;
+            status?: string | null;
+            /** Format: int32 */
+            ttl?: number | null;
+            value: string;
+            /** Format: uuid */
+            zone_id: string;
+        };
+        DnsViewEntry: {
+            created_at: string;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            is_default: boolean;
+            name: string;
+            updated_at: string;
+        };
+        DnsViewListResponse: {
+            items: components["schemas"]["DnsViewEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        DnsViewPayload: {
+            description?: string | null;
+            is_default?: boolean | null;
+            name: string;
+        };
+        DnsZoneEntry: {
+            comments: string;
+            created_at: string;
+            /** Format: int32 */
+            default_ttl: number;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            normalized_name: string;
+            status: string;
+            updated_at: string;
+            /** Format: uuid */
+            view_id: string;
+        };
+        DnsZoneListResponse: {
+            items: components["schemas"]["DnsZoneEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        DnsZonePayload: {
+            comments?: string | null;
+            /** Format: int32 */
+            default_ttl?: number | null;
+            description?: string | null;
+            name: string;
+            status?: string | null;
+            /** Format: uuid */
+            view_id: string;
+        };
         EffectiveConnConfigResponse: {
             /** @description Dotted leaf path -> winning source attribution. */
             attribution: {
@@ -16469,6 +19398,161 @@ export interface components {
             field_mappings?: components["schemas"]["FieldMappingDraft"][];
             source_entity: string;
             target_entity: string;
+        };
+        /**
+         * @description Pages and records the collector read for one canonical source entity.
+         *
+         *     A counted entity was read to exhaustion, so a zero here is a proven empty
+         *     collection rather than a missing measurement. An entity the traversal did
+         *     not read has no entry at all and must never be reported as zero records.
+         */
+        EntityTraversal: {
+            /** @description Canonical `<app>.<resource>` key read in this traversal. */
+            entity: components["schemas"]["SourceEntity"];
+            /**
+             * Format: int64
+             * @description Pages fetched for this entity, including the final empty or short one.
+             */
+            pages: number;
+            /**
+             * Format: int64
+             * @description Source records those pages carried, before any local commit rule.
+             */
+            records: number;
+        };
+        EventDeliveryEntry: {
+            action_type: string;
+            /** Format: int32 */
+            attempts: number;
+            /** Format: int32 */
+            correlation_depth: number;
+            created_at: string;
+            /** Format: uuid */
+            event_id: string;
+            /** Format: uuid */
+            id: string;
+            idempotency_key: string;
+            last_error: string;
+            /** Format: int32 */
+            last_status_code?: number | null;
+            /** Format: int32 */
+            max_attempts: number;
+            /** Format: uuid */
+            principal_id?: string | null;
+            principal_kind?: components["schemas"]["EventDeliveryPrincipalKind"] | null;
+            /** Format: uuid */
+            rule_id: string;
+            /** Format: uuid */
+            run_group_id?: string | null;
+            status: string;
+            target_ref: string;
+            updated_at: string;
+        };
+        EventDeliveryListResponse: {
+            items: components["schemas"]["EventDeliveryEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        /** @enum {string} */
+        EventDeliveryPrincipalKind: "user" | "service_principal";
+        EventRuleCondition: {
+            field: string;
+            operator: string;
+            value?: unknown;
+        };
+        EventRuleDryRunRequest: {
+            conditions: components["schemas"]["EventRuleCondition"][];
+            sample: unknown;
+        };
+        EventRuleDryRunResponse: {
+            detail: string;
+            evaluated_conditions: number;
+            failed_condition_index?: number | null;
+            matched: boolean;
+        };
+        EventRuleEntry: {
+            action_config: unknown;
+            action_type: string;
+            conditions: components["schemas"]["EventRuleCondition"][];
+            created_at: string;
+            description: string;
+            enabled: boolean;
+            event_types: string[];
+            /** Format: uuid */
+            id: string;
+            name: string;
+            native_job_activated_at?: string | null;
+            object_types: string[];
+            /** Format: int64 */
+            revision: number;
+            updated_at: string;
+        };
+        EventRuleListResponse: {
+            items: components["schemas"]["EventRuleEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        EventRulePayload: {
+            action_config?: unknown;
+            action_type?: string | null;
+            conditions?: components["schemas"]["EventRuleCondition"][] | null;
+            description?: string | null;
+            enabled?: boolean | null;
+            event_types?: string[] | null;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            name: string;
+            object_types: string[];
+        };
+        ExportTemplateEntry: {
+            as_attachment: boolean;
+            created_at: string;
+            description: string;
+            file_extension: string;
+            /** Format: uuid */
+            id: string;
+            mime_type: string;
+            name: string;
+            object_type: string;
+            output_policy: string;
+            /** Format: int64 */
+            revision: number;
+            template_code: string;
+            updated_at: string;
+        };
+        ExportTemplateListResponse: {
+            items: components["schemas"]["ExportTemplateEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        ExportTemplatePayload: {
+            as_attachment?: boolean | null;
+            description?: string | null;
+            /** Format: int64 */
+            expected_revision?: number | null;
+            file_extension?: string | null;
+            mime_type?: string | null;
+            name: string;
+            object_type: string;
+            output_policy?: string | null;
+            template_code: string;
+        };
+        ExportTemplateRenderRequest: {
+            filename_stem?: string | null;
+            items: unknown[];
+        };
+        ExportTemplateRenderResponse: {
+            as_attachment: boolean;
+            bytes: number;
+            filename: string;
+            mime_type: string;
+            rendered: string;
+            sha256: string;
+            /** Format: uuid */
+            template_id: string;
+            template_name: string;
+            /** Format: int64 */
+            template_revision: number;
         };
         /** @description Catalog entry describing an exporter scrape profile. */
         ExporterCatalogItem: {
@@ -16745,6 +19829,19 @@ export interface components {
             source_field: string;
             target_field: string;
         };
+        /**
+         * @description One typed predicate over a declared source field.
+         *
+         *     At compilation exactly one of `equals` and `contains` must be set.
+         *     Draft operands may contain any JSON value; the source catalogue determines
+         *     which operands are executable. `equals` compares a scalar or one relation
+         *     id; `contains` compares an element of an array or a many-relation field.
+         */
+        FieldPredicate: {
+            contains?: unknown;
+            equals?: unknown;
+            field: string;
+        };
         FirewallRule: {
             dataflow_ids: string[];
             destination: string;
@@ -16846,6 +19943,17 @@ export interface components {
             name: string;
             /** Format: uuid */
             revision_id: string;
+        };
+        ForwardTicketRequest: {
+            host: string;
+            /** Format: int32 */
+            port: number;
+        };
+        ForwardTicketResponse: {
+            token: string;
+            /** Format: int64 */
+            token_ttl_seconds: number;
+            websocket_url: string;
         };
         FrontPortBulkCreatePayload: {
             items: components["schemas"]["FrontPortCreatePayload"][];
@@ -17120,16 +20228,35 @@ export interface components {
             /** @description Visual grouping copied from the descriptor. */
             category?: string | null;
             /**
+             * @description Source-owned expiry of the cached sample; `null` when the source has no
+             *     native clock.
+             */
+            expires_at?: string | null;
+            /**
              * @description Display fields copied from the host-specific descriptor, so the value
              *     renders self-contained. Names and types mirror
              *     `MonitoringMetricDescriptor`.
              */
             label?: string | null;
             list_render: string;
+            /**
+             * Format: uuid
+             * @description Persistent metric identity copied from the cached descriptor, so a
+             *     cached label can request its exact history instead of the query text.
+             */
+            metric_query_id?: string | null;
+            /**
+             * @description Source-native observation time of the cached sample, when the provider
+             *     supplies one. `null` for Prometheus-compatible sources, which have no
+             *     native clock; never synthesized from the cache-write time.
+             */
+            observed_at?: string | null;
             options: unknown;
             query: string;
+            query_type?: string | null;
             /** @description Optional backend semantic. `availability` marks the canonical host up/down metric. */
             semantic?: string | null;
+            source_type?: string | null;
             unit?: string | null;
             value: unknown;
             value_type?: string | null;
@@ -17154,11 +20281,49 @@ export interface components {
             value_type?: string | null;
             widget_type?: string | null;
         };
+        HostMetricSelection: {
+            /** @description Caller-visible target with any effective monitoring configuration. */
+            configured: boolean;
+            /** Format: uuid */
+            host_id: string;
+            /**
+             * @description Effective `show_in_list` descriptors in configured display order. The
+             *     poller samples this list in fair windows, so every descriptor here is
+             *     reachable; none is marked unreachable.
+             */
+            metrics: components["schemas"]["MonitoringMetricDescriptor"][];
+            /**
+             * @description Distinct source types whose query source the existing resolver resolves.
+             *     Only the type is exposed; never a URL, credential or query option.
+             */
+            resolved_source_types: string[];
+        };
+        HostMetricSelectionsResponse: {
+            hosts: components["schemas"]["HostMetricSelection"][];
+        };
         /** @description Response for `GET /api/v1/monitoring/metrics`. */
         HostMetricsResponse: {
             configured: boolean;
             message?: string | null;
             metrics: components["schemas"]["HostMetricDescriptor"][];
+        };
+        HostRenderedConfigResponse: {
+            bytes?: number | null;
+            filename?: string | null;
+            /** Format: uuid */
+            host_id: string;
+            host_kind: string;
+            host_name: string;
+            mime_type?: string | null;
+            rendered?: string | null;
+            sha256?: string | null;
+            source?: string | null;
+            status: string;
+            /** Format: uuid */
+            template_id?: string | null;
+            template_name?: string | null;
+            /** Format: int64 */
+            template_revision?: number | null;
         };
         IkePolicyPayload: {
             comments?: string | null;
@@ -17180,6 +20345,85 @@ export interface components {
             name: string;
             /** Format: int32 */
             sa_lifetime?: number | null;
+        };
+        ImportApplyRequest: {
+            batch_size?: number | null;
+            expected_file_sha256: string;
+            expected_plan_digest: string;
+            expected_schema_digest: string;
+            idempotency_key?: string | null;
+        };
+        ImportPlanResponse: {
+            /** Format: int32 */
+            blocked_rows: number;
+            column_mapping: unknown;
+            /** Format: date-time */
+            created_at: string;
+            diagnostics: components["schemas"]["ImportRowDiagnostic"][];
+            entity_type: string;
+            file_sha256: string;
+            /** Format: uuid */
+            id: string;
+            mode: string;
+            plan_digest: string;
+            planned_rows: components["schemas"]["ImportPlannedRow"][];
+            schema_digest: string;
+            source_format: string;
+            status: string;
+            /** Format: int32 */
+            total_rows: number;
+            /** Format: int32 */
+            valid_rows: number;
+        };
+        ImportPlannedRow: {
+            action: string;
+            blocked: boolean;
+            /** Format: date-time */
+            expected_updated_at?: string | null;
+            fields: {
+                [key: string]: unknown;
+            };
+            /** Format: uuid */
+            object_id?: string | null;
+            object_name: string;
+            row_number: number;
+        };
+        ImportPreflightRequest: {
+            column_mapping?: {
+                [key: string]: string;
+            };
+            content: string;
+            entity_type: string;
+            mode: string;
+            source_format: string;
+        };
+        ImportReceiptResponse: {
+            batch_results: unknown;
+            /** Format: int32 */
+            batch_size: number;
+            cancel_requested: boolean;
+            /** Format: int32 */
+            cancelled_count: number;
+            /** Format: int32 */
+            committed_count: number;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int32 */
+            failed_count: number;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            idempotency_key?: string | null;
+            /** Format: uuid */
+            plan_id: string;
+            status: string;
+        };
+        ImportRowDiagnostic: {
+            code: string;
+            field?: string | null;
+            message: string;
+            row_number: number;
         };
         /** @enum {string} */
         InstallPublicationStatus: "pending";
@@ -17277,6 +20521,7 @@ export interface components {
         /** @enum {string} */
         InterfacePoeType: "type1-ieee802.3af" | "type2-ieee802.3at" | "type3-ieee802.3bt" | "type4-ieee802.3bt" | "passive-24v-2pair" | "passive-24v-4pair" | "passive-48v-2pair" | "passive-48v-4pair";
         InterfaceResponse: components["schemas"]["InterfaceNetworking"] & {
+            collected_presence?: components["schemas"]["CollectedPresence"] | null;
             custom_fields?: unknown;
             description: string;
             /** Format: uuid */
@@ -17295,6 +20540,17 @@ export interface components {
         };
         /** @enum {string} */
         InterfaceRfRole: "ap" | "station";
+        InterfaceSpec: {
+            dns?: string | null;
+            ip?: string | null;
+            /** Format: int32 */
+            port?: number | null;
+            /** @description `agent`, `snmp`, `jmx` or `ipmi`. */
+            role: string;
+            snmp?: components["schemas"]["SnmpSpec"] | null;
+            /** @description When true and `ip` is absent, the object's primary address is used. */
+            use_ip?: boolean;
+        };
         InterfaceTemplate: {
             /** Format: uuid */
             bridge_id?: string | null;
@@ -17345,6 +20601,30 @@ export interface components {
             wireless_lans?: string[];
             /** Format: uuid */
             wireless_link_id?: string | null;
+        };
+        InventoryBookmarkItem: {
+            created_at: string;
+            entity_key: string;
+            label: string;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+        };
+        InventoryBookmarkListResponse: {
+            items: components["schemas"]["InventoryBookmarkItem"][];
+            total: number;
+        };
+        InventoryBookmarkUpsertRequest: {
+            entity_key: string;
+            label: string;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+        };
+        InventoryFieldOrigin: {
+            field: string;
+            object_type: string;
+            relation: string;
         };
         InventoryItemBulkCreatePayload: {
             items: components["schemas"]["InventoryItemCreatePayload"][];
@@ -17764,7 +21044,11 @@ export interface components {
                 external_id?: number | null;
                 /** Format: uuid */
                 group_id: string;
-                group_name: string;
+                /**
+                 * @description The owning circuit-group name, or `None` when the caller may not read the
+                 *     referenced group. The structural `group_id` stays visible either way.
+                 */
+                group_name?: string | null;
                 /** Format: uuid */
                 id: string;
                 /** Format: date-time */
@@ -17845,6 +21129,9 @@ export interface components {
                 port_speed?: number | null;
                 pp_info: string;
                 term_side: string;
+                /** Format: uuid */
+                termination_id?: string | null;
+                termination_type?: string | null;
                 /** Format: int32 */
                 upstream_speed?: number | null;
                 xconnect_id: string;
@@ -18568,6 +21855,7 @@ export interface components {
                 cooling_method?: string | null;
                 /** Format: int64 */
                 cooling_outflow_template_count: number;
+                custom_fields?: unknown;
                 /** Format: uuid */
                 default_platform_id?: string | null;
                 description?: string | null;
@@ -18791,6 +22079,7 @@ export interface components {
          */
         InventoryListEnvelope_InterfaceResponse: {
             items: (components["schemas"]["InterfaceNetworking"] & {
+                collected_presence?: components["schemas"]["CollectedPresence"] | null;
                 custom_fields?: unknown;
                 description: string;
                 /** Format: uuid */
@@ -19090,7 +22379,11 @@ export interface components {
                 id: string;
                 /** Format: uuid */
                 l2vpn_id: string;
-                l2vpn_name: string;
+                /**
+                 * @description The parent L2VPN label under that class's own `Read`; `null` when the
+                 *     caller may not read the parent, while the structural `l2vpn_id` stays.
+                 */
+                l2vpn_name?: string | null;
                 /** Format: date-time */
                 last_updated?: string | null;
                 tags: string[];
@@ -19664,8 +22957,12 @@ export interface components {
                 usable_addresses?: number | null;
                 /** Format: double */
                 utilization_percent?: number | null;
-                /** Format: int64 */
-                utilized_addresses: number;
+                /**
+                 * Format: int64
+                 * @description Physical utilized-address count. Null when the caller is not
+                 *     unrestricted on both prefix and IP address reads.
+                 */
+                utilized_addresses?: number | null;
                 /** Format: uuid */
                 vlan_id?: string | null;
                 /** Format: uuid */
@@ -19686,6 +22983,7 @@ export interface components {
          */
         InventoryListEnvelope_Provider: {
             items: {
+                asn_ids?: string[];
                 comments: string;
                 custom_fields?: unknown;
                 description: string;
@@ -20183,12 +23481,36 @@ export interface components {
                 /** Format: uuid */
                 site_group_id?: string | null;
                 site_group_name?: string | null;
+                /** Format: uuid */
+                site_type_id?: string | null;
+                site_type_name?: string | null;
                 slug?: string | null;
                 status?: string | null;
                 /** Format: uuid */
                 tenant_id?: string | null;
                 tenant_name?: string | null;
                 time_zone?: string | null;
+            }[];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description Canonical envelope for inventory list endpoints. `limit` and `offset` are
+         *     the resolved (clamped) values the server actually applied, so a client knows
+         *     exactly how it was paged.
+         */
+        InventoryListEnvelope_SiteType: {
+            items: {
+                custom_fields: unknown;
+                description: string;
+                /** Format: uuid */
+                id: string;
+                name: string;
+                slug: string;
             }[];
             /** Format: int32 */
             limit: number;
@@ -20384,7 +23706,7 @@ export interface components {
                 id: string;
                 /** Format: uuid */
                 interface_id: string;
-                interface_name: string;
+                interface_name?: string | null;
                 /** Format: date-time */
                 last_updated?: string | null;
                 /** @enum {string} */
@@ -20392,7 +23714,7 @@ export interface components {
                 tags: string[];
                 /** Format: uuid */
                 virtual_circuit_id: string;
-                virtual_circuit_name: string;
+                virtual_circuit_name?: string | null;
             }[];
             /** Format: int32 */
             limit: number;
@@ -20465,6 +23787,7 @@ export interface components {
          */
         InventoryListEnvelope_VirtualDiskResponse: {
             items: {
+                collected_presence?: components["schemas"]["CollectedPresence"] | null;
                 custom_fields?: unknown;
                 description?: string | null;
                 /** Format: uuid */
@@ -20682,7 +24005,7 @@ export interface components {
                 local_vid: number;
                 /** Format: uuid */
                 policy_id: string;
-                policy_name: string;
+                policy_name?: string | null;
                 /** Format: int32 */
                 remote_vid: number;
                 tags: string[];
@@ -20701,6 +24024,7 @@ export interface components {
          */
         InventoryListEnvelope_VmInterfaceResponse: {
             items: {
+                collected_presence?: components["schemas"]["CollectedPresence"] | null;
                 custom_fields?: unknown;
                 description?: string | null;
                 enabled: boolean;
@@ -21062,6 +24386,50 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        InventoryListField: {
+            category_entity?: string | null;
+            field: string;
+            filter_operators: components["schemas"]["SearchFilterOperator"][];
+            filterable: boolean;
+            label?: string | null;
+            label_key: string;
+            origin?: components["schemas"]["InventoryFieldOrigin"] | null;
+            searchable: boolean;
+            sortable: boolean;
+            value_type: components["schemas"]["ListValueType"];
+        };
+        InventoryListFieldsResponse: {
+            context: string;
+            fields: components["schemas"]["InventoryListField"][];
+            ordering: components["schemas"]["OrderingKey"][];
+        };
+        InventorySearchField: {
+            field: string;
+            filter_operators: components["schemas"]["SearchFilterOperator"][];
+            label?: string | null;
+            label_key: string;
+            origin?: components["schemas"]["InventoryFieldOrigin"] | null;
+            searchable: boolean;
+            value_type: components["schemas"]["ListValueType"];
+        };
+        InventorySearchHit: {
+            /** Format: uuid */
+            connection_target_id?: string | null;
+            matches: components["schemas"]["InventorySearchMatch"][];
+            object: components["schemas"]["ObjectRef"];
+            path: components["schemas"]["ObjectRef"][];
+        };
+        InventorySearchMatch: {
+            field: string;
+            label?: string | null;
+            label_key: string;
+            match_kind: components["schemas"]["SearchMatchKind"];
+            /** Format: date-time */
+            observed_at?: string | null;
+            related_object?: components["schemas"]["ObjectRef"] | null;
+            source: components["schemas"]["SearchMatchSource"];
+            value: components["schemas"]["SearchScalar"];
+        };
         InventorySelection: {
             /** @enum {string} */
             kind: "managed";
@@ -21073,6 +24441,14 @@ export interface components {
             sources: string[];
             /** Format: uuid */
             ssh_record_id?: string | null;
+        };
+        InventorySpec: {
+            fields?: {
+                [key: string]: string;
+            };
+            /** @description `disabled` or `manual`. */
+            mode: string;
+            remove?: string[];
         };
         InventoryTemplateListResponse: {
             items: components["schemas"]["InventoryTemplateResponse"][];
@@ -21148,6 +24524,13 @@ export interface components {
             status: string;
             step_key: string;
         };
+        InventoryTypeVocabulary: {
+            actions: components["schemas"]["Action"][];
+            constraint_attribute_keys: string[];
+            object_type: string;
+            typed_scoping: boolean;
+            typed_scoping_actions: components["schemas"]["Action"][];
+        };
         IpAddressCreatePayload: {
             address: string;
             assigned_object?: components["schemas"]["ObjectRefInput"] | null;
@@ -21201,8 +24584,9 @@ export interface components {
             vrf_id?: string | null;
         };
         /**
-         * @description Hydrated IP range list item — extends `IpRangeResponse` with vrf/tenant
-         *     names for the collection list endpoint.
+         * @description Hydrated IP range list item — extends `IpRangeResponse` with the VRF and
+         *     tenant names for the collection list endpoint, each rendered only while the
+         *     caller may read that referenced row.
          */
         IpRangeListItemResponse: {
             comments?: string | null;
@@ -21254,6 +24638,10 @@ export interface components {
             /** Format: uuid */
             vrf_id?: string | null;
         };
+        /**
+         * @description Update payload. Every field treats `null` as an omission: the payload has no
+         *     association clear, so an absent or `null` value keeps the stored column.
+         */
         IpRangeUpdatePayload: {
             description?: string | null;
             end_address?: string | null;
@@ -21326,6 +24714,7 @@ export interface components {
             sa_lifetime_seconds?: number | null;
         };
         JobTemplate: {
+            enabled: boolean;
             /** Format: uuid */
             execution_environment_id: string;
             /** Format: uuid */
@@ -21350,6 +24739,20 @@ export interface components {
             revision?: string | null;
             schema?: unknown;
             source: components["schemas"]["VarsSchemaSource"];
+        };
+        JournalEntry: {
+            author_id: string;
+            author_name: string;
+            comments: string;
+            created_at: string;
+            edit_history: unknown;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+            updated_at: string;
         };
         L2Vpn: {
             comments: string;
@@ -21430,7 +24833,11 @@ export interface components {
             id: string;
             /** Format: uuid */
             l2vpn_id: string;
-            l2vpn_name: string;
+            /**
+             * @description The parent L2VPN label under that class's own `Read`; `null` when the
+             *     caller may not read the parent, while the structural `l2vpn_id` stays.
+             */
+            l2vpn_name?: string | null;
             /** Format: date-time */
             last_updated?: string | null;
             tags: string[];
@@ -21473,9 +24880,22 @@ export interface components {
         LatestMetricItem: {
             error?: string | null;
             executed_query?: string | null;
+            /**
+             * Format: date-time
+             * @description Source-owned expiry time, or null when no policy is available.
+             */
+            expires_at: string | null;
             label?: string | null;
+            /** Format: uuid */
+            metric_query_id?: string | null;
             name?: string | null;
+            /**
+             * Format: date-time
+             * @description Source-native observation time, or null when unavailable.
+             */
+            observed_at: string | null;
             query: string;
+            query_type?: string | null;
             source_type?: string | null;
             status: string;
             unit?: string | null;
@@ -21500,6 +24920,11 @@ export interface components {
             metadata?: unknown;
             overrides?: components["schemas"]["ParameterOverrides"] | null;
             /**
+             * Format: uuid
+             * @description Run as this playbook service principal instead of the authenticated user.
+             */
+            service_principal_id?: string | null;
+            /**
              * @description Narrow the resolved managed inventory to these target IDs. Empty,
              *     duplicate, foreign IDs and selection with native inventory are rejected.
              */
@@ -21519,9 +24944,12 @@ export interface components {
             timeout_seconds: number;
         };
         LaunchSpec: {
+            catalog_capability?: components["schemas"]["CatalogCapability"] | null;
             /** Format: uuid */
             execution_environment_id: string;
+            /** @description Canonical OCI repository resolved before launch; never a mutable tag. */
             image: string;
+            /** @description Resolved `sha256:<64 lowercase hex>` manifest digest dispatched with `image`. */
             image_digest: string;
             inventory: components["schemas"]["InventorySelection"];
             options: components["schemas"]["LaunchOptions"];
@@ -21672,6 +25100,20 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        ListServicePrincipalsResponse: {
+            items: components["schemas"]["PlaybookServicePrincipalSummary"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description SQL ordering type; object values are UUIDs, not JSON objects.
+         * @enum {string}
+         */
+        ListValueType: "text" | "integer" | "decimal" | "boolean" | "date" | "datetime" | "object";
         ListenerProof: {
             address: string;
             /** Format: int32 */
@@ -21825,6 +25267,18 @@ export interface components {
             id: string;
             mac_address: string;
         };
+        MacroSpec: {
+            key: string;
+            /**
+             * Format: int64
+             * @description Zabbix macro type: `0` text, `1` secret text, `2` vault. Secret refs
+             *     force `1`; a plain value cannot claim to be secret.
+             */
+            macro_type?: number | null;
+            /** Format: uuid */
+            secret_ref?: string | null;
+            value?: string | null;
+        };
         /** @description Manufacturer domain model (device type manufacturer) — full NetBox field surface. */
         Manufacturer: {
             custom_fields?: unknown;
@@ -21852,11 +25306,13 @@ export interface components {
         };
         /** @description Mapping-configuration draft accepted by the create and version endpoints. */
         MappingConfigurationDraft: {
+            absence_policy?: components["schemas"]["AbsencePolicy"];
             conflict_mode: string;
             description?: string | null;
             direction: string;
             entity_mappings?: components["schemas"]["EntityMappingDraft"][];
             name: string;
+            selection?: components["schemas"]["PullSelection"] | null;
             /** Format: uuid */
             source_provider_id: string;
             target: components["schemas"]["MappingTarget"];
@@ -21870,6 +25326,7 @@ export interface components {
             offset: number;
         };
         MappingConfigurationResponse: {
+            absence_policy: components["schemas"]["AbsencePolicy"];
             conflict_mode: string;
             created_at: string;
             created_by?: string | null;
@@ -21878,6 +25335,7 @@ export interface components {
             logical_id: string;
             name: string;
             retired_at?: string | null;
+            selection?: components["schemas"]["PullSelection"] | null;
             source_provider_id: string;
             status: string;
             target: components["schemas"]["MappingTarget"];
@@ -22087,6 +25545,18 @@ export interface components {
              */
             query: string;
             /**
+             * Format: uuid
+             * @description Optional identity of the configured source. It must be among the
+             *     target's effective sources (or global sources when no target is set)
+             *     and match the requested provider and URL.
+             */
+            query_source_id?: string | null;
+            /**
+             * @description Selector used by this test. Defaults to `zabbix_item_key` for Zabbix
+             *     and `promql` for Prometheus-compatible sources.
+             */
+            query_type?: string | null;
+            /**
              * @description Source URL to query. When this matches the URL of an existing
              *     `monitoring_query_source` row, the persisted credential and timeout
              *     are reused. Otherwise the request builds a one-shot SSRF-pinned
@@ -22105,6 +25575,11 @@ export interface components {
              *     global query sources only.
              */
             target_id?: string | null;
+            /**
+             * @description Value interpretation used by the metric being tested, including
+             *     explicit `text` or `log` items. Defaults to `auto`.
+             */
+            value_type?: string | null;
         };
         /** @description Response from the live PromQL/Zabbix test endpoint. */
         MetricQueryTestResponse: {
@@ -22463,8 +25938,12 @@ export interface components {
             limit: number;
             /** Format: int32 */
             offset: number;
-            /** @description Number of hosts matching the request before host pagination. */
+            /**
+             * @description Number of hosts matching the request before host pagination; the `state`
+             *     filter is applied here, so this is the honest page total.
+             */
             total: number;
+            /** @description Fleet totals over every visible host, unaffected by `state`. */
             totals: components["schemas"]["CoverageTotalsResponse"];
         };
         MonitoringMetricDescriptor: {
@@ -22558,11 +26037,28 @@ export interface components {
             };
             metrics_path?: string | null;
             name?: string | null;
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description Metrics port this scrape declares: the profile item's explicit `port`,
+             *     else the exporter's declared `default_port`. Never a listener port, and
+             *     never a request-level or configured host default.
+             */
             port?: number | null;
             scheme?: string | null;
             target?: string | null;
             target_source?: string | null;
+        };
+        NativeJobAction: {
+            /** Format: uuid */
+            job_template_id: string;
+            /** Format: uuid */
+            service_principal_id: string;
+        };
+        NativeJobActivationPayload: {
+            action_config?: components["schemas"]["NativeJobAction"] | null;
+            enabled: boolean;
+            /** Format: int64 */
+            expected_revision: number;
         };
         NetboxWebhookAcceptResponse: {
             accepted: boolean;
@@ -22583,12 +26079,35 @@ export interface components {
             reason: string;
         };
         NetboxWebhookPayload: {
-            data: unknown;
+            /** @description Optional plugin context. It is not used for identity or authorization. */
+            context?: unknown;
+            data: {
+                [key: string]: unknown;
+            };
             event: string;
-            model: string;
-            request_id?: string | null;
+            /** @description Qualified NetBox object type, for example `dcim.site`. */
+            object_type: string;
+            request?: components["schemas"]["NetboxWebhookRequest"] | null;
             snapshots?: unknown;
+            /**
+             * Format: date-time
+             * @description Identifies the event together with its kind and object if there is no request ID.
+             */
             timestamp?: string | null;
+        } & ({
+            request: {
+                id: string;
+            } & {
+                [key: string]: unknown;
+            };
+        } | {
+            timestamp: string;
+        });
+        NetboxWebhookRequest: {
+            /** @description Upstream correlation only. The actor is the source's service principal. */
+            id?: string | null;
+        } & {
+            [key: string]: unknown;
         };
         NewTag: {
             color: string;
@@ -22599,6 +26118,28 @@ export interface components {
             slug: string;
             /** Format: int32 */
             weight?: number;
+        };
+        ObjectActivityResponse: {
+            changes: components["schemas"]["ObjectChangeEntry"][];
+            entries: components["schemas"]["JournalEntry"][];
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+        };
+        ObjectChangeEntry: {
+            action: string;
+            actor_id?: string | null;
+            changed_fields: string[];
+            created_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            object_id: string;
+            object_repr: string;
+            object_type: string;
+            postchange_data?: unknown;
+            prechange_data?: unknown;
+            request_id?: string | null;
         };
         /**
          * @description Materialized polymorphic reference to another inventory object, used in
@@ -22628,6 +26169,42 @@ export interface components {
             object_id: string;
             object_type: string;
         };
+        ObjectResponsibilityResponse: {
+            contacts: components["schemas"]["ContactAssignmentSummary"][];
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+            owner?: components["schemas"]["OwnerSummary"] | null;
+            supports_owner: boolean;
+        };
+        /**
+         * @description Narrowing rules for one source kind.
+         *
+         *     An empty selection constrains nothing. `include_ids` is an allow-list of
+         *     exact opaque ids; `include` is a conjunction of field predicates over the
+         *     values the adapter emitted. `exclude_ids` and `exclude` are the disjunctive
+         *     counterparts. A definite exclusion wins over include and undecidable rules.
+         */
+        ObjectSelection: {
+            exclude?: components["schemas"]["FieldPredicate"][];
+            exclude_ids?: string[];
+            include?: components["schemas"]["FieldPredicate"][];
+            include_ids?: string[];
+        };
+        ObjectSubscriptionEntry: {
+            created_at: string;
+            event_types: string[];
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+        };
+        ObjectSubscriptionListResponse: {
+            items: components["schemas"]["ObjectSubscriptionEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
         ObservationProvenance: {
             /** Format: uuid */
             connection_target_id: string;
@@ -22656,6 +26233,13 @@ export interface components {
             scopes: string[];
         };
         OidcSettingsResponse: {
+            /**
+             * @description Whether this request may invoke the separate live-probe endpoint
+             *     (`POST .../test-connection`, `Keycloak` × `test-connection`). Reading the
+             *     SSO configuration (`Keycloak` × `settings`) does not imply the probe, so
+             *     the UI must not derive this affordance from the page read.
+             */
+            can_test_connection: boolean;
             client_id: string;
             client_secret_state: components["schemas"]["OidcSecretStateResponse"];
             enabled: boolean;
@@ -22668,6 +26252,40 @@ export interface components {
         OidcTestConnectionResponse: {
             message: string;
             ok: boolean;
+        };
+        /** @enum {string} */
+        OrderingDirection: "asc" | "desc";
+        /** @description A bounded ordering directive received as an element of the `ordering` JSON array. */
+        OrderingKey: {
+            category_value_ids?: string[];
+            direction: components["schemas"]["OrderingDirection"];
+            field: string;
+        };
+        OutboxEventEntry: {
+            action: string;
+            /** Format: uuid */
+            change_id: string;
+            changed_fields: string[];
+            created_at: string;
+            /** Format: int32 */
+            event_version: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            object_id: string;
+            object_repr: string;
+            object_type: string;
+            status: string;
+        };
+        OutboxEventListResponse: {
+            items: components["schemas"]["OutboxEventEntry"][];
+            /** Format: int64 */
+            total: number;
+        };
+        OwnedRunStatus: {
+            /** Format: uuid */
+            group_id: string;
+            status: components["schemas"]["PlaybookRunStatus"];
         };
         /** @description NetBox owner: no tags, custom fields or change-date fields. */
         Owner: {
@@ -22728,6 +26346,15 @@ export interface components {
             name: string;
             user_groups?: string[];
             users?: string[];
+        };
+        OwnerSummary: {
+            description: string;
+            /** Format: uuid */
+            group_id?: string | null;
+            group_name?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
         };
         /**
          * @description Run/schedule overrides on the wire and in persistence.
@@ -22845,6 +26472,24 @@ export interface components {
          * @enum {string}
          */
         PlaybookCancelOutcome: "not_dispatched" | "runner_confirmed" | "deadline_expired";
+        /**
+         * @description Secret-free results from the same connection resolver and prepared-payload
+         *     validator used by managed runs. Counts cover only the returned preview page.
+         */
+        PlaybookConnectionReadiness: {
+            /** Format: int64 */
+            checked_hosts: number;
+            /** @description False when the host selection exceeds the preview page. */
+            complete: boolean;
+            /** Format: int64 */
+            denied_hosts: number;
+            /** Format: int64 */
+            failed_hosts: number;
+            /** Format: int64 */
+            ready_hosts: number;
+            /** Format: int64 */
+            unprepared_hosts: number;
+        };
         PlaybookExecutionEnvironment: {
             /** Format: date-time */
             created_at: string;
@@ -22855,6 +26500,10 @@ export interface components {
             env: unknown;
             /** Format: uuid */
             id: string;
+            /**
+             * @description Configured OCI repository with an explicit tag or `@sha256:<64 lowercase hex>`.
+             *     No implicit `latest` is added.
+             */
             image: string;
             metadata: unknown;
             name: string;
@@ -22931,6 +26580,8 @@ export interface components {
             run_group_id: string;
             /** Format: uuid */
             run_id?: string | null;
+            /** @description Set only by the server's authenticated collected-facts transaction. */
+            server_verified_ingest: boolean;
         };
         /** @enum {string} */
         PlaybookRunEventKind: "status" | "stdout" | "stderr" | "system" | "result";
@@ -23003,7 +26654,7 @@ export interface components {
         /** @enum {string} */
         PlaybookRunStatus: "queued" | "leased" | "dispatching" | "running" | "succeeded" | "failed" | "canceled" | "timed_out" | "unreported";
         /** @enum {string} */
-        PlaybookRunTriggerKind: "manual" | "schedule" | "api" | "mcp" | "bulk";
+        PlaybookRunTriggerKind: "manual" | "schedule" | "event" | "api" | "mcp" | "bulk";
         PlaybookSchedule: {
             concurrency_policy: components["schemas"]["PlaybookScheduleConcurrencyPolicy"];
             /** Format: date-time */
@@ -23025,9 +26676,11 @@ export interface components {
             overrides?: components["schemas"]["ParameterOverrides"];
             /**
              * Format: uuid
-             * @description Schedule owner; see `docs/playbook-schedule-authority.md`.
+             * @description Exactly one of the user and service principal owns the schedule.
              */
-            owner_user_id: string;
+            owner_user_id?: string | null;
+            /** Format: uuid */
+            service_principal_id?: string | null;
             targets: components["schemas"]["ScheduleTargets"];
             /** Format: uuid */
             template_id: string;
@@ -23044,6 +26697,14 @@ export interface components {
          * @enum {string}
          */
         PlaybookScheduleMisfirePolicy: "fire_once";
+        /** @description Display fields for a playbook service principal in settings. */
+        PlaybookServicePrincipalSummary: {
+            description?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            status: components["schemas"]["ServicePrincipalStatus"];
+        };
         PlaybookTargetAssignment: {
             assignment: components["schemas"]["PlaybookAssignment"];
             job_template: components["schemas"]["JobTemplate"];
@@ -23091,6 +26752,7 @@ export interface components {
          *     that selector reports, and persists nothing.
          */
         PlaybookTargetSelectorPreview: {
+            connection_readiness?: components["schemas"]["PlaybookConnectionReadiness"] | null;
             items: components["schemas"]["PlaybookTargetPreviewItem"][];
             /** Format: int64 */
             limit: number;
@@ -23149,6 +26811,7 @@ export interface components {
         /** @enum {string} */
         PlaybookTargetSetMode: "dynamic" | "static";
         PlaybookTargetSetPreview: {
+            connection_readiness?: components["schemas"]["PlaybookConnectionReadiness"] | null;
             items: components["schemas"]["PlaybookTargetPreviewItem"][];
             /** Format: int64 */
             limit: number;
@@ -23206,6 +26869,25 @@ export interface components {
             resource_types: string[];
             resources: string[];
             subjects: string[];
+        };
+        /** @description One sparse policy overlay. `None` means "inherit the broader scope". */
+        PolicySpec: {
+            auto_create_groups?: boolean | null;
+            collector?: components["schemas"]["CollectorChoice"] | null;
+            display_name_template?: string | null;
+            group_name_template?: string | null;
+            groups?: components["schemas"]["CollectionSpec"] | null;
+            host_enabled?: boolean | null;
+            interfaces?: components["schemas"]["InterfaceSpec"][] | null;
+            inventory?: components["schemas"]["InventorySpec"] | null;
+            inventory_remove?: string[];
+            macro_remove?: string[];
+            macros?: components["schemas"]["MacroSpec"][] | null;
+            tag_remove?: string[];
+            tags?: components["schemas"]["TagSpec"][] | null;
+            template_removal?: string | null;
+            templates?: components["schemas"]["CollectionSpec"] | null;
+            tls?: components["schemas"]["TlsSpec"] | null;
         };
         PolicyTraceRefResponse: {
             effect: string;
@@ -23478,8 +27160,12 @@ export interface components {
             usable_addresses?: number | null;
             /** Format: double */
             utilization_percent?: number | null;
-            /** Format: int64 */
-            utilized_addresses: number;
+            /**
+             * Format: int64
+             * @description Physical utilized-address count. Null when the caller is not
+             *     unrestricted on both prefix and IP address reads.
+             */
+            utilized_addresses?: number | null;
             /** Format: uuid */
             vlan_id?: string | null;
             /** Format: uuid */
@@ -23518,8 +27204,12 @@ export interface components {
             usable_addresses?: number | null;
             /** Format: double */
             utilization_percent?: number | null;
-            /** Format: int64 */
-            utilized_addresses: number;
+            /**
+             * Format: int64
+             * @description Physical utilized-address count. The single-prefix projection does not
+             *     compute it; list and tree rows carry it only for unrestricted callers.
+             */
+            utilized_addresses?: number | null;
             /** Format: uuid */
             vlan_id?: string | null;
             /** Format: uuid */
@@ -23569,8 +27259,12 @@ export interface components {
             usable_addresses?: number | null;
             /** Format: double */
             utilization_percent?: number | null;
-            /** Format: int64 */
-            utilized_addresses: number;
+            /**
+             * Format: int64
+             * @description Physical utilized-address count. Null when the caller is not
+             *     unrestricted on both prefix and IP address reads.
+             */
+            utilized_addresses?: number | null;
             /** Format: uuid */
             vrf_id?: string | null;
             vrf_name?: string | null;
@@ -23594,6 +27288,19 @@ export interface components {
             tenant_id?: string | null;
             vlan_id?: string | null;
             vrf_id?: string | null;
+        };
+        Preview: {
+            allowed_decisions: components["schemas"]["Decision"][];
+            ceilings: components["schemas"]["Ceilings"];
+            /** Format: uuid */
+            conflict_id: string;
+            mapping_fingerprint: string;
+            observation: Record<string, never>[];
+            /** Format: int64 */
+            observation_revision: number;
+            preview_token: string;
+            reason: string;
+            refused_decisions: components["schemas"]["RefusedDecision"][];
         };
         /**
          * @description Dry-run request: describe a user-management write to classify against the
@@ -23641,18 +27348,25 @@ export interface components {
             template_id: string;
             variables: unknown;
         };
+        /** @enum {string} */
+        PreviewScope: "visible_bound_virtual_machines";
         /**
          * @description Body of the unsaved-selector preview. `selector` and `limit` carry the same
          *     meaning they carry when the set is saved: an omitted selector is the empty
          *     object, and an omitted limit is one preview page.
          */
         PreviewTargetSelectorRequest: {
+            /** @description Check connection configuration and credential access for this account, without connecting. */
+            check_connections?: boolean | null;
             /** Format: int64 */
             limit?: number | null;
             selector?: unknown;
         };
         ProfileApplyRequest: {
             enabled?: boolean | null;
+            mode?: string | null;
+            /** Format: int32 */
+            priority?: number | null;
             /** Format: uuid */
             scope_id?: string | null;
             scope_type: string;
@@ -23665,6 +27379,9 @@ export interface components {
             enabled: boolean;
             /** Format: uuid */
             id: string;
+            mode: string;
+            /** Format: int32 */
+            priority: number;
             /** Format: uuid */
             profile_id: string;
             profile_name: string;
@@ -23688,6 +27405,9 @@ export interface components {
         };
         ProfileAssignmentRequest: {
             enabled?: boolean | null;
+            mode?: string | null;
+            /** Format: int32 */
+            priority?: number | null;
             /** Format: uuid */
             profile_id: string;
             /** Format: uuid */
@@ -23780,6 +27500,10 @@ export interface components {
             /** Format: uuid */
             host_id: string;
             host_name: string;
+            /**
+             * @description Inventory kind of the previewed candidate (`device`, `virtual_machine`,
+             *     `service` or `ip_address`).
+             */
             kind: string;
             targets: string[];
         };
@@ -23881,6 +27605,7 @@ export interface components {
         };
         /** @description Provider domain model (circuit provider). */
         Provider: {
+            asn_ids?: string[];
             comments: string;
             custom_fields?: unknown;
             description: string;
@@ -23903,7 +27628,8 @@ export interface components {
         };
         /**
          * @description Hydrated provider account list item — includes the provider name for the
-         *     collection list endpoint.
+         *     collection list endpoint. The collection row has no owner, tags, custom fields
+         *     or derived counts.
          */
         ProviderAccountListItemResponse: {
             account: string;
@@ -23966,16 +27692,151 @@ export interface components {
             service_id?: string | null;
         };
         ProviderPayload: {
+            /** @description Linked ASN UUIDs (`circuits_provider_asns`). Omit to keep existing links; pass `[]` to clear. */
+            asn_ids?: string[] | null;
             comments?: string | null;
             description?: string | null;
             name: string;
             slug: string;
         };
+        ProvisioningBindingItem: {
+            /** Format: int64 */
+            applied_revision?: number | null;
+            desired_hash?: string | null;
+            /** Format: uuid */
+            id: string;
+            last_error?: string | null;
+            last_synced_at?: string | null;
+            managed: boolean;
+            /** Format: uuid */
+            object_id: string;
+            object_kind: string;
+            object_name: string;
+            /** Format: uuid */
+            query_source_id: string;
+            remote_name?: string | null;
+            retired_at?: string | null;
+            /** Format: int64 */
+            revision: number;
+            source_name: string;
+            state: string;
+            updated_at: string;
+            zabbix_hostid?: string | null;
+        };
+        ProvisioningBindingListResponse: {
+            items: components["schemas"]["ProvisioningBindingItem"][];
+            total: number;
+        };
+        ProvisioningJournalItem: {
+            action: string;
+            /** Format: uuid */
+            binding_id: string;
+            created_at: string;
+            details: Record<string, never>;
+            error_code?: string | null;
+            /** Format: uuid */
+            id: string;
+            outcome: string;
+            /** Format: int64 */
+            revision?: number | null;
+            summary: string;
+        };
+        ProvisioningJournalListResponse: {
+            items: components["schemas"]["ProvisioningJournalItem"][];
+            total: number;
+        };
+        ProvisioningPlanChange: {
+            action: string;
+            detail: string;
+            target: string;
+        };
+        ProvisioningPolicyItem: {
+            created_at: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            name?: string | null;
+            /** Format: uuid */
+            query_source_id: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: uuid */
+            scope_id?: string | null;
+            scope_type: string;
+            spec: components["schemas"]["PolicySpec"];
+            updated_at: string;
+            writer_enabled: boolean;
+        };
+        ProvisioningPolicyListResponse: {
+            items: components["schemas"]["ProvisioningPolicyItem"][];
+            total: number;
+        };
+        ProvisioningPolicyRequest: {
+            enabled?: boolean;
+            name?: string | null;
+            /** Format: uuid */
+            query_source_id: string;
+            /** Format: uuid */
+            scope_id?: string | null;
+            scope_type: string;
+            spec?: components["schemas"]["PolicySpec"];
+        };
+        ProvisioningPreviewResponse: {
+            activation_blockers: string[];
+            can_activate: boolean;
+            changes: components["schemas"]["ProvisioningPlanChange"][];
+            conflicts: string[];
+            current_hostid?: string | null;
+            current_name?: string | null;
+            desired: Record<string, never>;
+            desired_hash?: string | null;
+            has_policy: boolean;
+            matched_policy_ids: string[];
+            /** Format: uuid */
+            object_id: string;
+            object_kind: string;
+            object_name: string;
+            owned_by_piping: boolean;
+            /** Format: int64 */
+            policy_revision?: number | null;
+            /** Format: uuid */
+            source_id: string;
+            warnings: string[];
+            writer_enabled: boolean;
+        };
+        ProvisioningSummaryResponse: {
+            /** Format: int64 */
+            active: number;
+            /** Format: int64 */
+            conflict: number;
+            /** Format: int64 */
+            due_work: number;
+            /** Format: int64 */
+            error: number;
+            /** Format: int64 */
+            missing: number;
+            /** Format: int64 */
+            paused: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            retired: number;
+            /** Format: int64 */
+            total: number;
+            /** Format: int64 */
+            uncertain: number;
+        };
+        /**
+         * @description Browser-side transport bootstrap for an opened session.
+         *
+         *     Only the API owns the proxy credential: the browser attaches to
+         *     `websocket_url` with its session cookie and the API mints the short-lived
+         *     proxy token for its own upstream leg. No internal proxy secret ever reaches
+         *     the browser, so there is no token query parameter to leak, replay or land in
+         *     browser history and edge logs.
+         */
         ProxyConnectionDetailsResponse: {
             connection_id: string;
-            token: string;
-            /** Format: int64 */
-            token_ttl_seconds: number;
             websocket_url: string;
         };
         ProxyNodeAssignmentListResponse: {
@@ -24106,6 +27967,16 @@ export interface components {
             /** Format: uuid */
             provider_id: string;
             timezone: string;
+        };
+        /** @description A versioned pull selection: per-kind narrowing rules. */
+        PullSelection: {
+            /**
+             * @description Rules for one admitted source kind. A kind without an entry keeps every
+             *     record its enabled entity mappings admit.
+             */
+            filters?: {
+                [key: string]: components["schemas"]["ObjectSelection"];
+            };
         };
         QuerySourceAssignmentItem: {
             created_at: string;
@@ -24663,6 +28534,11 @@ export interface components {
             stale: boolean;
             updated: number;
         };
+        RefusedDecision: {
+            code: string;
+            decision: components["schemas"]["Decision"];
+            message: string;
+        };
         /** @description Region domain model (geographic hierarchy for sites) — full NetBox field surface. */
         Region: {
             custom_fields?: unknown;
@@ -24705,20 +28581,11 @@ export interface components {
             refreshed: boolean;
             resource_count: number;
         };
-        RegistryResourceInfo: {
-            changelog_message_supported: boolean;
-            detail_path_template: string;
-            list_path: string;
-            operations: string[];
-            ordering_supported: boolean;
-            resource_key: string;
-        };
-        RegistryResourceMetaResponse: {
-            resource: Record<string, never>;
-        };
-        RegistryResourcesResponse: {
-            resources: components["schemas"]["RegistryResourceInfo"][];
-        };
+        /**
+         * @description Whether a relation holds one or many targets.
+         * @enum {string}
+         */
+        RelationCardinality: "one" | "many";
         /**
          * @description Rendered config context for a device or virtual machine. `rendered` is the
          *     merged inherited configuration with the entity's `local_context_data`
@@ -24742,6 +28609,12 @@ export interface components {
             context_name: string;
             /** Format: int32 */
             weight: number;
+        };
+        RenderedTemplateOutput: {
+            bytes: number;
+            output_policy: components["schemas"]["TemplateOutputPolicy"];
+            rendered: string;
+            sha256: string;
         };
         ReplayOutboxRequest: {
             limit?: number | null;
@@ -24786,7 +28659,7 @@ export interface components {
          * @description Resource type enum representing resource types in the system
          * @enum {string}
          */
-        ResourceType: "CONNECTION_TARGET" | "CONNECTION_SESSION" | "CONNECTION_FILTER_PRESET" | "USER" | "GROUP" | "ROLE" | "POLICY" | "INVENTORY" | "CONFIG_CONTEXT" | "SECRET_VARIABLE" | "AUDIT_EVENT" | "KEYCLOAK" | "WEBHOOK" | "ASSISTANT" | "ASSISTANT_CONVERSATION" | "PLAYBOOK_PROJECT_REVISION" | "PLAYBOOK_ASSIGNMENT" | "PLAYBOOK_TARGET_SET" | "PLAYBOOK_RUN_GROUP" | "PLAYBOOK_RUN" | "PLAYBOOK_SCHEDULE" | "PLAYBOOK_ARTIFACT" | "PLAYBOOK_SERVICE_PRINCIPAL" | "PLAYBOOK_EXECUTION_ENVIRONMENT" | "PLAYBOOK_PROJECT" | "PLAYBOOK_JOB_TEMPLATE" | "LICENSE" | "SETTINGS" | "BRANDING" | "PROXY_NODE" | "MONITORING" | "BACKUP" | "CCTV";
+        ResourceType: "CONNECTION_TARGET" | "CONNECTION_SESSION" | "CONNECTION_FILTER_PRESET" | "USER" | "GROUP" | "ROLE" | "POLICY" | "INVENTORY" | "CONFIG_CONTEXT" | "SECRET_VARIABLE" | "AUDIT_EVENT" | "KEYCLOAK" | "WEBHOOK" | "ASSISTANT" | "ASSISTANT_CONVERSATION" | "PLAYBOOK_PROJECT_REVISION" | "PLAYBOOK_ASSIGNMENT" | "PLAYBOOK_TARGET_SET" | "PLAYBOOK_RUN_GROUP" | "PLAYBOOK_RUN" | "PLAYBOOK_SCHEDULE" | "PLAYBOOK_ARTIFACT" | "SERVICE_PRINCIPAL" | "PLAYBOOK_EXECUTION_ENVIRONMENT" | "PLAYBOOK_PROJECT" | "PLAYBOOK_JOB_TEMPLATE" | "LICENSE" | "SETTINGS" | "BRANDING" | "PROXY_NODE" | "MONITORING" | "BACKUP" | "CCTV";
         ResumeConnectionSessionResponse: {
             proxy: components["schemas"]["ProxyConnectionDetailsResponse"];
             session: components["schemas"]["ConnectionSessionResponse"];
@@ -24917,6 +28790,18 @@ export interface components {
             /** Format: uuid */
             tenant_id?: string | null;
         };
+        /**
+         * @description What one response can say about the census of a run's area.
+         *
+         *     The field is present exactly when the caller may see run evidence, so an
+         *     absent `census` never means "no observation": [`CensusEvidenceState`] carries
+         *     the difference between a confirmed observation, none at all, and evidence
+         *     that could not be read for this response.
+         */
+        RunCensusEvidence: {
+            observation?: components["schemas"]["SyncRunCensus"] | null;
+            state: components["schemas"]["CensusEvidenceState"];
+        };
         RunnerConsoleBatchSchema: {
             chunks: components["schemas"]["ConsoleChunkSchema"][];
             /** Format: int32 */
@@ -24929,6 +28814,75 @@ export interface components {
             model: string;
             record: Record<string, never>;
         };
+        SavedFilterListResponse: {
+            items: components["schemas"]["SavedFilterResponse"][];
+            total: number;
+        };
+        /** @description Typed inventory query AST. Never stores raw SQL or raw URL strings. */
+        SavedFilterQueryAst: {
+            filters?: {
+                [key: string]: string[];
+            };
+            order?: string | null;
+            search?: string | null;
+            sort?: string | null;
+            view?: components["schemas"]["SavedFilterViewAst"] | null;
+        };
+        SavedFilterResponse: {
+            created_at: string;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            is_default: boolean;
+            name: string;
+            object_types: string[];
+            /** Format: uuid */
+            owner_user_id: string;
+            query_ast: components["schemas"]["SavedFilterQueryAst"];
+            slug: string;
+            updated_at: string;
+            validation_issues: components["schemas"]["SavedFilterValidationIssue"][];
+            visibility: string;
+        };
+        SavedFilterValidateResponse: {
+            issues: components["schemas"]["SavedFilterValidationIssue"][];
+            valid: boolean;
+        };
+        /**
+         * @description Structured validation finding for a saved-filter AST (e.g. deleted field or
+         *     malformed clause), returned so the operator can repair the draft without
+         *     losing it.
+         */
+        SavedFilterValidationIssue: {
+            code: string;
+            field: string;
+            message: string;
+        };
+        /**
+         * @description Optional view-state extension for graph/diagram surfaces (e.g. Dataflow, PIP-418)
+         *     stored inside the same canonical saved-filter owner (never a second CRUD).
+         */
+        SavedFilterViewAst: {
+            application_id?: string | null;
+            focus_id?: string | null;
+            focus_kind?: string | null;
+            group_id?: string | null;
+            mode?: string | null;
+        };
+        SavedFilterWriteRequest: {
+            description?: string | null;
+            is_default?: boolean | null;
+            name: string;
+            object_types: string[];
+            query_ast: components["schemas"]["SavedFilterQueryAst"];
+            slug?: string | null;
+            visibility?: string | null;
+        };
+        /**
+         * @description Structural scalar kind declared by a source.
+         * @enum {string}
+         */
+        ScalarType: "text" | "integer" | "number" | "boolean";
         ScheduleTargets: {
             /** @enum {string} */
             kind: "fixed";
@@ -24956,6 +28910,8 @@ export interface components {
          */
         SdLabelGroupsDto: {
             contacts: boolean;
+            /** @description Allowlisted non-secret scalar custom field definition IDs emitted as `piping_cf_<name>`. */
+            custom_field_ids?: string[];
             description: boolean;
             device_statuses?: string[];
             hardware: boolean;
@@ -24973,6 +28929,94 @@ export interface components {
         SdLabelSettingsResponse: {
             groups: components["schemas"]["SdLabelGroupsDto"];
         };
+        /**
+         * @description Portal domains that can contribute search results.
+         *
+         *     `Navigation` is reserved for the client-side provider built from the
+         *     canonical navigation and settings registries; the server never emits it.
+         * @enum {string}
+         */
+        SearchCategory: "inventory" | "access" | "integrations" | "automation" | "monitoring" | "navigation";
+        /**
+         * @description One category of the grouped envelope. `total` counts the provider's rows
+         *     after its permission filter; it is per category because each provider owns
+         *     its own ordered dataset and page.
+         */
+        SearchCategoryResult: {
+            category: components["schemas"]["SearchCategory"];
+            items: components["schemas"]["SearchResult"][];
+            status: components["schemas"]["SearchCategoryStatus"];
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description Per-category outcome. `Unavailable` states a provider could not answer for
+         *     an authorized category; it never stands in for an empty successful search.
+         * @enum {string}
+         */
+        SearchCategoryStatus: "ok" | "unavailable";
+        SearchDestination: {
+            entity?: string | null;
+            focus?: string | null;
+            kind: components["schemas"]["SearchDestinationKind"];
+            section?: string | null;
+        };
+        /**
+         * @description Where the client should open one result.
+         *
+         *     `section` is a stable semantic key owned by a frontend route builder, never a
+         *     URL. `focus` is an optional within-destination filter term for list-only
+         *     records. `entity` is the canonical inventory content-type token for
+         *     [`SearchDestinationKind::InventoryResource`]; the record id stays in the
+         *     result identity.
+         * @enum {string}
+         */
+        SearchDestinationKind: "inventory_resource" | "section" | "page";
+        /** @enum {string} */
+        SearchFilterOperator: "eq" | "neq" | "lt" | "lte" | "gt" | "gte" | "contains";
+        /**
+         * @description Typed portal identity of one result.
+         *
+         *     `Record` is the non-inventory identity: `record_type` is a canonical
+         *     `domain.record` token owned by that domain (for example `access.user`), and
+         *     `record_id` is its stable opaque id. It is deliberately not an `ObjectRef`.
+         */
+        SearchIdentity: {
+            /** Format: uuid */
+            connection_target_id?: string | null;
+            /** @enum {string} */
+            kind: "inventory";
+            object: components["schemas"]["ObjectRef"];
+            path: components["schemas"]["ObjectRef"][];
+        } | {
+            /** @enum {string} */
+            kind: "record";
+            label: string;
+            record_id: string;
+            record_type: string;
+        };
+        /** @enum {string} */
+        SearchMatchKind: "whole_field" | "exact_token" | "prefix" | "substring" | "filter";
+        /** @enum {string} */
+        SearchMatchSource: "builtin" | "custom_field" | "monitoring";
+        /**
+         * @description `GET /api/v1/search` response. Only categories this caller may read are
+         *     present; denied providers are omitted rather than reported as empty.
+         */
+        SearchResponse: {
+            categories: components["schemas"]["SearchCategoryResult"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+        };
+        SearchResult: {
+            category: components["schemas"]["SearchCategory"];
+            destination: components["schemas"]["SearchDestination"];
+            identity: components["schemas"]["SearchIdentity"];
+            matches: components["schemas"]["InventorySearchMatch"][];
+        };
+        SearchScalar: string | number | boolean;
         /** @enum {string} */
         SecretFieldIntent: "set" | "rotate" | "clear";
         SecretFieldStateResponse: {
@@ -24984,6 +29028,56 @@ export interface components {
             owner_scope_id: string;
             owner_scope_type: string;
             secret_id?: string | null;
+        };
+        /**
+         * @description What a compiled selection decided for one record.
+         * @enum {string}
+         */
+        SelectionOutcome: "included" | "excluded" | "unknown";
+        /**
+         * @description Why a record received its [`SelectionOutcome`].
+         *
+         *     Reasons omit predicate values. The decision's source identity still needs
+         *     the reader's inventory authorisation before it is disclosed.
+         *
+         *     The published schema is the serde representation: a `oneOf` keyed by
+         *     `reason`, carrying `field` only on the variants that name a rule. It
+         *     describes no predicate value and no source identity.
+         */
+        SelectionReason: {
+            /** @enum {string} */
+            reason: "unfiltered";
+        } | {
+            /** @enum {string} */
+            reason: "matched";
+        } | {
+            /** @enum {string} */
+            reason: "source_domain_mismatch";
+        } | {
+            /** @enum {string} */
+            reason: "entity_not_admitted";
+        } | {
+            /** @enum {string} */
+            reason: "object_id_not_included";
+        } | {
+            /** @enum {string} */
+            reason: "object_id_excluded";
+        } | {
+            field: string;
+            /** @enum {string} */
+            reason: "include_not_matched";
+        } | {
+            field: string;
+            /** @enum {string} */
+            reason: "include_unknown";
+        } | {
+            field: string;
+            /** @enum {string} */
+            reason: "exclude_matched";
+        } | {
+            field: string;
+            /** @enum {string} */
+            reason: "exclude_unknown";
         };
         SendAssistantMessageRequest: {
             text: string;
@@ -25004,11 +29098,24 @@ export interface components {
             port_mappings: string[];
         };
         ServiceDiscoveryHostPreview: {
+            /**
+             * @description The address this row publishes. An `ip_address` row carries the selected
+             *     record's address without its CIDR suffix.
+             */
             host_address: string;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description The candidate's own inventory id: a `service` row keeps the service id
+             *     and an `ip_address` row keeps the IP record's UUID, never a parent's id.
+             */
             host_id: string;
+            /**
+             * @description The row's own display name. An `ip_address` row carries its own
+             *     `dns_name`, empty when the record declares none.
+             */
             host_name: string;
             inspector_metrics: components["schemas"]["MonitoringMetricDescriptor"][];
+            /** @description Candidate kind: `device`, `virtual_machine`, `service` or `ip_address`. */
             kind: string;
             metric_sources: components["schemas"]["LatestMetricSourceInfo"][];
             metrics: components["schemas"]["MonitoringMetricDescriptor"][];
@@ -25019,10 +29126,47 @@ export interface components {
             tenant_name?: string | null;
         };
         ServiceDiscoveryPreviewResponse: {
+            /**
+             * @description True only when this page is the whole visible eligible set: the first
+             *     page of a fleet that fits inside the effective limit.
+             */
+            complete: boolean;
             groups: components["schemas"]["ServiceDiscoveryTargetGroup"][];
             groups_count: number;
             hosts: components["schemas"]["ServiceDiscoveryHostPreview"][];
+            /**
+             * Format: int32
+             * @description Effective page limit after clamping to the configured maximum.
+             */
+            limit: number;
+            /**
+             * @description Every visible host matching the request scope, including hosts the
+             *     status allow-lists keep out of the rendered page.
+             */
+            matched_hosts: number;
+            /**
+             * Format: int32
+             * @description Effective page offset, applied after eligibility filtering and never in
+             *     SQL, so a dropped row cannot shift the page.
+             */
+            offset: number;
+            /**
+             * @description Stable reason counts over every visible candidate host, exclusions
+             *     included, using the canonical coverage vocabulary.
+             */
+            reason_totals: components["schemas"]["CoverageReasonTotalsResponse"];
+            /**
+             * Format: int32
+             * @description Candidate hosts this request was allowed to scan. Exceeding the budget
+             *     fails the whole request rather than publishing a partial total.
+             */
+            scan_limit: number;
             targets_count: number;
+            /**
+             * @description Exact count of visible hosts that survive the status allow-lists and the
+             *     eligibility filter (a scrape or a metric), before pagination.
+             */
+            total: number;
         };
         ServiceDiscoveryTargetGroup: {
             labels: {
@@ -25030,6 +29174,8 @@ export interface components {
             };
             targets: string[];
         };
+        /** @enum {string} */
+        ServicePrincipalStatus: "active" | "disabled" | "revoked";
         ServiceResponse: {
             custom_fields?: unknown;
             description?: string | null;
@@ -25094,6 +29240,13 @@ export interface components {
             redirect?: string | null;
             status: string;
         };
+        SetObjectOwnerPayload: {
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
+            /** Format: uuid */
+            owner_id?: string | null;
+        };
         SetSecretValuePayload: {
             value: string;
         };
@@ -25117,8 +29270,8 @@ export interface components {
         };
         /** @description Site domain model — full NetBox 1:1 surface. */
         Site: {
-            /** @description NetBox `asns` field — flat list of ASN integer ids. */
-            asns: number[];
+            /** @description Canonical ASN UUIDs linked via `dcim_site_asns` (`PIP-444`). */
+            asn_ids: string[];
             comments?: string | null;
             /** @description NetBox `custom_fields`. */
             custom_fields?: unknown;
@@ -25147,6 +29300,9 @@ export interface components {
             shipping_address?: string | null;
             /** Format: uuid */
             site_group_id?: string | null;
+            /** Format: uuid */
+            site_type_id?: string | null;
+            site_type_name?: string | null;
             slug?: string | null;
             status?: string | null;
             /** @description Flat tag list mirroring NetBox's `tags` polymorphic projection. */
@@ -25201,6 +29357,9 @@ export interface components {
             /** Format: uuid */
             site_group_id?: string | null;
             site_group_name?: string | null;
+            /** Format: uuid */
+            site_type_id?: string | null;
+            site_type_name?: string | null;
             slug?: string | null;
             status?: string | null;
             /** Format: uuid */
@@ -25209,6 +29368,11 @@ export interface components {
             time_zone?: string | null;
         };
         SitePayload: {
+            /**
+             * @description Canonical ASN UUID links persisted in `dcim_site_asns` (`PIP-444`).
+             *     Omitted on update preserves existing links; `[]` clears them.
+             */
+            asn_ids?: string[] | null;
             comments?: string | null;
             custom_fields?: unknown;
             description?: string | null;
@@ -25222,10 +29386,58 @@ export interface components {
             region_id?: string | null;
             shipping_address?: string | null;
             site_group_id?: string | null;
+            site_type_id?: string | null;
             slug?: string | null;
             status?: string | null;
             tenant_id?: string | null;
             time_zone?: string | null;
+        };
+        SiteType: {
+            custom_fields: unknown;
+            description: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            slug: string;
+        };
+        SiteTypePayload: {
+            custom_fields?: unknown;
+            description?: string | null;
+            name?: string | null;
+            slug?: string | null;
+        };
+        SnapshotFileInput: {
+            content_text: string;
+            is_symlink?: boolean | null;
+            path: string;
+        };
+        SnmpSpec: {
+            /** Format: uuid */
+            auth_passphrase_secret_ref?: string | null;
+            /** Format: int64 */
+            auth_protocol?: number | null;
+            /**
+             * @description Zabbix macro reference (for example `{$SNMP_COMMUNITY}`) used as the
+             *     community. Literal community text is rejected; use
+             *     `community_secret_ref` for an actual named secret.
+             */
+            community_macro_ref?: string | null;
+            /** Format: uuid */
+            community_secret_ref?: string | null;
+            context_name?: string | null;
+            /** Format: uuid */
+            priv_passphrase_secret_ref?: string | null;
+            /** Format: int64 */
+            priv_protocol?: number | null;
+            /**
+             * Format: int64
+             * @description Zabbix security level: `0` no auth/no priv, `1` auth/no priv,
+             *     `2` auth/priv.
+             */
+            security_level?: number | null;
+            security_name?: string | null;
+            /** @description `1`, `2` or `3`. */
+            version: string;
         };
         SourceBootstrapResponse: {
             external_webhook_id?: string | null;
@@ -25233,6 +29445,42 @@ export interface components {
             source_id: string;
             status: string;
         };
+        /** @description A whole catalogue with its observation coverage hint. */
+        SourceCatalogue: {
+            coverage: components["schemas"]["SourceCoverage"];
+            resources: components["schemas"]["SourceResourceSchema"][];
+        };
+        SourceCatalogueResourceResponse: {
+            resource: components["schemas"]["SourceResourceSchema"];
+        };
+        SourceCatalogueResponse: {
+            /**
+             * @description Effective support for the requested direction after intersecting the
+             *     adapter, this connection's credential and Piping policy. The engine
+             *     re-evaluates the same intersection with the active rule's field set.
+             */
+            capabilities: components["schemas"]["SourceResourceCapability"][];
+            catalogue: components["schemas"]["SourceCatalogue"];
+            rule_applied: boolean;
+        };
+        /**
+         * @description One declared choice token and its source label.
+         *
+         *     The value is kept as JSON so numeric and boolean tokens survive unchanged.
+         */
+        SourceChoice: {
+            label: string;
+            value: Record<string, never>;
+        };
+        /**
+         * @description How complete the observation behind a catalogue is.
+         *
+         *     This is a hint, not proof: only [`SourceCoverage::Complete`] may be used to
+         *     infer that a resource or record is absent. A partial or unknown read never
+         *     proves deletion.
+         * @enum {string}
+         */
+        SourceCoverage: "complete" | "partial" | "unknown";
         /**
          * @description Canonical NetBox resource plural, e.g. `dcim.sites` or `ipam.ip-addresses`.
          *
@@ -25240,11 +29488,61 @@ export interface components {
          *     rejected.
          */
         SourceEntity: string;
+        /** @description Constraints the source declares for a field. */
+        SourceFieldConstraints: {
+            default?: Record<string, never> | null;
+            max_length?: Record<string, never> | null;
+            maximum?: Record<string, never> | null;
+            minimum?: Record<string, never> | null;
+            pattern?: string | null;
+        };
+        /** @description One neutral field declaration. */
+        SourceFieldSchema: {
+            constraints: components["schemas"]["SourceFieldConstraints"];
+            description: string;
+            name: string;
+            nullable: boolean;
+            read_only: boolean;
+            required: boolean;
+            /**
+             * @description Unit declared by the source. `None` means the adapter has no declaration;
+             *     it never means the source defaulted to a unit.
+             */
+            unit?: string | null;
+            value: components["schemas"]["SourceValueSchema"];
+        };
         SourceListResponse: {
             items: components["schemas"]["SourceResponse"][];
             limit: number;
             offset: number;
             total: number;
+        };
+        /**
+         * @description One neutral operation a source can perform.
+         * @enum {string}
+         */
+        SourceOperation: "read_one" | "read_page" | "create" | "update" | "delete";
+        SourceResourceCapability: {
+            entity: components["schemas"]["SourceEntity"];
+            fields: string[];
+            operations: components["schemas"]["SourceOperation"][];
+        };
+        /** @description One neutral resource declaration. */
+        SourceResourceSchema: {
+            /** @description Opaque source identity. The catalogue never parses its segments. */
+            entity: components["schemas"]["SourceEntity"];
+            /**
+             * @description Event model declared by the source. `None` means the adapter has no
+             *     declaration; it is never inferred from the resource name.
+             */
+            event_model?: string | null;
+            fields: components["schemas"]["SourceFieldSchema"][];
+            operations: components["schemas"]["SourceOperation"][];
+            /**
+             * @description Adapter operation tokens with no neutral equivalent, preserved verbatim
+             *     as evidence. They never grant capability.
+             */
+            unmapped_operations: string[];
         };
         SourceResponse: {
             config: unknown;
@@ -25259,6 +29557,19 @@ export interface components {
             field_key: string;
             has_value: boolean;
         };
+        /** @description The attached source identity and its live status. No credentials or config. */
+        SourceServicePrincipalResponse: {
+            /** @description Both exact Update grants allow a change to this non-revoked identity. */
+            can_update: boolean;
+            /**
+             * Format: uuid
+             * @description Durable domain; it can differ from the transport UUID.
+             */
+            domain_id: string;
+            /** Format: uuid */
+            service_principal_id: string;
+            status: components["schemas"]["ServicePrincipalStatus"];
+        };
         SourceStatusResponse: {
             bootstrap_status: string;
             external_webhook_id?: string | null;
@@ -25272,6 +29583,129 @@ export interface components {
             source_id: string;
             webhook_last_received_at?: string | null;
         };
+        /** @description Typed value shape of one field. */
+        SourceValueSchema: {
+            /** @enum {string} */
+            kind: "scalar";
+            scalar: components["schemas"]["ScalarType"];
+        } | {
+            items?: components["schemas"]["SourceValueSchema"] | null;
+            /** @enum {string} */
+            kind: "array";
+        } | {
+            /** @enum {string} */
+            kind: "object";
+        } | {
+            cardinality: components["schemas"]["RelationCardinality"];
+            /** @enum {string} */
+            kind: "relation";
+            target: components["schemas"]["SourceEntity"];
+        } | {
+            choices: components["schemas"]["SourceChoice"][];
+            /** @enum {string} */
+            kind: "choice";
+            value: components["schemas"]["SourceValueSchema"];
+        } | {
+            declared_type: string;
+            /** @enum {string} */
+            kind: "unknown";
+        };
+        SshOptionCatalogResponse: {
+            items: components["schemas"]["SshOptionMetadataResponse"][];
+        };
+        SshOptionMetadataResponse: {
+            category: string;
+            choices: string[];
+            default_value?: string | null;
+            keyword: string;
+            kind: string;
+            /** Format: int64 */
+            maximum?: number | null;
+            /** Format: int64 */
+            minimum?: number | null;
+        };
+        StaticTargetGroupDetail: {
+            group: components["schemas"]["StaticTargetGroupItem"];
+            targets: components["schemas"]["StaticTargetItem"][];
+        };
+        StaticTargetGroupItem: {
+            created_at: string;
+            /** Format: int32 */
+            default_port?: number | null;
+            description?: string | null;
+            enabled: boolean;
+            /** Format: uuid */
+            exporter_id: string;
+            exporter_name: string;
+            exporter_slug: string;
+            /** Format: uuid */
+            id: string;
+            job?: string | null;
+            labels: unknown;
+            metrics_path: string;
+            name: string;
+            owner?: string | null;
+            scheme: string;
+            slug: string;
+            /** Format: int64 */
+            targets_count: number;
+            updated_at: string;
+        };
+        StaticTargetGroupListResponse: {
+            items: components["schemas"]["StaticTargetGroupItem"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            /**
+             * Format: int64
+             * @description Total number of groups matching the filters, not the page length.
+             */
+            total: number;
+        };
+        StaticTargetGroupPreviewResponse: {
+            /**
+             * @description Rendered Prometheus target groups, exactly as the service-discovery
+             *     endpoints emit them.
+             */
+            groups: components["schemas"]["ServiceDiscoveryTargetGroup"][];
+            targets_count: number;
+        };
+        StaticTargetGroupRequest: {
+            /**
+             * Format: int32
+             * @description Appended to addresses that carry no port.
+             */
+            default_port?: number | null;
+            description?: string | null;
+            enabled?: boolean | null;
+            /**
+             * Format: uuid
+             * @description Existing `monitoring_exporter` id; its labels, default job and metrics
+             *     defaults seed the group.
+             */
+            exporter_id: string;
+            /** @description Overrides the exporter default job. */
+            job?: string | null;
+            labels?: unknown;
+            metrics_path?: string | null;
+            name: string;
+            /** @description Owner of the external endpoints. */
+            owner?: string | null;
+            scheme?: string | null;
+            /** @description Normalised like an exporter slug; it becomes `piping_target_group`. */
+            slug: string;
+            targets: components["schemas"]["StaticTargetRequest"][];
+        };
+        StaticTargetItem: {
+            address: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            labels: unknown;
+            /** Format: int32 */
+            sort_order: number;
+        };
         StaticTargetMemberRequest: {
             /** Format: int32 */
             sort_order?: number | null;
@@ -25281,6 +29715,16 @@ export interface components {
             /** Format: uuid */
             target_id: string;
             target_kind: string;
+        };
+        StaticTargetRequest: {
+            /**
+             * @description Bare `host` or `host:port`. No scheme, path, userinfo, query, fragment or
+             *     whitespace; IPv6 literals are bracketed.
+             */
+            address: string;
+            enabled?: boolean | null;
+            /** @description Per-target label override (for example `job`, `cluster`, `component`). */
+            labels?: unknown;
         };
         SuggestReverseRequest: {
             forward_transform: Record<string, never>;
@@ -25292,7 +29736,29 @@ export interface components {
             note?: string | null;
             reverse_transform?: Record<string, never> | null;
         };
+        SyncDataSourceRequest: {
+            commit_sha?: string | null;
+            files: components["schemas"]["SnapshotFileInput"][];
+        };
+        SyncJobListItem: {
+            finished_at?: string | null;
+            id: string;
+            mapping_version: string;
+            started_at?: string | null;
+            status: string;
+        };
+        SyncJobListResponse: {
+            items: components["schemas"]["SyncJobListItem"][];
+            /** Format: int64 */
+            limit: number;
+            /** Format: int64 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
         SyncJobReportResponse: {
+            census?: components["schemas"]["RunCensusEvidence"] | null;
+            coverage?: components["schemas"]["SyncRunCoverage"] | null;
             finished_at?: string | null;
             id: string;
             started_at?: string | null;
@@ -25300,6 +29766,8 @@ export interface components {
             status: string;
         };
         SyncJobResponse: {
+            census?: components["schemas"]["RunCensusEvidence"] | null;
+            coverage?: components["schemas"]["SyncRunCoverage"] | null;
             finished_at?: string | null;
             id: string;
             mapping_version: string;
@@ -25318,10 +29786,16 @@ export interface components {
             total: number;
         };
         SyncMappingConfigurationResponse: {
+            absence_policy: components["schemas"]["AbsencePolicy"];
             conflict_mode: string;
             created_at: string;
             created_by?: string | null;
             direction: string;
+            /**
+             * @description A saved `concat` that cannot be edited without changing its operands uses
+             *     `{ "operator": "concat", "canonical_json": "<expression>" }`. Send the
+             *     string back unchanged when previewing or saving another field.
+             */
             entity_mappings: Record<string, never>[];
             id: string;
             /** Format: int64 */
@@ -25331,6 +29805,7 @@ export interface components {
             name: string;
             provider_id: string;
             retired_at?: string | null;
+            selection?: components["schemas"]["PullSelection"] | null;
             source_provider_id: string;
             status: string;
             target: components["schemas"]["MappingTarget"];
@@ -25351,8 +29826,48 @@ export interface components {
         SyncProjectRequest: {
             /** Format: uuid */
             base_revision_id?: string | null;
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description The enabled environment whose image and pull policy are resolved by the
+             *     authenticated runner before Git acquisition.
+             */
             execution_environment_id: string;
+        };
+        /**
+         * @description The last confirmed full observation of one unchanged source area.
+         *
+         *     `run_id` names the run that proved it and may differ from the run a caller
+         *     asked about: a newer partial or failed run does not become the census.
+         */
+        SyncRunCensus: {
+            /**
+             * @description Immutable mapping reference (`<logical_uuid>:<version>`) that binds the
+             *     observed area.
+             */
+            mapping_version: string;
+            /** @description Server-recorded finish time of that run, RFC 3339. */
+            observed_at: string;
+            /** @description Provider whose source was read. */
+            provider_id: string;
+            /**
+             * @description Per-entity counts, ordered by canonical entity key. Empty only for a
+             *     manifest that read no entity, which the collector rejects earlier.
+             */
+            resources: components["schemas"]["EntityTraversal"][];
+            /** @description The run whose receipt proves this observation. */
+            run_id: string;
+        };
+        /**
+         * @description How complete one sync run's read was, derived from what that run persisted.
+         *
+         *     It carries the state and the closed reasons behind it, nothing else: no page,
+         *     record or clock measurement, and no per-entity detail. A caller that needs
+         *     those reads the run's own counters or waits for the census receipt.
+         */
+        SyncRunCoverage: {
+            /** @description Empty exactly when `state` is `complete`. */
+            reasons: components["schemas"]["CoverageReason"][];
+            state: components["schemas"]["SourceCoverage"];
         };
         /** @description Canonical inventory tag definition. */
         Tag: {
@@ -25372,6 +29887,10 @@ export interface components {
         };
         TagBulkCreatePayload: {
             items: components["schemas"]["NewTag"][];
+        };
+        TagSpec: {
+            tag: string;
+            value?: string;
         };
         TargetProfile: {
             /** Format: uuid */
@@ -25421,6 +29940,132 @@ export interface components {
             target_id: string;
             updated_at: string;
         };
+        /** @description Draft body shared by the write and preview contracts. */
+        TargetRuleDraftRequest: {
+            enabled: boolean;
+            /**
+             * @description Canonical rule predicate: exactly the `kind`, `platform`, `tag_ids`,
+             *     `role_id`, `site_id`, `tenant_id` and `status` keys. Any other key, a
+             *     non-array field or an invalid canonical value is rejected with 400.
+             */
+            match: unknown;
+            /** @description Ordered profile set; the request order becomes the stored order. */
+            profile_ids: string[];
+        };
+        TargetRuleExplain: {
+            /**
+             * @description Only constrained fields with a non-empty intersection, in canonical key
+             *     order. An absent host fact never contributes a value.
+             */
+            fields: components["schemas"]["TargetRuleExplainField"][];
+        };
+        TargetRuleExplainField: {
+            /** @description Canonical match key. */
+            field: string;
+            /** @description Canonical rule values the host actually carries. */
+            matched_values: string[];
+        };
+        TargetRuleListResponse: {
+            items: components["schemas"]["TargetRuleResponse"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            total: number;
+        };
+        TargetRulePreviewHost: {
+            explain: components["schemas"]["TargetRuleExplain"];
+            /** Format: uuid */
+            host_id: string;
+            host_name: string;
+            /** @description Candidate kind: `device`, `virtual_machine` or `service`. */
+            kind: string;
+            /** @description Whether the rule predicate matched this visible host. */
+            matched: boolean;
+            /**
+             * @description Canonical exclusion reason: `status_filtered`, `site_status_filtered`,
+             *     `disabled_assignment` (the draft rule is disabled), `no_target` or
+             *     `no_metrics_port` (an addressable service whose assignment declares no
+             *     metrics port).
+             */
+            reason?: string | null;
+            /**
+             * @description Whether the SD status allow-lists keep the host, i.e. whether it can
+             *     emit targets at all.
+             */
+            scrape_eligible: boolean;
+            status?: string | null;
+            /**
+             * @description Materialized targets before collector grouping/deduplication; always 0
+             *     outside the eligible set. Distinct profile items remain additive.
+             */
+            target_count: number;
+            targets: string[];
+        };
+        TargetRulePreviewResponse: {
+            /** @description Stored predicate in canonical form. */
+            canonical_match: unknown;
+            /** @description More matched hosts exist after this page. */
+            has_more: boolean;
+            /**
+             * @description Matched hosts (not only eligible ones), in discovery order, paged by
+             *     `limit`/`offset`.
+             */
+            hosts: components["schemas"]["TargetRulePreviewHost"][];
+            /** Format: int32 */
+            limit: number;
+            /**
+             * @description Exact count of visible inventory hosts the rule matches, including hosts
+             *     the status allow-lists exclude.
+             */
+            matched_host_count: number;
+            /** Format: int32 */
+            offset: number;
+            /**
+             * Format: int32
+             * @description Candidate hosts this request was allowed to scan. Exceeding the budget
+             *     fails the whole request.
+             */
+            scan_limit: number;
+            /** @description Matched hosts the status allow-lists keep. */
+            scrape_eligible_host_count: number;
+            /** @description Materialized-target ceiling of the whole request. */
+            target_budget: number;
+            /**
+             * @description Exact materialized-target count of the enabled draft profiles over the
+             *     eligible matched hosts, before collector grouping/deduplication.
+             *     Never a per-page or truncated total.
+             */
+            target_count: number;
+        };
+        TargetRuleResponse: {
+            /**
+             * @description Stored predicate in canonical form: only constrained fields, canonical
+             *     values, stable field order.
+             */
+            canonical_match: unknown;
+            created_at: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /** @description Profile ids in stored order. Child association ids stay internal. */
+            profile_ids: string[];
+            updated_at: string;
+        };
+        /** @description Write body: the draft plus the explicit zero-match opt-in. */
+        TargetRuleWriteRequest: {
+            /** @description Save even when the rule matches no host visible to this caller. */
+            allow_empty?: boolean;
+            enabled: boolean;
+            /**
+             * @description Canonical rule predicate: exactly the `kind`, `platform`, `tag_ids`,
+             *     `role_id`, `site_id`, `tenant_id` and `status` keys. Any other key, a
+             *     non-array field or an invalid canonical value is rejected with 400.
+             */
+            match: unknown;
+            /** @description Ordered profile set; the request order becomes the stored order. */
+            profile_ids: string[];
+        };
         TargetSetFacet: {
             /** Format: int64 */
             count: number;
@@ -25438,6 +30083,8 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        /** @enum {string} */
+        TemplateOutputPolicy: "text" | "json" | "csv" | "yaml";
         TemplateRunPayload: {
             /**
              * @description Run inputs by variable key. A non-JSON reference input can be exactly
@@ -25523,6 +30170,23 @@ export interface components {
             /** Format: int32 */
             status: number;
         };
+        TlsSpec: {
+            /**
+             * Format: int64
+             * @description Zabbix `tls_accept`: a bit mask of `1`, `2` and `4`.
+             */
+            accept?: number | null;
+            /**
+             * Format: int64
+             * @description Zabbix `tls_connect`: `1` unencrypted, `2` PSK, `4` certificate.
+             */
+            connect?: number | null;
+            issuer?: string | null;
+            psk_identity?: string | null;
+            /** Format: uuid */
+            psk_secret_ref?: string | null;
+            subject?: string | null;
+        };
         TunnelGroupPayload: {
             comments?: string | null;
             description?: string | null;
@@ -25560,6 +30224,18 @@ export interface components {
             /** Format: uuid */
             tunnel_id: string;
             tunnel_name?: string | null;
+        };
+        TypedBulkPatchRequest: {
+            custom_fields?: {
+                [key: string]: components["schemas"]["BulkFieldPatch"];
+            };
+            dry_run?: boolean;
+            entity_type: string;
+            idempotency_key?: string | null;
+            patch?: {
+                [key: string]: components["schemas"]["BulkFieldPatch"];
+            };
+            targets: components["schemas"]["BulkPatchTarget"][];
         };
         UpdateAssistantSessionRequest: {
             pinned?: boolean | null;
@@ -25606,6 +30282,10 @@ export interface components {
             description?: string | null;
             enabled?: boolean | null;
             env?: unknown;
+            /**
+             * @description OCI repository with an explicit tag or `@sha256:<64 lowercase hex>`.
+             *     An omitted tag does not imply `latest`.
+             */
             image?: string | null;
             metadata?: unknown;
             name?: string | null;
@@ -25614,6 +30294,7 @@ export interface components {
             settings?: unknown;
         };
         UpdateJobTemplateRequest: {
+            enabled?: boolean | null;
             /** Format: uuid */
             execution_environment_id?: string | null;
             inventory?: components["schemas"]["InventorySelection"] | null;
@@ -25625,6 +30306,10 @@ export interface components {
             revision?: components["schemas"]["RevisionSelection"] | null;
             vars_schema?: components["schemas"]["VarsSchemaSource"] | null;
             workdir?: string | null;
+        };
+        UpdateJournalEntryPayload: {
+            comments: string;
+            kind?: string | null;
         };
         /** @description A partial update; omitted native hardware and profile columns are untouched. */
         UpdateModuleType: {
@@ -25707,6 +30392,9 @@ export interface components {
             config?: unknown;
             is_enabled?: boolean | null;
             name?: string | null;
+        };
+        UpdateSourceServicePrincipalRequest: {
+            status: components["schemas"]["ServicePrincipalStatus"];
         };
         UpdateTag: {
             color?: string;
@@ -25818,6 +30506,25 @@ export interface components {
             status: string;
             username: string;
         };
+        UserNotificationEntry: {
+            action: string;
+            created_at: string;
+            /** Format: uuid */
+            event_id: string;
+            /** Format: uuid */
+            id: string;
+            is_read: boolean;
+            /** Format: uuid */
+            object_id: string;
+            object_repr: string;
+            object_type: string;
+            title: string;
+        };
+        UserNotificationListResponse: {
+            items: components["schemas"]["UserNotificationEntry"][];
+            /** Format: int64 */
+            unread_count: number;
+        };
         UserResponse: {
             auth_source: string;
             email: string;
@@ -25919,7 +30626,7 @@ export interface components {
             domain?: string | null;
             /**
              * Format: uuid
-             * @description Pass `null` explicitly to clear the master device.
+             * @description Omitted or `null` keeps the stored master; an id replaces it.
              */
             master_id?: string | null;
             name?: string | null;
@@ -25943,8 +30650,9 @@ export interface components {
             type_id: string;
         };
         /**
-         * @description Hydrated virtual circuit list item — includes provider-network, type and
-         *     tenant names for the collection list endpoint.
+         * @description Hydrated virtual circuit list item — includes provider-network, type, provider
+         *     account and tenant names for the collection list endpoint. The collection row
+         *     has no owner, tags or custom fields.
          */
         VirtualCircuitListItemResponse: {
             cid: string;
@@ -25976,7 +30684,14 @@ export interface components {
             tenant_id?: string | null;
             type_id: string;
         };
-        /** @description One virtual circuit endpoint on a DCIM virtual, LAG or bridge interface. */
+        /**
+         * @description One virtual circuit endpoint on a DCIM virtual, LAG or bridge interface.
+         *
+         *     The two labels are the referenced rows' names, so they are `Option`: `null`
+         *     means the caller may not read that reference. The structural
+         *     `virtual_circuit_id`/`interface_id` stay visible in either case, and a label
+         *     is never an empty-string stand-in for a refusal.
+         */
         VirtualCircuitTermination: {
             /** Format: date-time */
             created?: string | null;
@@ -25986,7 +30701,7 @@ export interface components {
             id: string;
             /** Format: uuid */
             interface_id: string;
-            interface_name: string;
+            interface_name?: string | null;
             /** Format: date-time */
             last_updated?: string | null;
             /** @enum {string} */
@@ -25994,7 +30709,7 @@ export interface components {
             tags: string[];
             /** Format: uuid */
             virtual_circuit_id: string;
-            virtual_circuit_name: string;
+            virtual_circuit_name?: string | null;
         };
         VirtualCircuitTerminationCreatePayload: {
             custom_fields?: {
@@ -26089,6 +30804,7 @@ export interface components {
             virtual_machine_id: string;
         };
         VirtualDiskResponse: {
+            collected_presence?: components["schemas"]["CollectedPresence"] | null;
             custom_fields?: unknown;
             description?: string | null;
             /** Format: uuid */
@@ -26164,6 +30880,7 @@ export interface components {
         VirtualMachineResponse: {
             /** Format: uuid */
             cluster_id?: string | null;
+            collected_host_fields?: components["schemas"]["CollectedHostField"][] | null;
             comments?: string | null;
             custom_fields?: unknown;
             description?: string | null;
@@ -26318,7 +31035,8 @@ export interface components {
         };
         /**
          * @description Hydrated VLAN list item — extends `VlanResponse` with site/tenant names for
-         *     the collection list endpoint.
+         *     the collection list endpoint, each rendered only while the caller may read
+         *     that referenced row.
          */
         VlanListItemResponse: {
             description?: string | null;
@@ -26395,7 +31113,14 @@ export interface components {
             owner_id?: string | null;
             tags?: string[];
         };
-        /** @description A bijective mapping within one policy, not a named or owned resource. */
+        /**
+         * @description A bijective mapping within one policy, not a named or owned resource.
+         *
+         *     `policy_name` is a referenced label: it follows the parent policy class's own
+         *     typed `Read` and is `null` when that policy row is unreadable or missing,
+         *     while the structural `policy_id` always stays. It is never the stored policy
+         *     name rewritten by this response.
+         */
         VlanTranslationRule: {
             /** Format: date-time */
             created?: string | null;
@@ -26409,7 +31134,7 @@ export interface components {
             local_vid: number;
             /** Format: uuid */
             policy_id: string;
-            policy_name: string;
+            policy_name?: string | null;
             /** Format: int32 */
             remote_vid: number;
             tags: string[];
@@ -26468,6 +31193,7 @@ export interface components {
             vlan_translation_policy_id?: string | null;
         };
         VmInterfaceResponse: {
+            collected_presence?: components["schemas"]["CollectedPresence"] | null;
             custom_fields?: unknown;
             description?: string | null;
             enabled: boolean;
@@ -26919,6 +31645,40 @@ export interface components {
             wizard_current_step?: string | null;
             wizard_status?: string | null;
         };
+        WriterCredentialRequest: {
+            /** Format: uuid */
+            secret_id?: string | null;
+        };
+        WriterCredentialResponse: {
+            /** Format: uuid */
+            query_source_id: string;
+            writer_bound: boolean;
+        };
+        ZabbixMetricCatalogRequest: {
+            /** Format: uuid */
+            query_source_id: string;
+            query_url: string;
+            /** @description Search the selected host's item names and keys, up to 128 characters. */
+            search?: string | null;
+            /** Format: uuid */
+            target_id: string;
+        };
+        /**
+         * @description One selectable Zabbix item for a managed host. The catalog never carries
+         *     current values or secret material; `value_type` is the raw Zabbix type code.
+         */
+        ZabbixMetricItem: {
+            itemid: string;
+            key: string;
+            name: string;
+            units: string;
+            value_type: string;
+        };
+        /** @description Bounded host-scoped item catalog used by the metric selector. */
+        ZabbixMetricItemCatalog: {
+            has_more: boolean;
+            items: components["schemas"]["ZabbixMetricItem"][];
+        };
     };
     responses: never;
     parameters: never;
@@ -26954,6 +31714,133 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    list_my_notifications: {
+        parameters: {
+            query?: {
+                unread_only?: boolean;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description User notification inbox */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserNotificationListResponse"];
+                };
+            };
+        };
+    };
+    mark_all_notifications_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All marked read */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    mark_notification_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Notification id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Marked read */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_my_subscriptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description User object subscriptions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectSubscriptionListResponse"];
+                };
+            };
+        };
+    };
+    create_my_subscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateSubscriptionPayload"];
+            };
+        };
+        responses: {
+            /** @description Subscribed */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectSubscriptionEntry"];
+                };
+            };
+        };
+    };
+    delete_my_subscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Subscription id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unsubscribed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -29431,6 +34318,68 @@ export interface operations {
             };
         };
     };
+    list_audit_actors: {
+        parameters: {
+            query?: {
+                /** @description Search a recorded principal by identifier, channel or recorded display label */
+                search?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recorded actors matching the search, limited to the caller's target visibility */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditActorLookupResponse"];
+                };
+            };
+            /** @description The audit collection access check refused the caller */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_audit_event_types: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recorded audit event types */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventTypeListResponse"];
+                };
+            };
+            /** @description The audit collection access check refused the caller */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_audit_events: {
         parameters: {
             query?: {
@@ -29462,6 +34411,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Audit events matching the filter and the caller's target visibility */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -29470,6 +34420,7 @@ export interface operations {
                     "application/json": components["schemas"]["AuditEventListResponse"];
                 };
             };
+            /** @description The audit filter is invalid */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -29478,6 +34429,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description The audit collection access check refused the caller */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -29499,6 +34451,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One audit event with its projected context and metadata */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -29507,6 +34460,7 @@ export interface operations {
                     "application/json": components["schemas"]["AuditEventResponse"];
                 };
             };
+            /** @description Access to this audit event was refused */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -29515,6 +34469,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description The audit event does not exist or is not visible */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -29538,6 +34493,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description The recorded audit targets matching the search */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -29546,6 +34502,7 @@ export interface operations {
                     "application/json": components["schemas"]["AuditTargetLookupResponse"];
                 };
             };
+            /** @description The audit collection access check refused the caller */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -29630,6 +34587,24 @@ export interface operations {
             };
             /** @description Login rejected */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Login request body exceeds the accepted size */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Too many sign-in attempts */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -30835,6 +35810,121 @@ export interface operations {
             };
         };
     };
+    list_config_context_profiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config context profiles listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigContextProfileListResponse"];
+                };
+            };
+        };
+    };
+    create_config_context_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigContextProfilePayload"];
+            };
+        };
+        responses: {
+            /** @description Config context profile created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigContextProfile"];
+                };
+            };
+        };
+    };
+    get_config_context_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config context profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config context profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigContextProfile"];
+                };
+            };
+        };
+    };
+    delete_config_context_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config context profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config context profile deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_config_context_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config context profile id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigContextProfilePayload"];
+            };
+        };
+        responses: {
+            /** @description Config context profile updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigContextProfile"];
+                };
+            };
+        };
+    };
     list_config_contexts: {
         parameters: {
             query?: {
@@ -31088,6 +36178,145 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_config_templates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config templates listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigTemplateListResponse"];
+                };
+            };
+        };
+    };
+    create_config_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigTemplatePayload"];
+            };
+        };
+        responses: {
+            /** @description Config template created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigTemplateEntry"];
+                };
+            };
+        };
+    };
+    preview_config_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigTemplatePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Template rendered */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RenderedTemplateOutput"];
+                };
+            };
+        };
+    };
+    get_config_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config template id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config template */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigTemplateEntry"];
+                };
+            };
+        };
+    };
+    delete_config_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config template id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Config template deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_config_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Config template id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfigTemplatePayload"];
+            };
+        };
+        responses: {
+            /** @description Config template updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigTemplateEntry"];
                 };
             };
         };
@@ -31581,6 +36810,407 @@ export interface operations {
             };
             /** @description Record not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_connconf_ssh_options_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Supported OpenSSH options catalog */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "items": [
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [
+                     *             "any",
+                     *             "inet",
+                     *             "inet6"
+                     *           ],
+                     *           "default_value": "any",
+                     *           "keyword": "AddressFamily",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "BindAddress",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "BindInterface",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "ConnectionAttempts",
+                     *           "kind": "integer",
+                     *           "maximum": 255,
+                     *           "minimum": 1
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [],
+                     *           "default_value": "15",
+                     *           "keyword": "ServerAliveInterval",
+                     *           "kind": "integer",
+                     *           "maximum": 3600,
+                     *           "minimum": 0
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [],
+                     *           "default_value": "3",
+                     *           "keyword": "ServerAliveCountMax",
+                     *           "kind": "integer",
+                     *           "maximum": 255,
+                     *           "minimum": 1
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "TCPKeepAlive",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "network",
+                     *           "choices": [
+                     *             "af11",
+                     *             "af12",
+                     *             "af13",
+                     *             "af21",
+                     *             "af22",
+                     *             "af23",
+                     *             "af31",
+                     *             "af32",
+                     *             "af33",
+                     *             "af41",
+                     *             "af42",
+                     *             "af43",
+                     *             "cs0",
+                     *             "cs1",
+                     *             "cs2",
+                     *             "cs3",
+                     *             "cs4",
+                     *             "cs5",
+                     *             "cs6",
+                     *             "cs7",
+                     *             "ef",
+                     *             "le",
+                     *             "lowdelay",
+                     *             "throughput",
+                     *             "reliability",
+                     *             "none"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "IPQoS",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "Compression",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "Ciphers",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "MACs",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "KexAlgorithms",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "HostKeyAlgorithms",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "PubkeyAcceptedAlgorithms",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "CASignatureAlgorithms",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": "1024",
+                     *           "keyword": "RequiredRSASize",
+                     *           "kind": "integer",
+                     *           "maximum": 8192,
+                     *           "minimum": 1024
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "RekeyLimit",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [
+                     *             "yes",
+                     *             "accept-new"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "StrictHostKeyChecking",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "CheckHostIP",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": "no",
+                     *           "keyword": "UpdateHostKeys",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "security",
+                     *           "choices": [
+                     *             "sha256",
+                     *             "md5"
+                     *           ],
+                     *           "default_value": "sha256",
+                     *           "keyword": "FingerprintHash",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "authentication",
+                     *           "choices": [
+                     *             "publickey",
+                     *             "password",
+                     *             "publickey,password",
+                     *             "password,publickey"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "PreferredAuthentications",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "authentication",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "PasswordAuthentication",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "authentication",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": "yes",
+                     *           "keyword": "PubkeyAuthentication",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "authentication",
+                     *           "choices": [],
+                     *           "default_value": "1",
+                     *           "keyword": "NumberOfPasswordPrompts",
+                     *           "kind": "integer",
+                     *           "maximum": 5,
+                     *           "minimum": 1
+                     *         },
+                     *         {
+                     *           "category": "authentication",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "BatchMode",
+                     *           "kind": "boolean",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "session",
+                     *           "choices": [
+                     *             "QUIET",
+                     *             "FATAL",
+                     *             "ERROR",
+                     *             "INFO",
+                     *             "VERBOSE",
+                     *             "DEBUG",
+                     *             "DEBUG1",
+                     *             "DEBUG2",
+                     *             "DEBUG3"
+                     *           ],
+                     *           "default_value": "ERROR",
+                     *           "keyword": "LogLevel",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "session",
+                     *           "choices": [],
+                     *           "default_value": "~",
+                     *           "keyword": "EscapeChar",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "session",
+                     *           "choices": [
+                     *             "yes",
+                     *             "no",
+                     *             "force",
+                     *             "auto"
+                     *           ],
+                     *           "default_value": null,
+                     *           "keyword": "RequestTTY",
+                     *           "kind": "choice",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "session",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "RemoteCommand",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         },
+                     *         {
+                     *           "category": "session",
+                     *           "choices": [],
+                     *           "default_value": null,
+                     *           "keyword": "SetEnv",
+                     *           "kind": "text",
+                     *           "maximum": null,
+                     *           "minimum": null
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["SshOptionCatalogResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -32372,6 +38002,40 @@ export interface operations {
             };
         };
     };
+    create_ticket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Connection session ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForwardTicketRequest"];
+            };
+        };
+        responses: {
+            /** @description The short-lived forwarding ticket and WebSocket URL for the authorized session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForwardTicketResponse"];
+                };
+            };
+            /** @description Forwarding denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     resume_connection_session: {
         parameters: {
             query?: never;
@@ -32461,7 +38125,7 @@ export interface operations {
                 limit?: number;
                 /** @description Number of connection targets to skip */
                 offset?: number;
-                /** @description Optional case-insensitive substring filter applied to target name/address/device_name/vm_name. Empty or whitespace-only is treated as no filter. */
+                /** @description Permission-aware ranked scalar search with all terms required, including visible related Site scalars. Match kind precedes identifying, structural and descriptive field priority. At most 256 characters and 16 distinct terms. Empty or whitespace-only is treated as no filter. */
                 search?: string;
                 /** @description Optional case-insensitive substring filter applied to target name. */
                 name?: string;
@@ -32481,12 +38145,16 @@ export interface operations {
                 platform_id?: string;
                 /** @description Filter by device type UUIDs (comma-separated, matches any). */
                 device_type_id?: string;
+                /** @description Filter by cluster UUIDs (comma-separated, matches any). */
+                cluster_id?: string;
                 /** @description Filter by target kind: device or virtual_machine (comma-separated, matches any). */
                 target_kind?: string;
-                /** @description Sort key: name, status, targetKind, region, site, tenant, role, platform, deviceType, primaryIp (allowlisted; unknown rejected). */
-                sort?: string;
-                /** @description Sort direction: asc (default) or desc. */
-                order?: string;
+                /** @description JSON array of field, direction and optional category_value_ids ordering directives. Available related Site scalars use site.<field> or site.cf_<name>; missing, invalid, inapplicable or inaccessible values sort last. */
+                ordering?: string;
+                /** @description Comma-separated group dimensions (region, site, tenant, role, cluster, deviceType, platform, status). When supplied, unavailable ordering keys are discarded before grouping. An empty value resolves ordering without a group prefix. Related site.* directives precede site. */
+                group_order?: string;
+                /** @description JSON object of workspace facet names and arrays of exact values; OR within a facet, AND across facets. Applied before pagination and count. */
+                facets?: string;
             };
             header?: never;
             path?: never;
@@ -32955,6 +38623,8 @@ export interface operations {
     list_custom_fields: {
         parameters: {
             query?: {
+                /** @description JSON-encoded proposed inventory subject; filters definitions before pagination. */
+                subject?: string;
                 limit?: number;
                 offset?: number;
                 search?: string;
@@ -33617,6 +39287,300 @@ export interface operations {
             };
         };
     };
+    list_event_outbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Outbox events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutboxEventListResponse"];
+                };
+            };
+        };
+    };
+    list_event_rules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event rules listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventRuleListResponse"];
+                };
+            };
+        };
+    };
+    create_event_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventRulePayload"];
+            };
+        };
+        responses: {
+            /** @description Event rule created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventRuleEntry"];
+                };
+            };
+        };
+    };
+    list_event_deliveries: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event deliveries listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventDeliveryListResponse"];
+                };
+            };
+        };
+    };
+    cancel_event_delivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Delivery id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivery canceled */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventDeliveryEntry"];
+                };
+            };
+        };
+    };
+    retry_event_delivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Delivery id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivery queued for retry */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventDeliveryEntry"];
+                };
+            };
+        };
+    };
+    dry_run_event_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventRuleDryRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Dry-run result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventRuleDryRunResponse"];
+                };
+            };
+        };
+    };
+    delete_event_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Event rule id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event rule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    configure_native_job_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Event rule id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativeJobActivationPayload"];
+            };
+        };
+        responses: {
+            /** @description Native job rule updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventRuleEntry"];
+                };
+            };
+        };
+    };
+    list_export_templates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Export templates listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportTemplateListResponse"];
+                };
+            };
+        };
+    };
+    create_export_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportTemplatePayload"];
+            };
+        };
+        responses: {
+            /** @description Export template created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportTemplateEntry"];
+                };
+            };
+        };
+    };
+    delete_export_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Export template id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Export template deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    render_export_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Export template id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExportTemplateRenderRequest"];
+            };
+        };
+        responses: {
+            /** @description Export template rendered */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportTemplateRenderResponse"];
+                };
+            };
+        };
+    };
     get_instance_branding: {
         parameters: {
             query?: never;
@@ -33693,6 +39657,31 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_object_activity: {
+        parameters: {
+            query: {
+                object_type: string;
+                object_id: string;
+                filter?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Object activity feed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectActivityResponse"];
                 };
             };
         };
@@ -33924,7 +39913,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Aggregates */
+            /** @description Aggregates; the RIR and tenant names are null unless the caller may read that referenced row */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -34049,7 +40038,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Aggregate */
+            /** @description Aggregate; a row outside the caller's predicate is reported as not found */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -35146,6 +41135,404 @@ export interface operations {
             };
         };
     };
+    list_inventory_bgp_sessions: {
+        parameters: {
+            query?: {
+                mode?: string;
+                status?: string;
+                address_family?: string;
+                local_device_id?: string;
+                local_vm_id?: string;
+                asn_id?: string;
+                ip_id?: string;
+                remote_prefix_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description BGP sessions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BgpSessionListResponse"];
+                };
+            };
+            /** @description Rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_inventory_bgp_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BgpSessionPayload"];
+            };
+        };
+        responses: {
+            /** @description BGP session created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BgpSessionEntry"];
+                };
+            };
+            /** @description Rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_inventory_bgp_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description BGP session ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description BGP session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BgpSessionEntry"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_inventory_bgp_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description BGP session ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BgpSessionPayload"];
+            };
+        };
+        responses: {
+            /** @description BGP session updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BgpSessionEntry"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_inventory_bgp_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description BGP session ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description BGP session deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_inventory_bookmarks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Private bookmarks for the authenticated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryBookmarkListResponse"];
+                };
+            };
+            /** @description Request rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    upsert_inventory_bookmark: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InventoryBookmarkUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Bookmark saved idempotently */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryBookmarkItem"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_inventory_bookmark: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical object type token (e.g. dcim.device) */
+                object_type: string;
+                /** @description Object id */
+                object_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bookmark removed idempotently */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_bulk_capabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Canonical bulk mutation capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkCapabilitiesResponse"];
+                };
+            };
+        };
+    };
+    get_bulk_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bulk operation ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persisted bulk operation receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkOperationReceiptResponse"];
+                };
+            };
+            /** @description Operation not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_bulk_operation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Bulk operation ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested on bulk operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkOperationReceiptResponse"];
+                };
+            };
+        };
+    };
+    execute_typed_bulk_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TypedBulkPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Typed bulk patch preview or operation receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkOperationReceiptResponse"];
+                };
+            };
+            /** @description Bulk patch rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_cable_bundles: {
         parameters: {
             query?: {
@@ -35436,7 +41823,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Cables */
+            /** @description Cables; requires read access to dcim.cable rows. The bundle_name label is rendered only when the bundle is readable */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -35447,6 +41834,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory read denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35489,6 +41885,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory write denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -35570,6 +41975,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Inventory read denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Cable not found */
             404: {
                 headers: {
@@ -35624,6 +42038,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Inventory write denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Cable not found */
             404: {
                 headers: {
@@ -35656,6 +42079,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory write denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36248,8 +42680,17 @@ export interface operations {
                     "application/json": components["schemas"]["InventoryListEnvelope_CircuitTermination"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Circuit termination list request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination list failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36281,8 +42722,8 @@ export interface operations {
                     "application/json": components["schemas"]["CircuitTermination"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Circuit termination create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36290,8 +42731,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Circuit termination create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36323,8 +42764,8 @@ export interface operations {
                     "application/json": components["schemas"]["BulkCreateResponse_CircuitTermination"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Bulk circuit termination create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36332,8 +42773,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Bulk circuit termination create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36373,6 +42814,24 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Circuit termination get request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination get failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     update_inventory_circuit_termination: {
@@ -36400,26 +42859,26 @@ export interface operations {
                     "application/json": components["schemas"]["CircuitTermination"];
                 };
             };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
             /** @description Circuit termination not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination update request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination update failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -36450,6 +42909,24 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination delete request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Circuit termination delete failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -37023,7 +43500,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Cluster groups */
+            /** @description Cluster types */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37032,7 +43509,7 @@ export interface operations {
                     "application/json": components["schemas"]["InventoryListEnvelope_ClusterGroup"];
                 };
             };
-            /** @description Cluster group list request was rejected */
+            /** @description Cluster type list request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37041,7 +43518,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group list failed */
+            /** @description Cluster type list failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37065,7 +43542,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Cluster group created */
+            /** @description Cluster type created */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -37074,7 +43551,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClusterGroup"];
                 };
             };
-            /** @description Cluster group create request was rejected */
+            /** @description Cluster type create request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37083,7 +43560,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group create failed */
+            /** @description Cluster type create failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37107,7 +43584,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Bulk cluster group create result */
+            /** @description Bulk cluster type create result */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37116,7 +43593,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkCreateResponse_ClusterGroup"];
                 };
             };
-            /** @description Bulk cluster group create request was rejected */
+            /** @description Bulk cluster type create request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37125,7 +43602,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Bulk cluster group create failed */
+            /** @description Bulk cluster type create failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37141,14 +43618,14 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Cluster group id */
+                /** @description Cluster type id */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Cluster group */
+            /** @description Cluster type */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37157,7 +43634,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClusterGroup"];
                 };
             };
-            /** @description Cluster group not found */
+            /** @description Cluster type not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -37166,7 +43643,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group get request was rejected */
+            /** @description Cluster type get request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37175,7 +43652,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group get failed */
+            /** @description Cluster type get failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37191,7 +43668,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Cluster group id */
+                /** @description Cluster type id */
                 id: string;
             };
             cookie?: never;
@@ -37202,7 +43679,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Cluster group updated */
+            /** @description Cluster type updated */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -37211,7 +43688,7 @@ export interface operations {
                     "application/json": components["schemas"]["ClusterGroup"];
                 };
             };
-            /** @description Cluster group not found */
+            /** @description Cluster type not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -37220,7 +43697,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group update request was rejected */
+            /** @description Cluster type update request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37229,7 +43706,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group update failed */
+            /** @description Cluster type update failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37245,21 +43722,21 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Cluster group id */
+                /** @description Cluster type id */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Cluster group deleted */
+            /** @description Cluster type deleted */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Cluster group not found */
+            /** @description Cluster type not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -37268,7 +43745,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group delete request was rejected */
+            /** @description Cluster type delete request was rejected */
             "4XX": {
                 headers: {
                     [name: string]: unknown;
@@ -37277,7 +43754,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Cluster group delete failed */
+            /** @description Cluster type delete failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -39649,7 +46126,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Contacts */
+            /** @description Contacts; requires read access to tenancy.contact rows */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -41180,6 +47657,373 @@ export interface operations {
             };
         };
     };
+    list_custom_links: {
+        parameters: {
+            query?: {
+                object_type?: string | null;
+                enabled?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Custom link definitions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomLinkListResponse"];
+                };
+            };
+            /** @description Request rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_custom_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomLinkWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Custom link created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomLinkResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Slug conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_custom_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomLinkPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Preview result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomLinkPreviewResponse"];
+                };
+            };
+            /** @description Request rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_custom_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Custom link id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CustomLinkWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Custom link updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CustomLinkResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Custom link not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_custom_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Custom link id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Custom link deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Custom link not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_data_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Data sources listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataSourceListResponse"];
+                };
+            };
+        };
+    };
+    create_data_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DataSourcePayload"];
+            };
+        };
+        responses: {
+            /** @description Data source created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataSourceEntry"];
+                };
+            };
+        };
+    };
+    delete_data_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Data source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Data source deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_data_source_revisions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Data source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revisions listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataSourceRevisionListResponse"];
+                };
+            };
+        };
+    };
+    cancel_data_source_revision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Data source id */
+                id: string;
+                /** @description Revision id */
+                rev_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revision canceled */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataSourceRevisionEntry"];
+                };
+            };
+        };
+    };
+    sync_data_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Data source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncDataSourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Snapshot revision promoted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataSourceRevisionEntry"];
+                };
+            };
+        };
+    };
     list_dataflow_groups: {
         parameters: {
             query?: {
@@ -42236,8 +49080,7 @@ export interface operations {
                 offset?: number;
                 search?: string;
                 vm_role?: string;
-                sort?: string;
-                order?: string;
+                ordering?: string;
             };
             header?: never;
             path?: never;
@@ -42519,10 +49362,7 @@ export interface operations {
                 offset?: number;
                 /** @description Case-insensitive substring search on device-type model. */
                 search?: string;
-                /** @description Logical sort column key (allowlisted; unknown keys are rejected). */
-                sort?: string;
-                /** @description Sort direction: `asc` (default) or `desc`. */
-                order?: string;
+                ordering?: string;
             };
             header?: never;
             path?: never;
@@ -42822,10 +49662,7 @@ export interface operations {
                 location_id?: string;
                 /** @description Comma-separated device statuses; matches any (`IN`). */
                 status?: string;
-                /** @description Logical sort column key (allowlisted; unknown keys are rejected). */
-                sort?: string;
-                /** @description Sort direction: `asc` (default) or `desc`. */
-                order?: string;
+                ordering?: string;
             };
             header?: never;
             path?: never;
@@ -43145,6 +49982,347 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+        };
+    };
+    render_device_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Device id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rendered device configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRenderedConfigResponse"];
+                };
+            };
+        };
+    };
+    export_dns_model: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deterministic DNS model export */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsModelSnapshot"];
+                };
+            };
+        };
+    };
+    apply_dns_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsImportRequest"];
+            };
+        };
+        responses: {
+            /** @description DNS import applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsImportResponse"];
+                };
+            };
+        };
+    };
+    preview_dns_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsImportRequest"];
+            };
+        };
+        responses: {
+            /** @description DNS import preflight plan */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsImportResponse"];
+                };
+            };
+        };
+    };
+    apply_dns_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsForwardReversePlanRequest"];
+            };
+        };
+        responses: {
+            /** @description DNS plan applied */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsForwardReversePlanResponse"];
+                };
+            };
+        };
+    };
+    preview_dns_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsForwardReversePlanRequest"];
+            };
+        };
+        responses: {
+            /** @description DNS plan preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsForwardReversePlanResponse"];
+                };
+            };
+        };
+    };
+    list_dns_records: {
+        parameters: {
+            query?: {
+                zone_id?: string;
+                record_type?: string;
+                ip_address_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS records listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsRecordListResponse"];
+                };
+            };
+        };
+    };
+    create_dns_record: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsRecordPayload"];
+            };
+        };
+        responses: {
+            /** @description DNS record created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsRecordEntry"];
+                };
+            };
+        };
+    };
+    delete_dns_record: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS record id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS record deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_dns_views: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS views listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsViewListResponse"];
+                };
+            };
+        };
+    };
+    create_dns_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsViewPayload"];
+            };
+        };
+        responses: {
+            /** @description DNS view created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsViewEntry"];
+                };
+            };
+        };
+    };
+    delete_dns_view: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS view id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS view deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_dns_zones: {
+        parameters: {
+            query?: {
+                view_id?: string;
+                status?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS zones listed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZoneListResponse"];
+                };
+            };
+        };
+    };
+    create_dns_zone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DnsZonePayload"];
+            };
+        };
+        responses: {
+            /** @description DNS zone created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DnsZoneEntry"];
+                };
+            };
+        };
+    };
+    delete_dns_zone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description DNS zone id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description DNS zone deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -44764,6 +51942,144 @@ export interface operations {
             };
         };
     };
+    get_import_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import plan ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persisted import plan */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportPlanResponse"];
+                };
+            };
+        };
+    };
+    apply_import_plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import plan ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportApplyRequest"];
+            };
+        };
+        responses: {
+            /** @description Guarded import apply receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReceiptResponse"];
+                };
+            };
+            /** @description Apply blocked by drift or policy */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preflight_inventory_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportPreflightRequest"];
+            };
+        };
+        responses: {
+            /** @description Zero-write import plan with diagnostics and immutable digests */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportPlanResponse"];
+                };
+            };
+            /** @description Import preflight rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_import_receipt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import receipt ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Persisted import receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReceiptResponse"];
+                };
+            };
+        };
+    };
+    cancel_import_receipt: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Import receipt ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested on import receipt */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportReceiptResponse"];
+                };
+            };
+        };
+    };
     list_interface_templates: {
         parameters: {
             query?: {
@@ -46105,7 +53421,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description IP addresses */
+            /** @description IP addresses; requires read access to ipam.ipaddress rows. Assigned-object labels are withheld unless the referenced object is also visible */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -46116,6 +53432,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No applicable Inventory read grant */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -46197,13 +53522,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description IP address */
+            /** @description IP address; requires read access to the ipam.ipaddress row. A row outside the caller's predicate is reported as not found */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["IpAddressResponse"];
+                };
+            };
+            /** @description No applicable Inventory read grant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description IP address not found */
@@ -47624,6 +54958,78 @@ export interface operations {
             };
         };
     };
+    create_journal_entry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateJournalEntryPayload"];
+            };
+        };
+        responses: {
+            /** @description Journal entry created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JournalEntry"];
+                };
+            };
+        };
+    };
+    delete_journal_entry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Journal entry id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Journal entry deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    update_journal_entry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Journal entry id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateJournalEntryPayload"];
+            };
+        };
+        responses: {
+            /** @description Journal entry updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JournalEntry"];
+                };
+            };
+        };
+    };
     list_l2vpn_terminations: {
         parameters: {
             query?: {
@@ -48304,6 +55710,48 @@ export interface operations {
             };
         };
     };
+    list_inventory_fields: {
+        parameters: {
+            query: {
+                context: string;
+                projection?: string;
+                ordering?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available list fields and effective ordering */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryListFieldsResponse"];
+                };
+            };
+            /** @description Field descriptors unavailable */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Field descriptor lookup failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_locations: {
         parameters: {
             query?: {
@@ -48600,7 +56048,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description MAC addresses */
+            /** @description MAC addresses; requires read access to dcim.macaddress rows. The assigned_object label is rendered only when the target is readable */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -48611,6 +56059,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory read denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48653,6 +56110,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory write denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48725,6 +56191,15 @@ export interface operations {
                     "application/json": components["schemas"]["MacAddressResponse"];
                 };
             };
+            /** @description Inventory read denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description MAC address not found */
             404: {
                 headers: {
@@ -48779,6 +56254,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Inventory write denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description MAC address not found */
             404: {
                 headers: {
@@ -48808,6 +56292,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Inventory write denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Not found */
             404: {
@@ -48844,8 +56337,17 @@ export interface operations {
                     "application/json": components["schemas"]["InventoryListEnvelope_Manufacturer"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Manufacturer list request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer list failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48877,8 +56379,8 @@ export interface operations {
                     "application/json": components["schemas"]["Manufacturer"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Manufacturer create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48886,8 +56388,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Manufacturer create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48919,8 +56421,8 @@ export interface operations {
                     "application/json": components["schemas"]["BulkCreateResponse_Manufacturer"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Bulk manufacturer create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48928,8 +56430,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Bulk manufacturer create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -48969,6 +56471,24 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Manufacturer get request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer get failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     update_manufacturer: {
@@ -48996,26 +56516,26 @@ export interface operations {
                     "application/json": components["schemas"]["Manufacturer"];
                 };
             };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
             /** @description Manufacturer not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer update request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer update failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49044,8 +56564,26 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Not found */
+            /** @description Manufacturer not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer delete request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Manufacturer delete failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -52935,7 +60473,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Prefixes */
+            /** @description Prefixes; requires read access to ipam.prefix rows. Occupancy fields are null unless the caller also has unrestricted read on ipam.ipaddress */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -52946,6 +60484,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No applicable Inventory read grant */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53067,7 +60614,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Prefix tree */
+            /** @description Prefix tree; requires read access to ipam.prefix rows. Hidden ancestors are excluded and occupancy fields are null unless the caller also has unrestricted read on ipam.ipaddress */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -53078,6 +60625,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No applicable Inventory read grant */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53099,7 +60655,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Prefix */
+            /** @description Prefix; requires read access to the ipam.prefix row. A row outside the caller's predicate is reported as not found */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -53110,6 +60666,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No applicable Inventory read grant */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53227,7 +60792,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Next available prefix preview */
+            /** @description Next available prefix preview; requires unrestricted read access to ipam.prefix and ipam.ipaddress */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -53238,6 +60803,15 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The caller's prefix or IP address read is scoped; physical capacity is not disclosed */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53771,6 +61345,8 @@ export interface operations {
             query?: {
                 /** @description Case-insensitive free-text search over the entity display fields. */
                 search?: string;
+                /** @description Optional CSV of ASN UUIDs linked via `circuits_provider_asns`. */
+                asn_id?: string;
                 limit?: number;
                 offset?: number;
                 sort?: string;
@@ -53791,8 +61367,17 @@ export interface operations {
                     "application/json": components["schemas"]["InventoryListEnvelope_Provider"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Provider list request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider list failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53824,8 +61409,8 @@ export interface operations {
                     "application/json": components["schemas"]["Provider"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Provider create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53833,8 +61418,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Provider create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53866,8 +61451,8 @@ export interface operations {
                     "application/json": components["schemas"]["BulkCreateResponse_Provider"];
                 };
             };
-            /** @description Bad request */
-            400: {
+            /** @description Bulk provider create request was rejected */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53875,8 +61460,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Bulk provider create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53916,6 +61501,24 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Provider get request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider get failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     update_inventory_provider: {
@@ -53943,26 +61546,26 @@ export interface operations {
                     "application/json": components["schemas"]["Provider"];
                 };
             };
-            /** @description Bad request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Authentication required */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
             /** @description Provider not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider update request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider update failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -53993,6 +61596,24 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider delete request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider delete failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -54766,6 +62387,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Rack role not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Rack role delete request was rejected */
             "4XX": {
                 headers: {
@@ -55042,6 +62672,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Rack type not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
             };
             /** @description Rack type delete request was rejected */
             "4XX": {
@@ -56178,6 +63817,98 @@ export interface operations {
             };
         };
     };
+    get_object_responsibility: {
+        parameters: {
+            query: {
+                object_type: string;
+                object_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Object responsibility summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectResponsibilityResponse"];
+                };
+            };
+        };
+    };
+    add_object_contact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddObjectContactPayload"];
+            };
+        };
+        responses: {
+            /** @description Contact assigned */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContactAssignmentSummary"];
+                };
+            };
+        };
+    };
+    delete_object_contact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Contact assignment id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Contact assignment deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    set_object_owner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetObjectOwnerPayload"];
+            };
+        };
+        responses: {
+            /** @description Owner updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectResponsibilityResponse"];
+                };
+            };
+        };
+    };
     list_rirs: {
         parameters: {
             query?: {
@@ -56715,6 +64446,310 @@ export interface operations {
                 };
             };
             /** @description Route target delete failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_saved_filters: {
+        parameters: {
+            query?: {
+                object_type?: string | null;
+                visibility?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Visible saved filters */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFilterListResponse"];
+                };
+            };
+            /** @description Request rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_saved_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedFilterWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved filter created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFilterResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Slug conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    validate_saved_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedFilterQueryAst"];
+            };
+        };
+        responses: {
+            /** @description AST validation report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFilterValidateResponse"];
+                };
+            };
+            /** @description Request rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_saved_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Saved filter id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved filter detail */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFilterResponse"];
+                };
+            };
+            /** @description Saved filter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_saved_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Saved filter id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SavedFilterWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved filter updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedFilterResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Saved filter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Slug conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_saved_filter: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Saved filter id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved filter deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Saved filter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -57518,6 +65553,123 @@ export interface operations {
             };
         };
     };
+    list_site_types: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                search?: string;
+                ordering?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The site types visible to the caller */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InventoryListEnvelope_SiteType"];
+                };
+            };
+        };
+    };
+    create_site_type: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SiteTypePayload"];
+            };
+        };
+        responses: {
+            /** @description The created site type */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteType"];
+                };
+            };
+        };
+    };
+    get_site_type: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One site type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteType"];
+                };
+            };
+        };
+    };
+    update_site_type: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SiteTypePayload"];
+            };
+        };
+        responses: {
+            /** @description The updated site type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteType"];
+                };
+            };
+        };
+    };
+    delete_site_type: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The site type was deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_sites: {
         parameters: {
             query?: {
@@ -57533,12 +65685,11 @@ export interface operations {
                 tenant_id?: string;
                 /** @description Comma-separated site-group ids; matches any (`IN`). */
                 site_group_id?: string;
+                /** @description Comma-separated site-type ids; matches any (`IN`). */
+                site_type_id?: string;
                 /** @description Comma-separated site statuses; matches any (`IN`). */
                 status?: string;
-                /** @description Logical sort column key (allowlisted; unknown keys are rejected). */
-                sort?: string;
-                /** @description Sort direction: `asc` (default) or `desc`. */
-                order?: string;
+                ordering?: string;
             };
             header?: never;
             path?: never;
@@ -61293,13 +69444,22 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Virtual disks */
+            /** @description Virtual disks; requires read access to virtualization.virtualdisk rows. The owner_name value is the stored users_owner name of a readable row */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryListEnvelope_VirtualDiskResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Virtual disk list request was rejected */
@@ -61344,6 +69504,24 @@ export interface operations {
                     "application/json": components["schemas"]["VirtualDiskResponse"];
                 };
             };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Virtual disk create request was rejected */
             "4XX": {
                 headers: {
@@ -61384,6 +69562,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BulkVirtualDiskResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Bulk virtual disk create request was rejected */
@@ -61479,6 +69675,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VirtualDiskResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
             /** @description Virtual disk not found */
@@ -61843,6 +70057,29 @@ export interface operations {
             };
         };
     };
+    render_vm_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Virtual Machine id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Rendered VM configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRenderedConfigResponse"];
+                };
+            };
+        };
+    };
     list_virtual_machines: {
         parameters: {
             query?: {
@@ -61866,10 +70103,7 @@ export interface operations {
                 virtual_machine_type_id?: string;
                 /** @description Comma-separated VM statuses; matches any (`IN`). */
                 status?: string;
-                /** @description Logical sort column key (allowlisted; unknown keys are rejected). */
-                sort?: string;
-                /** @description Sort direction: `asc` (default) or `desc`. */
-                order?: string;
+                ordering?: string;
             };
             header?: never;
             path?: never;
@@ -62938,6 +71172,24 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description VLAN list request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN list failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     create_vlan: {
@@ -62971,8 +71223,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description VLAN create request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63013,8 +71274,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description Bulk VLAN create request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Bulk VLAN create failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63047,6 +71317,24 @@ export interface operations {
             };
             /** @description VLAN not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN get request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN get failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63090,8 +71378,8 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Authentication required */
-            401: {
+            /** @description VLAN not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63099,8 +71387,17 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description VLAN not found */
-            404: {
+            /** @description VLAN update request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN update failed */
+            "5XX": {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -63129,6 +71426,33 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description VLAN is still referenced */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN delete request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description VLAN delete failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     list_vm_interfaces: {
@@ -63150,7 +71474,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description VM interfaces */
+            /** @description VM interfaces; requires read access to virtualization.vminterface rows. The virtual_machine_name label is withheld unless the referenced VM is also visible */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -64541,7 +72865,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Entity kind: sites | devices | regions | clusters | tenants | virtual-machines | virtual-machine-types | rack-groups | cable-bundles | fhrp-groups | wireless_lan_groups | wireless_lans | wireless_links */
+                /** @description Entity kind: sites | site_types | devices | device_roles | device_types | regions | clusters | tenants | virtual-machines | virtual-machine-types | rack-groups | cable-bundles | fhrp-groups | wireless_lan_groups | wireless_lans | wireless_links */
                 entity: string;
                 /** @description Entity id */
                 id: string;
@@ -64832,6 +73156,208 @@ export interface operations {
             };
             /** @description Origin rejected for the MCP endpoint. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_monitoring_access_profiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Monitoring access profiles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessProfileListResponse"];
+                };
+            };
+            /** @description Rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_monitoring_access_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessProfilePayload"];
+            };
+        };
+        responses: {
+            /** @description Monitoring access profile created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessProfileEntry"];
+                };
+            };
+            /** @description Rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_monitoring_access_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessProfilePreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Resolved URL and collector config preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessProfilePreviewResponse"];
+                };
+            };
+            /** @description Validation error */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_monitoring_access_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Access profile ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Monitoring access profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessProfileEntry"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_monitoring_access_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Access profile ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessProfilePayload"];
+            };
+        };
+        responses: {
+            /** @description Monitoring access profile updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessProfileEntry"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_monitoring_access_profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Access profile ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Monitoring access profile deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -65259,15 +73785,48 @@ export interface operations {
         parameters: {
             query?: {
                 token?: string;
+                /**
+                 * @description Candidate kind: `all` (every targetable object, services and explicitly
+                 *     assigned addresses included), `device` (also `devices`),
+                 *     `virtual_machine` (also `virtual-machines`, `virtual_machines`, `vm`,
+                 *     `vms`), `service` or `ip_address`. Any other value is rejected, so a
+                 *     service or address kind has no plural or NetBox spelling.
+                 */
                 kind?: string;
+                /**
+                 * @description Target source: `address` (also `ip`, the default), `name` (also
+                 *     `hostname`), `id` (also `uuid`), `interface_addresses` (also
+                 *     `interfaces`) or `tunnel_addresses` (also `tunnels`). An `ip_address`
+                 *     row publishes only its own bare address, its own `dns_name` or its own
+                 *     id, so interface and tunnel expansion is refused instead of resolving
+                 *     another record.
+                 */
                 target?: string;
+                /**
+                 * @description Request-level fallback port for host targets. A `service` or
+                 *     `ip_address` target uses only the port its effective assignment
+                 *     declares (the profile item's port, else the exporter's `default_port`);
+                 *     this value never supplies, replaces or removes it.
+                 */
                 port?: number;
+                /**
+                 * @description Appends the effective port to host targets. A `service` or `ip_address`
+                 *     target always uses its declared assignment port and ignores this flag,
+                 *     so it can neither add nor remove that port.
+                 */
                 with_port?: boolean;
                 scheme?: string;
                 metrics_path?: string;
                 job?: string;
                 device_job?: string;
                 vm_job?: string;
+                /**
+                 * @description Grouping mode: `none`, `single` or `all` renders one group for the whole
+                 *     fleet; an omitted value keeps per-target grouping and field grouping
+                 *     uses `kind`, `site`, `tenant`, `role` or `status`. One group is refused
+                 *     with 400 when an `ip_address` target is in the rendered set, because it
+                 *     would erase the IP/VRF identity.
+                 */
                 group_by?: string;
                 site_id?: string;
                 tenant_id?: string;
@@ -65279,8 +73838,17 @@ export interface operations {
                 offset?: number;
                 dedup?: boolean;
                 label?: string[];
-                /** @description Restrict the fleet view to one connection target. */
+                /**
+                 * @description Restrict the fleet view to one candidate id: a device, virtual machine,
+                 *     service or explicitly selected IP.
+                 */
                 host_id?: string;
+                /**
+                 * @description Restrict the host page to one coverage state: `covered`, `no_scrape`,
+                 *     `duplicate` or `filtered`. Applied before pagination; `totals` stay
+                 *     fleet-wide. An unknown value is rejected with 400.
+                 */
+                state?: string;
             };
             header?: never;
             path?: never;
@@ -65642,8 +74210,17 @@ export interface operations {
             query: {
                 /** @description Connection target UUID to query history for. */
                 target_id: string;
-                /** @description Metric query string (from `monitoring/metrics`). */
+                /**
+                 * @description Metric query string (from `monitoring/metrics`). Required even with
+                 *     `metric_query_id`: it must name the same descriptor as the persisted id.
+                 */
                 query: string;
+                /**
+                 * @description Persistent metric identity. When present, history selects that assigned
+                 *     descriptor exactly; an unknown id or a query text that names another
+                 *     descriptor is rejected instead of falling back to text selection.
+                 */
+                metric_query_id?: string;
                 /** @description Start of the time range as a Unix timestamp (seconds, float). */
                 start: number;
                 /** @description End of the time range as a Unix timestamp (seconds, float). */
@@ -65926,10 +74503,61 @@ export interface operations {
             };
         };
     };
+    host_metric_selections_handler: {
+        parameters: {
+            query?: {
+                /** @description Target ids (repeated) whose effective monitoring selection is requested. */
+                target_id?: string[];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Effective monitoring selection of the visible requested targets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostMetricSelectionsResponse"];
+                };
+            };
+            /** @description Host selection request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Host selection read failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     latest_metrics_handler: {
         parameters: {
             query?: {
+                /**
+                 * @description Repeated textual query selection. Used for unpersisted descriptors and
+                 *     explicit API calls only; it must name a distinct configured metric.
+                 */
                 query?: string[];
+                /**
+                 * @description Repeated persistent metric identity. Authoritative when present; an id
+                 *     that is not configured for the requested scope is rejected instead of
+                 *     falling back to `query`.
+                 */
+                metric_query_id?: string[];
                 target_id?: string;
             };
             header?: never;
@@ -66115,6 +74743,66 @@ export interface operations {
                 };
             };
             /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_zabbix_metric_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ZabbixMetricCatalogRequest"];
+            };
+        };
+        responses: {
+            /** @description At most 100 items from the selected Zabbix host */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZabbixMetricItemCatalog"];
+                };
+            };
+            /** @description Invalid source, target or search */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Target or source credential use is forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Upstream catalog unavailable */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -68066,15 +76754,48 @@ export interface operations {
         parameters: {
             query?: {
                 token?: string;
+                /**
+                 * @description Candidate kind: `all` (every targetable object, services and explicitly
+                 *     assigned addresses included), `device` (also `devices`),
+                 *     `virtual_machine` (also `virtual-machines`, `virtual_machines`, `vm`,
+                 *     `vms`), `service` or `ip_address`. Any other value is rejected, so a
+                 *     service or address kind has no plural or NetBox spelling.
+                 */
                 kind?: string;
+                /**
+                 * @description Target source: `address` (also `ip`, the default), `name` (also
+                 *     `hostname`), `id` (also `uuid`), `interface_addresses` (also
+                 *     `interfaces`) or `tunnel_addresses` (also `tunnels`). An `ip_address`
+                 *     row publishes only its own bare address, its own `dns_name` or its own
+                 *     id, so interface and tunnel expansion is refused instead of resolving
+                 *     another record.
+                 */
                 target?: string;
+                /**
+                 * @description Request-level fallback port for host targets. A `service` or
+                 *     `ip_address` target uses only the port its effective assignment
+                 *     declares (the profile item's port, else the exporter's `default_port`);
+                 *     this value never supplies, replaces or removes it.
+                 */
                 port?: number;
+                /**
+                 * @description Appends the effective port to host targets. A `service` or `ip_address`
+                 *     target always uses its declared assignment port and ignores this flag,
+                 *     so it can neither add nor remove that port.
+                 */
                 with_port?: boolean;
                 scheme?: string;
                 metrics_path?: string;
                 job?: string;
                 device_job?: string;
                 vm_job?: string;
+                /**
+                 * @description Grouping mode: `none`, `single` or `all` renders one group for the whole
+                 *     fleet; an omitted value keeps per-target grouping and field grouping
+                 *     uses `kind`, `site`, `tenant`, `role` or `status`. One group is refused
+                 *     with 400 when an `ip_address` target is in the rendered set, because it
+                 *     would erase the IP/VRF identity.
+                 */
                 group_by?: string;
                 site_id?: string;
                 tenant_id?: string;
@@ -68122,19 +76843,708 @@ export interface operations {
             };
         };
     };
+    list_static_target_groups: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+                enabled?: string;
+                exporter_id?: string;
+                sort?: string;
+                order?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paged static target groups for externally hosted endpoints */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StaticTargetGroupListResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_static_target_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StaticTargetGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Static target group created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StaticTargetGroupDetail"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Monitoring exporter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Static target group slug already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_static_target_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StaticTargetGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Rendered target groups for the draft; nothing is written */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StaticTargetGroupPreviewResponse"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Monitoring exporter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_static_target_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Static target group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Static target group with its ordered targets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StaticTargetGroupDetail"];
+                };
+            };
+            /** @description Static target group not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_static_target_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Static target group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StaticTargetGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Static target group replaced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StaticTargetGroupDetail"];
+                };
+            };
+            /** @description Validation error */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Static target group or monitoring exporter not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Static target group slug already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_static_target_group: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Static target group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Static target group deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Static target group not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_target_rules: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Target rules with their ordered profile sets */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetRuleListResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_target_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetRuleWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Target rule created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetRuleResponse"];
+                };
+            };
+            /** @description Validation error, including a rule that matches no visible host without `allow_empty` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_target_rule: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Restrict the evaluation to one visible host, for a single-host explain.
+                 *     An invisible and a nonexistent id answer the same 404.
+                 */
+                host_id?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetRuleDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Draft rule evaluation over the caller's visible inventory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetRulePreviewResponse"];
+                };
+            };
+            /** @description Validation error, including a profile set that cannot be resolved */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The requested host is not visible or does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_target_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Monitoring target rule id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Target rule with its ordered profile set */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetRuleResponse"];
+                };
+            };
+            /** @description Monitoring target rule not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_target_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Monitoring target rule id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetRuleWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Target rule replaced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetRuleResponse"];
+                };
+            };
+            /** @description Validation error, including a rule that matches no visible host without `allow_empty` */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Monitoring target rule not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_target_rule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Monitoring target rule id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Target rule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Monitoring target rule not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     connection_target_observability_handler: {
         parameters: {
             query?: {
                 token?: string;
+                /**
+                 * @description Candidate kind: `all` (every targetable object, services and explicitly
+                 *     assigned addresses included), `device` (also `devices`),
+                 *     `virtual_machine` (also `virtual-machines`, `virtual_machines`, `vm`,
+                 *     `vms`), `service` or `ip_address`. Any other value is rejected, so a
+                 *     service or address kind has no plural or NetBox spelling.
+                 */
                 kind?: string;
+                /**
+                 * @description Target source: `address` (also `ip`, the default), `name` (also
+                 *     `hostname`), `id` (also `uuid`), `interface_addresses` (also
+                 *     `interfaces`) or `tunnel_addresses` (also `tunnels`). An `ip_address`
+                 *     row publishes only its own bare address, its own `dns_name` or its own
+                 *     id, so interface and tunnel expansion is refused instead of resolving
+                 *     another record.
+                 */
                 target?: string;
+                /**
+                 * @description Request-level fallback port for host targets. A `service` or
+                 *     `ip_address` target uses only the port its effective assignment
+                 *     declares (the profile item's port, else the exporter's `default_port`);
+                 *     this value never supplies, replaces or removes it.
+                 */
                 port?: number;
+                /**
+                 * @description Appends the effective port to host targets. A `service` or `ip_address`
+                 *     target always uses its declared assignment port and ignores this flag,
+                 *     so it can neither add nor remove that port.
+                 */
                 with_port?: boolean;
                 scheme?: string;
                 metrics_path?: string;
                 job?: string;
                 device_job?: string;
                 vm_job?: string;
+                /**
+                 * @description Grouping mode: `none`, `single` or `all` renders one group for the whole
+                 *     fleet; an omitted value keeps per-target grouping and field grouping
+                 *     uses `kind`, `site`, `tenant`, `role` or `status`. One group is refused
+                 *     with 400 when an `ip_address` target is in the rendered set, because it
+                 *     would erase the IP/VRF identity.
+                 */
                 group_by?: string;
                 site_id?: string;
                 tenant_id?: string;
@@ -68244,6 +77654,524 @@ export interface operations {
             };
         };
     };
+    list_provisioning_bindings: {
+        parameters: {
+            query?: {
+                source_id?: string;
+                include_retired?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provisioning bindings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningBindingListResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    adopt_provisioning_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdoptHostRequest"];
+            };
+        };
+        responses: {
+            /** @description Host adopted */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningBindingItem"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    provision_binding_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Binding id */
+                id: string;
+                /** @description reconcile, pause, resume or retire */
+                action: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Action accepted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_provisioning_journal: {
+        parameters: {
+            query?: {
+                binding_id?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provisioning journal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningJournalListResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_provisioning_policies: {
+        parameters: {
+            query?: {
+                source_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provisioning policies */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningPolicyListResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    create_provisioning_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProvisioningPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Policy created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningPolicyItem"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_provisioning_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProvisioningPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Policy updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningPolicyItem"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_provisioning_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Policy deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    activate_provisioning_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Policy id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActivatePolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Policy activated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningPolicyItem"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_provisioning_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zabbix query source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached Zabbix catalog */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    refresh_provisioning_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zabbix query source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Refreshed Zabbix catalog */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_provisioning: {
+        parameters: {
+            query: {
+                object_kind: string;
+                object_id: string;
+            };
+            header?: never;
+            path: {
+                /** @description Zabbix query source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provisioning preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningPreviewResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_writer_credential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zabbix query source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Writer credential state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WriterCredentialResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    set_writer_credential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zabbix query source id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WriterCredentialRequest"];
+            };
+        };
+        responses: {
+            /** @description Writer credential updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WriterCredentialResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    provisioning_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Provisioning summary */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProvisioningSummaryResponse"];
+                };
+            };
+            /** @description Request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_assignments: {
         parameters: {
             query?: {
@@ -68251,6 +78179,11 @@ export interface operations {
                 job_template_id?: string | null;
                 /** @description Comma-separated target-set IDs; matches any (`IN`). */
                 target_set_id?: string | null;
+                /**
+                 * @description Free-text focus on the assignment name or its own identifier; omitted
+                 *     means no filter.
+                 */
+                search?: string | null;
                 /** @description Comma-separated assignment scope kinds; matches any (`IN`). */
                 scope_kind?: string | null;
                 /** @description Comma-separated booleans; matches any (`IN`). */
@@ -68564,6 +78497,8 @@ export interface operations {
     list_execution_environments: {
         parameters: {
             query?: {
+                /** @description Free-text focus on the record name; omitted means no filter. */
+                search?: string | null;
                 limit?: number | null;
                 offset?: number | null;
             };
@@ -68790,6 +78725,8 @@ export interface operations {
     list_job_templates: {
         parameters: {
             query?: {
+                /** @description Free-text focus on the record name; omitted means no filter. */
+                search?: string | null;
                 limit?: number | null;
                 offset?: number | null;
             };
@@ -69028,6 +78965,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The created run group for the launched job template */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -69038,6 +78976,234 @@ export interface operations {
             };
             /** @description Access denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    launch_approved_job_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job template ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovedLaunchRequest"];
+            };
+        };
+        responses: {
+            /** @description Queued run group ID and status only */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnedRunStatus"];
+                };
+            };
+            /** @description Invalid input or digest */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch input not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch snapshot does not match approval */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch unavailable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch dependency unavailable */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Database unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_approved_job_template: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job template ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovedLaunchPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Snapshot fingerprint only */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovedLaunchPreview"];
+                };
+            };
+            /** @description Invalid input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch input not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Preview unavailable */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Launch dependency unavailable */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Database unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_owned_run_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Job template ID */
+                id: string;
+                /** @description Run group ID */
+                group_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owned run status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OwnedRunStatus"];
+                };
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Owned run not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -69080,6 +79246,8 @@ export interface operations {
     list_projects: {
         parameters: {
             query?: {
+                /** @description Free-text focus on the record name; omitted means no filter. */
+                search?: string | null;
                 limit?: number | null;
                 offset?: number | null;
             };
@@ -69327,6 +79495,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The forked project */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -69352,6 +79521,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The created project revision */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -69360,6 +79530,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectRevision"];
                 };
             };
+            /** @description The supplied base revision is stale, or the project source is read-only */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -69380,6 +79551,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One project revision */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -69388,6 +79560,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectRevision"];
                 };
             };
+            /** @description The project revision does not exist */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -69421,7 +79594,7 @@ export interface operations {
                     "application/json": components["schemas"]["ProjectRevision"];
                 };
             };
-            /** @description Invalid source, disabled or unpinned image, or unsupported SSH record authentication */
+            /** @description Invalid source, disabled environment, or unsupported SSH record authentication */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -70500,6 +80673,8 @@ export interface operations {
     list_schedules: {
         parameters: {
             query?: {
+                /** @description Free-text focus on the schedule name; omitted means no filter. */
+                search?: string | null;
                 template_id?: string | null;
                 enabled?: string | null;
                 limit?: number | null;
@@ -70511,6 +80686,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description The playbook schedules */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -70534,6 +80710,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The created playbook schedule */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -70555,6 +80732,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One playbook schedule */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -70600,12 +80778,50 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The updated playbook schedule */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["PlaybookSchedule"];
+                };
+            };
+        };
+    };
+    list_service_principals: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Free-text focus on the principal name or description; omitted means no
+                 *     filter.
+                 */
+                search?: string | null;
+                limit?: number | null;
+                offset?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Service principals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListServicePrincipalsResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
         };
@@ -70997,6 +81213,7 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number | null;
+                check_connections?: boolean | null;
             };
             header?: never;
             path: {
@@ -71126,6 +81343,8 @@ export interface operations {
                 order?: string;
                 provider_type?: string;
                 is_enabled?: string;
+                /** @description Free-text focus over the provider name and type; omitted means no filter. */
+                search?: string;
             };
             header?: never;
             path?: never;
@@ -71898,99 +82117,6 @@ export interface operations {
             };
         };
     };
-    list_registry_resources: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Provider id */
-                id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Registry resources */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RegistryResourcesResponse"];
-                };
-            };
-            /** @description Registry resources request was rejected */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Registry resources request failed */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
-    get_registry_resource_meta: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Provider id */
-                id: string;
-                /** @description Registry resource key */
-                resource_key: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Registry resource metadata */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RegistryResourceMetaResponse"];
-                };
-            };
-            /** @description Registry resource not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Registry resource request was rejected */
-            "4XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-            /** @description Registry resource request failed */
-            "5XX": {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorResponse"];
-                };
-            };
-        };
-    };
     get_sample_record: {
         parameters: {
             query: {
@@ -72034,6 +82160,197 @@ export interface operations {
                 };
             };
             /** @description Sample record request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_provider_service_principal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The source service principal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceServicePrincipalResponse"];
+                };
+            };
+            /** @description Provider or its service principal not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider service principal request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider service principal request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    update_provider_service_principal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateSourceServicePrincipalRequest"];
+            };
+        };
+        responses: {
+            /** @description The updated source service principal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceServicePrincipalResponse"];
+                };
+            };
+            /** @description Provider service principal update was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider service principal update failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_source_catalogue: {
+        parameters: {
+            query?: {
+                /** @description One of `pull`, `push`, `bidirectional`. Defaults to `pull`. */
+                direction?: string | null;
+            };
+            header?: never;
+            path: {
+                /** @description Provider id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Neutral source catalogue */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceCatalogueResponse"];
+                };
+            };
+            /** @description Source catalogue request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Source catalogue request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_source_catalogue_resource: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Provider id */
+                id: string;
+                /** @description Canonical source entity, e.g. dcim.sites */
+                entity: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Neutral source resource declaration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceCatalogueResourceResponse"];
+                };
+            };
+            /** @description Source resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Source catalogue request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Source catalogue request failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -72125,6 +82442,51 @@ export interface operations {
                 };
             };
             /** @description Provider validation failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    search_query: {
+        parameters: {
+            query?: {
+                q?: string;
+                categories?: string;
+                types?: string;
+                filters?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Visible portal search results grouped by category */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SearchResponse"];
+                };
+            };
+            /** @description Invalid search or access denied */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Search failed */
             "5XX": {
                 headers: {
                     [name: string]: unknown;
@@ -72775,6 +83137,404 @@ export interface operations {
             };
         };
     };
+    list_conflicts: {
+        parameters: {
+            query: {
+                /** @description Transport identity of the source the list is scoped to. */
+                provider_id: string;
+                resolved?: boolean | null;
+                limit?: number | null;
+                offset?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictSummary"][];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_conflict_object_link: {
+        parameters: {
+            query: {
+                /** @description Canonical native content type, for example `dcim.site`. */
+                object_type: string;
+                object_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Reachable recorded discrepancy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictObjectLink"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description No link can be provided for this request */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_conflict: {
+        parameters: {
+            query: {
+                /** @description Transport identity of the source the addressed conflict belongs to. */
+                provider_id: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConflictDetail"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Decision refused or stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    decide_conflict: {
+        parameters: {
+            query: {
+                /** @description Transport identity of the source the addressed conflict belongs to. */
+                provider_id: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecisionReceipt"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Decision refused or stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_conflict: {
+        parameters: {
+            query: {
+                /** @description Transport identity of the source the addressed conflict belongs to. */
+                provider_id: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Preview"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Decision refused or stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_sync_jobs: {
+        parameters: {
+            query: {
+                provider_id: string;
+                /** @description Page size, from 1 through 100. Defaults to 50. */
+                limit?: number;
+                /** @description Non-negative starting index. Defaults to 0. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sync job page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncJobListResponse"];
+                };
+            };
+            /** @description Invalid query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Provider not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Sync job request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     create_sync_job: {
         parameters: {
             query?: never;
@@ -72941,6 +83701,24 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory or source access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Sync job not found */
             404: {
                 headers: {
@@ -72984,6 +83762,24 @@ export interface operations {
             };
             /** @description Sync job id was invalid */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Inventory or source access denied */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -73413,6 +84209,52 @@ export interface operations {
             };
         };
     };
+    preview_bound_selection: {
+        parameters: {
+            query?: {
+                /** @description Maximum visible VM decisions to return */
+                limit?: number;
+                /** @description Visible VM decisions to skip */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Exact '<logical_id>:<version_id>' mapping version */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Selection observation for visible bound VMs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BoundPreviewResponse"];
+                };
+            };
+            /** @description Preview refused or stale */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Preview observation unavailable */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_sync_operators: {
         parameters: {
             query?: never;
@@ -73463,6 +84305,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description The pull schedules */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -73486,6 +84329,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The created pull schedule */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -73494,6 +84338,7 @@ export interface operations {
                     "application/json": components["schemas"]["PullScheduleResponse"];
                 };
             };
+            /** @description The mapping reference, cron expression or timezone is invalid */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -73502,6 +84347,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Sync execution was denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -73523,6 +84369,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One pull schedule with its recent occurrences */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -73531,6 +84378,16 @@ export interface operations {
                     "application/json": components["schemas"]["PullScheduleDetail"];
                 };
             };
+            /** @description Inventory or source access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description The pull schedule or its source does not exist */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -73559,6 +84416,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description The pull schedule does not exist */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -73756,6 +84614,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Interactive account session required; personal API tokens cannot manage tokens */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     create_user_api_token: {
@@ -73798,7 +84665,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Requested scope exceeds the issuer's own permissions */
+            /** @description Interactive account session required, or the requested scope exceeds the issuer's own permissions */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -73829,6 +84696,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Interactive account session required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -73870,6 +84746,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Interactive account session required; personal API tokens cannot revoke tokens */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -73937,6 +84822,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Interactive account session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
         };
     };
     create_user_credential_set: {
@@ -73972,6 +84866,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Interactive account session required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -74017,6 +84920,15 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Interactive account session required */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -74072,7 +84984,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Credential set is owned by another user */
+            /** @description Interactive account session required, or the credential set is owned by another user */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -74147,6 +85059,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
+            /** @description Interactive account session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
             /** @description Credential set not found */
             404: {
                 headers: {
@@ -74171,7 +85092,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Password changed */
+            /** @description Password changed; every session of the account is revoked */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -74191,6 +85112,24 @@ export interface operations {
             };
             /** @description Authentication required or current password is invalid */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Interactive account session required; personal API tokens cannot change a password */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Too many current-password attempts */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -74722,6 +85661,37 @@ export interface operations {
                 content?: never;
             };
             /** @description Observation denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    ws_forward: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Short-lived forwarding ticket */
+                "x-piping-forward-ticket": string;
+            };
+            path: {
+                /** @description Connection session ID */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Forwarding WebSocket */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forwarding denied */
             403: {
                 headers: {
                     [name: string]: unknown;

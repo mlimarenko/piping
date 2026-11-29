@@ -11,23 +11,31 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkRackResult, NewRack, RACK_COLUMNS, RackFilter, RackListItem, RackRecord, RackRepository,
-    SortSpec, UpdateRack, parse_csv_strings, parse_csv_uuids, parse_id_filter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkRackResult, NewRack, RACK_COLUMNS, RACK_CONTENT_TYPE, RACK_GROUP_LABEL_CONTENT_TYPE,
+    RACK_ROLE_LABEL_CONTENT_TYPE, RACK_SITE_LABEL_CONTENT_TYPE, RACK_TENANT_LABEL_CONTENT_TYPE,
+    RackFilter, RackLabelVisibility, RackListItem, RackRecord, RackRepository, SortSpec,
+    UpdateRack, parse_csv_strings, parse_csv_uuids, parse_id_filter,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for rack listing — pagination, optional parent-FK filters,
 /// multi-value status, and allowlisted sorting.
@@ -70,7 +78,7 @@ pub struct RackCreatePayload {
     pub cooling_capability: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::cooling::deserialize_optional_cooling_capacity"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::cooling::deserialize_optional_cooling_capacity"
     )]
     pub cooling_capacity: Option<f64>,
     pub group_id: Option<Uuid>,
@@ -95,17 +103,17 @@ pub struct RackCreatePayload {
 pub struct RackUpdatePayload {
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub cooling_capability: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::cooling::deserialize_cooling_capacity_patch"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::cooling::deserialize_cooling_capacity_patch"
     )]
     pub cooling_capacity: Option<Option<f64>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub group_id: Option<Option<Uuid>>,
     pub name: Option<String>,
@@ -254,6 +262,82 @@ fn map_bulk_rack_result(result: BulkRackResult) -> BulkRackResponse {
     }
 }
 
+/// The typed Inventory row scope of one rack read. No applicable read grant is
+/// refused like the native collections; a hidden row reads as missing.
+async fn rack_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, RACK_CONTENT_TYPE, &[]).await? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The four label scopes of one Rack collection read. Each referenced content
+/// type is decided on its own through the canonical association helper, which
+/// derives that reference's exact declared facet set from the registry — so a
+/// policy naming a facet the class really declares (`dcim.site`'s `tenant_id`
+/// and `status`) compiles as that facet instead of an unsupported attribute. No
+/// scope is inherited from the rack rows, and no grant for a reference stays the
+/// constant `Never`.
+#[derive(Default)]
+struct RackLabelScopes {
+    site: Option<VisibilityPredicate>,
+    tenant: Option<VisibilityPredicate>,
+    rack_role: Option<VisibilityPredicate>,
+    rack_group: Option<VisibilityPredicate>,
+}
+
+impl RackLabelScopes {
+    fn borrow(&self) -> RackLabelVisibility<'_> {
+        RackLabelVisibility {
+            site: self.site.as_ref(),
+            tenant: self.tenant.as_ref(),
+            rack_role: self.rack_role.as_ref(),
+            rack_group: self.rack_group.as_ref(),
+        }
+    }
+}
+
+async fn rack_label_scopes(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<RackLabelScopes, AppError> {
+    // One resolved policy context and one connection-target cache for the whole
+    // request: every reference class is compiled against the same authority.
+    let policy_context: InventoryReadPolicyContext =
+        resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let mut scopes = RackLabelScopes::default();
+    for token in [
+        RACK_SITE_LABEL_CONTENT_TYPE,
+        RACK_TENANT_LABEL_CONTENT_TYPE,
+        RACK_ROLE_LABEL_CONTENT_TYPE,
+        RACK_GROUP_LABEL_CONTENT_TYPE,
+    ] {
+        let predicate = resolve_inventory_type_read_predicate(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            token,
+        )
+        .await?;
+        let scope = (!predicate.is_always()).then_some(predicate);
+        match token {
+            RACK_SITE_LABEL_CONTENT_TYPE => scopes.site = scope,
+            RACK_TENANT_LABEL_CONTENT_TYPE => scopes.tenant = scope,
+            RACK_ROLE_LABEL_CONTENT_TYPE => scopes.rack_role = scope,
+            RACK_GROUP_LABEL_CONTENT_TYPE => scopes.rack_group = scope,
+            _ => {}
+        }
+    }
+    Ok(scopes)
+}
+
 /// List racks.
 #[utoipa::path(
     get,
@@ -274,16 +358,14 @@ pub async fn list_racks(
     Query(query): Query<RackListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rack_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let label_scopes = match rack_label_scopes(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let ids = match parse_id_filter(query.ids.as_deref()) {
         Ok(value) => value,
@@ -324,7 +406,9 @@ pub async fn list_racks(
     let filter = RackFilter {
         group_id,
         ids,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         site_id,
         location_id,
         role_id,
@@ -337,7 +421,13 @@ pub async fn list_racks(
     match state
         .repositories
         .racks
-        .list_hydrated(filter, query.limit, query.offset)
+        .list_hydrated(
+            filter,
+            query.limit,
+            query.offset,
+            visibility.as_ref(),
+            label_scopes.borrow(),
+        )
         .await
     {
         Ok((records, total)) => {
@@ -381,21 +471,20 @@ pub async fn get_rack(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rack_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.racks.get_by_id(id).await {
+    match state
+        .repositories
+        .racks
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rack(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rack not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -422,16 +511,6 @@ pub async fn create_rack(
     EnvelopeJson(payload): EnvelopeJson<RackCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -471,7 +550,16 @@ pub async fn create_rack(
         outer_depth: payload.outer_depth,
     };
 
-    match state.repositories.racks.create(&new_rack).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .racks
+        .create(&new_rack, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_rack(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -502,16 +590,6 @@ pub async fn update_rack(
     EnvelopeJson(payload): EnvelopeJson<RackUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -549,7 +627,16 @@ pub async fn update_rack(
         outer_depth: payload.outer_depth,
     };
 
-    match state.repositories.racks.update(id, &changes).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .racks
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rack(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rack not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -579,23 +666,21 @@ pub async fn delete_rack(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.racks.delete(id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state.repositories.racks.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        // Blocker details are projected by the canonical Inventory delete
+        // projector: a referencing row the caller may not read stays private.
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -619,16 +704,6 @@ pub async fn bulk_create_racks(
     EnvelopeJson(payload): EnvelopeJson<RackBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -678,7 +753,16 @@ pub async fn bulk_create_racks(
         });
     }
 
-    match state.repositories.racks.bulk_create(&items).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .racks
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_rack_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

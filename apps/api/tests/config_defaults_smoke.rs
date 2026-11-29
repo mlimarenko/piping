@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::config;
+use piping_inventory_domain::config;
 
 #[test]
 fn config_defaults_match_canonical_constants() {

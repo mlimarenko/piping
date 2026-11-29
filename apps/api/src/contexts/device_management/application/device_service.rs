@@ -792,11 +792,12 @@ mod tests {
 
     use super::*;
     use crate::contexts::device_management::application::resolver::ResolvedDevice;
-    use crate::contexts::device_management::domain::{DeviceFamily, Secret, StreamUri};
+    use crate::contexts::device_management::domain::{Secret, StreamUri};
     use crate::contexts::device_management::infrastructure::transport::{
         DeviceEndpoint, DeviceStream, DeviceTransport,
     };
     use crate::contexts::device_management::protocol::dvrip as codec;
+    use piping_inventory_domain::device_family::DeviceFamily;
 
     /// Resolver that always yields the same DVRIP device.
     struct FakeResolver {

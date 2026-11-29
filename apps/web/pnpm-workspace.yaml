@@ -56,6 +56,14 @@ overrides:
   postcss@<=8.5.22: 8.5.23
   smol-toml@<=1.8.0: 1.9.0
   source-map-js@>=1.0.0 <1.2.2: 1.2.2
+  # minimatch 10.2.6 has no 10.x fix for CVE-2026-118764 (ReDoS). Every
+  # parent uses only the minimatch() function and the Minimatch class,
+  # which 11.x keeps; 11.0.7 additionally closes GHSA-cf2h-pxjq-68xw.
+  minimatch@>=10.0.0 <11.0.8: 11.0.8
   undici@>=7.28.0 <7.29.1: 7.29.1
+  # follow-redirects 1.16.0 carries three header-disclosure CVEs fixed in
+  # 1.16.2 (CVE-2026-111755, CVE-2026-111756, CVE-2026-116689). axios is
+  # its only parent and accepts the patched range.
+  follow-redirects@>=1.16.0 <1.16.2: 1.16.2
 patchedDependencies:
   guacamole-common-js@1.5.0: patches/guacamole-common-js@1.5.0.patch

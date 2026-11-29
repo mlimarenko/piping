@@ -1,11 +1,12 @@
 import { useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
+import { useMonitoringDisplayPolicy } from "@/features/observability/monitoringDisplayPolicy";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/shared/ui-primitives/tooltip";
 import { cn } from "@/shared/lib/utils";
 import type { ConnectionTarget } from "@/shared/api/types";
 
 /**
- * Amber warning shown next to a target whose primary address is not bound to an
+ * Warning shown next to a target whose primary address is not bound to an
  * inventory interface (`addressBound === false`). The backend anti-SSRF guard
  * rejects connect for such targets (`endpoint_not_bound_to_target`); this badge
  * sets the expectation up front. It never blocks the connect action — the
@@ -21,13 +22,14 @@ export function TargetBindingWarning({
   iconClassName?: string;
 }) {
   const { t } = useTranslation();
+  const { presentation } = useMonitoringDisplayPolicy();
   if (host.addressBound !== false) return null;
 
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span
-          className={cn("inline-flex shrink-0 items-center text-status-warning", className)}
+          className={cn("inline-flex shrink-0 items-center", presentation === "availability" ? "text-muted-foreground" : "text-status-warning", className)}
           role="img"
           aria-label={t("connections.noBoundAddress")}
         >

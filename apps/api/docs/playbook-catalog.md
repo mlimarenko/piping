@@ -17,6 +17,8 @@ hostname, URL, display name, user-editable value or a random UUID.
 | Catalog project | `https://piping.space/playbook-catalog/v1/project` | one project for the whole catalog |
 | Catalog job template | `https://piping.space/playbook-catalog/v1/job/<slug>` | one template per entry |
 | Catalog revision | `https://piping.space/playbook-catalog/v1/revision/<tree_sha256>` | one immutable revision per catalog tree |
+| Inventory target set | `https://piping.space/playbook-catalog/v1/job/system-auto-update-inventory/target-set` | instance-owned dynamic selector after creation |
+| Inventory schedule | `https://piping.space/playbook-catalog/v1/job/system-auto-update-inventory/schedule` | instance-owned schedule after creation |
 | Non-system entry id | `https://piping.space/playbook-catalog/v1/job/entry/<slug>` | used only when the entry omits `id`; the name comes from `catalog_entry_id` |
 
 The namespace is the RFC 4122 URL namespace
@@ -43,7 +45,7 @@ split, shared by the startup seed and the API guard:
 
 | Catalog-owned (immutable) | Instance-owned (configurable, preserved) |
 | --- | --- |
-| project, name, workdir | execution environment |
+| project, name, workdir | execution environment, enabled state |
 | playbook paths | revision selection (`current` or `fixed`) |
 | declared parameter schema | parameter overrides (`extra_vars`) |
 | approved launch arguments (`options.argv`) | runtime env, credential bindings (`secret_refs`) |
@@ -106,7 +108,7 @@ collision, never an automatic adoption.
 
 ## Seeding
 
-Seeding runs once at application start, after migrations, from
+Seeding runs once at application start, after migrations and local administrator bootstrap, from
 `playbook_runtime.catalog_path` (default `/app/ansible/playbooks`, the image
 path). The transaction takes an advisory lock keyed by the catalog project id, so
 two instances starting at once serialize instead of racing a read-then-insert;
@@ -124,6 +126,37 @@ enabled: the canonical job model requires one, and the loader never fabricates
 an environment, a digest or an owner fallback. An entry that leaves the manifest
 is not deleted; its slug stops resolving and existing runs keep their rows.
 
+### Inventory instance defaults
+
+The inventory job additionally requires an active instance administrator. Startup
+prefers the bootstrapped administrator, otherwise selects an active user allowed
+`UPDATE` on `SETTINGS` by the existing policy evaluator. Without such an owner,
+creation of a fresh inventory job and schedule is deferred. Existing objects are
+not reassigned or reset.
+
+The same catalog transaction creates a managed dynamic target set and the
+inventory schedule. Its selector uses bound addresses, the Ansible runtime and
+the existing SSH, WinRM and PSRP connection protocols. Host membership is resolved
+again at each firing, so later matching hosts need no schedule edit. The default
+schedule is midnight UTC with `fire_once` and `skip_if_running`.
+
+Both the inventory job and schedule start disabled. Only an explicit
+administrator action can change either from disabled to enabled. Startup,
+catalog refresh and upgrades never enable an existing object or overwrite its
+owner, selector, schedule, parameter overrides, enabled state or Fixed revision.
+The API exposes the job's existing stored enabled value. Upgrades preserve that
+value for all jobs, including a previously seeded inventory job. A newly seeded
+inventory schedule starts disabled.
+
+The normal saved-set and unsaved-selector preview APIs accept
+`check_connections: true`. Their optional `connection_readiness` contains only
+counts for the requesting account, not credentials, secret references or resolver
+error text. The precheck reuses the connection resolver and the runner's shared
+prepared-payload validator, including credentials, supported transport and SSH
+pins for each endpoint. It makes no remote connection. A truncated or timed-out
+check never confirms the whole selection; schedule execution still checks its
+owner's current authority at run time.
+
 ## Revision and lookup
 
 One immutable `playbook_project_revision` is created per catalog tree hash. New
@@ -133,6 +166,21 @@ fixed keeps the selected snapshot. The selected snapshot must contain the job's
 catalog-owned entrypoint and compatible parameter schema. No fallback is used.
 Each dispatch captures its revision and the existing exact-revision vars-schema
 lookup (E1) is reused.
+
+## Execution image resolution
+
+An execution environment selects an OCI repository with an explicit tag or a
+`repository@sha256:<64 lowercase hex>` manifest digest. An omitted tag does not
+imply `latest`, and there is no local-image fallback for an invalid reference.
+Before Git acquisition or a shared launch, the authenticated runner resolves the
+selected reference using the environment's pull policy. A launch snapshot stores
+the canonical repository and manifest digest separately; dispatch uses that pair
+without resolving the tag again.
+
+`Never` requires a matching local manifest. `IfNotPresent` can pull a missing
+reference. If an attempted pull fails or times out, resolution fails rather than
+falling back to a cached image. Kubernetes image resolution is currently
+unavailable.
 
 `GET /api/v1/playbooks/catalog/{slug}` resolves the builtin job by catalog slug
 behind the existing job-template read permission. It reports the template id and

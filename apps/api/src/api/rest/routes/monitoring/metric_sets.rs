@@ -18,13 +18,13 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::helpers::normalize_string;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::Action;
+use piping_inventory_domain::access_control::domain::Action;
 
 const MONITORING_LIST_RENDER_TYPES: [&str; 5] = ["auto", "dot", "value", "boolean", "gauge"];
 
@@ -583,10 +583,13 @@ fn metric_set_assignment_item(
     }
 }
 
-fn validate_metric_set_assignment(
+async fn validate_metric_set_assignment(
+    state: &AppState,
+    request_context: &RequestContext,
     payload: MetricSetAssignmentRequest,
 ) -> Result<repository::MetricSetAssignmentInput, AppError> {
     let scope_type = validate_monitoring_scope(&payload.scope_type, payload.scope_id)?;
+    validate_monitoring_scope_target(state, request_context, &scope_type, payload.scope_id).await?;
     Ok(repository::MetricSetAssignmentInput {
         metric_set_id: payload.metric_set_id,
         scope_type,
@@ -671,7 +674,7 @@ pub async fn create_metric_set_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_metric_set_assignment(payload) {
+    let input = match validate_metric_set_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -716,7 +719,7 @@ pub async fn update_metric_set_assignment(
         return handle_app_error(error);
     }
 
-    let input = match validate_metric_set_assignment(payload) {
+    let input = match validate_metric_set_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };

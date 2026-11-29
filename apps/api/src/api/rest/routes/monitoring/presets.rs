@@ -109,19 +109,6 @@ fn state_normal_up() -> Value {
     })
 }
 
-fn probe_seconds_warn_500_crit_1500() -> Value {
-    json!({
-        "display": {
-            "status": {
-                "mode": "numeric",
-                "warning": 0.5,
-                "critical": 1.5,
-                "direction": "higher_is_worse"
-            }
-        }
-    })
-}
-
 /// Node exporter preset — the four signals an operator wants at a glance.
 const NODE_EXPORTER_QUERIES: &[PresetMetricQuery] = &[
     PresetMetricQuery {
@@ -131,8 +118,8 @@ const NODE_EXPORTER_QUERIES: &[PresetMetricQuery] = &[
         // Fleet-capable on purpose: no `$host*` token, so the poller demuxes
         // one `up{job="node"}` query by the SD correlation label instead of
         // issuing one templated query per host. This is the canonical default
-        // availability descriptor; the blackbox preset's `probe_success` is
-        // only eligible when the blackbox exporter is actually applied.
+        // availability descriptor; another exporter's descriptor is only
+        // eligible when that exporter is actually applied.
         query: r#"up{job="node"}"#,
         unit: None,
         source_type: "prometheus",
@@ -231,65 +218,6 @@ const CADVISOR_QUERIES: &[PresetMetricQuery] = &[
     },
 ];
 
-/// Blackbox ICMP preset — reachability plus probe-time signals for offline-style hosts.
-///
-/// `probe_success` is this preset's single availability descriptor. It is only
-/// selected as the canonical availability metric when the blackbox exporter is
-/// applied to the host; a fresh install that never scrapes blackbox falls back
-/// to the node exporter's `up`. The preset stays a single source of truth — the
-/// migration `0006_monitoring_availability_default.sql` converges an already
-/// deployed database, and the read model filters by the host's applied exporters.
-const BLACKBOX_ICMP_QUERIES: &[PresetMetricQuery] = &[
-    PresetMetricQuery {
-        slug: "probe_success",
-        name: "probe_success",
-        label: "Reachable",
-        query: r#"probe_success{piping_host_name="$host",job="blackbox"}"#,
-        unit: Some("state"),
-        source_type: "prometheus",
-        query_type: "promql",
-        value_type: "state",
-        widget_type: "badge",
-        default_show_in_list: true,
-        default_show_in_inspector: true,
-        sort_order: 5,
-        options: state_normal_up,
-        semantic: Some("availability"),
-    },
-    PresetMetricQuery {
-        slug: "icmp_rtt",
-        name: "icmp_rtt",
-        label: "ICMP RTT",
-        query: r#"min by (piping_target_id) (last_over_time(ping_rtt_mean_seconds{piping_target_id="$host_id"}[5m]))"#,
-        unit: Some("s"),
-        source_type: "prometheus",
-        query_type: "promql",
-        value_type: "duration",
-        widget_type: "stat",
-        default_show_in_list: true,
-        default_show_in_inspector: true,
-        sort_order: 10,
-        semantic: None,
-        options: probe_seconds_warn_500_crit_1500,
-    },
-    PresetMetricQuery {
-        slug: "probe_duration",
-        name: "probe_duration",
-        label: "Probe time",
-        query: r#"min by (piping_target_id) (last_over_time(ping_rtt_worst_seconds{piping_target_id="$host_id"}[5m]))"#,
-        unit: Some("s"),
-        source_type: "prometheus",
-        query_type: "promql",
-        value_type: "duration",
-        widget_type: "stat",
-        default_show_in_list: false,
-        default_show_in_inspector: true,
-        sort_order: 20,
-        semantic: None,
-        options: empty_options,
-    },
-];
-
 /// Postgres exporter preset.
 const POSTGRES_EXPORTER_QUERIES: &[PresetMetricQuery] = &[PresetMetricQuery {
     slug: "pg_connections",
@@ -325,13 +253,6 @@ pub(super) const EXPORTER_PRESETS: &[ExporterPreset] = &[
         queries: CADVISOR_QUERIES,
     },
     ExporterPreset {
-        exporter_slug: "blackbox",
-        set_slug: "preset-blackbox-icmp",
-        name: "Blackbox ICMP probe",
-        description: "Reachability + ICMP RTT + total probe duration via the blackbox exporter.",
-        queries: BLACKBOX_ICMP_QUERIES,
-    },
-    ExporterPreset {
         exporter_slug: "postgres",
         set_slug: "preset-postgres-exporter",
         name: "Postgres exporter quick view",
@@ -339,6 +260,27 @@ pub(super) const EXPORTER_PRESETS: &[ExporterPreset] = &[
         queries: POSTGRES_EXPORTER_QUERIES,
     },
 ];
+
+/// Public identity of one built-in preset, for portal search.
+///
+/// The catalogue above stays the single owner of the data; this projection
+/// exposes only the stable key an operator can address and the label plus
+/// description the catalogue already publishes. Queries, thresholds and option
+/// documents stay private.
+pub(crate) struct PresetIdentity {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Iterates the built-in presets by their public identity.
+pub(crate) fn preset_identities() -> impl Iterator<Item = PresetIdentity> {
+    EXPORTER_PRESETS.iter().map(|preset| PresetIdentity {
+        key: preset.exporter_slug,
+        name: preset.name,
+        description: preset.description,
+    })
+}
 
 /// Look up a preset by its `exporter_slug`. Single addressing scheme — the
 /// exporter slug is the same identifier used by `POST .../exporters/{slug}/apply`
@@ -382,7 +324,7 @@ mod tests {
 
     #[test]
     fn lookups_match_existing_exporter_slugs() {
-        for slug in ["node", "docker", "blackbox", "postgres"] {
+        for slug in ["node", "docker", "postgres"] {
             assert!(
                 find_preset_by_exporter_slug(slug).is_some(),
                 "expected preset for exporter slug `{slug}` so apply can reuse seeded exporters"

@@ -4,7 +4,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::contexts::licensing::domain::state::LicenseHealthSnapshot;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone)]
 pub struct EntitlementMetadata {

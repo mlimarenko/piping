@@ -4,18 +4,37 @@
 use std::fs;
 use std::path::PathBuf;
 
-use piping_backend::contexts::inventory::domain::VirtualMachineType;
-use piping_backend::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::domain::VirtualMachineType;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     SqlxVirtualMachineTypeRepository, VirtualMachineTypeChanges, VirtualMachineTypeFilter,
     VirtualMachineTypeRepository,
 };
 use sqlx::migrate::{MigrateDatabase, Migrator};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres};
+use sqlx::{PgConnection, PgPool, Postgres};
 use url::Url;
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// This suite proves the fresh/upgrade physical schema and the repository's
+/// guarded SQL; it is not a policy test. The authorizer admits so the roundtrip
+/// exercises the same single writer path the product uses.
+struct MigrationAuthorizer;
+
+impl InventoryMutationAuthorizer for MigrationAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut PgConnection,
+        _action: piping_inventory_domain::access_control::domain::Action,
+        _id: Uuid,
+        _attributes: serde_json::Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), piping_inventory_domain::errors::AppError>>
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 async fn history(pool: &PgPool) -> TestResult<Vec<String>> {
     Ok(sqlx::query_scalar(
@@ -43,9 +62,12 @@ async fn typed_repository_round_trip(pool: &PgPool) -> TestResult {
         custom_fields: Some(serde_json::json!({"roundtrip":true})),
         ..Default::default()
     };
-    repository.create(&item).await?;
+    let mut authorizer = MigrationAuthorizer;
+    repository
+        .create(&item, Vec::new(), None, &mut authorizer)
+        .await?;
     let loaded = repository
-        .get_by_id(item.id)
+        .get_by_id(item.id, None, None)
         .await?
         .ok_or("created type missing")?;
     assert_eq!(loaded.default_vcpus, Some(1.23));
@@ -64,28 +86,33 @@ async fn typed_repository_round_trip(pool: &PgPool) -> TestResult {
         .await?;
     assert!(items.is_empty());
     assert_eq!(total, 1, "empty-page total must retain the search filter");
-    repository_updates_and_reference_guard(pool, &repository, &item).await
+    repository_updates_and_reference_guard(pool, &repository, &item, &mut authorizer).await
 }
 
 async fn repository_updates_and_reference_guard(
     pool: &PgPool,
     repository: &SqlxVirtualMachineTypeRepository,
     item: &VirtualMachineType,
+    authorizer: &mut MigrationAuthorizer,
 ) -> TestResult {
-    assert!(
-        repository
-            .update(
-                item.id,
-                &VirtualMachineTypeChanges {
-                    default_vcpus: Some(None),
-                    default_memory: Some(Some(0)),
-                    ..Default::default()
-                }
-            )
-            .await?
-    );
+    let updated = repository
+        .update(
+            item.id,
+            &VirtualMachineTypeChanges {
+                default_vcpus: Some(None),
+                default_memory: Some(Some(0)),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            authorizer,
+        )
+        .await?;
+    assert_eq!(updated.default_vcpus, None);
+    assert_eq!(updated.default_memory, Some(0));
+    assert_eq!(updated.id, item.id);
     let loaded = repository
-        .get_by_id(item.id)
+        .get_by_id(item.id, None, None)
         .await?
         .ok_or("updated type missing")?;
     assert_eq!(loaded.default_vcpus, None);
@@ -93,19 +120,19 @@ async fn repository_updates_and_reference_guard(
     sqlx::query("UPDATE virtualization_virtualmachine SET virtual_machine_type_id=$1 WHERE id='01900000-0000-7000-8000-000000000095'").bind(item.id).execute(pool).await?;
     assert_eq!(
         repository
-            .get_by_id(item.id)
+            .get_by_id(item.id, None, None)
             .await?
             .ok_or("assigned type missing")?
             .virtual_machine_count,
         1
     );
     assert!(
-        repository.delete(item.id).await.is_err(),
+        repository.delete(item.id, authorizer).await.is_err(),
         "assigned type must have blocked deletion"
     );
     sqlx::query("UPDATE virtualization_virtualmachine SET virtual_machine_type_id=NULL WHERE virtual_machine_type_id=$1").bind(item.id).execute(pool).await?;
-    repository.delete(item.id).await?;
-    assert!(repository.get_by_id(item.id).await?.is_none());
+    repository.delete(item.id, authorizer).await?;
+    assert!(repository.get_by_id(item.id, None, None).await?.is_none());
     Ok(())
 }
 

@@ -4,6 +4,7 @@ import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPrevi
 import { ExecutionEnvironmentDetailsDialog } from "./ExecutionEnvironmentDetailsDialog";
 
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Badge } from "@/shared/ui-primitives/badge";
 import type { PlaybookExecutionEnvironment } from "@/features/playbooks/api";
 
@@ -17,6 +18,8 @@ export function ExecutionEnvironmentsPanel({
   error,
   onRetry,
   onCreateJobTemplate,
+  search,
+  onSearchChange,
   emptyState,
 }: Readonly<{
   executionEnvironments: PlaybookExecutionEnvironment[];
@@ -24,6 +27,8 @@ export function ExecutionEnvironmentsPanel({
   error: unknown;
   onRetry: () => void;
   onCreateJobTemplate: (environment: PlaybookExecutionEnvironment) => void;
+  search: string;
+  onSearchChange: (value: string) => void;
   emptyState?: ReactNode;
 }>) {
   const { t } = useTranslation();
@@ -120,6 +125,13 @@ export function ExecutionEnvironmentsPanel({
       loading={loading}
       error={error}
       onRetry={onRetry}
+      toolbar={
+        <SearchInput
+          value={search}
+          onValueChange={onSearchChange}
+          placeholder={t("playbooks.page.executionEnvironments.searchPlaceholder")}
+        />
+      }
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.executionEnvironments")} />}
     />
     <ExecutionEnvironmentDetailsDialog environment={selected} onCloseAutoFocus={focus.onCloseAutoFocus}

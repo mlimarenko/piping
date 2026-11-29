@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { Loader2, AlertCircle, Check, Copy } from "lucide-react";
 import FormSection from "@/shared/ui-shared/FormSection";
+import { Hint } from "@/shared/ui-shared/Hint";
 import {
   getRenderedConfigContext,
   type ConfigContextEntityKind,
@@ -143,14 +144,13 @@ const RenderedConfigContextPanel = ({
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
               {sources.map((source) => (
-                <span
-                  key={source.context_id}
+                <Hint passive key={source.context_id} content={t("configContexts.rendered.sourceWeight", { weight: source.weight })}><span
+                  tabIndex={0}
                   className="surface-chip inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground"
-                  title={t("configContexts.rendered.sourceWeight", { weight: source.weight })}
                 >
                   {source.context_name}
                   <span className="font-mono tabular-nums text-foreground/45">{source.weight}</span>
-                </span>
+                </span></Hint>
               ))}
               {hasLocal && (
                 <span className="inline-flex items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 text-xs font-medium text-primary">
@@ -171,11 +171,10 @@ const RenderedConfigContextPanel = ({
             </p>
           ) : (
             <div className="relative">
-              <button
+              <Hint content={copied ? t("copied") : t("copy")}><button
                 type="button"
                 onClick={copy}
                 aria-label={t("copy")}
-                title={copied ? t("copied") : t("copy")}
                 className={cn(
                   "absolute right-1.5 top-1.5 inline-flex size-9 items-center justify-center rounded-sm",
                   "text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground",
@@ -184,7 +183,7 @@ const RenderedConfigContextPanel = ({
                 )}
               >
                 <CopyIcon className="h-3 w-3" />
-              </button>
+              </button></Hint>
               <pre className="max-h-[260px] overflow-auto rounded-md border border-border bg-background p-2.5 pr-9 font-mono text-[11px] leading-relaxed text-foreground">
                 {serialized.text}
               </pre>

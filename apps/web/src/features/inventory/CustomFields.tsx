@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Pencil, Trash2, Tags, Lock, ListChecks } from "lucide-react";
@@ -52,6 +53,15 @@ import {
 } from "@/features/inventory/customFieldsTableConfig";
 import CustomFieldDefinitionEditor from "@/features/inventory/components/custom-fields/CustomFieldDefinitionEditor";
 import ChoiceSetEditor from "@/features/inventory/components/custom-fields/ChoiceSetEditor";
+import {
+  CUSTOM_FIELDS_TABS,
+  CUSTOM_FIELDS_TAB_CHOICE_SETS,
+  CUSTOM_FIELDS_TAB_DEFINITIONS,
+  CUSTOM_FIELDS_TAB_PARAM,
+  DEFAULT_CUSTOM_FIELDS_TAB,
+  parseCustomFieldsTab,
+  type CustomFieldsTab,
+} from "@/features/inventory/customFieldsRoutes";
 
 const CUSTOM_FIELDS_KEY = ["custom-fields"] as const;
 const CHOICE_SETS_KEY = ["custom-field-choice-sets"] as const;
@@ -61,7 +71,11 @@ function buildContentTypeLabel(type: ContentType): string {
   return `${type.label} · ${type.token}`;
 }
 
-type CustomFieldsTab = "definitions" | "choice-sets";
+/** Per-tab translation key and icon; the tab ids and order stay in the route owner. */
+const CUSTOM_FIELDS_TAB_PRESENTATION: Record<CustomFieldsTab, { labelKey: string; icon: typeof Lock }> = {
+  [CUSTOM_FIELDS_TAB_DEFINITIONS]: { labelKey: "customFields.tabs.definitions", icon: Lock },
+  [CUSTOM_FIELDS_TAB_CHOICE_SETS]: { labelKey: "customFields.tabs.choiceSets", icon: ListChecks },
+};
 
 const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabChange: (tab: CustomFieldsTab) => void }) => {
   const { triggerProps, restoreFocus } = useInventoryRowActionFocus();
@@ -462,7 +476,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
         icon={Tags}
         badge={defsQuery.isSuccess ? String(totalDefinitions) : undefined}
         actions={
-          !canCreate ? undefined : tab === "definitions" ? (
+          !canCreate ? undefined : tab === CUSTOM_FIELDS_TAB_DEFINITIONS ? (
             <Button size="sm" className="h-9 text-sm gap-1.5" onClick={openCreateDef}>
               <Plus className="h-3 w-3" /> {t("customFields.def.create")}
             </Button>
@@ -477,13 +491,14 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
       <Tabs value={tab} onValueChange={(v) => onTabChange(v as CustomFieldsTab)}>
         <SectionTabs
           aria-label={t("customFields.title")}
-          items={[
-            { value: "definitions", label: t("customFields.tabs.definitions"), icon: Lock },
-            { value: "choice-sets", label: t("customFields.tabs.choiceSets"), icon: ListChecks },
-          ] satisfies Array<{ value: typeof tab; label: string; icon: typeof Lock }>}
+          items={CUSTOM_FIELDS_TABS.map((value) => ({
+            value,
+            label: t(CUSTOM_FIELDS_TAB_PRESENTATION[value].labelKey),
+            icon: CUSTOM_FIELDS_TAB_PRESENTATION[value].icon,
+          }))}
         />
 
-        <TabsContent value="definitions" className="mt-4">
+        <TabsContent value={CUSTOM_FIELDS_TAB_DEFINITIONS} className="mt-4">
           <DataTable
             tableId="inventory.customFields.definitions"
             columns={defColumns}
@@ -523,7 +538,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
           />
         </TabsContent>
 
-        <TabsContent value="choice-sets" className="mt-4">
+        <TabsContent value={CUSTOM_FIELDS_TAB_CHOICE_SETS} className="mt-4">
           <DataTable
             tableId="inventory.customFields.choiceSets"
             columns={csColumns}
@@ -643,9 +658,28 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
 const CustomFields = () => {
   const { can } = usePermissions();
   const canRead = can("READ", "INVENTORY");
-  const [tab, setTab] = useState<CustomFieldsTab>("definitions");
+  // The tab lives in the URL so a GlobalSearch hit can name it and
+  // reload/back/forward keep the surface. An unknown value renders the default
+  // tab; the parameter is only rewritten when the user changes tabs, and the
+  // other query keys and the hash of the incoming location survive that
+  // rewrite. The write pushes a history entry, so Back returns to the previous
+  // tab (`setSearchParams` would drop the hash).
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const tab = parseCustomFieldsTab(searchParams.get(CUSTOM_FIELDS_TAB_PARAM)) ?? DEFAULT_CUSTOM_FIELDS_TAB;
+  const onTabChange = (next: CustomFieldsTab) => {
+    const params = new URLSearchParams(searchParams);
+    if (next === DEFAULT_CUSTOM_FIELDS_TAB) params.delete(CUSTOM_FIELDS_TAB_PARAM);
+    else params.set(CUSTOM_FIELDS_TAB_PARAM, next);
+    void navigate({
+      pathname: location.pathname,
+      search: params.toString(),
+      hash: location.hash,
+    });
+  };
   return <RequireCapability check={() => canRead}>
-      <CustomFieldsBody tab={tab} onTabChange={setTab} />
+      <CustomFieldsBody tab={tab} onTabChange={onTabChange} />
     </RequireCapability>;
 };
 

@@ -55,15 +55,15 @@ beforeEach(() => { api.getResource.mockReset(); });
 
 it("renders relation names when the detail response carries only FK ids", async () => {
   const related: Record<string, Resource> = {
-    [`Device Roles:${role}`]: { id: role, name: "Core Role", type: "device_role" } as Resource,
-    [`Sites:${site}`]: { id: site, name: "DC-1", type: "site" } as Resource,
-    [`Tenants:${tenant}`]: { id: tenant, name: "Acme", type: "tenant" } as Resource,
-    [`Device Types:${deviceType}`]: { id: deviceType, name: "Router 9000", type: "device_type" } as Resource,
-    [`Platforms:${platform}`]: { id: platform, name: "Linux", type: "platform" } as Resource,
-    [`Racks:${rack}`]: { id: rack, name: "R1", type: "rack" } as Resource,
-    [`IP Addresses:${primaryIp}`]: { id: primaryIp, name: "192.0.2.10/24", type: "ip_address" } as Resource,
+    [`Device Roles:${role}`]: { id: role, name: "Core Role", type: "device_role" },
+    [`Sites:${site}`]: { id: site, name: "DC-1", type: "site" },
+    [`Tenants:${tenant}`]: { id: tenant, name: "Acme", type: "tenant" },
+    [`Device Types:${deviceType}`]: { id: deviceType, name: "Router 9000", type: "device_type" },
+    [`Platforms:${platform}`]: { id: platform, name: "Linux", type: "platform" },
+    [`Racks:${rack}`]: { id: rack, name: "R1", type: "rack" },
+    [`IP Addresses:${primaryIp}`]: { id: primaryIp, name: "192.0.2.10/24", type: "ip_address" },
   };
-  api.getResource.mockImplementation(async (entity: string, id: string) => related[`${entity}:${id}`]);
+  api.getResource.mockImplementation((entity: string, id: string) => Promise.resolve(related[`${entity}:${id}`]));
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(<QueryClientProvider client={client}><AllPermissions><MemoryRouter>

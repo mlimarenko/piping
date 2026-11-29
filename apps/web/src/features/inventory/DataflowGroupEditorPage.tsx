@@ -15,7 +15,7 @@ import PageState from "@/shared/ui-shared/PageState";
 import DataflowCatalogMetadataFields from "./DataflowCatalogMetadataFields";
 import type { EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
 import { customFieldDataRecord } from "./components/custom-fields/entityCustomFieldDraft";
-import { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES } from "./dataflowCatalogRoutes";
 import { inventoryErrorMessage } from "./inventoryErrors";
 import { inventoryResourceOptionsQuery } from "./resourceOptions";
 import { createDataflowGroup, dataflowGroupDescendants, getDataflowGroup, listApplications, listDataflowGroups, updateDataflowGroup } from "./dataflowCatalog-api";
@@ -118,7 +118,7 @@ function GroupForm({ group }: Readonly<{ group?: DataflowGroup }>) {
     onSave={allowed ? save : undefined} saveLabel={t(group ? "saveChanges" : "create")} cancelLabel={t("cancel")}
     saving={mutation.isPending} error={writeError ? <p role="alert" className="text-sm text-destructive">{writeError}</p> : undefined}>
     <form className="flex min-w-0 flex-col gap-4" noValidate onSubmit={event => { event.preventDefault(); save(); }}>
-      <FormSection contentClassName="grid min-w-0 gap-4 @lg:grid-cols-2">
+      <FormSection fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("dataflows.groupName")} htmlFor="group-name" required error={errors.name}>
           <Input id="group-name" value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} disabled={!allowed || mutation.isPending} />
         </FormField>
@@ -161,7 +161,7 @@ function GroupForm({ group }: Readonly<{ group?: DataflowGroup }>) {
           onChange={metadata => setDraft({ ...draft, owner_id: metadata.owner_id ?? null, tenant_id: metadata.tenant_id ?? null, tags: metadata.tags ?? [] })}
           disabled={!allowed || mutation.isPending}
           entityKind="inventory.dataflowgroup" entityId={group?.id}
-          creationScopeToken={group ? undefined : "inventory.dataflowgroup"}
+          subject={{ content_type: "inventory.dataflowgroup" }} creating={!group}
           customFields={draft.custom_field_data}
           onRegisterCustomFields={handle => { customFields.current = handle; }} />
         {errors.custom && <p role="alert" className="text-sm text-destructive">{errors.custom}</p>}

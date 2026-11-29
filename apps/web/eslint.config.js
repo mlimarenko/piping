@@ -219,7 +219,7 @@ export default tseslint.config(
     // the same typed rule set as src, minus the unsafe-* family — the same
     // exemption src/**/*.test.ts carries, because assertions routinely poke at
     // untyped API payloads.
-    files: ["tests/e2e/**/*.ts"],
+    files: ["tests/e2e/**/*.ts", ".storybook/tests/**/*.ts"],
     extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
     languageOptions: {
       ecmaVersion: 2022,
@@ -254,7 +254,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["*.config.{ts,js,mjs}", "vite.config.ts", "vitest.config.ts", "playwright.config.ts", "scripts/**/*.mjs", "tailwind.config.ts", "postcss.config.js"],
+    files: ["*.config.{ts,js,mjs}", ".storybook/*.config.ts", "vite.config.ts", "vitest.config.ts", "playwright.config.ts", "scripts/**/*.mjs", "tailwind.config.ts", "postcss.config.js"],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     languageOptions: {
       globals: globals.node,

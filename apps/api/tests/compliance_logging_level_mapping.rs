@@ -1,6 +1,8 @@
 //! Integration test target.
 
-use piping_backend::observability::{EventFields, LogLevel, build_event_record_for_contract};
+use piping_inventory_domain::observability::{
+    EventFields, LogLevel, build_event_record_for_contract,
+};
 
 #[test]
 fn canonical_level_mapping_for_representative_categories() {

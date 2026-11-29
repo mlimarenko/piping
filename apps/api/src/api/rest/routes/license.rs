@@ -18,15 +18,17 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
 use crate::api::rest::error_mapping::build_error_response;
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::application::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::application::{
     AuditRecorder, OperationTimelineActionKind, OperationTimelineResult, OperationTimelineService,
     OperationTimelineWriteRequest,
 };
-use crate::contexts::shared::domain::reason_codes;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event, metrics};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{
+    EventFields, LogLevel, log_error_event, log_event, metrics,
+};
+use piping_inventory_domain::shared::domain::reason_codes;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

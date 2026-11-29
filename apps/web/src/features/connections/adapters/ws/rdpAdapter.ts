@@ -4,7 +4,7 @@
  * WebSocket with subprotocol "guacamole" (see apps/api/src/proxy/router.rs).
  *
  * The guac client owns its own tunnel and display; this adapter wires the
- * tunnel's URL (with query token), mounts the generated DOM element into
+ * tunnel's URL, mounts the generated DOM element into
  * the caller's container, and plugs in keyboard/mouse/touch inputs.
  */
 
@@ -102,7 +102,6 @@ export function attachRdpViewer(opts: GuacAdapterOptions): GuacAdapter {
   const {
     container,
     url,
-    token,
     readOnly = false,
     width,
     height,
@@ -116,7 +115,7 @@ export function attachRdpViewer(opts: GuacAdapterOptions): GuacAdapter {
     fallbackCursor = false,
   } = opts;
 
-  const { tunnelUrl, connectData } = buildGuacTunnelConnection(url, token);
+  const { tunnelUrl, connectData } = buildGuacTunnelConnection(url);
   const tunnel = new Guacamole.WebSocketTunnel(tunnelUrl);
   if (readOnly) {
     const send = tunnel.sendMessage.bind(tunnel);

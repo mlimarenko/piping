@@ -14,8 +14,6 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use piping_backend::contexts::audit::application::AuditRecorder;
-use piping_backend::contexts::audit::domain::AuditEvent;
 use piping_backend::contexts::connection_config::{
     ConnConfAssignment, ConnConfAssignmentFilter, ConnConfAssignmentRepository, ConnConfProtocol,
     ConnConfRecord, ConnConfRecordFilter, ConnConfRecordRepository, ConnConfScope, DeviceScopeIds,
@@ -26,27 +24,30 @@ use piping_backend::contexts::connections::application::{ConnectionService, Crea
 use piping_backend::contexts::connections::domain::{
     ConnectionProtocol, ConnectionSession, ConnectionStatus, ConnectionTemplate,
     NewProxyNodeAssignment, ProxyNode, ProxyNodeAssignment, RoutingSource, TargetProxyAssignment,
-    USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE, UpdateProxyNodeAssignment, UserCredentialSet,
+    UpdateProxyNodeAssignment, UserCredentialSet,
 };
 use piping_backend::contexts::connections::infrastructure::ConnectionRepository;
 use piping_backend::contexts::connections::infrastructure::persistence::{
     ConnectionSessionFilter, ConnectionTemplateFilter, ProxyNodeAssignmentFilter, ProxyNodeFilter,
     UserCredentialSetFilter,
 };
-use piping_backend::contexts::inventory::application::{
-    MaterializedTargetConfig, TargetMaterializer, materialization::MaterializeTargetConfigInput,
-};
-use piping_backend::contexts::secrets::application::{
-    PROXY_NODE_CREDENTIAL_CONSUMER_TYPE, SecretStore,
-};
-use piping_backend::contexts::secrets::domain::{
-    SecretBinding, SecretUsageBinding, SecretVariable,
-};
-use piping_backend::contexts::secrets::infrastructure::SecretRepository;
-use piping_backend::errors::AppError;
 use piping_backend::integrations::proxy::{
     ProxyClient, ProxyCredential, ProxyMetricsResponse, ProxyMetricsSample, ProxySession,
 };
+use piping_inventory_domain::access_control::domain::PolicyDecision;
+use piping_inventory_domain::audit::application::AuditRecorder;
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::{
+    MaterializedTargetConfig, TargetMaterializer, materialization::MaterializeTargetConfigInput,
+};
+use piping_inventory_domain::secrets::application::{
+    PROXY_NODE_CREDENTIAL_CONSUMER_TYPE, SecretStore, SecretVisibilityChecker,
+};
+use piping_inventory_domain::secrets::domain::user_connection_credentials::USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE;
+use piping_inventory_domain::secrets::domain::{SecretBinding, SecretUsageBinding, SecretVariable};
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
 
 const USER_CRED_SET_CONSUMER_TYPE: &str = USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE;
 const FIELD_KEY_SSH_PASSWORD: &str = "ssh_password";
@@ -423,8 +424,8 @@ struct StubSecretRepository {
 impl SecretRepository for StubSecretRepository {
     async fn apply_field_intents(
         &self,
-        _inputs: Vec<piping_backend::contexts::secrets::application::ApplySecretFieldIntentInput>,
-    ) -> Result<Vec<piping_backend::contexts::secrets::application::SecretFieldState>, AppError>
+        _inputs: Vec<piping_inventory_domain::secrets::application::ApplySecretFieldIntentInput>,
+    ) -> Result<Vec<piping_inventory_domain::secrets::application::SecretFieldState>, AppError>
     {
         Err(AppError::Internal(
             "read-only credential-resolution fixture does not apply intents".into(),
@@ -434,8 +435,8 @@ impl SecretRepository for StubSecretRepository {
     async fn apply_field_intents_in_transaction(
         &self,
         _transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        _inputs: Vec<piping_backend::contexts::secrets::application::ApplySecretFieldIntentInput>,
-    ) -> Result<Vec<piping_backend::contexts::secrets::application::SecretFieldState>, AppError>
+        _inputs: Vec<piping_inventory_domain::secrets::application::ApplySecretFieldIntentInput>,
+    ) -> Result<Vec<piping_inventory_domain::secrets::application::SecretFieldState>, AppError>
     {
         Err(AppError::Internal(
             "read-only credential-resolution fixture does not apply intents".into(),
@@ -466,7 +467,7 @@ impl SecretRepository for StubSecretRepository {
 
     async fn list_named(
         &self,
-    ) -> Result<Vec<piping_backend::contexts::secrets::domain::NamedSecretSummary>, AppError> {
+    ) -> Result<Vec<piping_inventory_domain::secrets::domain::NamedSecretSummary>, AppError> {
         Ok(Vec::new())
     }
 
@@ -475,7 +476,7 @@ impl SecretRepository for StubSecretRepository {
         _key: &str,
         _description: Option<&str>,
         _created_by: Option<Uuid>,
-    ) -> Result<piping_backend::contexts::secrets::domain::NamedSecretSummary, AppError> {
+    ) -> Result<piping_inventory_domain::secrets::domain::NamedSecretSummary, AppError> {
         Err(AppError::Internal("not implemented".to_string()))
     }
 
@@ -483,7 +484,7 @@ impl SecretRepository for StubSecretRepository {
         &self,
         _secret_id: Uuid,
         _description: Option<&str>,
-    ) -> Result<Option<piping_backend::contexts::secrets::domain::NamedSecretSummary>, AppError>
+    ) -> Result<Option<piping_inventory_domain::secrets::domain::NamedSecretSummary>, AppError>
     {
         Ok(None)
     }
@@ -519,10 +520,10 @@ impl SecretRepository for StubSecretRepository {
         &self,
         _scope_type: &str,
         _scope_id: Uuid,
-    ) -> Result<piping_backend::contexts::secrets::infrastructure::SecretScopeSecrets, AppError>
+    ) -> Result<piping_inventory_domain::secrets::infrastructure::SecretScopeSecrets, AppError>
     {
         Ok(
-            piping_backend::contexts::secrets::infrastructure::SecretScopeSecrets {
+            piping_inventory_domain::secrets::infrastructure::SecretScopeSecrets {
                 variables: Vec::new(),
                 bindings: Vec::new(),
             },
@@ -653,7 +654,7 @@ impl SecretRepository for StubSecretRepository {
         _consumer_type: &str,
         _consumer_id: Uuid,
         _field_key: &str,
-    ) -> Result<Option<piping_backend::contexts::secrets::domain::ResolvedCredential>, AppError>
+    ) -> Result<Option<piping_inventory_domain::secrets::domain::ResolvedCredential>, AppError>
     {
         Err(AppError::Internal(
             "read-only credential-resolution fixture cannot decrypt stored credentials".into(),
@@ -1122,16 +1123,16 @@ fn build_connection_service(
     secret_repository: Arc<StubSecretRepository>,
     secret_store: Arc<StubSecretStore>,
 ) -> TestConnectionService {
-    let mut settings = piping_backend::config::load_settings().expect("test settings");
+    let mut settings = piping_inventory_domain::config::load_settings().expect("test settings");
     common::configure_test_cipher(&mut settings);
-    piping_backend::contexts::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
+    piping_inventory_domain::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
         &settings.secrets.cipher.key_material_ref,
     )
     .expect("test cipher");
     let (connconf_records, connconf_assignments) = seed_connconf_from_envelope(&host_config);
     ConnectionService::new(ConnectionServiceDeps {
         auth_session_ttl_seconds: std::num::NonZeroU64::new(
-            piping_backend::config::AuthConfig::default().session_ttl_seconds,
+            piping_inventory_domain::config::AuthConfig::default().session_ttl_seconds,
         )
         .expect("positive default TTL"),
         repository: connection_repository,
@@ -1261,6 +1262,56 @@ fn session_metadata_with_policy(entry_id: impl Into<String>, merge_policy: &str)
     })
 }
 
+/// Test authority for the launch-payload merge fixtures.
+///
+/// These cases exercise credential merge/ownership, not policy: the production
+/// `AccessControlService` is replaced by this explicit authenticated-actor
+/// authority (the same contract the real seam implements — the request actor
+/// must match the launch actor; a mismatched context denies). Owner and
+/// stored-credential checks in the service itself are untouched.
+struct TestStoredCredentialAuthority;
+
+impl SecretVisibilityChecker for TestStoredCredentialAuthority {
+    fn check_secret_visibility<'a>(
+        &'a self,
+        _request_context: &'a RequestContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PolicyDecision, AppError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(PolicyDecision::Allow) })
+    }
+
+    fn check_connection_target_actions<'a>(
+        &'a self,
+        actor_id: Uuid,
+        request_context: Option<&'a RequestContext>,
+        _target_id: Uuid,
+        _attributes: HashMap<String, Value>,
+        _actions: &'a [piping_inventory_domain::access_control::domain::Action],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PolicyDecision, AppError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if request_context.is_some_and(|context| context.user_id != Some(actor_id)) {
+                return Ok(PolicyDecision::Deny);
+            }
+            Ok(PolicyDecision::Allow)
+        })
+    }
+}
+
+static TEST_AUTHORITY: TestStoredCredentialAuthority = TestStoredCredentialAuthority;
+
+fn request_context_for(user_id: Uuid) -> RequestContext {
+    RequestContext::new(
+        Some(user_id),
+        "session".to_string(),
+        None,
+        Uuid::now_v7().to_string(),
+        RequestAuth::default(),
+    )
+}
+
 async fn create_session_for_test(
     service: &TestConnectionService,
     target_id: Uuid,
@@ -1283,8 +1334,8 @@ async fn create_session_for_test(
                 requested_proxy_node_id: None,
                 require_embedded_proxy: false,
             },
-            None,
-            None,
+            Some(&TEST_AUTHORITY),
+            Some(&request_context_for(user_id)),
         )
         .await
 }

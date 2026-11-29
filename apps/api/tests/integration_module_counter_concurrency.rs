@@ -163,7 +163,7 @@ async fn install_and_component_bearing_uninstall_follow_catalog_graph_resource_o
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").execute(&mut *uninstall).await?;
         let uninstall_pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *uninstall).await?;
         let mut pending=tokio::spawn(async move {
-            let deleted=piping_backend::contexts::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record_in_transaction(&mut uninstall,"dcim_module",modules[0]).await?;
+            let deleted=piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record_in_transaction(&mut uninstall,"dcim_module",modules[0]).await?;
             if deleted!=1 { return Err::<(),TestError>("guarded uninstall did not delete its module".into()); }
             uninstall.commit().await?;
             Ok::<(),TestError>(())

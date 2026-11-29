@@ -4,18 +4,20 @@ use super::cancel_tx::{
 };
 use super::event_rows::run_event_from_row;
 use super::row_mappers::{run_from_row, run_group_from_row};
-use super::selector::run_event_host;
-use super::sql_strings::{RUN_COLUMNS, RUN_EVENT_COLUMNS, RUN_GROUP_COLUMNS};
+use super::selector::{normalize_run_event_host, run_event_host};
+use super::sql_strings::{
+    RUN_COLUMNS, RUN_EVENT_COLUMNS, RUN_GROUP_COLUMNS, sandbox_job_owner_predicate,
+};
 use super::{
     CallbackTokenAuth, CompleteRunGroupBatchRecord, CompleteRunRecord,
     CompletedRunGroupBatchRecord, CompletedRunRecord, CreateRunEventRecord,
     CreateRunGroupEventRecord,
 };
-use crate::contexts::audit::domain::{AuditEmitterKind, AuditEvent};
 use crate::contexts::playbooks::domain::{
     JobTokenAudience, PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditEvent};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use serde_json::Value;
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder, Row};
@@ -41,6 +43,47 @@ pub(super) struct CallbackUsage {
     pub(super) request_count: i32,
 }
 
+// Resolve from the authenticated token, then acquire the same order as group
+// callbacks and cancellation. The caller must revalidate all bindings afterward.
+pub(crate) async fn lock_job_token_run_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    token_id: Uuid,
+) -> Result<(), AppError> {
+    let (run_id, group_id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT jt.run_id, pr.run_group_id FROM playbook_job_token jt JOIN playbook_run pr ON pr.id = jt.run_id WHERE jt.id = $1",
+    )
+    .bind(token_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?
+    .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM playbook_run_group WHERE id = $1 FOR UPDATE")
+        .bind(group_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?
+        .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM playbook_run WHERE id = $1 AND run_group_id = $2 FOR UPDATE",
+    )
+    .bind(run_id)
+    .bind(group_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?
+    .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM playbook_job_token WHERE id = $1 AND run_id = $2 FOR UPDATE",
+    )
+    .bind(token_id)
+    .bind(run_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?
+    .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
+    Ok(())
+}
+
 pub(super) async fn authorize_run_callback_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     auth: &CallbackTokenAuth,
@@ -48,47 +91,44 @@ pub(super) async fn authorize_run_callback_tx(
     required_scope: &str,
     audience: JobTokenAudience,
 ) -> Result<Uuid, AppError> {
-    let row = sqlx::query(
+    lock_job_token_run_tx(tx, auth.token_id).await?;
+    let sandbox_owner = sandbox_job_owner_predicate("$5", true);
+    let sql = format!(
         r#"
-        SELECT job_token.scopes, run.run_group_id
-        FROM playbook_job_token AS job_token
+        SELECT playbook_job_token.scopes, run.run_group_id
+        FROM playbook_job_token
         JOIN playbook_run AS run
-          ON run.id = job_token.run_id
-         AND run.target_kind = job_token.target_kind
-         AND run.target_id = job_token.target_id
-         AND run.source_kind = job_token.source_kind
-         AND run.source_id = job_token.source_id
+          ON run.id = playbook_job_token.run_id
+         AND run.target_kind = playbook_job_token.target_kind
+         AND run.target_id = playbook_job_token.target_id
+         AND run.source_kind = playbook_job_token.source_kind
+         AND run.source_id = playbook_job_token.source_id
         JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
-        WHERE job_token.id = $1
-          AND job_token.run_id = $2
-          AND job_token.token_hash = $3
-          AND job_token.status = 'active'
-          AND job_token.revoked_at IS NULL
-          AND job_token.expires_at > $4
-          AND job_token.metadata->>'audience' = $5
-          AND ($5 <> 'sandbox' OR EXISTS (
-              SELECT 1 FROM identity_user AS owner
-              WHERE owner.id = run_group.requested_by_user_id
-                AND owner.status = 'active'
-                AND owner.id::text = job_token.metadata->>'owner_user_id'
-              FOR SHARE OF owner
-          ))
+        WHERE playbook_job_token.id = $1
+          AND playbook_job_token.run_id = $2
+          AND playbook_job_token.token_hash = $3
+          AND playbook_job_token.status = 'active'
+          AND playbook_job_token.revoked_at IS NULL
+          AND playbook_job_token.expires_at > GREATEST($4, clock_timestamp())
+          AND playbook_job_token.metadata->>'audience' = $5
+          AND {sandbox_owner}
           AND run.status IN ('leased', 'dispatching', 'running')
           AND run.finished_at IS NULL
           AND run_group.status IN ('leased', 'dispatching', 'running')
           AND run_group.finished_at IS NULL
-        FOR UPDATE OF job_token, run, run_group
+        FOR UPDATE OF playbook_job_token, run, run_group
         "#,
-    )
-    .bind(auth.token_id)
-    .bind(run_id)
-    .bind(&auth.token_hash)
-    .bind(auth.now)
-    .bind(audience.as_str())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(classify_sqlx_error_owned)?
-    .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(auth.token_id)
+        .bind(run_id)
+        .bind(&auth.token_hash)
+        .bind(auth.now)
+        .bind(audience.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?
+        .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
     let scopes: Value = row.try_get("scopes").map_err(classify_sqlx_error_owned)?;
     if !scopes.as_array().is_some_and(|scopes| {
         scopes
@@ -145,6 +185,27 @@ async fn authorize_group_callback_token_tx(
     run_group_id: Uuid,
     allow_sealed_terminal: bool,
 ) -> Result<(), AppError> {
+    // Cancellation owns the group before revoking its callback token.
+    // Resolve the group from the credential and lock it before that token.
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        SELECT run_group.id
+        FROM playbook_run_group_callback_token AS callback_token
+        JOIN playbook_run_group AS run_group ON run_group.id = callback_token.run_group_id
+        WHERE callback_token.id = $1 AND callback_token.run_group_id = $2
+          AND callback_token.token_hash = $3 AND callback_token.status = 'active'
+          AND callback_token.expires_at > $4
+        FOR UPDATE OF run_group
+        "#,
+    )
+    .bind(auth.token_id)
+    .bind(run_group_id)
+    .bind(&auth.token_hash)
+    .bind(auth.now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?
+    .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
     let token = sqlx::query_scalar::<_, Uuid>(
         r#"
         SELECT callback_token.id
@@ -310,6 +371,15 @@ pub(super) async fn complete_run_tx(
     record: &CompleteRunRecord,
     emitter: AuditEmitterKind,
 ) -> Result<CompletedRunRecord, AppError> {
+    // Worker completion also shares the group-before-run order with callbacks.
+    let locked_group_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT g.id FROM playbook_run_group g JOIN playbook_run r ON r.run_group_id = g.id WHERE r.id = $1 FOR UPDATE OF g",
+    )
+    .bind(record.run_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?
+    .ok_or_else(|| AppError::NotFound("Playbook run not found".to_string()))?;
     let run_sql = format!(
         r#"
         UPDATE playbook_run
@@ -329,6 +399,7 @@ pub(super) async fn complete_run_tx(
         WHERE id = $1
           AND lease_owner = $2
           AND status IN ('leased', 'dispatching', 'running')
+          AND run_group_id = $7
         RETURNING {RUN_COLUMNS}
         "#
     );
@@ -339,6 +410,7 @@ pub(super) async fn complete_run_tx(
         .bind(record.finished_at)
         .bind(record.exit_code)
         .bind(&record.error_message)
+        .bind(locked_group_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(classify_sqlx_error_owned)?
@@ -992,6 +1064,64 @@ async fn complete_empty_run_group_tx(
         run_group: group,
         newly_completed_runs: Vec::new(),
     })
+}
+
+/// Append an ingest receipt in the same transaction as the inventory writes.
+/// Identity comes from the active sandbox token and its run, not the payload.
+pub(crate) async fn append_collected_facts_receipt_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    token_id: uuid::Uuid,
+    response: &piping_inventory_domain::inventory::infrastructure::persistence::CollectedFactsIngestResponse,
+) -> Result<(), AppError> {
+    let groups = serde_json::to_value(&response.groups)?;
+    let hostname: String = sqlx::query_scalar("SELECT pr.hostname FROM playbook_job_token jt JOIN playbook_run pr ON pr.id = jt.run_id WHERE jt.id = $1")
+        .bind(token_id).fetch_one(&mut **tx).await.map_err(classify_sqlx_error_owned)?;
+    let host = normalize_run_event_host(&hostname);
+    let inserted = sqlx::query(
+        r#"
+        WITH authenticated_run AS (
+            SELECT pr.id, pr.run_group_id, pr.hostname, jt.target_id, jt.source_kind, jt.source_id
+            FROM playbook_job_token jt
+            JOIN playbook_run pr ON pr.id = jt.run_id
+            WHERE jt.id = $1 AND jt.status = 'active' AND jt.revoked_at IS NULL
+              AND jt.expires_at > now() AND jt.metadata->>'audience' = 'sandbox'
+              AND jt.target_kind = 'connection_target'
+            FOR UPDATE OF pr
+        ), next_sequence AS (
+            UPDATE playbook_run_group AS run_group
+            SET event_sequence_counter = run_group.event_sequence_counter + 1,
+                updated_at = now()
+            FROM authenticated_run
+            WHERE run_group.id = authenticated_run.run_group_id
+            RETURNING run_group.id, run_group.event_sequence_counter
+        )
+        INSERT INTO playbook_run_event
+            (run_group_id, run_id, host, event_sequence, event_kind, event_type,
+             payload, server_verified_ingest)
+        SELECT authenticated_run.run_group_id, authenticated_run.id,
+               $4, next_sequence.event_sequence_counter,
+               'result', 'collected_facts_ingest_verified',
+               jsonb_build_object('connection_target_id', authenticated_run.target_id,
+                   'inventory_kind', authenticated_run.source_kind,
+                   'inventory_id', authenticated_run.source_id,
+                   'observed_at', $2::timestamptz,
+                   'collection_origin', 'source_reported', 'groups', $3::jsonb), true
+        FROM authenticated_run JOIN next_sequence ON next_sequence.id = authenticated_run.run_group_id
+        "#,
+    )
+    .bind(token_id)
+    .bind(response.observed_at)
+    .bind(groups)
+    .bind(host)
+    .execute(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    if inserted.rows_affected() != 1 {
+        return Err(AppError::Forbidden(
+            "Active ingest run not found".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn append_run_event_tx(

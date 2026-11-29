@@ -2,26 +2,26 @@ mod registry_collection_operations;
 
 use std::collections::HashSet;
 
-use piping_backend::contexts::access_control::infrastructure::persistence::repositories::{
-    repository as access_repos, user_api_token_repository,
-};
-use piping_backend::contexts::audit::infrastructure::persistence::repositories::audit_repository;
 use piping_backend::contexts::connection_config::infrastructure::persistence::{
     assignment_repository as connconf_assignment_repo, record_repository as connconf_record_repo,
 };
 use piping_backend::contexts::connections::infrastructure::persistence::repositories::connection_repository;
-use piping_backend::contexts::custom_fields::infrastructure::persistence::repositories::{
-    custom_field_choice_set_repository, custom_field_definition_repository,
-};
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::{
-    extras::config_context_repository, native::connection_target_repository,
-    native::template_repository,
-};
 use piping_backend::contexts::playbooks::infrastructure::persistence::repositories::playbook_repository;
-use piping_backend::contexts::shared::list_query::{FilterKind, ListColumn, SortSpec};
 use piping_backend::contexts::sync::infrastructure::persistence::repositories::{
     mapping_configuration_repository, provider_repository, webhook_subscription_repository,
 };
+use piping_inventory_domain::access_control::infrastructure::persistence::repositories::{
+    repository as access_repos, user_api_token_repository,
+};
+use piping_inventory_domain::audit::infrastructure::persistence::repositories::audit_repository;
+use piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::{
+    custom_field_choice_set_repository, custom_field_definition_repository,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::{
+    extras::config_context_repository, native::connection_target_repository,
+    native::template_repository,
+};
+use piping_inventory_domain::shared::list_query::{FilterKind, ListColumn, SortSpec};
 
 use self::registry_collection_operations::{
     NonHttpFilter, RegistryRoute, assert_registry_collection_operations,

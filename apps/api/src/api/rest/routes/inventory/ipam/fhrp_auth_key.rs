@@ -13,50 +13,20 @@ use crate::api::middleware::{error::handle_app_error, request_id::RequestId};
 use crate::api::rest::envelope_extractors::{Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::inventory::infrastructure::persistence::FhrpGroupRepository;
-use crate::contexts::secrets::application::{
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::{
     SecretStore,
     consumer_type::{FHRP_AUTH_KEY_FIELD, INVENTORY_FHRP_GROUP_CONSUMER_TYPE},
 };
-use crate::contexts::secrets::infrastructure::SecretRepository;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+
+use super::fhrp_groups::{authorize_fhrp_group, load_authorized_fhrp_group};
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub struct FhrpAuthKeyRevealResponse {
     pub value: String,
-}
-
-/// Authorize against the stored group and the token's concrete object scope.
-pub(crate) async fn ensure_fhrp_access(
-    state: &AppState,
-    context: &RequestContext,
-    id: Uuid,
-    action: Action,
-) -> Result<(), AppError> {
-    let group = state
-        .repositories
-        .fhrp_groups
-        .get_by_id(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("FHRP group not found".into()))?;
-    let attributes = serde_json::to_value(&group)
-        .map_err(|_| AppError::Internal("Cannot serialize FHRP attributes".into()))?;
-    state
-        .services
-        .policy_evaluation
-        .ensure_access_with_attributes(
-            context,
-            action,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-            attributes
-                .as_object()
-                .map(|map| map.clone().into_iter().collect()),
-        )
-        .await
 }
 
 #[utoipa::path(
@@ -80,8 +50,8 @@ pub async fn reveal_fhrp_auth_key(
     let context = build_request_context(&request_id, Some(auth), &headers);
     let result = async {
         let id = crate::api::rest::routes::validation::parse_uuid(&id, "fhrp_group_id")?;
-        ensure_fhrp_access(&state, &context, id, Action::Read).await?;
-        ensure_fhrp_access(&state, &context, id, Action::Secret).await?;
+        let group = load_authorized_fhrp_group(&state, &context, Action::Read, id).await?;
+        authorize_fhrp_group(&state, &context, Action::Secret, &group).await?;
         let binding = state
             .repositories
             .secrets
@@ -121,8 +91,8 @@ pub async fn reveal_fhrp_auth_key(
                     created_at: Utc::now(),
                 }
                 .with_context(
-                    crate::contexts::audit::domain::AuditContext::api(
-                        crate::contexts::audit::domain::AuditOutcome::Succeeded,
+                    piping_inventory_domain::audit::domain::AuditContext::api(
+                        piping_inventory_domain::audit::domain::AuditOutcome::Succeeded,
                         Some(&context.correlation_id),
                     ),
                 )?,

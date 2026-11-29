@@ -4,6 +4,7 @@ import { Database, Pencil, Play, Trash2 } from "lucide-react";
 import RowActions from "@/shared/ui-shared/RowActions";
 
 import DataTable, { type Column, type DataTableSortState } from "@/shared/ui-shared/DataTable";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import type { TablePaginationProps } from "@/shared/ui-shared/Pagination";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
@@ -48,6 +49,8 @@ export function AssignmentsPanel({
   onPreview,
   onRun,
   runPending,
+  search,
+  onSearchChange,
   emptyState,
 }: Readonly<{
   parentScoped?: boolean;
@@ -68,6 +71,8 @@ export function AssignmentsPanel({
   onPreview: (assignment: PlaybookAssignment) => void;
   onRun?: (assignment: PlaybookAssignment) => void;
   runPending: boolean;
+  search: string;
+  onSearchChange: (value: string) => void;
   emptyState?: ReactNode;
 }>) {
   const { t } = useTranslation();
@@ -247,6 +252,13 @@ export function AssignmentsPanel({
       columnFilters={sanitizedColumnFilters}
       onColumnFilterChange={onColumnFilterChange}
       pagination={pagination}
+      toolbar={
+        <SearchInput
+          value={search}
+          onValueChange={onSearchChange}
+          placeholder={t("playbooks.page.assignments.searchPlaceholder")}
+        />
+      }
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.assignments")} />}
     />
   );

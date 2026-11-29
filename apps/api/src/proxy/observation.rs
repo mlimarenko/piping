@@ -8,8 +8,8 @@ use chrono::Utc;
 use futures_util::{Sink, SinkExt};
 use uuid::Uuid;
 
-use crate::errors::AppError;
 use crate::integrations::proxy::{ProxyWsMode, ProxyWsTokenPayload};
+use piping_inventory_domain::errors::AppError;
 
 use super::{
     ProxyConnection, ProxyConnectionType, ProxyMetricsResponse, ProxyRuntimePresence, ProxyState,
@@ -291,7 +291,9 @@ pub(in crate::proxy) mod tests {
 
     #[tokio::test]
     async fn observer_lease_expiry_bounds_ssh_and_desktop_resolution() {
-        let state = Arc::new(ProxyState::new(&crate::config::ProxyConfig::default()).unwrap());
+        let state = Arc::new(
+            ProxyState::new(&piping_inventory_domain::config::ProxyConfig::default()).unwrap(),
+        );
         let _blocked_resolution = state.connections.write().await;
         for desktop in [false, true] {
             let WebSocketPair {
@@ -338,6 +340,8 @@ pub(in crate::proxy) mod tests {
             user_id: Uuid::now_v7(),
             mode: ProxyWsMode::Observe,
             generation: Some(entry.generation),
+            target: None,
+            evidence: None,
             expires_at: Utc::now().timestamp() as u64 + 60,
         };
         assert!(permits_generation(&token, &entry));

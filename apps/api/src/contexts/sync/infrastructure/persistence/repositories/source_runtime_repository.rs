@@ -5,7 +5,7 @@ use super::repository::SourceRuntimeRepository;
 use crate::contexts::sync::domain::{
     SourceBootstrapStatus, SourceOperationalStatus, SourceRuntime, SourceRuntimeErrorCode,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct SqlxSourceRuntimeRepository {

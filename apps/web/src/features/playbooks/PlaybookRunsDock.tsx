@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { ChevronDown, ExternalLink, ListChecks } from "lucide-react";
 
 import { cn } from "@/shared/lib/utils";
@@ -119,15 +120,14 @@ function PlaybookRunsDock({ openTabGroupIds, onFocusRun }: PlaybookRunsDockProps
       <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         <ListChecks className="size-4 text-muted-foreground" />
         <span className="flex-1 text-sm font-medium text-foreground">{activeCountLabel}</span>
-        <button
+        <Hint content={t("playbookDock.collapse")}><button
           type="button"
           onClick={() => setDockState({ expanded: false })}
           aria-label={t("playbookDock.collapse")}
-          title={t("playbookDock.collapse")}
           className="flex size-9 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ChevronDown className="h-4 w-4" />
-        </button>
+        </button></Hint>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {visibleGroups.map((group) => {

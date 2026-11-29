@@ -53,12 +53,14 @@ import {
   proxyNodeHref,
   proxyNodeEditHref,
 } from "@/features/connections/proxyRecordRoutes";
+import { PROXY_COLLECTIONS } from "@/features/connections/proxyCollections";
 
 type ProxyNode = BackendProxyNode;
 type ProxyNodeAssignment = BackendProxyNodeAssignment;
 type UpdateProxyNodeRequest = components["schemas"]["UpdateProxyNodeRequest"];
 
 const assignmentDefaultPageSize = 10;
+
 
 const ProxyNodes = () => {
   const { t } = useTranslation();
@@ -78,9 +80,9 @@ const ProxyNodes = () => {
   // View-but-not-edit: hide proxy-node mutation affordances the caller can't use.
   // Assignment create/delete also gate on PROXY_NODE CREATE/DELETE.
   const { can } = usePermissions();
-  const canCreate = can("CREATE", "PROXY_NODE");
-  const canUpdate = can("UPDATE", "PROXY_NODE");
-  const canDelete = can("DELETE", "PROXY_NODE");
+  const canCreate = can("CREATE", "PROXY_NODE", "entry");
+  const canUpdate = can("UPDATE", "PROXY_NODE", "entry");
+  const canDelete = can("DELETE", "PROXY_NODE", "entry");
 
   const nodeTable = useServerTable<ProxyNode, NonNullable<Parameters<typeof listProxyNodes>[0]>>({
     ...PROXY_NODES_TABLE_CONFIG,
@@ -166,8 +168,10 @@ const ProxyNodes = () => {
     qc.invalidateQueries({ queryKey: ["proxy-node-assignments"] });
 
   const updateMutation = useApiMutation({
-    mutationFn: ({ id, body }: { id: string; body: UpdateProxyNodeRequest }) =>
-      updateProxyNode(id, body),
+    mutationFn: ({ id, body }: { id: string; body: UpdateProxyNodeRequest }) => {
+      if (!can("UPDATE", "PROXY_NODE", "entry")) throw new Error("Permission removed");
+      return updateProxyNode(id, body);
+    },
     onSuccess: (updated) => {
       void invalidate();
       notify("success", t("proxyNodes.nodeUpdated", { name: updated.name }));
@@ -176,7 +180,10 @@ const ProxyNodes = () => {
   });
 
   const deleteMutation = useApiMutation({
-    mutationFn: (id: string) => deleteProxyNode(id),
+    mutationFn: (id: string) => {
+      if (!can("DELETE", "PROXY_NODE", "entry")) throw new Error("Permission removed");
+      return deleteProxyNode(id);
+    },
     onSuccess: () => {
       void invalidate();
       notify("success", t("proxyNodes.nodeDeleted"));
@@ -186,7 +193,10 @@ const ProxyNodes = () => {
   });
 
   const rotateSecretMutation = useApiMutation({
-    mutationFn: (id: string) => rotateProxyNodeSecret(id),
+    mutationFn: (id: string) => {
+      if (!can("UPDATE", "PROXY_NODE", "entry")) throw new Error("Permission removed");
+      return rotateProxyNodeSecret(id);
+    },
     onSuccess: (created) => {
       void invalidate();
       notify("success", t("proxyNodes.secretRotated", { name: created.node.name }));
@@ -196,7 +206,10 @@ const ProxyNodes = () => {
   });
 
   const deleteAssignmentMutation = useApiMutation({
-    mutationFn: (id: string) => deleteProxyNodeAssignment(id),
+    mutationFn: (id: string) => {
+      if (!can("DELETE", "PROXY_NODE", "entry")) throw new Error("Permission removed");
+      return deleteProxyNodeAssignment(id);
+    },
     onSuccess: () => {
       void invalidateAssignments();
       notify("success", t("proxyNodes.assignmentDeleted"));
@@ -206,16 +219,17 @@ const ProxyNodes = () => {
   });
 
   const handleDelete = () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !canDelete) return;
     deleteMutation.mutate(deleteTarget.id);
   };
 
   const handleAssignmentDelete = () => {
-    if (!assignmentDeleteTarget) return;
+    if (!assignmentDeleteTarget || !canDelete) return;
     deleteAssignmentMutation.mutate(assignmentDeleteTarget.id);
   };
 
   const toggleEnabled = (n: ProxyNode) => {
+    if (!canUpdate) return;
     // UpdateProxyNodeRequest requires name/slug/base_url/enabled — send the whole
     // node, not just the toggled flag, or the PUT 422s on the missing fields.
     updateMutation.mutate({
@@ -342,10 +356,12 @@ const ProxyNodes = () => {
         badge={(activeCollection === "nodes" ? total : assignmentTotal) > 0 ? String(activeCollection === "nodes" ? total : assignmentTotal) : undefined}
         actions={canCreate ? <Button asChild size="sm" className="gap-2 text-sm"><Link to={activeCollection === "nodes" ? PROXY_NODE_NEW_ROUTE : PROXY_ASSIGNMENT_NEW_ROUTE}><Plus className="size-4" />{t(activeCollection === "nodes" ? "proxyNodes.addNode" : "proxyNodes.addAssignment")}</Link></Button> : undefined}
       />
-      <SectionLinks label={t("proxyNodes.title")} activeValue={activeCollection} items={[
-        { value: "nodes", label: t("proxyNodes.title"), to: proxyCollectionHref("nodes", params), badge: proxyQuery.data?.total },
-        { value: "assignments", label: t("proxyNodes.assignmentsTitle"), to: proxyCollectionHref("assignments", params), badge: assignmentsQuery.data?.total },
-      ]} />
+      <SectionLinks label={t("proxyNodes.title")} activeValue={activeCollection} items={PROXY_COLLECTIONS.map(definition => ({
+        value: definition.collection,
+        label: t(definition.labelKey),
+        to: proxyCollectionHref(definition.collection, params),
+        badge: definition.collection === "nodes" ? proxyQuery.data?.total : assignmentsQuery.data?.total,
+      }))} />
       {activeCollection === "nodes" ? <DataTable
         tableId="connections.proxies"
         columns={columns}

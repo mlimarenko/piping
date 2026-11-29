@@ -1,9 +1,11 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { buildPermissions, PermissionsContext } from "@/shared/auth/permissionsContext";
+import type { AccessAction, Capability, CurrentUser } from "@/features/auth/api";
 import WebhooksPage from "./WebhooksPage";
 
 const api = vi.hoisted(() => ({
@@ -17,13 +19,31 @@ const webhook = {
   secret_set: true, event_types: ["inventory.device.created"], enabled: true,
   conditions: null, last_status: null, last_fired_at: null, created_at: "2026-01-01T00:00:00Z",
 };
-function renderPage(actions = ["READ", "CREATE", "UPDATE", "DELETE"]) {
+/** Authoritative server decisions: `capabilities` are object grants, `uiCapabilities` are entry. */
+function permissions(actions: AccessAction[], entryActions: AccessAction[] = actions) {
+  const grants = (list: AccessAction[]): Capability[] =>
+    list.map((action) => ({ action, resourceType: "WEBHOOK" }));
+  const user: CurrentUser = {
+    id: "webhook-user", username: "webhook-user", email: "user@example.test",
+    roles: [], capabilities: grants(actions), uiCapabilities: grants(entryActions),
+  };
+  return buildPermissions(user);
+}
+
+function renderPage(
+  actions: AccessAction[] = ["READ", "CREATE", "UPDATE", "DELETE"],
+  entryActions: AccessAction[] = actions,
+  entry = "/administration/webhooks",
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const tree = () => <QueryClientProvider client={client}><PermissionsContext.Provider value={{
-    roles: [], isAdmin: false, can: action => actions.includes(action), canAny: () => false, hasRole: () => false,
-  }}><WebhooksPage /></PermissionsContext.Provider></QueryClientProvider>;
-  const view = render(tree());
-  return { ...view, setActions: (next: string[]) => { actions = next; view.rerender(tree()); } };
+  const tree = (currentEntryActions: AccessAction[]) => <QueryClientProvider client={client}><PermissionsContext.Provider
+    value={permissions(actions, currentEntryActions)}
+  ><MemoryRouter initialEntries={[entry]}><WebhooksPage /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>;
+  const view = render(tree(entryActions));
+  return {
+    ...view,
+    setEntryActions: (next: AccessAction[]) => { view.rerender(tree(next)); },
+  };
 }
 async function openActions() {
   const trigger = await screen.findByRole("button", { name: `Actions: ${webhook.name}` });
@@ -37,7 +57,7 @@ describe("WebhooksPage mutation lifetime and access", () => {
     await openActions();
     fireEvent.click(await screen.findByRole("menuitem", { name: /^delete$/i }));
     const dialog = await screen.findByRole("alertdialog");
-    view.setActions(["READ"]);
+    view.setEntryActions(["READ"]);
     await waitFor(() => expect(within(dialog).getByRole("button", { name: /^delete$/i })).toBeDisabled());
     fireEvent.click(within(dialog).getByRole("button", { name: /^delete$/i }));
     expect(api.deleteWebhook).not.toHaveBeenCalled();
@@ -84,7 +104,7 @@ describe("WebhooksPage mutation lifetime and access", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: /^save$/i })).not.toBeInTheDocument());
   });
   it.each([["READ"], ["READ", "DELETE"]])("preserves action-specific permissions: %j", async (...actions) => {
-    renderPage(actions);
+    renderPage(actions as AccessAction[]);
     await screen.findByText(webhook.name);
     if (actions.includes("DELETE")) {
       await openActions();
@@ -116,5 +136,53 @@ describe("WebhooksPage mutation lifetime and access", () => {
     await waitFor(() => expect(screen.queryByTestId("entity-editor-page")).toBeNull());
     expect(api.updateWebhook).not.toHaveBeenCalled();
     await waitFor(() => expect(trigger).toHaveFocus());
+  });
+  it("seeds the list from the canonical ?search= parameter", async () => {
+    renderPage(["READ"], ["READ"], "/administration/webhooks?search=listener");
+    await waitFor(() =>
+      expect(api.listWebhooks).toHaveBeenLastCalledWith(expect.objectContaining({ search: "listener", offset: 0 })),
+    );
+  });
+
+  it("does not treat any-object mutations as collection entry decisions", async () => {
+    renderPage(["READ", "CREATE", "UPDATE", "DELETE"], ["READ"]);
+    await screen.findByText(webhook.name);
+    expect(screen.queryByRole("button", { name: /add webhook/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: `Actions: ${webhook.name}` })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /test fire/i })).not.toBeInTheDocument();
+    expect(api.createWebhook).not.toHaveBeenCalled();
+    expect(api.updateWebhook).not.toHaveBeenCalled();
+  });
+
+  it("offers the update affordances from the exact entry decision", async () => {
+    api.testFireWebhook.mockResolvedValue({ ok: true, status: 200, latency_ms: 12 });
+    renderPage(["READ"], ["READ", "UPDATE"]);
+    await screen.findByText(webhook.name);
+    expect(screen.queryByRole("button", { name: /add webhook/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /test fire/i }));
+    await waitFor(() => expect(api.testFireWebhook).toHaveBeenCalledWith(webhook.id));
+    await openActions();
+    expect(await screen.findByRole("menuitem", { name: /^edit$/i })).toBeInTheDocument();
+  });
+
+  it("writes nothing when entry UPDATE is revoked while the edit dialog is open", async () => {
+    const view = renderPage();
+    await openActions();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^edit$/i }));
+    const name = await screen.findByRole("textbox", { name: /name/i });
+    fireEvent.change(name, { target: { value: "Revoked listener" } });
+    view.setEntryActions(["READ"]);
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    expect(api.updateWebhook).not.toHaveBeenCalled();
+    expect(api.createWebhook).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed event catalog instead of presenting it as no events", async () => {
+    api.getWebhookEventCatalog.mockRejectedValue(new Error("catalog unavailable"));
+    renderPage();
+    await openActions();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^edit$/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the event catalog");
+    expect(screen.queryByText(/No matching events/i)).not.toBeInTheDocument();
   });
 });

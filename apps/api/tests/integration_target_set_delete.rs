@@ -11,15 +11,14 @@ mod project_workspace;
 
 use piping_backend::contexts::playbooks::domain::{
     InventorySelection, JobTemplate, PlaybookAssignmentScopeKind,
-    PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, PlaybookServicePrincipal,
-    PlaybookTargetSet, PlaybookTargetSetMode, ScheduleTargets,
+    PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, PlaybookTargetSet,
+    PlaybookTargetSetMode, ScheduleTargets,
 };
 use piping_backend::contexts::playbooks::infrastructure::persistence::{
-    CreateAssignmentRecord, CreateJobTemplateRecord, CreateScheduleRecord,
-    CreateTargetSetRecord, PlaybookRepository,
-    SqlxPlaybookRepository, UpdateScheduleRecord,
+    CreateAssignmentRecord, CreateJobTemplateRecord, CreateScheduleRecord, CreateTargetSetRecord,
+    PlaybookRepository, SqlxPlaybookRepository, UpdateScheduleRecord,
 };
-use piping_backend::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use serde_json::json;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -114,7 +113,8 @@ async fn delete_target_set_reports_every_reference_without_cascading_assignments
                 selector: json!({}),
                 target_set_id: Some(used_set.id),
             },
-            owner_user_id: user_id,
+            owner_user_id: Some(user_id),
+            service_principal_id: None,
             name: format!("delete-blocked-schedule-{suffix}"),
             cron_expression: "0 0 * * *".into(),
             timezone: "UTC".into(),
@@ -270,11 +270,10 @@ async fn seed_user(pool: &PgPool, suffix: Uuid) -> TestResult<Uuid> {
     Ok(user_id)
 }
 
-
 async fn seed_principal(pool: &PgPool, suffix: Uuid) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO playbook_service_principal (id, name, slug) VALUES ($1, $2, $3)",
+        "INSERT INTO service_principal (id, name, slug, kind) VALUES ($1, $2, $3, 'playbook')",
     )
     .bind(id)
     .bind(format!("Target set lock {suffix}"))
@@ -313,7 +312,8 @@ fn schedule_record(
         overrides: Default::default(),
         template_id,
         targets,
-        owner_user_id: user_id,
+        owner_user_id: Some(user_id),
+        service_principal_id: None,
         name,
         cron_expression: "0 0 * * *".into(),
         timezone: "UTC".into(),
@@ -327,7 +327,7 @@ fn schedule_record(
 }
 
 async fn cleanup_principal_user(pool: &PgPool, principal_id: Uuid, user_id: Uuid) -> TestResult {
-    sqlx::query("DELETE FROM playbook_service_principal WHERE id = $1")
+    sqlx::query("DELETE FROM service_principal WHERE id = $1")
         .bind(principal_id)
         .execute(pool)
         .await?;
@@ -344,6 +344,7 @@ fn managed_template(
     target_set_id: Uuid,
 ) -> JobTemplate {
     JobTemplate {
+        enabled: true,
         id: Uuid::now_v7(),
         name,
         project_id: workspace.project.id,
@@ -793,6 +794,7 @@ async fn concurrent_managed_job_template_update_and_delete_never_both_commit() -
                     template,
                     user_id: None,
                 },
+                None,
             )
             .await
     });

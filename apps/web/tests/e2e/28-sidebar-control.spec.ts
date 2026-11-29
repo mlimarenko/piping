@@ -117,7 +117,7 @@ test("manual sidebar choice survives retained Connections and route navigation",
     if (await link.count()) await link.first().click();
     else {
       const labels: Record<string, RegExp> = {
-        "/audit-logs": /audit log/i, "/observability": /^observability$/i,
+        "/audit-logs": /audit log/i, "/observability": /^collection & metrics$/i,
         "/inventory/resources": /^resources$/i, "/administration/settings": /system settings/i,
         "/connections": /^workspace$/i,
       };
@@ -130,7 +130,7 @@ test("manual sidebar choice survives retained Connections and route navigation",
   for (const collapsed of [false, true]) {
     if (collapsed) { await toggle.click(); await expect.poll(width).toBe(56); }
     for (const [section, path] of [
-      ["Administration", "/audit-logs"], ["Administration", "/observability"],
+      ["Access & Audit", "/audit-logs"], ["Monitoring", "/observability"],
       ["Inventory", "/inventory/resources"], ["Administration", "/administration/settings"],
       ["Connections", "/connections"],
     ]) {
@@ -158,7 +158,7 @@ test("manual sidebar choice survives retained Connections and route navigation",
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(mobileToggle).toBeFocused();
   await mobileToggle.click();
-  await navigate("Administration", "/audit-logs");
+  await navigate("Access & Audit", "/audit-logs");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await mobileToggle.click();
   await navigate("Connections", "/connections");

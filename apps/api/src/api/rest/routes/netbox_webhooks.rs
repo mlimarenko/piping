@@ -4,7 +4,7 @@
 //
 // Hardening contract:
 // 1. HMAC signature is verified BEFORE any payload logging.
-// 2. `payload_hash = SHA-256(canonical_payload)` is computed; raw payload is
+// 2. `payload_hash = SHA-256(signed_body_bytes)` is computed; raw payload is
 //    NOT stored in the journal.
 // 3. Journal is probed by `(provider_id, model, entity_identity, payload_hash)`
 //    with `state IN ('prepared','sent_unknown','succeeded')` and
@@ -27,9 +27,8 @@ use axum::{
     response::IntoResponse,
 };
 use chrono::Utc;
-use openssl::hash::{Hasher, MessageDigest};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthContext;
@@ -41,26 +40,19 @@ use crate::api::rest::routes::webhook_unauth_limiter::{
     UnauthLimitDecision, WEBHOOK_UNAUTH_LIMITER,
 };
 use crate::app::AppState;
+use crate::contexts::sync::application::webhook_service::NetboxWebhookPayload;
 use crate::contexts::sync::domain::{
-    JournalState, ProviderType, SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET,
+    InboundWebhookEvent, JournalState, ProviderType, SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET,
 };
 use crate::contexts::sync::infrastructure::ProviderRequestJournalRepository;
-use crate::errors::AppError;
-use crate::observability::metrics;
-use crate::observability::{EventFields, LogLevel, log_event, set_source_id, set_sync_outcome};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics;
+use piping_inventory_domain::observability::{
+    EventFields, LogLevel, log_event, set_source_id, set_sync_outcome,
+};
 
 /// Default echo time-window for the tertiary hash-window fallback (seconds).
 const DEFAULT_ECHO_WINDOW_SECONDS: i64 = 5;
-
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub struct NetboxWebhookPayload {
-    pub event: String,
-    pub model: String,
-    pub request_id: Option<String>,
-    pub timestamp: Option<String>,
-    pub data: Value,
-    pub snapshots: Option<Value>,
-}
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NetboxWebhookAcceptResponse {
@@ -210,107 +202,56 @@ pub async fn receive_netbox_webhook(
         return handle_app_error(error);
     }
 
-    // -----------------------------------------------------------------------
-    // STEP 2 — Parse + canonical payload hash.
-    // -----------------------------------------------------------------------
-    let parsed = match parse_webhook_payload(payload_bytes.as_ref()) {
-        Ok(parsed) => parsed,
+    let event = match state
+        .services
+        .webhook_service
+        .normalize_payload(provider_id, &payload_bytes)
+    {
+        Ok(event) => event,
         Err(error) => return handle_app_error(error),
     };
-    let received_at = Utc::now();
-
-    // -----------------------------------------------------------------------
-    // STEP 3 — Journal probe (PRIMARY).
-    // -----------------------------------------------------------------------
-    match probe_journal_echo(
-        &state,
-        provider_id,
-        &parsed.canonical_model,
-        &parsed.entity_identity,
-        &parsed.payload_hash,
-        received_at,
-    )
-    .await
-    {
+    match probe_echo(&state, &headers, &event).await {
         Ok(Some(response)) => return response,
         Ok(None) => {}
         Err(error) => return handle_app_error(error),
     }
-
-    // -----------------------------------------------------------------------
-    // STEP 4 — Stamp-based fallback (SECONDARY).
-    // If NetBox echoed back the `X-Outbound-Request-Id` we stamped on push,
-    // and the journal has a matching outbound row, drop the webhook.
-    // -----------------------------------------------------------------------
-    match probe_stamp_echo(&state, &headers, provider_id).await {
-        Ok(Some(response)) => return response,
-        Ok(None) => {}
-        Err(error) => return handle_app_error(error),
-    }
-
-    // -----------------------------------------------------------------------
-    // STEP 5 — Hash-window fallback (TERTIARY, heuristic).
-    // -----------------------------------------------------------------------
-    match probe_hash_window_echo(
-        &state,
-        provider_id,
-        &parsed.canonical_model,
-        &parsed.payload_hash,
-        received_at,
-    )
-    .await
-    {
-        Ok(Some(response)) => return response,
-        Ok(None) => {}
-        Err(error) => return handle_app_error(error),
-    }
-
-    // -----------------------------------------------------------------------
-    // STEP 6 — Not an echo: process the inbound event normally.
-    // -----------------------------------------------------------------------
-    match ingest_inbound_event(
-        &state,
-        provider_id,
-        payload_bytes.as_ref(),
-        &parsed.payload_value,
-        &parsed.typed_payload,
-    )
-    .await
-    {
+    match ingest_inbound_event(&state, event).await {
         Ok(response) => response,
         Err(error) => handle_app_error(error),
     }
 }
 
-/// Parsed, hashed pieces of an inbound NetBox webhook (STEP 2).
-struct ParsedWebhookPayload {
-    payload_value: Value,
-    typed_payload: NetboxWebhookPayload,
-    canonical_model: String,
-    entity_identity: String,
-    payload_hash: String,
-}
-
-/// STEP 2 — decode the raw body into the typed payload and derive the
-/// canonical model, entity identity and raw-bytes SHA-256 hash used by the
-/// echo-dedup probes.
-fn parse_webhook_payload(payload_bytes: &[u8]) -> Result<ParsedWebhookPayload, AppError> {
-    let payload_value: Value =
-        serde_json::from_slice(payload_bytes).map_err(AppError::ValidationJson)?;
-    let typed_payload: NetboxWebhookPayload =
-        serde_json::from_value(payload_value.clone()).map_err(AppError::ValidationJson)?;
-
-    let canonical_model = canonical_model(&typed_payload.model);
-    let entity_identity = entity_identity_from_payload(&typed_payload.data);
-    let payload_hash = sha256_hex(payload_bytes);
-
-    Ok(ParsedWebhookPayload {
-        payload_value,
-        typed_payload,
-        canonical_model,
-        entity_identity,
-        payload_hash,
-    })
+async fn probe_echo(
+    state: &AppState,
+    headers: &HeaderMap,
+    event: &InboundWebhookEvent,
+) -> Result<Option<axum::response::Response>, AppError> {
+    let Some(external_id) = &event.external_id else {
+        return Ok(None);
+    };
+    if let Some(response) = probe_journal_echo(
+        state,
+        event.source_id,
+        &event.model,
+        external_id,
+        &event.payload_hash,
+        event.received_at,
+    )
+    .await?
+    {
+        return Ok(Some(response));
+    }
+    if let Some(response) = probe_stamp_echo(state, headers, event.source_id).await? {
+        return Ok(Some(response));
+    }
+    probe_hash_window_echo(
+        state,
+        event.source_id,
+        &event.model,
+        &event.payload_hash,
+        event.received_at,
+    )
+    .await
 }
 
 /// STEP 3 — primary echo dedup: probe the outbound request journal for a
@@ -496,27 +437,20 @@ async fn probe_hash_window_echo(
     }
 }
 
-/// STEP 6 — not an echo: normalise the inbound payload and ingest the event,
-/// returning the 202 acceptance response.
 async fn ingest_inbound_event(
     state: &AppState,
-    provider_id: Uuid,
-    payload_bytes: &[u8],
-    payload_value: &Value,
-    typed_payload: &NetboxWebhookPayload,
+    event: InboundWebhookEvent,
 ) -> Result<axum::response::Response, AppError> {
-    let event = match state.services.webhook_service.normalize_payload(
-        provider_id,
-        payload_bytes,
-        payload_value,
-    ) {
-        Ok(value) => value,
-        Err(error) => return Err(error),
-    };
-    let ingest_status = match state.services.webhook_service.ingest_event(&event).await {
-        Ok(status) => status,
-        Err(error) => return Err(error),
-    };
+    let provider_id = event.source_id;
+    let ingest_status = state
+        .services
+        .webhook_service
+        .ingest_event(
+            &event,
+            &state.repositories.sync_providers,
+            state.services.principal_authority.clone(),
+        )
+        .await?;
     set_sync_outcome(&format!("{:?}", ingest_status).to_lowercase());
     metrics::record_netbox_inbound_webhook("accepted");
     log_event(
@@ -535,101 +469,11 @@ async fn ingest_inbound_event(
         Json(NetboxWebhookAcceptResponse {
             accepted: true,
             provider_id: provider_id.to_string(),
-            event: typed_payload.event.clone(),
-            model: typed_payload.model.clone(),
+            event: event.event_type,
+            model: event.model,
             status: format!("{:?}", ingest_status).to_lowercase(),
-            request_id: typed_payload.request_id.clone(),
+            request_id: event.request_id,
         }),
     )
         .into_response())
-}
-
-/// SHA-256 hex of arbitrary bytes (the raw HTTP body of a webhook).
-/// We deliberately hash the RAW BYTES (not a re-serialized canonical JSON),
-/// so journal matches require byte-for-byte payload equality. NetBox's
-/// outbound payloads are deterministic for any given object state.
-fn sha256_hex(bytes: &[u8]) -> String {
-    let Ok(mut hasher) = Hasher::new(MessageDigest::sha256()) else {
-        return String::from("00").repeat(32);
-    };
-    if hasher.update(bytes).is_err() {
-        return String::from("00").repeat(32);
-    }
-    match hasher.finish() {
-        Ok(digest) => digest.iter().map(|byte| format!("{:02x}", byte)).collect(),
-        Err(_) => String::from("00").repeat(32),
-    }
-}
-
-/// Canonicalize NetBox model identifier (`site`, `dcim.site`,
-/// `object_type=dcim.site`, etc.) into the form used by the journal.
-fn canonical_model(model: &str) -> String {
-    let trimmed = model.trim();
-    if trimmed.contains('.') {
-        return trimmed.to_string();
-    }
-    // Bare model names (`site`, `device`) -> default DCIM family.
-    format!("dcim.{}", trimmed)
-}
-
-/// Extract the entity identity (NetBox int id stringified) from the payload's
-/// `data.id` field. Falls back to slug or "unknown".
-fn entity_identity_from_payload(data: &Value) -> String {
-    if let Some(id) = data.get("id") {
-        match id {
-            Value::Number(n) => return n.to_string(),
-            Value::String(s) if !s.is_empty() => return s.clone(),
-            _ => {}
-        }
-    }
-    if let Some(Value::String(slug)) = data.get("slug")
-        && !slug.is_empty()
-    {
-        return slug.clone();
-    }
-    "unknown".to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn sha256_hex_known_vector() {
-        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn canonical_model_keeps_dotted() {
-        assert_eq!(canonical_model("dcim.site"), "dcim.site");
-        assert_eq!(canonical_model("ipam.prefix"), "ipam.prefix");
-    }
-
-    #[test]
-    fn canonical_model_namespaces_bare() {
-        assert_eq!(canonical_model("site"), "dcim.site");
-    }
-
-    #[test]
-    fn entity_identity_prefers_int_id() {
-        let data = json!({"id": 42, "slug": "alpha"});
-        assert_eq!(entity_identity_from_payload(&data), "42");
-    }
-
-    #[test]
-    fn entity_identity_falls_back_to_slug() {
-        let data = json!({"slug": "alpha"});
-        assert_eq!(entity_identity_from_payload(&data), "alpha");
-    }
-
-    #[test]
-    fn entity_identity_unknown_when_missing() {
-        let data = json!({});
-        assert_eq!(entity_identity_from_payload(&data), "unknown");
-    }
 }

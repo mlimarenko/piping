@@ -11,7 +11,7 @@
     "piping_discovery_endpoint_probe": {
       "type": "boolean",
       "title": "Probe metrics endpoints",
-      "description": "Probe declared and discovered metrics endpoints from the Piping backend, independently of host inspection. This does not prove Prometheus scraper reachability.",
+      "description": "Probe current configured assignments and endpoints approved by this launch, independently of host inspection. Observed listeners alone do not authorize probes. This does not prove Prometheus scraper reachability.",
       "default": true
     },
     "piping_discovery_detect_exporter_type": {
@@ -47,7 +47,7 @@
     "piping_discovery_extra_endpoints": {
       "type": "array",
       "title": "Additional endpoints",
-      "description": "Extra endpoints to probe in addition to declared assignments and discovered listeners. Each entry must address a host in the run target set.",
+      "description": "Approve extra endpoint tuples in addition to configured assignments. Each entry must address a host in the run target set; reported listeners do not add further probe authority.",
       "default": [],
       "maxItems": 500,
       "items": {
@@ -78,7 +78,7 @@
           },
           "path": {
             "type": "string",
-            "pattern": "^/",
+            "pattern": "^/[^\\s?#]*$",
             "maxLength": 255,
             "default": "/metrics"
           }
@@ -99,7 +99,7 @@
     "piping_discovery_probe_timeout_ms": {
       "type": "integer",
       "title": "Probe timeout",
-      "description": "Connect and response timeout for one endpoint probe in milliseconds.",
+      "description": "Total DNS, connection, response-header and body deadline for one endpoint probe in milliseconds.",
       "default": 3000,
       "minimum": 100,
       "maximum": 30000

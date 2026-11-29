@@ -10,6 +10,7 @@
 - name: Collect exporter discovery evidence
   hosts: all
   gather_facts: false
+  no_log: true
   vars:
     piping_api_url: "{{ lookup('ansible.builtin.env', 'PIPING_API_URL') | trim | regex_replace('/+$', '') }}"
     piping_run_tokens_file: "{{ lookup('ansible.builtin.env', 'PIPING_RUN_TOKENS_FILE') | trim }}"
@@ -341,6 +342,7 @@
       delegate_to: localhost
 
     - name: Report the discovery evidence summary
+      no_log: false
       ansible.builtin.debug:
         msg:
           target: "{{ inventory_hostname }}"

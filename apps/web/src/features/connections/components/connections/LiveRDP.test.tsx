@@ -25,7 +25,7 @@ describe("RDP pane input and geometry", () => {
   afterEach(() => { globalThis.ResizeObserver = originalResizeObserver; });
 
   it("resizes an unfocused visible client and relinquishes keyboard focus without disposing it", () => {
-    const props = { websocketUrl: "/api/v1/ws/rdp/session-1", token: "fixture", isActive: true };
+    const props = { websocketUrl: "/api/v1/ws/rdp/session-1", isActive: true };
     const { rerender } = render(<LiveRDP {...props} />);
     const viewer = screen.getByTestId("live-rdp");
     viewer.focus();
@@ -41,7 +41,7 @@ describe("RDP pane input and geometry", () => {
   });
 
   it("focuses and resizes on request without reattaching", () => {
-    const props = { websocketUrl: "/api/v1/ws/rdp/session-1", token: "fixture", isActive: true };
+    const props = { websocketUrl: "/api/v1/ws/rdp/session-1", isActive: true };
     const { rerender } = render(<LiveRDP {...props} />);
     const viewer = screen.getByTestId("live-rdp");
     vi.spyOn(viewer, "getBoundingClientRect").mockReturnValue({
@@ -64,7 +64,7 @@ describe("RDP pane input and geometry", () => {
       setDisplayScale: mocks.scale,
       getDisplaySize: () => ({ width: 1000, height: 500 }),
     });
-    const props = { websocketUrl: "/api/v1/ws/vnc/session-1", token: "fixture", isActive: true };
+    const props = { websocketUrl: "/api/v1/ws/vnc/session-1", isActive: true };
     const { rerender } = render(<LiveRDP {...props} />);
     const viewer = screen.getByTestId("live-rdp");
     vi.spyOn(viewer, "getBoundingClientRect").mockReturnValue({
@@ -79,7 +79,7 @@ describe("RDP pane input and geometry", () => {
   });
 
   it("caps the requested remote resolution for the data-saver preset", () => {
-    const props = { websocketUrl: "/api/v1/ws/vnc/session-1", token: "fixture", isActive: true };
+    const props = { websocketUrl: "/api/v1/ws/vnc/session-1", isActive: true };
     render(<LiveRDP {...props} maxResolution={{ width: 1280, height: 720 }} />);
     const viewer = screen.getByTestId("live-rdp");
     vi.spyOn(viewer, "getBoundingClientRect").mockReturnValue({
@@ -92,7 +92,7 @@ describe("RDP pane input and geometry", () => {
 
   it("ignores malicious adapter callbacks in read-only mode", () => {
     const clipboard = vi.fn(); const filesystem = vi.fn(); const text = vi.fn();
-    const { unmount } = render(<LiveRDP websocketUrl="/api/v1/ws/observe/session-1" token="" isActive readOnly onClipboardControllerChange={clipboard} onFilesystem={filesystem} onRemoteClipboardText={text} />);
+    const { unmount } = render(<LiveRDP websocketUrl="/api/v1/ws/observe/session-1" isActive readOnly onClipboardControllerChange={clipboard} onFilesystem={filesystem} onRemoteClipboardText={text} />);
     const options = mocks.attach.mock.calls[0]![0];
     options.onClipboardControllerChange({ sendText: vi.fn() });
     options.onFilesystem({});

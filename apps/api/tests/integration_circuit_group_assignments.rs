@@ -248,7 +248,7 @@ async fn exercise(url: &str) -> TestResult {
     .run(&pool)
     .await?;
     let graph = graph(&pool).await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(13))?;
     settings.security.allow_weak_dev_secrets = true;
@@ -527,15 +527,22 @@ async fn scoped_denials(
             StatusCode::OK,
         )
         .await?;
-        call(
-            app,
-            Some(cookie),
-            "GET",
-            COLLECTION,
-            None,
-            StatusCode::FORBIDDEN,
-        )
-        .await?;
+        // A resource-scoped read grant filters the collection instead of vetoing
+        // it: the caller sees exactly the granted assignment and no sibling row.
+        // The detail read above and every write refusal below keep their own
+        // assertions.
+        let collection = call(app, Some(cookie), "GET", COLLECTION, None, StatusCode::OK).await?;
+        assert_eq!(
+            collection["total"], 1,
+            "the object-scoped grant lists exactly its own assignment: {collection}"
+        );
+        let listed = collection["items"].as_array().ok_or("collection items")?;
+        assert_eq!(listed.len(), 1, "no sibling assignment row: {collection}");
+        assert_eq!(
+            listed[0]["id"],
+            json!(id),
+            "the listed row is the granted id: {collection}"
+        );
         call(
             app,
             Some(cookie),
@@ -579,7 +586,7 @@ async fn scoped_denials(
     let bearer = token["token_value"].as_str().ok_or("token")?;
     for (method, uri, payload, expected) in [
         ("GET", path.to_string(), None, StatusCode::OK),
-        ("GET", COLLECTION.to_string(), None, StatusCode::FORBIDDEN),
+        ("GET", COLLECTION.to_string(), None, StatusCode::OK),
         (
             "POST",
             COLLECTION.to_string(),
@@ -606,6 +613,23 @@ async fn scoped_denials(
                 .await?;
         assert_eq!(status, expected, "PAT {method} {uri}");
     }
+    // The token's read scope is a per-row ceiling, so the collection read it
+    // authorizes is the same single granted row: not a broader list, and not a
+    // collection veto. Write actions keep their read-only scope refusal above.
+    let (status, body) =
+        common::request_with_auth(app, "GET", COLLECTION, None, None, Some(bearer)).await?;
+    assert_eq!(status, StatusCode::OK, "the scoped token lists its own row");
+    let page: Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        page["total"], 1,
+        "the token ceiling admits exactly one row: {page}"
+    );
+    assert_eq!(
+        page["items"].as_array().map(Vec::len),
+        Some(1),
+        "the token sees no sibling assignment: {page}"
+    );
+    assert_eq!(page["items"][0]["id"], json!(id));
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@/test/pageChrome";
 import "@/shared/i18n";
@@ -31,7 +32,7 @@ const definition: CustomFieldDefinition = {
   validation_maximum: null, validation_regex: "", validation_schema: null,
   choice_set_id: null, related_object_type_id: null, related_object_filter: null,
   ui_visible: "always", ui_editable: "yes", is_cloneable: true, search_weight: 0,
-  filter_logic: "loose", object_types: [],
+  filter_logic: "loose", object_types: [], applicability: {},
   created_at: "2026-07-06T00:00:00Z", updated_at: "2026-07-06T00:00:00Z",
 };
 
@@ -66,9 +67,9 @@ describe("CustomFields save lifetime", () => {
     const retry = deferred();
     mutation.mockReturnValueOnce(first.promise).mockReturnValueOnce(retry.promise);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-    render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{
-      roles: [], isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true,
-    }}><CustomFields /></PermissionsContext.Provider></QueryClientProvider>);
+    render(<MemoryRouter><QueryClientProvider client={client}><PermissionsContext.Provider value={{
+      roles: [], userId: null, scopeKey: "test:allow", isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true,
+    }}><CustomFields /></PermissionsContext.Provider></QueryClientProvider></MemoryRouter>);
     await screen.findByText(definition.label);
     if (!isDefinition) {
       fireEvent.mouseDown(screen.getByRole("tab", { name: /choice sets/i }), { button: 0, ctrlKey: false });

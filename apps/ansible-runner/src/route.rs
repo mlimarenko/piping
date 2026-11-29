@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 pub(crate) struct RenderedRoute {
@@ -71,190 +71,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate(payload: &Value) -> Result<()> {
-    validate_for(payload, TargetMode::Endpoint)
-}
-
-pub(crate) fn validate_native_defaults(payload: &Value) -> Result<()> {
-    validate_for(payload, TargetMode::NativeDefaults)
-}
+pub(crate) use piping_contracts::ansible_connection::{
+    connection_type, validate, validate_native_defaults,
+};
 
 fn validate_for(payload: &Value, mode: TargetMode) -> Result<()> {
-    ensure!(payload.is_object(), "invalid resolved route");
-    match connection_type(payload)? {
-        "ssh" => validate_ssh(payload, mode),
-        "winrm" | "psrp" => {
-            ensure!(
-                mode == TargetMode::Endpoint,
-                "native inventory defaults support SSH only"
-            );
-            validate_windows(payload)
-        }
-        other => bail!("unsupported resolved transport '{other}'"),
-    }
-}
-
-/// The transport carried by a resolved connection payload. A missing value is
-/// the historical SSH payload; every other value must be explicit.
-fn connection_type(payload: &Value) -> Result<&str> {
-    match payload.get("connection_type") {
-        None => Ok("ssh"),
-        Some(Value::String(value)) if matches!(value.as_str(), "ssh" | "winrm" | "psrp") => {
-            Ok(value.as_str())
-        }
-        Some(_) => bail!("unsupported resolved transport"),
-    }
-}
-
-fn validate_windows(payload: &Value) -> Result<()> {
-    let host = field(payload, "host")?;
-    ensure!(
-        !host.starts_with('-')
-            && host
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b".:-_".contains(&c)),
-        "invalid resolved Windows host"
-    );
-    port(payload)?;
-    ensure!(
-        payload.get("jump").is_none_or(|value| value
-            .as_array()
-            .is_some_and(Vec::is_empty)),
-        "WinRM and PSRP do not support SSH jump routes"
-    );
-    let credentials = payload
-        .get("credentials")
-        .context("missing Windows credentials")?;
-    let user = field(credentials, "username")?;
-    ensure!(
-        user.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-@\\".contains(&c))
-            && !user.starts_with('-'),
-        "invalid Windows username"
-    );
-    ensure!(
-        credentials
-            .get("password")
-            .and_then(Value::as_str)
-            .is_some_and(|password| !password.is_empty()),
-        "Windows transport requires a password credential"
-    );
-    ensure!(
-        credentials.get("private_key").is_none_or(Value::is_null),
-        "Windows transport does not accept an SSH private key"
-    );
-    if let Some(options) = payload.get("options") {
-        let options = options.as_object().context("invalid Windows options")?;
-        ensure!(
-            options
-                .keys()
-                .all(|key| matches!(key.as_str(), "scheme" | "transport" | "ca_cert")),
-            "unsupported Windows connection option"
-        );
-        if let Some(scheme) = options.get("scheme").and_then(Value::as_str) {
-            ensure!(
-                matches!(scheme, "http" | "https"),
-                "invalid Windows connection scheme"
-            );
-            if scheme == "http" {
-                ensure!(
-                    port(payload)? == 5985,
-                    "cleartext WinRM requires port 5985"
-                );
-            }
-        }
-        if let Some(transport) = options.get("transport").and_then(Value::as_str) {
-            ensure!(
-                matches!(transport, "basic" | "ntlm"),
-                "unsupported Windows authentication transport"
-            );
-        }
-        if options.get("ca_cert").is_some() {
-            ensure!(
-                options.get("scheme").and_then(Value::as_str) != Some("http"),
-                "a CA certificate requires an https Windows endpoint"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
-    ensure!(
-        payload.get("jump").is_none_or(|value| value.is_array()),
-        "invalid resolved jump route"
-    );
-    let hops = payload
-        .get("jump")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    ensure!(hops.len() <= 8, "too many resolved SSH hops");
-    for (index, endpoint) in hops.iter().chain(std::iter::once(payload)).enumerate() {
-        // A native record delegates defaults, never the inventory's endpoint.
-        if index < hops.len() || mode == TargetMode::Endpoint {
-            let host = field(endpoint, "host")?;
-            ensure!(
-                !host.starts_with('-')
-                    && host
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b".:-_".contains(&c)),
-                "invalid resolved SSH host"
-            );
-            port(endpoint)?;
-        }
-        let credentials = endpoint
-            .get("credentials")
-            .context("missing SSH credentials")?;
-        let user = field(credentials, "username")?;
-        ensure!(
-            user.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-@".contains(&c))
-                && !user.starts_with('-'),
-            "invalid SSH username"
-        );
-        ensure!(
-            credentials
-                .get("private_key")
-                .and_then(Value::as_str)
-                .is_some_and(|key| !key.is_empty()),
-            "SSH route requires a private key"
-        );
-        for name in ["password", "passphrase", "private_key_passphrase"] {
-            ensure!(
-                credentials
-                    .get(name)
-                    .is_none_or(|value| value.is_null() || value.as_str() == Some("")),
-                "interactive/password SSH authentication is unsupported"
-            );
-        }
-    }
-    for hop in hops {
-        ensure!(
-            hop.get("jump")
-                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)),
-            "nested jump routes are unsupported"
-        );
-    }
-    ensure!(
-        payload
-            .get("known_hosts_lines")
-            .and_then(Value::as_array)
-            .is_some_and(|lines| !lines.is_empty()
-                && lines.iter().all(|line| line
-                    .as_str()
-                    .is_some_and(|line| !line.is_empty() && !line.contains(['\n', '\r', '\0'])))),
-        "stored SSH host pins are required"
-    );
-    if let Some(shell) = payload
-        .get("options")
-        .and_then(|options| options.get("shell"))
-        .and_then(Value::as_str)
-    {
-        ensure!(
-            matches!(shell, "sh" | "powershell" | "cmd"),
-            "SSH shell must be sh, powershell or cmd"
-        );
+    match mode {
+        TargetMode::Endpoint => validate(payload)?,
+        TargetMode::NativeDefaults => validate_native_defaults(payload)?,
     }
     Ok(())
 }
@@ -315,12 +139,12 @@ fn render_windows(
         .as_str()
         .context("missing Windows password")?;
     let mut host_vars = serde_json::Map::new();
-    host_vars.insert("ansible_host".into(), Value::String(field(payload, "host")?.into()));
-    host_vars.insert("ansible_connection".into(), Value::String(transport.into()));
     host_vars.insert(
-        "ansible_port".into(),
-        Value::Number(port(payload)?.into()),
+        "ansible_host".into(),
+        Value::String(field(payload, "host")?.into()),
     );
+    host_vars.insert("ansible_connection".into(), Value::String(transport.into()));
+    host_vars.insert("ansible_port".into(), Value::Number(port(payload)?.into()));
     host_vars.insert(
         "ansible_user".into(),
         Value::String(field(credentials, "username")?.into()),
@@ -339,9 +163,15 @@ fn render_windows(
         // Each connection plugin owns its own trust variable names: WinRM reads
         // `ansible_winrm_*`, PSRP reads `ansible_psrp_*`.
         let (validation_var, trust_var) = if transport == "psrp" {
-            ("ansible_psrp_cert_validation", "ansible_psrp_cert_trust_path")
+            (
+                "ansible_psrp_cert_validation",
+                "ansible_psrp_cert_trust_path",
+            )
         } else {
-            ("ansible_winrm_server_cert_validation", "ansible_winrm_ca_trust_path")
+            (
+                "ansible_winrm_server_cert_validation",
+                "ansible_winrm_ca_trust_path",
+            )
         };
         host_vars.insert(validation_var.into(), Value::String("validate".into()));
         if let Some(ca) = options
@@ -409,6 +239,15 @@ fn materialize(
     let mut previous: Option<String> = None;
     let mut target_key_file = String::new();
     for (index, endpoint) in hops.iter().chain(std::iter::once(payload)).enumerate() {
+        let timeout_source = if endpoint.get("timeout").is_some() {
+            endpoint
+        } else {
+            payload
+        };
+        let connect_timeout =
+            piping_contracts::connection_timeout::extract_connect_timeout_seconds(timeout_source)
+                .map_err(anyhow::Error::msg)?
+                .ceil() as u64;
         let native_target = mode == TargetMode::NativeDefaults && index == hops.len();
         let alias = format!("piping-{name}-{index}");
         let key_name = if native_target {
@@ -423,18 +262,73 @@ fn materialize(
         write(&controller.join(&key_name), key.as_bytes())?;
         secrets.push(key.as_bytes().to_vec());
         target_key_file = format!("/job/controller/{key_name}");
+        let openssh_opts = endpoint
+            .get("options")
+            .map(piping_contracts::ssh_options::validate_ssh_options_value)
+            .transpose()?
+            .unwrap_or_default()
+            .openssh;
+        let batch_mode = openssh_opts
+            .get("BatchMode")
+            .map(String::as_str)
+            .unwrap_or("yes");
+        let pref_auth = openssh_opts
+            .get("PreferredAuthentications")
+            .map(String::as_str)
+            .unwrap_or("publickey");
+        let pwd_auth = openssh_opts
+            .get("PasswordAuthentication")
+            .map(String::as_str)
+            .unwrap_or("no");
+        let strict_host_key = openssh_opts
+            .get("StrictHostKeyChecking")
+            .map(String::as_str)
+            .unwrap_or("yes");
+        let update_host_keys = openssh_opts
+            .get("UpdateHostKeys")
+            .map(String::as_str)
+            .unwrap_or("no");
+
         if native_target {
             config.push_str(&format!("Host * !piping-{name}-*\n"));
         } else {
             config.push_str(&format!(
-                "Host {alias}\n  HostName {}\n  Port {}\n  IdentityFile {target_key_file}\n  IdentitiesOnly yes\n  IdentityAgent none\n  BatchMode yes\n  PreferredAuthentications publickey\n  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n",
+                "Host {alias}\n  HostName {}\n  Port {}\n  IdentityFile {target_key_file}\n  IdentitiesOnly yes\n  IdentityAgent none\n",
                 quote(field(endpoint, "host")?), port(endpoint)?
             ));
         }
+        if index < hops.len() {
+            for (keyword, value) in piping_contracts::ssh_options::JUMP_AUTHENTICATION_OPTIONS {
+                config.push_str(&format!("  {keyword} {value}\n"));
+            }
+        } else if !native_target {
+            config.push_str(&format!(
+                "  BatchMode {batch_mode}\n  PreferredAuthentications {pref_auth}\n  PasswordAuthentication {pwd_auth}\n  KbdInteractiveAuthentication no\n",
+            ));
+        }
         config.push_str(&format!(
-            "  User {}\n  UserKnownHostsFile /job/controller/{pins_name}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  VerifyHostKeyDNS no\n  KnownHostsCommand none\n  ForwardAgent no\n  PermitLocalCommand no\n  ConnectTimeout 30\n",
+            "  User {}\n  UserKnownHostsFile /job/controller/{pins_name}\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking {strict_host_key}\n  UpdateHostKeys {update_host_keys}\n  VerifyHostKeyDNS no\n  KnownHostsCommand none\n  ForwardAgent no\n  PermitLocalCommand no\n  ConnectTimeout {connect_timeout}\n",
             quote(field(credentials, "username")?)
         ));
+        for (k, v) in &openssh_opts {
+            if index < hops.len()
+                && piping_contracts::ssh_options::JUMP_AUTHENTICATION_OPTIONS
+                    .iter()
+                    .any(|(managed, _)| k.as_str() == *managed)
+            {
+                continue;
+            }
+            if !matches!(
+                k.as_str(),
+                "BatchMode"
+                    | "PreferredAuthentications"
+                    | "PasswordAuthentication"
+                    | "StrictHostKeyChecking"
+                    | "UpdateHostKeys"
+            ) {
+                config.push_str(&format!("  {k} {v}\n"));
+            }
+        }
         if let Some(previous) = &previous {
             config.push_str(&format!("  ProxyJump {previous}\n"));
         }
@@ -475,13 +369,21 @@ mod tests {
         assert_eq!(route.host_vars["ansible_connection"], json!("winrm"));
         assert_eq!(route.host_vars["ansible_port"], json!(5986));
         assert_eq!(route.host_vars["ansible_user"], json!("svc"));
-        assert_eq!(route.host_vars["ansible_password"], json!("synthetic-secret"));
+        assert_eq!(
+            route.host_vars["ansible_password"],
+            json!("synthetic-secret")
+        );
         assert_eq!(route.host_vars["ansible_winrm_transport"], json!("ntlm"));
         assert_eq!(
             route.host_vars["ansible_winrm_server_cert_validation"],
             json!("validate")
         );
-        assert!(route.secrets.iter().any(|value| value == b"synthetic-secret"));
+        assert!(
+            route
+                .secrets
+                .iter()
+                .any(|value| value == b"synthetic-secret")
+        );
 
         let mut jumped = payload.clone();
         jumped["jump"] = json!([{"host": "bastion.test"}]);
@@ -502,10 +404,12 @@ mod tests {
         });
         let route = render(root.path(), "winssh", &payload)?;
         assert_eq!(route.host_vars["ansible_shell_type"], json!("powershell"));
-        assert!(!route
-            .host_vars
-            .values()
-            .any(|value| value.as_str() == Some("synthetic-key")));
+        assert!(
+            !route
+                .host_vars
+                .values()
+                .any(|value| value.as_str() == Some("synthetic-key"))
+        );
 
         payload["options"] = json!({"shell": "cmd"});
         let cmd_route = render(root.path(), "winssh-cmd", &payload)?;
@@ -593,7 +497,7 @@ mod tests {
     #[test]
     fn native_openssh_resolves_each_hop_alias_and_private_identity() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let payload = json!({"host":"target.test","port":222,"credentials":{"username":"target-user","private_key":"synthetic-target"},"known_hosts_lines":["synthetic-pin"],"jump":[{"host":"first.test","credentials":{"username":"first-user","private_key":"synthetic-first"}},{"host":"second.test","port":2200,"credentials":{"username":"second-user","private_key":"synthetic-second"}}]});
+        let payload = json!({"host":"target.test","port":222,"credentials":{"username":"target-user","private_key":"synthetic-target"},"known_hosts_lines":["[target.test]:222 ssh-ed25519 synthetic-target-pin","first.test ssh-ed25519 synthetic-first-pin","[second.test]:2200 ssh-ed25519 synthetic-second-pin"],"jump":[{"host":"first.test","credentials":{"username":"first-user","private_key":"synthetic-first"}},{"host":"second.test","port":2200,"credentials":{"username":"second-user","private_key":"synthetic-second"}}]});
         let route = render(root.path(), "fixture", &payload)?;
         for (alias, host, previous, key) in [
             ("piping-fixture-0", "first.test", None, "ssh-fixture-0.key"),
@@ -794,6 +698,49 @@ mod tests {
             assert!(render_native_defaults(root.path(), &payload).is_err());
             assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_openssh_renders_custom_options_and_verifies_with_ssh_g() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut payload = native_payload();
+        payload["timeout"] = json!(11);
+        payload["jump"][0]["timeout"] = json!(7);
+        payload["options"] = json!({
+            "openssh": {
+                "ServerAliveInterval": "25",
+                "TCPKeepAlive": "yes",
+                "Compression": "yes",
+                "Ciphers": "chacha20-poly1305@openssh.com"
+            }
+        });
+        payload["jump"][0]["options"] = json!({
+            "openssh": {
+                "ServerAliveInterval": "30",
+                "TCPKeepAlive": "no"
+            }
+        });
+        let _ = render_native_defaults(root.path(), &payload)?;
+        let lines = native_options(root.path(), &["inventory.test"])?;
+        assert!(lines.contains(&"serveraliveinterval 25".into()));
+        assert!(
+            lines
+                .iter()
+                .any(|line| matches!(line.as_str(), "tcpkeepalive yes" | "tcpkeepalive true"))
+        );
+        assert!(lines.contains(&"compression yes".into()));
+        assert!(lines.contains(&"ciphers chacha20-poly1305@openssh.com".into()));
+        assert!(lines.contains(&"connecttimeout 11".into()));
+
+        let hop_lines = native_options(root.path(), &["piping-native-0"])?;
+        assert!(hop_lines.contains(&"serveraliveinterval 30".into()));
+        assert!(
+            hop_lines
+                .iter()
+                .any(|line| matches!(line.as_str(), "tcpkeepalive no" | "tcpkeepalive false"))
+        );
+        assert!(hop_lines.contains(&"connecttimeout 7".into()));
         Ok(())
     }
 

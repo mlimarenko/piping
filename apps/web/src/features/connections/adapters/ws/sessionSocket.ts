@@ -39,7 +39,7 @@ export interface ReconnectOptions {
 }
 
 export interface SessionSocketOptions {
-  /** Absolute `wss://` URL including any query params (e.g. `?token=...`). */
+  /** Absolute `wss://` URL including any query params. */
   url: string;
   /** Sec-WebSocket-Protocol values to negotiate. */
   protocols?: string[];

@@ -5,7 +5,7 @@ import "@/shared/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as ApiModule from "./api";
-import type { MetricHistoryResponse } from "./api";
+import type { MetricHistoryResponse, MonitoringMetricDescriptor } from "./api";
 
 const apiMock = vi.hoisted(() => ({
   getMetricHistory: vi.fn(),
@@ -19,7 +19,7 @@ vi.mock("@/features/observability/api", async () => {
   };
 });
 
-import { HostObservabilityCluster, HoverMetricCard } from "./HostObservabilityHoverCard";
+import { HostObservabilityCluster, HostObservabilityHoverCard, HoverMetricCard } from "./HostObservabilityHoverCard";
 import type { HostLabelEntry, HostLabelMetric } from "./api";
 
 function promValue(raw: string): unknown {
@@ -69,9 +69,12 @@ function Wrapper({ children }: { children: ReactNode }) {
 }
 
 describe("HostObservabilityHoverCard sparkline backfill", () => {
-  it("shows unavailable alert data even when a host has no metrics or alerts", () => {
+  it("shows alert freshness in the popover surface even without metrics or alerts", async () => {
     render(<Wrapper><HostObservabilityCluster entry={{ ...hostEntry([]), alerts_stale: true, alerts_updated_at: null }} /></Wrapper>);
-    expect(screen.getByLabelText(/alert data is unavailable or out of date/i)).toBeInTheDocument();
+    const badge = screen.getByLabelText(/alert data is unavailable or out of date/i);
+    expect(badge).not.toHaveAttribute("title");
+    fireEvent.focus(badge);
+    expect(await screen.findByText(/alert data is unavailable or out of date/i)).toBeInTheDocument();
   });
   beforeEach(() => {
     apiMock.getMetricHistory.mockReset();
@@ -88,10 +91,14 @@ describe("HostObservabilityHoverCard sparkline backfill", () => {
     );
     const trigger = screen.getByRole("group", { name: "Metrics" });
     expect(trigger).toHaveAttribute("tabindex", "0");
+    expect(screen.getByLabelText(/^Load:/)).toBeVisible();
+    expect(trigger.querySelector("[title]")).toBeNull();
+    expect(trigger.querySelector("[data-state]")).toBeNull();
     fireEvent.focus(trigger);
 
     const heading = await screen.findByText("Metrics");
     expect(screen.getByTestId("host-row")).not.toContainElement(heading);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     await waitFor(() => expect(apiMock.getMetricHistory).toHaveBeenCalled());
 
     fireEvent.blur(trigger);
@@ -143,16 +150,18 @@ describe("HostObservabilityHoverCard sparkline backfill", () => {
 
     render(
       <Wrapper>
-        <HoverMetricCard hostId={HOST_ID} metric={labelMetric()} stale={false} />
+        <HoverMetricCard hostId={HOST_ID} metric={labelMetric({
+          metric_query_id: "metric-load", source_type: "zabbix", query_type: "zabbix_item_key",
+        })} stale={false} />
       </Wrapper>,
     );
 
-    // The hook must call the history endpoint with the host_id and query
-    // from the cached label metric.
     await waitFor(() => expect(apiMock.getMetricHistory).toHaveBeenCalled());
-    const [targetId, query] = apiMock.getMetricHistory.mock.calls[0] as [string, string];
+    const [targetId, descriptor] = apiMock.getMetricHistory.mock.calls[0] as [string, MonitoringMetricDescriptor];
     expect(targetId).toBe(HOST_ID);
-    expect(query).toBe("node_load1");
+    expect(descriptor).toMatchObject({
+      query: "node_load1", metric_query_id: "metric-load", source_type: "zabbix", query_type: "zabbix_item_key",
+    });
 
     // The mini trend strip mounts beneath the value pill — even for a `stat`
     // widget type that has no built-in sparkline body. The label is the
@@ -197,5 +206,43 @@ describe("HostObservabilityHoverCard sparkline backfill", () => {
 
     await waitFor(() => expect(apiMock.getMetricHistory).toHaveBeenCalled());
     expect(screen.queryByTestId("metric-mini-trend")).not.toBeInTheDocument();
+  });
+});
+
+describe("HostObservabilityHoverCard ownership", () => {
+  it("releases hover ownership when the card loses its renderable detail", async () => {
+    apiMock.getMetricHistory.mockResolvedValue(historyResponse([]));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const card = (metric: string | null, query: string) => (
+      <HostObservabilityHoverCard
+        entry={metric ? hostEntry([labelMetric({ label: metric, query })]) : hostEntry([])}
+      >
+        <span>{query}</span>
+      </HostObservabilityHoverCard>
+    );
+    const view = (first: string | null) => (
+      <QueryClientProvider client={client}>
+        {card(first, "a")}
+        {card("B", "b")}
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(view("A"));
+    const [first] = screen.getAllByRole("group", { name: "Metrics" });
+    fireEvent.pointerEnter(first!, { pointerType: "mouse", clientX: 10, clientY: 10 });
+    await waitFor(() =>
+      expect(document.querySelector('[data-slot="hover-card-content"]')?.textContent).toContain("A"),
+    );
+
+    rerender(view(null));
+    await waitFor(() =>
+      expect(document.querySelector('[data-slot="hover-card-content"]')).toBeNull(),
+    );
+
+    const [second] = screen.getAllByRole("group", { name: "Metrics" });
+    fireEvent.pointerEnter(second!, { pointerType: "mouse", clientX: 10, clientY: 10 });
+    await waitFor(() =>
+      expect(document.querySelector('[data-slot="hover-card-content"]')?.textContent).toContain("B"),
+    );
   });
 });

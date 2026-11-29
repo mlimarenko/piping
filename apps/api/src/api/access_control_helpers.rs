@@ -2,15 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use redis::aio::ConnectionManager;
+use uuid::Uuid;
 
+use crate::api::connection_authz_attributes::connection_target_authz_attributes_for;
 use crate::app::device_ssh_exec::ProxyDeviceSshExec;
 use crate::app::{AppRepositories, AppState};
-use crate::contexts::access_control::application::{AccessControlService, PolicyEvaluationService};
-use crate::contexts::access_control::infrastructure::persistence::{
-    SqlxPolicyRepository, SqlxRoleRepository, SqlxUserRepository,
-};
 use crate::contexts::device_management::application::{
-    DeviceDriverRegistry, DeviceManagementService,
+    DeviceDriverRegistry, DeviceManagementService, DeviceResolveError,
+    DeviceStoredCredentialAuthority,
 };
 use crate::contexts::device_management::infrastructure::media_budget::MediaBudget;
 use crate::contexts::device_management::infrastructure::remux::{FfmpegRemux, RemuxTimeouts};
@@ -21,6 +20,14 @@ use crate::contexts::device_management::infrastructure::rtsp_clip::FfmpegRtspCli
 use crate::contexts::device_management::infrastructure::rtsp_live::{FfmpegRtspLive, LiveTimeouts};
 use crate::contexts::device_management::infrastructure::rtsp_still::FfmpegRtspStill;
 use crate::contexts::device_management::infrastructure::transport::DirectTcpTransport;
+use piping_inventory_domain::access_control::application::{
+    AccessControlService, PolicyEvaluationService,
+};
+use piping_inventory_domain::access_control::domain::{Action, PolicyDecision, ResourceType};
+use piping_inventory_domain::access_control::infrastructure::persistence::{
+    SqlxPolicyRepository, SqlxRoleRepository, SqlxUserRepository,
+};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// TCP connect timeout when a device driver dials a device's management port.
 /// Matches the conservative 5s ceiling used across the proxy connect paths.
@@ -312,14 +319,84 @@ pub fn build_policy_evaluation_service(
 /// same shape as [`build_policy_evaluation_service`]. The direct TCP transport
 /// is correct for the embedded-proxy / dev path; production proxy-node routing
 /// lands with its own transport in a later phase.
+///
+/// Request-scoped stored-credential authority for device management.
+///
+/// Canonical policy evaluation, not a flag: `Secret` OR `DelegateCredentials` on
+/// `connection_target:{target_id}` for the authenticated request actor, with the
+/// target's resolved inventory facets (the canonical owner,
+/// `resolve_connection_target_authorization_facets`, including `status`). The
+/// operation itself (`CCTV_*` / `DeviceUsers`) is gated by the outer route and is
+/// deliberately not re-required here.
+struct RequestScopedStoredCredentialAuthority {
+    state: AppState,
+    request_context: RequestContext,
+}
+
+#[async_trait::async_trait]
+impl DeviceStoredCredentialAuthority for RequestScopedStoredCredentialAuthority {
+    async fn authorize_stored_credentials(
+        &self,
+        target_id: Uuid,
+    ) -> Result<(), DeviceResolveError> {
+        // No authenticated actor is a denial, never an anonymous export.
+        if self.request_context.user_id.is_none() {
+            return Err(DeviceResolveError::Denied(target_id));
+        }
+        let attributes = connection_target_authz_attributes_for(&self.state, target_id, None)
+            .await
+            .map_err(|error| DeviceResolveError::Internal(error.to_string()))?;
+        let resource_id = format!("connection_target:{target_id}");
+        for action in [Action::Secret, Action::DelegateCredentials] {
+            let decision = self
+                .state
+                .services
+                .access_control
+                .check_access_with_attributes(
+                    &self.request_context,
+                    action,
+                    ResourceType::ConnectionTarget,
+                    Some(resource_id.as_str()),
+                    Some(attributes.clone()),
+                )
+                .await
+                .map_err(|error| DeviceResolveError::Internal(error.to_string()))?;
+            if decision == PolicyDecision::Allow {
+                return Ok(());
+            }
+        }
+        Err(DeviceResolveError::Denied(target_id))
+    }
+}
+
 #[must_use]
-pub fn build_device_management_service(state: &AppState) -> DeviceManagementService {
+pub fn build_device_management_service(
+    state: &AppState,
+    request_context: Option<&RequestContext>,
+) -> DeviceManagementService {
     let transport = Arc::new(DirectTcpTransport::new(DEVICE_MANAGEMENT_CONNECT_TIMEOUT));
+    let operator_context = request_context.cloned();
+    // Stored device credentials (typed cctv profile and target-scope fallback
+    // alike) are exported only under this request's explicit target authority:
+    // Secret OR DelegateCredentials on the concrete target, evaluated with its
+    // resolved inventory attributes. The outer CCTV/DeviceUsers route gate
+    // remains the operation gate and is not re-required here.
+    let stored_credential_authority: Option<Arc<dyn DeviceStoredCredentialAuthority>> =
+        operator_context.as_ref().map(|context| {
+            Arc::new(RequestScopedStoredCredentialAuthority {
+                state: state.clone(),
+                request_context: context.clone(),
+            }) as Arc<dyn DeviceStoredCredentialAuthority>
+        });
     // The Linux family runs account commands through the embedded proxy: launch
-    // material is resolved per target by the shared connection service.
-    let registry = DeviceDriverRegistry::new(transport).with_ssh_exec(Arc::new(
-        ProxyDeviceSshExec::new(state.services.connection.clone()),
-    ));
+    // material is resolved per target by the shared connection service, on
+    // behalf of the authenticated operator carried by `request_context`.
+    let registry =
+        DeviceDriverRegistry::new(transport).with_ssh_exec(Arc::new(ProxyDeviceSshExec::new(
+            state.services.connection.clone(),
+            state.services.access_control.clone(),
+            operator_context,
+        )));
     let launch_accounts = Arc::new(ConnConfDeviceLaunchAccounts::new(
         Arc::new(state.repositories.connconf_records.clone()),
         Arc::new(state.repositories.connconf_assignments.clone()),
@@ -333,6 +410,7 @@ pub fn build_device_management_service(state: &AppState) -> DeviceManagementServ
         launch_accounts,
         record_bindings: Arc::new(state.repositories.secrets.clone()),
         secret_store: state.services.secret_store.clone(),
+        stored_credential_authority,
     }));
     // Authorization for device-mutating operations is an RBAC decision made at
     // the route layer (`cctv` resource); the service itself carries no gate.

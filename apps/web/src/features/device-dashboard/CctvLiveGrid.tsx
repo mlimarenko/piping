@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
+import { Hint } from "@/shared/ui-shared/Hint";
 import DeviceLiveView from "@/features/connections/components/connections/DeviceLiveView";
 import DeviceSnapshotView from "@/features/connections/components/connections/DeviceSnapshotView";
 import type { DeviceChannel } from "./api";
@@ -96,13 +97,12 @@ function CctvLiveGrid({
             {!selectedChannel ? (
               <div className="relative aspect-video rounded-md bg-muted">{picker}</div>
             ) : <>
-            <button
+            <Hint content={t("connections.video.gridFocusHint", "Open this channel full-size")}><button
               type="button"
               className="absolute inset-0 z-0 cursor-zoom-in"
-              title={t("connections.video.gridFocusHint", "Open this channel full-size")}
               aria-label={`${t("connections.video.gridFocusHint", "Open this channel full-size")}: ${label}`}
               onClick={() => onFocusChannel(channel)}
-            />
+            /></Hint>
             {source === "stream" ? (
               <DeviceLiveView
                 // Remounts when THIS cell's channel changes (the per-cell

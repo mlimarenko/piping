@@ -9,7 +9,7 @@ use serde_json::{Number, Value};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
 
 use super::metrics::{
     ConnectionMetricsState, mark_connection_metrics_connecting, mark_connection_metrics_error,
@@ -382,7 +382,7 @@ mod tests {
         let credential = provider.get().expect("credential");
         let state = Arc::new(
             ProxyState::new_with_provider(
-                &crate::config::ProxyConfig::default(),
+                &piping_inventory_domain::config::ProxyConfig::default(),
                 Arc::new(provider),
             )
             .expect("proxy state"),

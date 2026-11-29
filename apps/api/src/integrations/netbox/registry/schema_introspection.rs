@@ -1,6 +1,436 @@
 use super::*;
+use piping_inventory_domain::shared::json_schema::{
+    MAX_SCHEMA_BYTES, MAX_SCHEMA_DEPTH, compile_offline_schema,
+};
+
+const LOCAL_SCHEMA_PREFIX: &str = "#/components/schemas/";
+const SAMPLE_ENVELOPE_NODE_LIMIT: usize = 256;
+
+struct SampleListShape<'a> {
+    envelope: &'a Map<String, Value>,
+    members: [(&'static str, SampleResponseSchema<'a>); 4],
+    items: &'a Value,
+}
+
+#[derive(Clone, Copy)]
+struct SampleResponseSchema<'a> {
+    node: &'a Map<String, Value>,
+    nullable: bool,
+    write_only: bool,
+}
+
+struct EnvelopeProofBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+// Child declarations are proved separately. Keep only assertions on this
+// value, and never pass the upstream schema or its references to the compiler.
+fn sample_assertions(
+    registry: &NetboxResourceRegistry,
+    schema: &Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let kind = schema.get("type")?.as_str()?;
+    let scalar = matches!(kind, "string" | "integer" | "number" | "boolean");
+    let number = matches!(kind, "integer" | "number");
+    let mut assertions = Map::new();
+    for (keyword, value) in schema {
+        match keyword.as_str() {
+            "type" | "nullable" | "readOnly" | "writeOnly" | "title" | "description"
+            | "summary" | "example" | "examples" | "default" | "deprecated" | "externalDocs"
+            | "xml" => continue,
+            // OpenAPI formats are annotations here; the JSON type is checked separately.
+            "format" if value.is_string() => continue,
+            "properties" if kind == "object" && value.is_object() => continue,
+            "items" if kind == "array" && value.is_object() => continue,
+            "additionalProperties" if kind == "object" => {
+                if value.as_bool() == Some(false) {
+                    let declared = schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(Map::keys)
+                        .map(|name| (name.clone(), Value::Bool(true)))
+                        .collect();
+                    assertions.insert("properties".into(), Value::Object(declared));
+                } else if value.as_bool() == Some(true)
+                    || value.as_object().is_some_and(Map::is_empty)
+                {
+                    continue;
+                } else {
+                    return None;
+                }
+            }
+            "enum" if scalar && value.as_array()?.iter().all(is_schema_scalar) => {}
+            "const" if scalar && is_schema_scalar(value) => {}
+            "minLength" | "maxLength" if kind == "string" && value.as_u64().is_some() => {}
+            "pattern" if kind == "string" && value.as_str()?.len() <= 1024 => {}
+            "minimum" | "maximum" | "multipleOf" if number && value.is_number() => {}
+            "exclusiveMinimum" | "exclusiveMaximum" if number => {
+                // OpenAPI 3.0 uses a boolean modifier; JSON Schema takes the bound itself.
+                if let Some(exclusive) = value.as_bool() {
+                    let bound = if keyword == "exclusiveMinimum" {
+                        "minimum"
+                    } else {
+                        "maximum"
+                    };
+                    let bound = schema.get(bound)?.as_number()?;
+                    if exclusive {
+                        assertions.insert(keyword.clone(), Value::Number(bound.clone()));
+                    }
+                    continue;
+                }
+                if !value.is_number() {
+                    return None;
+                }
+            }
+            "minItems" | "maxItems" if kind == "array" && value.as_u64().is_some() => {}
+            "uniqueItems" if kind == "array" && value.is_boolean() => {}
+            "required" if kind == "object" => {
+                // In an OpenAPI response, only proven write-only properties
+                // leave the required set. Unknown declarations remain required.
+                let properties = schema.get("properties").and_then(Value::as_object);
+                let mut seen = HashSet::new();
+                let mut required = Vec::new();
+                for name in value.as_array()? {
+                    let key = name.as_str()?;
+                    if !seen.insert(key) {
+                        return None;
+                    }
+                    let declaration = properties
+                        .and_then(|properties| properties.get(key))
+                        .and_then(|schema| registry.sample_response_schema(schema));
+                    if !declaration.is_some_and(|schema| schema.write_only) {
+                        required.push(name.clone());
+                    }
+                }
+                if !required.is_empty() {
+                    assertions.insert(keyword.clone(), Value::Array(required));
+                }
+                continue;
+            }
+            "minProperties" | "maxProperties" if kind == "object" && value.as_u64().is_some() => {}
+            key if key.starts_with("x-") => continue,
+            _ => return None,
+        }
+        assertions.insert(keyword.clone(), value.clone());
+    }
+    Some(assertions)
+}
+
+fn is_schema_scalar(value: &Value) -> bool {
+    !matches!(value, Value::Object(_) | Value::Array(_))
+}
+
+fn take_property_assertions(schema: &mut Map<String, Value>) -> Map<String, Value> {
+    match schema.remove("properties") {
+        Some(Value::Object(properties)) => properties,
+        _ => Map::new(),
+    }
+}
+
+fn compile_sample_assertions(
+    assertions: Map<String, Value>,
+    remaining_bytes: &mut usize,
+) -> Option<Option<jsonschema::Validator>> {
+    if assertions.is_empty() {
+        return Some(None);
+    }
+    let schema = Value::Object(assertions);
+    let size = serde_json::to_vec(&schema).ok()?.len();
+    if size > MAX_SCHEMA_BYTES {
+        return None;
+    }
+    *remaining_bytes = remaining_bytes.checked_sub(size)?;
+    let validator = if sample_has_pattern(&schema) {
+        // This locally built schema has no reference keywords. Use the linear
+        // engine here rather than enabling backtracking for provider patterns.
+        jsonschema::options()
+            .with_pattern_options(
+                jsonschema::PatternOptions::regex()
+                    .size_limit(MAX_SCHEMA_BYTES)
+                    .dfa_size_limit(MAX_SCHEMA_BYTES),
+            )
+            .build(&schema)
+            .ok()?
+    } else {
+        compile_offline_schema(&schema).ok()?
+    };
+    Some(Some(validator))
+}
+
+fn sample_has_pattern(schema: &Value) -> bool {
+    schema.get("pattern").is_some()
+        || schema.get("items").is_some_and(sample_has_pattern)
+        || schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.values().any(sample_has_pattern))
+}
 
 impl NetboxResourceRegistry {
+    /// Resolve a sample value and exclude anything that is not known to be readable.
+    pub(crate) fn sample_read_schema<'a>(
+        &'a self,
+        schema: &'a Value,
+    ) -> Option<(&'a Map<String, Value>, bool)> {
+        let declaration = self.sample_response_schema(schema)?;
+        (!declaration.write_only).then_some((declaration.node, declaration.nullable))
+    }
+
+    fn sample_response_schema<'a>(&'a self, schema: &'a Value) -> Option<SampleResponseSchema<'a>> {
+        let mut current = schema;
+        let mut nullable = None;
+        let mut write_only = None;
+        let mut read_only = false;
+        for _ in 0..32 {
+            let object = current.as_object()?;
+            if [
+                "oneOf",
+                "anyOf",
+                "not",
+                "if",
+                "then",
+                "else",
+                "dependencies",
+                "dependentSchemas",
+                "patternProperties",
+                "prefixItems",
+                "$id",
+                "$dynamicRef",
+                "$recursiveRef",
+            ]
+            .iter()
+            .any(|key| object.contains_key(*key))
+            {
+                return None;
+            }
+            for (key, resolved) in [("nullable", &mut nullable), ("writeOnly", &mut write_only)] {
+                if let Some(value) = object.get(key) {
+                    let flag = value.as_bool()?;
+                    if resolved.is_some_and(|previous| previous != flag) {
+                        return None;
+                    }
+                    *resolved = Some(flag);
+                }
+            }
+            if let Some(flag) = object.get("readOnly") {
+                read_only |= flag.as_bool()?;
+            }
+            if read_only && write_only == Some(true) {
+                return None;
+            }
+            let reference = object.get("$ref");
+            let all_of = object.get("allOf");
+            if reference.is_none() && all_of.is_none() {
+                if !matches!(
+                    object.get("type")?.as_str()?,
+                    "string" | "integer" | "number" | "boolean" | "object" | "array"
+                ) {
+                    return None;
+                }
+                return Some(SampleResponseSchema {
+                    node: object,
+                    nullable: nullable.unwrap_or(false),
+                    write_only: write_only.unwrap_or(false),
+                });
+            }
+            // OpenAPI 3.0 Reference Object siblings cannot prove response access.
+            if reference.is_some() && object.len() != 1 {
+                return None;
+            }
+            // A single-member allOf can carry annotations, not a competing shape.
+            if object.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "$ref"
+                        | "allOf"
+                        | "nullable"
+                        | "readOnly"
+                        | "writeOnly"
+                        | "title"
+                        | "summary"
+                        | "description"
+                        | "deprecated"
+                        | "example"
+                )
+            }) {
+                return None;
+            }
+            current = match (reference, all_of) {
+                (Some(reference), None) => {
+                    let name = reference.as_str()?.strip_prefix(LOCAL_SCHEMA_PREFIX)?;
+                    if name.is_empty() || name.contains(['/', '~']) {
+                        return None;
+                    }
+                    self.schemas()?.get(name)?
+                }
+                (None, Some(composition)) => match composition.as_array()?.as_slice() {
+                    [schema] => schema,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+        }
+        None
+    }
+
+    /// The items schema of the exact collection GET used by the repository.
+    pub(crate) fn sample_list_items_schema(&self, entity: &str) -> Option<&Value> {
+        Some(self.sample_list_shape(entity)?.items)
+    }
+
+    /// Validate the actual envelope before deserializing its optional links.
+    pub(crate) fn sample_list_envelope_guard(
+        &self,
+        entity: &str,
+    ) -> Option<Option<jsonschema::Validator>> {
+        let shape = self.sample_list_shape(entity)?;
+        let mut guard = sample_assertions(self, shape.envelope)?;
+        let mut budget = EnvelopeProofBudget {
+            nodes: SAMPLE_ENVELOPE_NODE_LIMIT,
+            bytes: MAX_SCHEMA_BYTES,
+        };
+        let mut members = take_property_assertions(&mut guard);
+        for (name, schema) in shape.members {
+            // The record projection proves each item; the envelope proves the array.
+            let item_depth = if name == "results" { None } else { Some(1) };
+            let proof = self.sample_envelope_value_schema(schema, item_depth, &mut budget)?;
+            members.insert(name.to_owned(), proof);
+        }
+        let declared = shape.envelope.get("properties")?.as_object()?;
+        for required in guard
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let required = required.as_str()?;
+            if !shape.members.iter().any(|(name, _)| *name == required) {
+                let field = self.sample_response_schema(declared.get(required)?)?;
+                let proof = self.sample_envelope_value_schema(field, Some(1), &mut budget)?;
+                members.insert(required.to_owned(), proof);
+            }
+        }
+        guard.insert("properties".into(), Value::Object(members));
+        let mut remaining_bytes = MAX_SCHEMA_BYTES;
+        compile_sample_assertions(guard, &mut remaining_bytes)
+    }
+
+    // Compile only selected response nodes. This expands local declarations into
+    // a bounded JSON Schema, not into a second runtime validator.
+    fn sample_envelope_value_schema(
+        &self,
+        declaration: SampleResponseSchema<'_>,
+        depth: Option<usize>,
+        budget: &mut EnvelopeProofBudget,
+    ) -> Option<Value> {
+        if declaration.write_only || depth.is_some_and(|depth| depth * 2 + 2 > MAX_SCHEMA_DEPTH) {
+            return None;
+        }
+        budget.nodes = budget.nodes.checked_sub(1)?;
+        let schema = declaration.node;
+        let kind = schema.get("type")?.as_str()?;
+        let mut assertions = sample_assertions(self, schema)?;
+        assertions.insert(
+            "type".into(),
+            if declaration.nullable {
+                Value::Array(vec![
+                    Value::String(kind.into()),
+                    Value::String("null".into()),
+                ])
+            } else {
+                Value::String(kind.into())
+            },
+        );
+        let size = serde_json::to_vec(&assertions).ok()?.len();
+        budget.bytes = budget.bytes.checked_sub(size)?;
+
+        match (kind, depth) {
+            ("array", Some(depth)) => {
+                let item = self.sample_response_schema(schema.get("items")?)?;
+                let item = self.sample_envelope_value_schema(item, Some(depth + 1), budget)?;
+                assertions.insert("items".into(), item);
+            }
+            ("object", Some(depth)) => {
+                let declared = schema.get("properties").and_then(Value::as_object);
+                let missing_declaration = assertions
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name.as_str().and_then(|name| declared?.get(name)).is_none());
+                if missing_declaration {
+                    return None;
+                }
+                let mut properties = take_property_assertions(&mut assertions);
+                for (name, child) in declared.into_iter().flatten() {
+                    let child = self.sample_response_schema(child)?;
+                    if !child.write_only {
+                        let proof =
+                            self.sample_envelope_value_schema(child, Some(depth + 1), budget)?;
+                        properties.insert(name.clone(), proof);
+                    }
+                }
+                if !properties.is_empty() {
+                    assertions.insert("properties".into(), Value::Object(properties));
+                }
+            }
+            _ => {}
+        }
+        Some(Value::Object(assertions))
+    }
+
+    pub(crate) fn sample_value_guard(
+        &self,
+        schema: &Map<String, Value>,
+        remaining_bytes: &mut usize,
+    ) -> Option<Option<jsonschema::Validator>> {
+        compile_sample_assertions(sample_assertions(self, schema)?, remaining_bytes)
+    }
+
+    fn sample_list_shape(&self, entity: &str) -> Option<SampleListShape<'_>> {
+        let (app, collection) = entity.split_once('.')?;
+        if app.is_empty() || collection.is_empty() || collection.contains('.') {
+            return None;
+        }
+        let descriptor = self.get_descriptor(entity)?;
+        let canonical = format!("api/{app}/{collection}/");
+        if descriptor.list_path != canonical || !descriptor.supports_operation("list") {
+            return None;
+        }
+        let path = format!("/{canonical}");
+        let path_item = self.schema.get("paths")?.get(&path)?.as_object()?;
+        let response = path_item.get("get")?.get("responses")?.get("200")?;
+        if path_item.contains_key("$ref") || response.get("$ref").is_some() {
+            return None;
+        }
+        let schema = self.extract_json_schema_from_content(response.get("content"))?;
+        let (envelope, _) = self.sample_read_schema(schema)?;
+        if envelope.get("type")?.as_str()? != "object" {
+            return None;
+        }
+        let properties = envelope.get("properties")?.as_object()?;
+        let member = |name: &str, kind: &str| {
+            let schema = self.sample_response_schema(properties.get(name)?)?;
+            (!schema.write_only
+                && schema.node.get("type")?.as_str()? == kind
+                && (kind != "string" || schema.nullable))
+                .then_some(schema)
+        };
+        let results = member("results", "array")?;
+        Some(SampleListShape {
+            envelope,
+            members: [
+                ("count", member("count", "integer")?),
+                ("next", member("next", "string")?),
+                ("previous", member("previous", "string")?),
+                ("results", results),
+            ],
+            items: results.node.get("items")?,
+        })
+    }
+
     pub(super) fn extract_fields_meta(
         &self,
         resource_key: &str,
@@ -65,10 +495,10 @@ impl NetboxResourceRegistry {
         }
 
         let Some(schema_def) = schema_def else {
-            crate::observability::log_event(
-                crate::observability::LogLevel::Debug,
+            piping_inventory_domain::observability::log_event(
+                piping_inventory_domain::observability::LogLevel::Debug,
                 "integration.netbox.registry.schema_component.missing",
-                crate::observability::EventFields::default()
+                piping_inventory_domain::observability::EventFields::default()
                     .with_operation("netbox.registry.extract_fields_meta")
                     .with_resource("integration_call", "netbox.registry")
                     .with_context("provider", "netbox")
@@ -187,10 +617,10 @@ impl NetboxResourceRegistry {
             }
         }
 
-        crate::observability::log_event(
-            crate::observability::LogLevel::Debug,
+        piping_inventory_domain::observability::log_event(
+            piping_inventory_domain::observability::LogLevel::Debug,
             "integration.netbox.registry.fields_extracted",
-            crate::observability::EventFields::default()
+            piping_inventory_domain::observability::EventFields::default()
                 .with_operation("netbox.registry.extract_fields_meta")
                 .with_resource("integration_call", "netbox.registry")
                 .with_status("ok")
@@ -227,9 +657,12 @@ impl NetboxResourceRegistry {
     }
 
     pub(super) fn schema_ref_to_name(&self, reference: &str) -> Option<String> {
-        const PREFIX: &str = "#/components/schemas/";
-        if reference.starts_with(PREFIX) {
-            return Some(reference.trim_start_matches(PREFIX).to_string());
+        if reference.starts_with(LOCAL_SCHEMA_PREFIX) {
+            return Some(
+                reference
+                    .trim_start_matches(LOCAL_SCHEMA_PREFIX)
+                    .to_string(),
+            );
         }
         if reference.contains("/schemas/") {
             return reference.split('/').next_back().map(ToString::to_string);

@@ -14,11 +14,13 @@ const mocks = vi.hoisted(() => ({
   zoom: 3,
   addLayer: vi.fn(),
   mapOptions: vi.fn(),
+  zoomIn: vi.fn(),
+  zoomOut: vi.fn(),
+  resetNorth: vi.fn(),
 }));
 vi.mock("maplibre-gl", () => ({
   addProtocol: vi.fn(),
   setWorkerUrl: vi.fn(),
-  NavigationControl: class {},
   AttributionControl: class {},
   Map: class {
     constructor(options: unknown) { mocks.mapOptions(options); }
@@ -31,6 +33,9 @@ vi.mock("maplibre-gl", () => ({
     getZoom = () => mocks.zoom;
     getMaxZoom = () => 22;
     getCanvas = () => mocks.canvas;
+    zoomIn = mocks.zoomIn;
+    zoomOut = mocks.zoomOut;
+    resetNorth = mocks.resetNorth;
     getSource = () => ({ setData: mocks.setData });
     on(event: string, layerOrCallback: unknown, callback?: unknown) {
       if (typeof layerOrCallback === "string" && typeof callback === "function") mocks.handlers.set(`${event}:${layerOrCallback}`, callback as (event: unknown) => void);
@@ -47,6 +52,9 @@ beforeEach(() => {
   mocks.easeTo.mockReset();
   mocks.addLayer.mockReset();
   mocks.mapOptions.mockReset();
+  mocks.zoomIn.mockReset();
+  mocks.zoomOut.mockReset();
+  mocks.resetNorth.mockReset();
   mocks.handlers.clear();
   mocks.canvas.title = "";
   mocks.zoom = 3;
@@ -72,10 +80,28 @@ it("exposes the exact detailed count on marker hover", async () => {
   render(<DetailedMap points={[{ id: "a", label: "Alpha", lat: 0, lng: 0, labelCount: 1234567 }]} />);
   await waitFor(() => expect(mocks.load).toBeDefined());
   act(() => mocks.load?.());
-  act(() => mocks.handlers.get("mouseenter:piping-inventory-sites-circle")?.({ features: [{ properties: { label: "Alpha", count: 1234567 } }] }));
-  expect(mocks.canvas.title).toBe("Alpha: 1234567");
+  act(() => mocks.handlers.get("mouseenter:piping-inventory-sites-circle")?.({ point: { x: 20, y: 30 }, features: [{ properties: { label: "Alpha", count: 1234567 } }] }));
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Alpha: 1234567");
+  expect(mocks.canvas.title).toBe("");
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
   act(() => mocks.handlers.get("mouseleave:piping-inventory-sites-circle")?.({}));
   expect(mocks.canvas.title).toBe("");
+});
+
+it("keeps map controls keyboard accessible with shared hints", async () => {
+  render(<DetailedMap points={[]} />);
+  await waitFor(() => expect(mocks.load).toBeDefined());
+  const zoom = screen.getByRole("button", { name: "Zoom in" });
+  expect(zoom).not.toHaveAttribute("title");
+  fireEvent.focus(zoom);
+  expect(screen.getByRole("tooltip")).toHaveTextContent("Zoom in");
+  fireEvent.click(zoom);
+  expect(mocks.zoomIn).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
+  expect(mocks.zoomOut).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Reset bearing to north" }));
+  expect(mocks.resetNorth).toHaveBeenCalledOnce();
 });
 
 it("renders readable centered count badges and a distinct cluster label and ring", async () => {

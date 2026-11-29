@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::{
     AgentVncCapture, AgentVncCaptureFormat, AgentVncKeyEvent, AgentVncPointerEvent,
@@ -858,7 +858,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use crate::config::ProxyConfig;
+    use piping_inventory_domain::config::ProxyConfig;
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};

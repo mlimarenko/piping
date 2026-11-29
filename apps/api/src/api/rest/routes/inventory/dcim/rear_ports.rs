@@ -12,26 +12,28 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, InventoryReadPolicyContext, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::rear_port_repository::{
-    REAR_PORT_COLUMNS, RearPortFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::rear_port_repository::{
+    REAR_PORT_COLUMNS, REAR_PORT_CONTENT_TYPE, RearPortFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkRearPortResult, NewRearPort, RearPortRecord, RearPortRepository, UpdateRearPort,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for rear port listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -126,6 +128,21 @@ fn map_bulk_rear_port_result(result: BulkRearPortResult) -> BulkRearPortResponse
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one rear-port read. The class is coarse, so
+/// only the identity and the `dcim.rearport` discriminator are representable.
+fn rear_port_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(REAR_PORT_CONTENT_TYPE, &[])?)
+}
+
 /// List rear ports.
 #[utoipa::path(
     get,
@@ -146,16 +163,14 @@ pub async fn list_rear_ports(
     Query(query): Query<RearPortListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match rear_port_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(v) => v,
@@ -183,8 +198,11 @@ pub async fn list_rear_ports(
         type_: parse_csv_strings(query.type_.as_deref()),
         mark_connected: parse_csv_strings(query.mark_connected.as_deref()),
         cable_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     let resolved_limit = clamp_limit(query.limit);
@@ -235,21 +253,24 @@ pub async fn get_rear_port(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match rear_port_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rear_ports.get_by_id(id).await {
+    match state
+        .repositories
+        .rear_ports
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rear_port(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rear port not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -276,16 +297,6 @@ pub async fn create_rear_port(
     EnvelopeJson(payload): EnvelopeJson<RearPortCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -307,13 +318,21 @@ pub async fn create_rear_port(
         name,
         label: payload.label,
         description: payload.description,
-        type_: payload.type_,
+        type_: Some(payload.type_),
         color: payload.color,
-        positions: payload.positions,
+        positions: Some(payload.positions),
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.rear_ports.create(&new_port).await {
+    match state
+        .repositories
+        .rear_ports
+        .create(
+            &new_port,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_rear_port(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -344,16 +363,6 @@ pub async fn update_rear_port(
     EnvelopeJson(payload): EnvelopeJson<RearPortUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -369,7 +378,16 @@ pub async fn update_rear_port(
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.rear_ports.update(id, &changes).await {
+    match state
+        .repositories
+        .rear_ports
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rear_port(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Rear port not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -398,21 +416,16 @@ pub async fn delete_rear_port(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rear_ports.delete(id).await {
+    match state
+        .repositories
+        .rear_ports
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -438,16 +451,6 @@ pub async fn bulk_create_rear_ports(
     EnvelopeJson(payload): EnvelopeJson<RearPortBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -476,14 +479,19 @@ pub async fn bulk_create_rear_ports(
             name,
             label: p.label,
             description: p.description,
-            type_: p.type_,
+            type_: Some(p.type_),
             color: p.color,
-            positions: p.positions,
+            positions: Some(p.positions),
             mark_connected: p.mark_connected,
         });
     }
 
-    match state.repositories.rear_ports.bulk_create(&items).await {
+    match state
+        .repositories
+        .rear_ports
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_rear_port_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

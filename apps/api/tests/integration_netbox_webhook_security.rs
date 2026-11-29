@@ -168,8 +168,8 @@ fn webhook_payload() -> Value {
     json!({
         "event": "updated",
         "timestamp": "2026-02-11T12:00:00Z",
-        "model": "dcim.site",
-        "request_id": "request-1",
+        "object_type": "dcim.site",
+        "request": { "id": "request-1" },
         "data": {
             "id": 101,
             "name": "site-a"

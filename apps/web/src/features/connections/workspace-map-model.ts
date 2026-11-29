@@ -24,10 +24,8 @@ export interface WorkspaceMapLocation {
 
 export function groupWorkspaceLocations(located: readonly LocatedWorkspaceTarget[]): WorkspaceMapLocation[] {
   const bySite = new Map<string, WorkspaceMapLocation>();
-  for (const { target, site, lat, lng } of located) {
-    const existing = bySite.get(site.id);
-    if (existing) existing.targets.push(target);
-    else bySite.set(site.id, { id: site.id, name: site.name, lat, lng, sites: [site], targets: [target] });
+  for (const { site, lat, lng } of located) {
+    if (!bySite.has(site.id)) bySite.set(site.id, { id: site.id, name: site.name, lat, lng, sites: [site], targets: [] });
   }
   const groups: WorkspaceMapLocation[] = [];
   const byCoordinates = new Map<string, WorkspaceMapLocation>();
@@ -35,9 +33,14 @@ export function groupWorkspaceLocations(located: readonly LocatedWorkspaceTarget
   for (const site of [...bySite.values()].sort((a, b) => a.id.localeCompare(b.id))) {
     const coordinates = `${site.lat},${site.lng}`;
     const group = byCoordinates.get(coordinates);
-    if (group) { group.sites.push(...site.sites); group.targets.push(...site.targets); }
-    else { byCoordinates.set(coordinates, site); groups.push(site); }
+    if (group) group.sites.push(...site.sites);
+    else {
+      const location = { ...site, targets: [] };
+      byCoordinates.set(coordinates, location);
+      groups.push(location);
+    }
   }
+  for (const { target, lat, lng } of located) byCoordinates.get(`${lat},${lng}`)!.targets.push(target);
   return groups;
 }
 

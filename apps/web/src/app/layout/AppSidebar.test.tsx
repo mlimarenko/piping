@@ -16,6 +16,8 @@ function scopedPermissions(readable: ReadonlySet<string>): PermissionsValue {
     can,
     canAny: (resourceType, actions) => actions.some((a) => can(a, resourceType)),
     hasRole: (role) => role === "custom",
+    userId: "test-sidebar",
+    scopeKey: `test:sidebar:${[...readable].sort().join(",")}`,
   };
 }
 
@@ -63,6 +65,38 @@ describe("AppSidebar automation navigation", () => {
 });
 
 describe("AppSidebar navigation labels", () => {
+  it.each([
+    ["/observability?tab=discovery-settings", "Monitoring", "Collection & metrics"],
+    ["/observability/profiles/profile-1/edit", "Monitoring", "Collection & metrics"],
+    ["/inventory/sync/mappings/mapping-1/edit", "Integrations", "Sync"],
+    ["/administration/webhooks", "Integrations", "Webhooks"],
+    ["/mcp", "Integrations", "MCP"],
+    ["/audit-logs", "Access & Audit", "Audit Log"],
+    ["/access-control?tab=sso", "Administration", "SSO"],
+  ])("selects the functional owner of %s", (path, section, item) => {
+    renderSidebar(path);
+    expect(screen.getByRole("button", { name: section })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("link", { name: item })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("navigation").querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+  });
+  it("gives a monitoring-only reader a working section without Administration", () => {
+    renderScopedSidebar(new Set(["MONITORING"]), "/observability");
+    expect(screen.getByRole("link", { name: "Collection & metrics" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Administration" })).toBeNull();
+  });
+  it("gives an SSO-only reader an Administration destination without the access directory", () => {
+    renderScopedSidebar(new Set(["KEYCLOAK"]), "/access-control?tab=sso");
+    expect(screen.getByRole("button", { name: "Administration" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("link", { name: "SSO" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Access & Audit" })).toBeNull();
+  });
+  it("keeps integrations permission-scoped while exposing personal MCP setup", () => {
+    renderScopedSidebar(new Set(["WEBHOOK"]), "/administration/webhooks");
+    expect(screen.getByRole("link", { name: "Webhooks" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "MCP" })).toHaveAttribute("href", "/mcp");
+    expect(screen.queryByRole("link", { name: "Sync" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Administration" })).toBeNull();
+  });
   it.each(["/playbooks/schedules/new", "/playbooks/settings/target-sets/target-1/edit", "/playbooks/projects/project-1/files"])("selects automation for nested route: %s", path => {
     renderSidebar(path);
     expect(screen.getByRole("button", { name: "Automation" })).toHaveAttribute("aria-expanded", "true");
@@ -126,19 +160,19 @@ describe("AppSidebar navigation labels", () => {
     expect(item).not.toBeNull();
     const label = item!.querySelector("span");
     expect(label?.textContent).toBeTruthy();
-    expect(label).not.toHaveClass("truncate");
+    expect(label).toHaveClass("whitespace-normal");
     expect(label).toHaveClass("break-words");
     expect(label).toHaveClass("line-clamp-2");
-    expect(label!.getAttribute("title")).toBe(label!.textContent);
+    expect(label).not.toHaveAttribute("title");
+    Object.defineProperty(label, "scrollHeight", { value: 60 });
+    Object.defineProperty(label, "clientHeight", { value: 30 });
+    fireEvent.focus(label!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(label!.textContent);
 
     const sectionHeaderLabel = nav.querySelector("button[aria-expanded] span");
     expect(sectionHeaderLabel).not.toBeNull();
-    expect(sectionHeaderLabel).not.toHaveClass("truncate");
+    expect(sectionHeaderLabel).toHaveClass("whitespace-normal");
     expect(sectionHeaderLabel).toHaveClass("break-words");
 
-    // No navigation label may fall back to the single-line ellipsis rule.
-    for (const span of nav.querySelectorAll("span")) {
-      expect(span.className, `"${span.textContent}" must not truncate`).not.toContain("truncate");
-    }
   });
 });

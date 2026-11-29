@@ -23,7 +23,14 @@ vi.mock("@/shared/api/client", async (importOriginal) => {
 });
 
 import { ApiError } from "@/shared/api/client";
-import { getLatestSyncJob, listProviders, updateProvider } from "./sync-api";
+import {
+  getLatestSyncJob,
+  getProvider,
+  getSyncJob,
+  listProviders,
+  updateProvider,
+  validateProvider,
+} from "./sync-api";
 
 const SOURCE = {
   id: "01a0f419-0000-4000-8000-000000000001",
@@ -55,6 +62,18 @@ describe("listProviders projection", () => {
     expect(provider).not.toHaveProperty("status");
     expect(provider).not.toHaveProperty("lastSync");
     expect(provider).not.toHaveProperty("lastError");
+  });
+});
+
+describe("getProvider", () => {
+  it("does not substitute a different source for the requested ID", async () => {
+    const requested = "92834059-c39f-4b2d-aaf2-b8494920b471";
+    apiMocks.GET.mockResolvedValue({ data: SOURCE });
+
+    await expect(getProvider(requested)).rejects.toThrow("Invalid sync source response");
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/providers/{id}", {
+      params: { path: { id: requested } },
+    });
   });
 });
 
@@ -101,11 +120,136 @@ describe("getLatestSyncJob", () => {
     });
   });
 
-  it("treats a 404 as an empty state, not a failure", async () => {
+  it("treats the API's own not-found answer as an empty state, not a failure", async () => {
     apiMocks.GET.mockResolvedValue({
-      error: new ApiError({ status: 404, message: "No sync job for provider" }),
+      error: new ApiError({
+        status: 404,
+        code: "NOT_FOUND",
+        message: "No sync job for provider",
+      }),
     });
 
     await expect(getLatestSyncJob(SOURCE.id)).resolves.toBeNull();
+  });
+
+  it("keeps a bare 404 an error, so a runtime without the route is not read as an empty history", async () => {
+    apiMocks.GET.mockResolvedValue({
+      error: new ApiError({ status: 404, message: "Not Found" }),
+    });
+
+    await expect(getLatestSyncJob(SOURCE.id)).rejects.toBeInstanceOf(ApiError);
+  });
+});
+
+describe("run coverage projection", () => {
+  it("carries the state and reasons the run persisted, and a real zero", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        id: "job-1",
+        status: "completed",
+        started_at: "2026-02-01T00:00:00Z",
+        finished_at: "2026-02-01T00:01:00Z",
+        stats: { extracted: 0 },
+        coverage: { state: "partial", reasons: ["access_denied", "read_not_completed"] },
+      },
+    });
+
+    const job = await getLatestSyncJob(SOURCE.id);
+
+    expect(job?.coverage).toEqual({
+      state: "partial",
+      reasons: ["access_denied", "read_not_completed"],
+    });
+    expect(job?.stats).toEqual({ extracted: 0 });
+  });
+
+  it("leaves a run without coverage unreported instead of calling it unknown", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: { id: "job-1", status: "completed", stats: {} },
+    });
+
+    const job = await getLatestSyncJob(SOURCE.id);
+
+    expect(job?.coverage).toBeUndefined();
+  });
+
+  it("rejects a coverage value outside the closed vocabulary", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        id: "job-1",
+        status: "completed",
+        stats: {},
+        coverage: { state: "mostly", reasons: [] },
+      },
+    });
+
+    await expect(getLatestSyncJob(SOURCE.id)).rejects.toThrow(/coverage/);
+  });
+});
+
+describe("getSyncJob", () => {
+  it("reads one run by id together with its owning provider and coverage", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        id: "job-7",
+        provider_id: SOURCE.id,
+        mapping_version: "cfg-1:3",
+        status: "completed",
+        started_at: "2026-02-01T00:00:00Z",
+        finished_at: "2026-02-01T00:02:00Z",
+        stats: { committed: 0 },
+        coverage: { state: "complete", reasons: [] },
+      },
+    });
+
+    const run = await getSyncJob("job-7");
+
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/sync/jobs/{id}", {
+      params: { path: { id: "job-7" } },
+    });
+    expect(run).toMatchObject({
+      id: "job-7",
+      providerId: SOURCE.id,
+      mappingVersion: "cfg-1:3",
+      status: "completed",
+      coverage: { state: "complete", reasons: [] },
+    });
+    expect(run.stats).toEqual({ committed: 0 });
+  });
+
+  it("keeps a missing run an error instead of an empty result", async () => {
+    apiMocks.GET.mockResolvedValue({
+      error: new ApiError({ status: 404, code: "NOT_FOUND", message: "Sync job not found" }),
+    });
+
+    await expect(getSyncJob("job-x")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it("does not display a different run under the requested run ID", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: { id: "different-job", status: "completed", provider_id: SOURCE.id, mapping_version: "cfg-1:3" },
+    });
+
+    await expect(getSyncJob("job-7")).rejects.toThrow("Invalid sync run response");
+  });
+});
+
+describe("validateProvider", () => {
+  it("confirms the connection only on an explicit successful validation", async () => {
+    apiMocks.POST.mockResolvedValue({
+      data: { id: SOURCE.id, provider_type: "netbox", valid: true },
+    });
+
+    await expect(validateProvider(SOURCE.id)).resolves.toMatchObject({ ok: true });
+  });
+
+  it("does not report a 200 without `valid` as reachable", async () => {
+    apiMocks.POST.mockResolvedValue({
+      data: { id: SOURCE.id, provider_type: "netbox" },
+    });
+
+    const result = await validateProvider(SOURCE.id);
+
+    expect(result.ok).toBe(false);
   });
 });

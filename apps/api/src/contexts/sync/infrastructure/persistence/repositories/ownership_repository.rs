@@ -26,7 +26,7 @@ use crate::contexts::sync::domain::{
     AbsenceRecord, AppliedUnitState, MappingRef, NativeUnit, OwnershipState, RelinquishReason,
     SourceEntity, SourceGeneration, UnitDigest, UnitOwnership,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 fn internal(message: String) -> AppError {
     AppError::Internal(format!("inventory_ownership: {message}"))

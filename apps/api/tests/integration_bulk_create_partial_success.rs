@@ -24,10 +24,31 @@
 
 mod common;
 
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::tenancy::contact_repository::{
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::tenancy::contact_repository::{
     ContactRepository, NewContact, SqlxContactRepository,
 };
+use piping_inventory_domain::errors::AppError;
+use serde_json::Value;
+use sqlx::PgConnection;
 use uuid::Uuid;
+
+/// This test drives the canonical writers directly and asserts the persisted
+/// partial-success outcome, so it passes admitted decisions.
+struct PermitAuthorizer;
+
+impl InventoryMutationAuthorizer for PermitAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut PgConnection,
+        _action: Action,
+        _id: Uuid,
+        _attributes: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 async fn migrated_pool() -> Result<sqlx::PgPool, Box<dyn std::error::Error + Send + Sync>> {
     let pool = common::build_test_db_pool().await?;
@@ -70,16 +91,22 @@ async fn bulk_create_persists_every_row_it_reports_as_created()
     // the rejection is a genuine constraint violation against committed state
     // rather than a duplicate inside the batch.
     repository
-        .create(&contact(duplicate_id, name("seed"), None))
+        .create(
+            &contact(duplicate_id, name("seed"), None),
+            &mut PermitAuthorizer,
+        )
         .await?;
 
     // A valid row FIRST, then one that must be rejected. Under the old flat
     // transaction the rejection discarded the valid row too.
     let outcome = repository
-        .bulk_create(&[
-            contact(good_id, name("valid"), None),
-            contact(duplicate_id, name("duplicate"), None),
-        ])
+        .bulk_create(
+            &[
+                contact(good_id, name("valid"), None),
+                contact(duplicate_id, name("duplicate"), None),
+            ],
+            &mut PermitAuthorizer,
+        )
         .await?;
 
     assert_eq!(
@@ -107,17 +134,21 @@ async fn bulk_create_persists_every_row_it_reports_as_created()
     }
 
     for record in &outcome.created {
-        repository.delete(record.id).await?;
+        repository.delete(record.id, &mut PermitAuthorizer).await?;
     }
-    repository.delete(duplicate_id).await?;
+    repository
+        .delete(duplicate_id, &mut PermitAuthorizer)
+        .await?;
     Ok(())
 }
 
-/// A contact and its group link are one item: a failing link must not leave the
-/// contact behind, and must not take the rest of the batch down with it.
+/// A contact and its group membership are one item: a group the item cannot
+/// attach must not leave the contact behind, and must not take the rest of the
+/// batch down with it. The canonical writer decides the group before the
+/// membership write, so the refusal lands inside the item's own savepoint.
 #[tokio::test]
 #[ignore = "requires database (run with local dev Postgres)"]
-async fn bulk_create_rolls_back_a_whole_item_when_its_second_statement_fails()
+async fn bulk_create_rolls_back_a_whole_item_when_its_group_is_refused()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = migrated_pool().await?;
     let repository = SqlxContactRepository::new(pool.clone());
@@ -126,15 +157,18 @@ async fn bulk_create_rolls_back_a_whole_item_when_its_second_statement_fails()
     let name = |suffix: &str| format!("bulk-atomic-{run}-{suffix}");
     let orphan_id = Uuid::now_v7();
     let survivor_id = Uuid::now_v7();
-    // No such group: the contact insert succeeds and the group link then fails
-    // its foreign key, which is the two-statement item boundary under test.
+    // No such group: the item's group decision refuses it, and the contact row
+    // must not survive the failed item.
     let missing_group = Uuid::now_v7();
 
     let outcome = repository
-        .bulk_create(&[
-            contact(orphan_id, name("bad-link"), Some(missing_group)),
-            contact(survivor_id, name("after-failure"), None),
-        ])
+        .bulk_create(
+            &[
+                contact(orphan_id, name("bad-link"), Some(missing_group)),
+                contact(survivor_id, name("after-failure"), None),
+            ],
+            &mut PermitAuthorizer,
+        )
         .await?;
 
     assert!(
@@ -156,6 +190,8 @@ async fn bulk_create_rolls_back_a_whole_item_when_its_second_statement_fails()
          its own row"
     );
 
-    repository.delete(survivor_id).await?;
+    repository
+        .delete(survivor_id, &mut PermitAuthorizer)
+        .await?;
     Ok(())
 }

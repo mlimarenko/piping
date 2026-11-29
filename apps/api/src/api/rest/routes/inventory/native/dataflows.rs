@@ -3,50 +3,55 @@ use super::super::{
     InventoryListEnvelope, apply_custom_field_secret_intents, ensure_access,
     masked_custom_fields_page, validate_and_split_custom_fields,
 };
-pub use crate::contexts::inventory::{
-    application::dataflow_policy::DataflowPolicyResponse,
-    domain::native::dataflow::{
-        DataflowEndpointInput, DataflowEndpointResolutionResponse, DataflowEndpointResponse,
-    },
-};
 use crate::{
     api::{
         connection_authz_attributes::batch_connection_target_is_allowed,
         connection_target_visibility::{
             ConnectionTargetVisibility, resolve_inventory_connection_target_visibility,
-            resolve_job_bound_host_visibility,
+            resolve_ip_range_member_read_visibility, resolve_job_bound_host_read,
         },
-        middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId},
+        middleware::{
+            auth::{AuthContext, PLAYBOOK_HOST_POLICY_SCOPE_RESOURCE},
+            error::handle_app_error,
+            request_id::RequestId,
+        },
         rest::{
             envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated},
             request_context::build_request_context,
+            routes::inventory::mutation_access::MutationAccess,
         },
     },
     app::AppState,
-    contexts::{
-        access_control::domain::{Action, ResourceType},
-        inventory::{
-            application::dataflow_policy::resolve_host_policy,
-            domain::native::dataflow::{
-                Dataflow, DataflowAddressMode, DataflowEndpoint, DataflowStatus, DataflowTransport,
-                EndpointType,
-            },
-            infrastructure::persistence::repositories::native::dataflow_repository::{
-                BulkDataflowAction, DataflowFilter, DataflowPatch,
-            },
-        },
-        shared::{
-            pagination::{clamp_limit, clamp_offset},
-            request_context::RequestContext,
-        },
-    },
-    errors::AppError,
 };
 use axum::{
     Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+};
+pub use piping_inventory_domain::inventory::{
+    application::dataflow_policy::DataflowPolicyResponse,
+    domain::native::dataflow::{
+        DataflowEndpointInput, DataflowEndpointResolutionResponse, DataflowEndpointResponse,
+    },
+};
+use piping_inventory_domain::{
+    access_control::domain::{Action, ResourceType},
+    errors::AppError,
+    inventory::{
+        application::dataflow_policy::resolve_host_policy,
+        domain::native::dataflow::{
+            Dataflow, DataflowAddressMode, DataflowEndpoint, DataflowStatus, DataflowTransport,
+            EndpointType,
+        },
+        infrastructure::persistence::repositories::native::dataflow_repository::{
+            BulkDataflowAction, DataflowFilter, DataflowPatch,
+        },
+    },
+    shared::{
+        pagination::{clamp_limit, clamp_offset},
+        request_context::RequestContext,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,7 +74,7 @@ pub struct DataflowCreatePayload {
     #[serde(default)]
     #[schema(default = DataflowTransport::default)]
     pub transport: DataflowTransport,
-    /// null/omission means any ports; [] is invalid.
+    /// null, omission or an empty array means any ports.
     pub destination_ports: Option<Vec<i32>>,
     pub source_ports: Option<Vec<i32>>,
     pub icmp_types: Option<Vec<i32>>,
@@ -203,6 +208,68 @@ pub struct DataflowBulkActionPayload {
     pub application_id: Option<Option<Uuid>>,
 }
 
+pub(crate) struct ResolvedDataflowBulkAction {
+    pub(crate) ids: Vec<Uuid>,
+    pub(crate) action: BulkDataflowAction,
+    pub(crate) permission: Action,
+}
+
+impl DataflowBulkActionPayload {
+    pub(crate) fn resolve(self) -> Result<ResolvedDataflowBulkAction, AppError> {
+        if self.ids.is_empty() || self.ids.len() > 1000 {
+            return Err(AppError::Validation(
+                "ids must contain 1..1000 dataflows".into(),
+            ));
+        }
+        let action = match self.action {
+            DataflowBulkKind::SetStatus => {
+                if self.group_id.is_some() || self.application_id.is_some() {
+                    return Err(AppError::Validation(
+                        "set_status accepts only the status field".into(),
+                    ));
+                }
+                BulkDataflowAction::SetStatus(
+                    self.status
+                        .ok_or_else(|| AppError::Validation("set_status requires status".into()))?,
+                )
+            }
+            DataflowBulkKind::Move => {
+                if self.status.is_some() {
+                    return Err(AppError::Validation("move does not accept status".into()));
+                }
+                if self.group_id.is_none() && self.application_id.is_none() {
+                    return Err(AppError::Validation(
+                        "move requires group_id or application_id".into(),
+                    ));
+                }
+                BulkDataflowAction::Move {
+                    group_id: self.group_id,
+                    application_id: self.application_id,
+                }
+            }
+            DataflowBulkKind::Delete => {
+                if self.status.is_some() || self.group_id.is_some() || self.application_id.is_some()
+                {
+                    return Err(AppError::Validation(
+                        "delete accepts no other action fields".into(),
+                    ));
+                }
+                BulkDataflowAction::Delete
+            }
+        };
+        let permission = if action.requires_delete_permission() {
+            Action::Delete
+        } else {
+            Action::Update
+        };
+        Ok(ResolvedDataflowBulkAction {
+            ids: self.ids,
+            action,
+            permission,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DataflowBulkAffected {
     pub id: Uuid,
@@ -264,13 +331,22 @@ const DATAFLOW_CONTENT_TYPE: &str = "inventory.dataflow";
 
 async fn project_page(
     state: &AppState,
+    context: &RequestContext,
     flows: Vec<Dataflow>,
 ) -> Result<Vec<DataflowResponse>, AppError> {
     let entities: Vec<_> = flows
         .iter()
         .map(|flow| (flow.id, flow.custom_field_data.clone()))
         .collect();
-    let refs = state.repositories.dataflows.projections(&flows).await?;
+    // The flow read gate stays the coarse Inventory one this route already
+    // decides; a selector's range label is decided by the caller's own
+    // `ipam.iprange` read scope.
+    let range_read_scope = resolve_ip_range_member_read_visibility(state, context).await?;
+    let refs = state
+        .repositories
+        .dataflows
+        .projections(&flows, &range_read_scope)
+        .await?;
     let masked = masked_custom_fields_page(state, DATAFLOW_CONTENT_TYPE, entities).await?;
     Ok(flows
         .into_iter()
@@ -309,8 +385,12 @@ async fn project_page(
         .collect())
 }
 
-async fn project(state: &AppState, flow: Dataflow) -> Result<DataflowResponse, AppError> {
-    project_page(state, vec![flow])
+async fn project(
+    state: &AppState,
+    context: &RequestContext,
+    flow: Dataflow,
+) -> Result<DataflowResponse, AppError> {
+    project_page(state, context, vec![flow])
         .await?
         .pop()
         .ok_or_else(|| AppError::Internal("Missing flow projection".into()))
@@ -339,7 +419,9 @@ pub async fn list_dataflows(
         let filter = DataflowFilter {
             status: query.status,
             effective_status: query.effective_status,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             source: filter_endpoint(
                 query.source_type,
                 query.source_id,
@@ -363,7 +445,7 @@ pub async fn list_dataflows(
             .list(&filter, query.limit, query.offset)
             .await?;
         Ok::<_, AppError>(InventoryListEnvelope {
-            items: project_page(&state, flows).await?,
+            items: project_page(&state, &context, flows).await?,
             total,
             limit: clamp_limit(query.limit),
             offset: clamp_offset(query.offset),
@@ -394,7 +476,7 @@ pub async fn get_dataflow(
             .get(id)
             .await?
             .ok_or_else(|| AppError::NotFound("Dataflow not found".into()))?;
-        project(&state, flow).await
+        project(&state, &context, flow).await
     }
     .await;
     match result {
@@ -448,9 +530,18 @@ pub async fn create_dataflow(
             inherited_tags: Vec::new(),
             effective_tags: Vec::new(),
         };
-        let created = state.repositories.dataflows.create(&flow).await?;
+        let range_read_scope = resolve_ip_range_member_read_visibility(&state, &context).await?;
+        let created = state
+            .repositories
+            .dataflows
+            .create(
+                &flow,
+                &range_read_scope,
+                &mut MutationAccess::new(&state, &context),
+            )
+            .await?;
         apply_custom_field_secret_intents(&state, created.id, intents).await?;
-        project(&state, created).await
+        project(&state, &context, created).await
     }
     .await;
     match result {
@@ -502,9 +593,13 @@ pub async fn update_dataflow(
             tags: payload.tags,
             custom_field_data,
         };
-        let updated = state.repositories.dataflows.update(id, patch).await?;
+        let updated = state
+            .repositories
+            .dataflows
+            .update(id, patch, &mut MutationAccess::new(&state, &context))
+            .await?;
         apply_custom_field_secret_intents(&state, updated.id, intents).await?;
-        project(&state, updated).await
+        project(&state, &context, updated).await
     }
     .await;
     match result {
@@ -545,63 +640,16 @@ pub async fn bulk_action_dataflows(
 ) -> Response {
     let context = build_request_context(&request_id, Some(auth), &headers);
     let result = async {
-        if payload.ids.is_empty() || payload.ids.len() > 1000 {
-            return Err(AppError::Validation(
-                "ids must contain 1..1000 dataflows".into(),
-            ));
-        }
-        let action = match payload.action {
-            DataflowBulkKind::SetStatus => {
-                if payload.group_id.is_some() || payload.application_id.is_some() {
-                    return Err(AppError::Validation(
-                        "set_status accepts only the status field".into(),
-                    ));
-                }
-                BulkDataflowAction::SetStatus(
-                    payload
-                        .status
-                        .ok_or_else(|| AppError::Validation("set_status requires status".into()))?,
-                )
-            }
-            DataflowBulkKind::Move => {
-                if payload.status.is_some() {
-                    return Err(AppError::Validation("move does not accept status".into()));
-                }
-                if payload.group_id.is_none() && payload.application_id.is_none() {
-                    return Err(AppError::Validation(
-                        "move requires group_id or application_id".into(),
-                    ));
-                }
-                BulkDataflowAction::Move {
-                    group_id: payload.group_id,
-                    application_id: payload.application_id,
-                }
-            }
-            DataflowBulkKind::Delete => {
-                if payload.status.is_some()
-                    || payload.group_id.is_some()
-                    || payload.application_id.is_some()
-                {
-                    return Err(AppError::Validation(
-                        "delete accepts no other action fields".into(),
-                    ));
-                }
-                BulkDataflowAction::Delete
-            }
-        };
-        let permission = if action.requires_delete_permission() {
-            Action::Delete
-        } else {
-            Action::Update
-        };
-        authorize(&state, &context, permission).await?;
+        let action_kind = payload.action;
+        let resolved = payload.resolve()?;
+        authorize(&state, &context, resolved.permission).await?;
         let affected = state
             .repositories
             .dataflows
-            .bulk_action(&payload.ids, &action)
+            .bulk_action(&resolved.ids, &resolved.action)
             .await?;
         Ok::<_, AppError>(DataflowBulkActionResponse {
-            action: payload.action,
+            action: action_kind,
             affected: affected
                 .into_iter()
                 .map(|id| DataflowBulkAffected { id })
@@ -626,28 +674,46 @@ pub async fn dataflow_firewall_policy(
 ) -> Response {
     let context = build_request_context(&request_id, auth, &headers);
     let result = async {
-        authorize(&state, &context, Action::Read).await?;
-        // A playbook job token has no user identity: it may read the policy only
-        // for the concrete host its run is bound to, and only while that run's
-        // live initiator still holds the host and peer visibility.
-        let visibility = if context.playbook_job_binding.is_some() {
-            resolve_job_bound_host_visibility(&state, &context, query.host_type, query.host_id)
-                .await?
+        let (visibility, range_read_scope) = if context.playbook_job_binding.is_some() {
+            if !context.allows_api_token_scope_for_resource(
+                Action::Read.as_str(),
+                ResourceType::Inventory.as_str(),
+                Some(PLAYBOOK_HOST_POLICY_SCOPE_RESOURCE),
+            ) {
+                return Err(AppError::Forbidden(
+                    "Job token lacks host policy read scope".into(),
+                ));
+            }
+            let bound =
+                resolve_job_bound_host_read(&state, &context, query.host_type, query.host_id)
+                    .await?;
+            let ranges = bound.ip_range_member_visibility()?;
+            (bound.visibility, ranges)
         } else {
-            resolve_inventory_connection_target_visibility(&state, &context).await?
+            authorize(&state, &context, Action::Read).await?;
+            (
+                resolve_inventory_connection_target_visibility(&state, &context).await?,
+                resolve_ip_range_member_read_visibility(&state, &context).await?,
+            )
         };
         if matches!(visibility, ConnectionTargetVisibility::None) {
             return Err(AppError::Forbidden(
                 "Host policy requires connection-target row visibility".into(),
             ));
         }
+        // The snapshot expands stored ranges into rule addresses, so a range the
+        // caller may not read refuses the whole policy inside the loader instead
+        // of disappearing from a rule.
         let snapshot = state
             .repositories
             .dataflows
-            .policy_snapshot(DataflowEndpoint {
-                object_type: query.host_type,
-                object_id: query.host_id,
-            })
+            .policy_snapshot(
+                DataflowEndpoint {
+                    object_type: query.host_type,
+                    object_id: query.host_id,
+                },
+                &range_read_scope,
+            )
             .await?;
         if let ConnectionTargetVisibility::Restricted(predicate) = visibility
             && snapshot.required_hosts().iter().any(|host| {
@@ -684,10 +750,11 @@ pub async fn dataflow_endpoint_resolution(
     let context = build_request_context(&request_id, auth, &headers);
     let result = async {
         authorize(&state, &context, Action::Read).await?;
+        let range_read_scope = resolve_ip_range_member_read_visibility(&state, &context).await?;
         state
             .repositories
             .dataflows
-            .endpoint_resolution(selector)
+            .endpoint_resolution(selector, &range_read_scope)
             .await
     }
     .await;

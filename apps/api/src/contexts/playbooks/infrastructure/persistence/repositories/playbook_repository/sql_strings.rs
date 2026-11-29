@@ -1,3 +1,43 @@
+use crate::contexts::playbooks::application::playbook_service::PLAYBOOK_SP_SANDBOX_SCOPES;
+
+pub(super) fn sandbox_sp_scope_ceiling() -> String {
+    format!("'{}'::jsonb", serde_json::json!(PLAYBOOK_SP_SANDBOX_SCOPES))
+}
+
+/// Read and callback checks share the same identity test; writers lock the owner.
+pub(super) fn sandbox_job_owner_predicate(audience_param: &'static str, lock: bool) -> String {
+    let lock_user = if lock { "FOR SHARE OF owner" } else { "" };
+    let lock_sp = if lock { "FOR SHARE OF principal" } else { "" };
+    let max_scopes = sandbox_sp_scope_ceiling();
+    format!(
+        r#"(
+            {audience_param} <> 'sandbox'
+            OR (run_group.service_principal_id IS NULL AND EXISTS (
+                SELECT 1 FROM identity_user AS owner
+                WHERE owner.id = run_group.requested_by_user_id
+                  AND owner.status = 'active'
+                  AND owner.id::text = playbook_job_token.metadata->>'owner_user_id'
+                {lock_user}
+            ))
+            OR (run_group.requested_by_user_id IS NULL
+                AND playbook_job_token.metadata->>'owner_user_id' IS NULL
+                AND playbook_job_token.scopes <@ {max_scopes}
+                AND EXISTS (
+                    SELECT 1 FROM service_principal AS principal
+                    WHERE principal.id = run_group.service_principal_id
+                      AND principal.kind = 'playbook'
+                      AND principal.status = 'active'
+                      AND principal.revoked_at IS NULL
+                      AND principal.id::text = playbook_job_token.metadata->>'service_principal_id'
+                      AND run_group.dispatch_id::text = playbook_job_token.metadata->>'dispatch_id'
+                      AND run_group.dispatch_attempt::text = playbook_job_token.metadata->>'dispatch_attempt'
+                    {lock_sp}
+                )
+            )
+        )"#
+    )
+}
+
 pub(super) const EXECUTION_ENVIRONMENT_COLUMNS: &str = r#"
     id, name, description, image, pull_policy, runner_group, enabled, env,
     settings, metadata, created_by_user_id, updated_by_user_id, created_at,
@@ -30,17 +70,14 @@ pub(super) const ASSIGNMENT_COLUMNS_A: &str = r#"
 "#;
 
 pub(super) const SCHEDULE_COLUMNS: &str = r#"
-    id, template_id, targets, overrides, owner_user_id, name,
+    id, template_id, targets, overrides, owner_user_id, service_principal_id, name,
     cron_expression, timezone, misfire_policy, concurrency_policy, enabled,
     next_run_at, last_run_at, created_by_user_id, updated_by_user_id,
     created_at, updated_at, metadata
 "#;
 
-pub(super) const SERVICE_PRINCIPAL_COLUMNS: &str = r#"
-    id, name, slug, description, status, created_by_user_id,
-    updated_by_user_id, created_at, updated_at, revoked_at, revoked_by_user_id,
-    revocation_reason, metadata
-"#;
+pub(super) const PLAYBOOK_PRINCIPAL_ROWS: &str = "(SELECT id, name, description, status \
+    FROM service_principal WHERE kind = 'playbook') AS playbook_principals";
 
 macro_rules! run_group_columns_sql {
     () => {
@@ -85,7 +122,7 @@ pub(super) const ARTIFACT_COLUMNS: &str = r#"
 "#;
 
 pub(super) const RUN_EVENT_COLUMNS: &str = r#"
-    id, run_group_id, run_id, host, event_sequence, event_kind, event_type, message, payload, created_at
+    id, run_group_id, run_id, host, event_sequence, event_kind, event_type, message, payload, server_verified_ingest, created_at
 "#;
 
 macro_rules! target_preview_base_sql_sql {

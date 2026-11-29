@@ -3,35 +3,38 @@ use super::{
     CompleteRunRecord, CompletedRunGroupBatchRecord, CompletedRunRecord, CreateArtifactRecord,
     CreateAssignmentRecord, CreateExecutionEnvironmentRecord, CreateJobTemplateRecord,
     CreateJobTokenRecord, CreateProjectRecord, CreateRunEventRecord, CreateRunGroupEventRecord,
-    CreateRunGroupRecord, CreateScheduleRecord,
-    CreateTargetSetRecord, CreatedRunGroupRecord, DueScheduleRecord, FinalizeRunGroupCancelRecord,
-    FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
-    LeasedScheduleOccurrenceRecord, PlaybookAssignmentListFilter, PlaybookRunListFilter,
-    PlaybookScheduleListFilter, PlaybookTargetSetListFilter,
-    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
-    SeedSystemCatalogRecord, SeededSystemCatalog,
-    SetActiveRunTimeoutsRecord, StartLeasedRunsRecord, StartedRunRecord, TargetAssignmentsRecord,
-    TimedOutRunsRecord, TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord,
-    UpdateTargetSetRecord,
+    CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord, CreatedRunGroupRecord,
+    DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
+    LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
+    PlaybookAssignmentListFilter, PlaybookIdentitySearch, PlaybookIdentitySearchItem,
+    PlaybookRunListFilter, PlaybookScheduleListFilter, PlaybookTargetSetListFilter,
+    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns, SeedSystemCatalogRecord,
+    SeededSystemCatalog, SetActiveRunTimeoutsRecord, StartLeasedRunsRecord, StartedRunRecord,
+    TargetAssignmentsRecord, TimedOutRunsRecord, TimeoutStuckRunsRecord, UpdateAssignmentRecord,
+    UpdateScheduleRecord, UpdateTargetSetRecord,
 };
-use crate::contexts::playbooks::application::playbook_service::PlaybookRunGroupEventListFilter;
+use crate::contexts::playbooks::application::playbook_service::{
+    EventRunLaunch, PlaybookLaunchAuthorizer, PlaybookRunGroupEventListFilter,
+};
 use crate::contexts::playbooks::domain::{
-    JobTemplate, JobTokenAudience, PlaybookArtifact, PlaybookAssignment,
+    JobTemplate, JobTokenAudience, LaunchSpec, PlaybookArtifact, PlaybookAssignment,
     PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun, PlaybookRunEvent,
-    PlaybookRunGroup, PlaybookSchedule, PlaybookServicePrincipal, PlaybookTargetPreviewItem,
-    PlaybookTargetSelectorPreview, PlaybookTargetSet, PlaybookTargetSetListItem,
-    PlaybookTargetSetMember, PlaybookTargetSetPreview, Project, ProjectEntry, ProjectRevision,
-    RevisionChange,
+    PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule, PlaybookServicePrincipalSummary,
+    PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview, PlaybookTargetSet,
+    PlaybookTargetSetListItem, PlaybookTargetSetMember, PlaybookTargetSetPreview, Project,
+    ProjectEntry, ProjectRevision, RevisionChange,
 };
-use crate::contexts::shared::pagination::PageResult;
-use crate::errors::AppError;
 use async_trait::async_trait;
 use piping_contracts::playbook_runner::{ConsoleAck, ConsolePage, RunnerConsoleBatch};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::pagination::PageResult;
 use serde_json::Value;
 use uuid::Uuid;
 
 #[async_trait]
-pub trait PlaybookRepository: Send + Sync {
+pub trait PlaybookRepository:
+    piping_inventory_domain::access_control::domain::principal::ServicePrincipalRepository + Send + Sync
+{
     /// Idempotent, atomic write of the bundled catalog: the single system
     /// project, one immutable revision per catalog tree hash and the system job
     /// definitions. A repeated seed with unchanged inputs changes nothing.
@@ -69,11 +72,23 @@ pub trait PlaybookRepository: Send + Sync {
         entries: Vec<ProjectEntry>,
         created_by: Option<Uuid>,
     ) -> Result<ProjectRevision, AppError>;
+    /// One page of execution environments plus the total match count.
+    ///
+    /// `search` is the caller's free text; the owner applies it to `name` before
+    /// `LIMIT`/`COUNT`, so paging and the total always describe the same filter.
     async fn list_execution_environments(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<PlaybookExecutionEnvironment>, AppError>;
+
+    /// Bounded identity search of execution environments by name: the ranked
+    /// window the portal merge asked for plus the count of all name matches.
+    async fn search_execution_environments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
 
     async fn get_execution_environment(
         &self,
@@ -85,27 +100,43 @@ pub trait PlaybookRepository: Send + Sync {
         record: CreateExecutionEnvironmentRecord,
     ) -> Result<PlaybookExecutionEnvironment, AppError>;
 
-    async fn list_projects(&self, limit: u32, offset: u32)
-    -> Result<PageResult<Project>, AppError>;
+    /// One page of playbook projects plus the total match count. `search` is
+    /// applied to `name` before `LIMIT`/`COUNT`.
+    async fn list_projects(
+        &self,
+        search: Option<String>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<PageResult<Project>, AppError>;
+
+    /// Bounded identity search of projects by name: the ranked window the
+    /// portal merge asked for plus the count of all name matches.
+    async fn search_projects(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
 
     async fn get_project(&self, id: Uuid) -> Result<Option<Project>, AppError>;
 
     async fn create_project(&self, record: CreateProjectRecord) -> Result<Project, AppError>;
 
+    /// One page of job templates plus the total match count. `search` is applied
+    /// to `name` before `LIMIT`/`COUNT`.
     async fn list_job_templates(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<JobTemplate>, AppError>;
 
-    async fn get_job_template(&self, id: Uuid) -> Result<Option<JobTemplate>, AppError>;
-
-    /// Every job template of one project. Used to validate a candidate revision
-    /// against the schema files the project's templates pin.
-    async fn list_job_templates_for_project(
+    /// Bounded identity search of job templates by name: the ranked window the
+    /// portal merge asked for plus the count of all name matches.
+    async fn search_job_templates(
         &self,
-        project_id: Uuid,
-    ) -> Result<Vec<JobTemplate>, AppError>;
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
+
+    async fn get_job_template(&self, id: Uuid) -> Result<Option<JobTemplate>, AppError>;
 
     async fn create_job_template(
         &self,
@@ -141,6 +172,7 @@ pub trait PlaybookRepository: Send + Sync {
         &self,
         id: Uuid,
         record: CreateJobTemplateRecord,
+        enabled: Option<bool>,
     ) -> Result<Option<JobTemplate>, AppError>;
 
     async fn delete_job_template(&self, id: Uuid) -> Result<bool, AppError>;
@@ -174,6 +206,13 @@ pub trait PlaybookRepository: Send + Sync {
         offset: i64,
     ) -> Result<(Vec<PlaybookTargetSetListItem>, i64), AppError>;
 
+    /// Bounded identity search of target sets by name: the ranked window the
+    /// portal merge asked for plus the count of all name matches.
+    async fn search_target_sets(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
+
     /// One page of assignments plus the TOTAL number of matches, so callers
     /// can report a page count (see `list_schedules`).
     async fn list_assignments(
@@ -182,6 +221,34 @@ pub trait PlaybookRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<PlaybookAssignment>, i64), AppError>;
+
+    /// Bounded identity search of named assignments: the ranked window the
+    /// portal merge asked for plus the count of all name matches.
+    async fn search_assignments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
+
+    /// Bounded identity search of service principals: name and description, the
+    /// public settings identity. Tokens and credentials are not searchable.
+    async fn search_service_principals(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
+
+    /// Bounded identity search of run groups by stable identifier. Run history
+    /// text stays outside identity search.
+    async fn search_run_groups(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
+
+    /// Bounded identity search of runs by stable identifier. Console output,
+    /// events and artifacts stay outside identity search.
+    async fn search_runs(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
 
     async fn get_target_set(&self, id: Uuid) -> Result<Option<PlaybookTargetSet>, AppError>;
 
@@ -244,10 +311,18 @@ pub trait PlaybookRepository: Send + Sync {
         limit: i64,
     ) -> Result<Option<TargetAssignmentsRecord>, AppError>;
 
-    async fn get_service_principal(
+    /// Read-only settings list of service principals.
+    ///
+    /// Selects the public identity columns only — never `metadata`, `slug`, the
+    /// revocation fields, the actor ids or the timestamps. `terms` are the portal
+    /// search terms: every term must occur in `name` or `description`, and the
+    /// count covers the same predicate before the page is cut.
+    async fn list_service_principals(
         &self,
-        id: Uuid,
-    ) -> Result<Option<PlaybookServicePrincipal>, AppError>;
+        terms: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<PageResult<PlaybookServicePrincipalSummary>, AppError>;
 
     async fn create_schedule(
         &self,
@@ -265,6 +340,13 @@ pub trait PlaybookRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<PlaybookSchedule>, i64), AppError>;
+
+    /// Bounded identity search of schedules by name: the ranked window the
+    /// portal merge asked for plus the count of all name matches.
+    async fn search_schedules(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
 
     async fn update_schedule(
         &self,
@@ -303,7 +385,25 @@ pub trait PlaybookRepository: Send + Sync {
         record: CreateRunGroupRecord,
     ) -> Result<CreatedRunGroupRecord, AppError>;
 
+    async fn create_run_group_guarded(
+        &self,
+        _record: CreateRunGroupRecord,
+        _event: Option<(EventRunLaunch, &dyn PlaybookLaunchAuthorizer)>,
+    ) -> Result<Option<CreatedRunGroupRecord>, AppError> {
+        Err(AppError::Config(
+            "Event run insertion is not supported by this repository".into(),
+        ))
+    }
+
     async fn get_run(&self, run_id: Uuid) -> Result<Option<PlaybookRun>, AppError>;
+
+    async fn get_owned_run_status(
+        &self,
+        template_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<Option<(LaunchSpec, PlaybookRunStatus)>, AppError>;
 
     async fn list_runs(
         &self,

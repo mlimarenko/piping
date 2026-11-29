@@ -10,6 +10,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { sendPtzCommand, type PtzCommand } from "./api";
 
 /** A single directional/zoom nudge as a normalized velocity vector. */
@@ -171,10 +172,9 @@ function PtzButton({
   onKeyUp: (event: React.KeyboardEvent<HTMLButtonElement>) => void;
 }>) {
   return (
-    <button
+    <Hint content={label}><button
       type="button"
       aria-label={label}
-      title={label}
       className={cn(
         "flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
         "hover:border-primary/50 hover:bg-accent active:bg-accent",
@@ -183,7 +183,7 @@ function PtzButton({
       {...handlers}
     >
       <Icon className="h-4 w-4" />
-    </button>
+    </button></Hint>
   );
 }
 

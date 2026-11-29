@@ -15,11 +15,11 @@ use common::{
     TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, TEST_SECRET_ID, build_test_app_state,
     login_and_get_cookie, request, request_with_auth, unique_suffix,
 };
-use piping_backend::contexts::monitoring::application::source_resolution::resolve_metric_query_source;
-use piping_backend::contexts::monitoring::infrastructure::persistence::{
+use piping_monitoring::application::source_resolution::resolve_metric_query_source;
+use piping_monitoring::infrastructure::persistence::{
     HostScopeIds, fetch_alert_source_assignments_for_hosts,
 };
-use piping_backend::contexts::secrets::infrastructure::persistence::DbSecretStore;
+use piping_inventory_domain::secrets::infrastructure::persistence::DbSecretStore;
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
@@ -1058,7 +1058,7 @@ async fn zabbix_auth_param_alert_source_resolves_its_bound_secret()
     // field placement is not reachable from this HTTP/DB layer. It is asserted
     // in the providers unit test
     // `zabbix_auth_param_puts_trimmed_token_only_in_json_rpc_envelope`
-    // (src/contexts/monitoring/infrastructure/providers.rs), which is the
+    // (crates/monitoring/src/infrastructure/providers.rs), which is the
     // narrowest surface where the transport can be observed directly.
 
     let (status, _) = request(

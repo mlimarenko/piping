@@ -1,25 +1,4 @@
-//! Deferred-request commit authorisation (PWA-81).
-//!
-//! A pull started by a REST request finishes after that request has returned.
-//! The provider lease keeps two runs from overlapping, but it proves nothing
-//! about who asked: it is liveness only. [`RequestCommitAuthorisation`] keeps the
-//! lease and re-asks the canonical request owner for the caller's *current*
-//! ceilings at every commit boundary, at every reference READ and at every
-//! object-level CREATE/UPDATE/DELETE and destructive operations.
-//!
-//! What is re-checked is exactly: the account is still active, the current
-//! policy decision still allows the action, and — for a personal API token — the
-//! token is still active, unexpired, owned by the same user and still carries
-//! the scope the action needs. The request context carries no session identity,
-//! so session revocation itself is not re-checked here; only the durable state
-//! this owner can actually read is.
-//!
-//! [`PolicyRequestCommitAuthority`] is the production implementation of that
-//! fresh check. It holds no interpretation of its own: user activity comes from
-//! the canonical account rule, personal-token state and scopes come from the
-//! canonical token service, and every decision comes from the one policy
-//! evaluator. A principal or token state this owner cannot represent fails
-//! closed instead of inheriting the decision the request made earlier.
+//! Live authority for deferred inventory work. A fence never decides permissions.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,42 +8,146 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::contexts::access_control::application::{PolicyEvaluationService, UserApiTokenService};
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::access_control::infrastructure::persistence::{
+use super::lock::LivenessFence;
+use crate::contexts::sync::domain::inventory_sync::InventoryCommitOperation;
+use crate::contexts::sync::domain::{InventoryCommitAuthorisation, TransferScope};
+use piping_inventory_domain::access_control::application::{
+    AccessControlService, PolicyEvaluationService, UserApiTokenService,
+};
+use piping_inventory_domain::access_control::domain::principal::{
+    ServicePrincipalRepository, ServicePrincipalScope, load_service_principal,
+};
+use piping_inventory_domain::access_control::domain::{
+    Action, ResourceType, SYNC_DOMAIN_CONDITION_KEY,
+};
+use piping_inventory_domain::access_control::infrastructure::persistence::{
     PolicyRepository, RoleRepository, UserRepository,
 };
-use crate::contexts::shared::request_context::{ApiTokenScopeContext, RequestContext};
-use crate::contexts::sync::domain::InventoryCommitAuthorisation;
-use crate::contexts::sync::domain::inventory_sync::InventoryCommitOperation;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::{ApiTokenScopeContext, RequestContext};
 
-/// The request principal's authority, re-resolved from its owning stores.
-///
-/// Implemented at the API boundary so the sync application never interprets
-/// tokens or policies itself, and so a test can drive the composition with the
-/// real policy evaluator and in-memory repositories.
-pub trait RequestCommitAuthority: Send + Sync {
-    /// Re-check that the request principal may still execute inventory work.
+/// The identity to resolve for a deferred decision, not a cached policy result.
+pub enum CommitPrincipal {
+    User(Box<RequestContext>),
+    InventorySource {
+        service_principal_id: Uuid,
+        domain_id: Uuid,
+    },
+}
+
+impl From<RequestContext> for CommitPrincipal {
+    fn from(mut request: RequestContext) -> Self {
+        request.api_token_scopes.clear();
+        request.api_token_scope_resource_override = None;
+        Self::User(Box::new(request))
+    }
+}
+
+impl CommitPrincipal {
+    pub(super) async fn lock_for_commit(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<(), AppError> {
+        use piping_inventory_domain::errors::classify_sqlx_nowait_error;
+
+        let (query, id) = match self {
+            Self::InventorySource {
+                service_principal_id,
+                ..
+            } => (
+                "SELECT id FROM service_principal WHERE id = $1 FOR SHARE NOWAIT",
+                *service_principal_id,
+            ),
+            Self::User(request) => {
+                let id = request
+                    .user_id
+                    .ok_or_else(|| unrepresentable("no_principal"))?;
+                match request.auth_method.as_str() {
+                    "session" | "oidc" => {}
+                    "api_token" => {
+                        let token_id = request_token_id(request)?;
+                        // The scope FK needs a key-share lock on the parent to add a scope.
+                        // Lock only this token and its existing scope rows, not other users' tokens.
+                        sqlx::query_scalar::<_, Uuid>(
+                            "SELECT id FROM auth_user_api_token WHERE id = $1 AND user_id = $2 FOR UPDATE NOWAIT",
+                        )
+                        .bind(token_id)
+                        .bind(id)
+                        .fetch_optional(&mut *connection)
+                        .await
+                        .map_err(classify_sqlx_nowait_error)?
+                        .ok_or_else(|| unrepresentable("token_unrepresentable"))?;
+                        sqlx::query("SELECT token_id FROM auth_user_api_token_scope WHERE token_id=$1 FOR SHARE NOWAIT")
+                            .bind(token_id)
+                            .execute(&mut *connection)
+                            .await
+                            .map_err(classify_sqlx_nowait_error)?;
+                    }
+                    _ => return Err(unrepresentable("principal_unrepresentable")),
+                }
+                (
+                    "SELECT id FROM identity_user WHERE id = $1 FOR SHARE NOWAIT",
+                    id,
+                )
+            }
+        };
+        sqlx::query_scalar::<_, Uuid>(query)
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(classify_sqlx_nowait_error)?
+            .ok_or_else(|| unrepresentable("principal_inactive"))?;
+        piping_inventory_domain::access_control::application::lock_policy_inputs_on_connection(
+            connection,
+        )
+        .await
+    }
+}
+
+fn request_token_id(request: &RequestContext) -> Result<Uuid, AppError> {
+    request
+        .api_token_id
+        .as_deref()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| unrepresentable("token_unrepresentable"))
+}
+
+pub trait PrincipalAuthority: Send + Sync {
+    /// Re-check that the principal may still execute inventory work.
     fn ensure_commit_allowed<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
     ) -> BoxFuture<'a, Result<(), AppError>>;
 
     /// Re-check a destructive inventory operation against current authority.
     fn ensure_operation_allowed<'a>(
         &'a self,
-        _request: &'a RequestContext,
+        _principal: &'a CommitPrincipal,
         _operation: InventoryCommitOperation,
     ) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async { Err(unrepresentable("unsupported_operation")) })
+    }
+
+    /// Re-check the operation-level collection grants an inventory scope
+    /// requires.
+    ///
+    /// Deferred inventory work derives the requirement from the operation its
+    /// dispatcher admitted; an offline transfer derives it from the scope its
+    /// pinned descriptor declares. Both are evaluated here, from current
+    /// durable authority, so neither path owns a second evaluator.
+    fn ensure_scope_allowed<'a>(
+        &'a self,
+        _principal: &'a CommitPrincipal,
+        _scope: &'a TransferScope,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Err(unrepresentable("unsupported_scope")) })
     }
 
     /// Check READ on the persisted inventory object `target`, evaluated with the
     /// attributes read from that row.
     fn ensure_reference_read<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
         target: Uuid,
         attributes: &'a Value,
     ) -> BoxFuture<'a, Result<(), AppError>>;
@@ -73,42 +156,99 @@ pub trait RequestCommitAuthority: Send + Sync {
     /// attributes the writer owns for that decision.
     fn ensure_mutation_allowed<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
         action: Action,
         target: Uuid,
         attributes: &'a Value,
     ) -> BoxFuture<'a, Result<(), AppError>>;
 }
 
-/// The provider lease plus the request that started the work.
-///
-/// Both the lease and the request authority must hold, so this is what a job
-/// driven by a request hands to the writer instead of the bare lease.
-pub struct RequestCommitAuthorisation {
-    lease: Arc<dyn InventoryCommitAuthorisation>,
-    authority: Arc<dyn RequestCommitAuthority>,
-    request: RequestContext,
+/// The operation whose current policy must be checked at commit.
+#[derive(Clone, Copy)]
+enum CommitRequirement {
+    /// The dispatching job was admitted to execute inventory work.
+    ExecuteInventory,
+    /// A run admitted for this exact inventory scope.
+    TransferScope(TransferScope),
 }
 
-impl RequestCommitAuthorisation {
-    pub fn new(
-        lease: Arc<dyn InventoryCommitAuthorisation>,
-        authority: Arc<dyn RequestCommitAuthority>,
-        request: RequestContext,
-    ) -> Self {
-        Self {
-            lease,
-            authority,
-            request,
+impl CommitRequirement {
+    /// Whether the writer port may decide this action under this requirement.
+    ///
+    /// A retained-absence transfer writes rows and never removes one, so it
+    /// authorises no DELETE even where a grant would.
+    fn permits(&self, action: &Action) -> bool {
+        match self {
+            Self::ExecuteInventory => {
+                matches!(action, Action::Create | Action::Update | Action::Delete)
+            }
+            Self::TransferScope(_) => matches!(action, Action::Create | Action::Update),
         }
     }
 }
 
-impl InventoryCommitAuthorisation for RequestCommitAuthorisation {
+pub struct PrincipalCommitAuthorisation {
+    fence: Arc<dyn LivenessFence>,
+    authority: Arc<dyn PrincipalAuthority>,
+    principal: CommitPrincipal,
+    requirement: CommitRequirement,
+}
+
+impl PrincipalCommitAuthorisation {
+    pub fn new(
+        fence: Arc<dyn LivenessFence>,
+        authority: Arc<dyn PrincipalAuthority>,
+        principal: CommitPrincipal,
+    ) -> Self {
+        Self {
+            fence,
+            authority,
+            principal,
+            requirement: CommitRequirement::ExecuteInventory,
+        }
+    }
+
+    pub(super) async fn ensure_fence_live(&self) -> Result<(), AppError> {
+        self.fence.ensure_live().await
+    }
+
+    /// A boundary admitted for the inventory scope a pinned run declares.
+    pub fn for_scope(
+        fence: Arc<dyn LivenessFence>,
+        authority: Arc<dyn PrincipalAuthority>,
+        principal: CommitPrincipal,
+        scope: TransferScope,
+    ) -> Self {
+        Self {
+            fence,
+            authority,
+            principal,
+            requirement: CommitRequirement::TransferScope(scope),
+        }
+    }
+}
+
+impl InventoryCommitAuthorisation for PrincipalCommitAuthorisation {
+    fn lock_commit_inputs<'a>(
+        &'a self,
+        connection: &'a mut sqlx::PgConnection,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(self.principal.lock_for_commit(connection))
+    }
+
     fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
-            self.lease.ensure_owned().await?;
-            self.authority.ensure_commit_allowed(&self.request).await
+            self.fence.ensure_live().await?;
+            match &self.requirement {
+                CommitRequirement::ExecuteInventory => {
+                    self.authority.ensure_commit_allowed(&self.principal).await
+                }
+                CommitRequirement::TransferScope(scope) => {
+                    self.authority
+                        .ensure_scope_allowed(&self.principal, scope)
+                        .await
+                }
+            }
         })
     }
 
@@ -117,9 +257,12 @@ impl InventoryCommitAuthorisation for RequestCommitAuthorisation {
         operation: InventoryCommitOperation,
     ) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
+            if matches!(self.requirement, CommitRequirement::TransferScope(_)) {
+                return Err(unrepresentable("unsupported_transfer_operation"));
+            }
             self.ensure_owned().await?;
             self.authority
-                .ensure_operation_allowed(&self.request, operation)
+                .ensure_operation_allowed(&self.principal, operation)
                 .await
         })
     }
@@ -130,8 +273,11 @@ impl InventoryCommitAuthorisation for RequestCommitAuthorisation {
         attributes: Value,
     ) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
+            if matches!(self.requirement, CommitRequirement::TransferScope(_)) {
+                self.ensure_owned().await?;
+            }
             self.authority
-                .ensure_reference_read(&self.request, id, &attributes)
+                .ensure_reference_read(&self.principal, id, &attributes)
                 .await
         })
     }
@@ -143,43 +289,69 @@ impl InventoryCommitAuthorisation for RequestCommitAuthorisation {
         attributes: Value,
     ) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
-            self.lease.ensure_owned().await?;
+            // The port represents object-level inventory writes only. Anything
+            // else is a refusal, never a downgrade to a READ or to the
+            // operation-level grant that dispatched the job.
+            if !self.requirement.permits(&action) {
+                return Err(unrepresentable("unsupported_mutation_action"));
+            }
+            if matches!(self.requirement, CommitRequirement::TransferScope(_)) {
+                self.ensure_owned().await?;
+            } else {
+                self.fence.ensure_live().await?;
+            }
             self.authority
-                .ensure_mutation_allowed(&self.request, action, id, &attributes)
+                .ensure_mutation_allowed(&self.principal, action, id, &attributes)
                 .await
         })
     }
 }
 
-/// Fresh request authority backed by the canonical access-control owners.
-pub struct PolicyRequestCommitAuthority<U, R, P> {
-    policy: Arc<PolicyEvaluationService<U, R, P>>,
+/// Commit-time authority assembled from durable sources of truth.
+///
+/// The evaluator is built here, from the repositories this type owns, so the
+/// deferred path cannot be handed a cached one: `AccessControlService::new`
+/// has no cache and exposes no way to attach one afterwards.
+pub struct PolicyPrincipalAuthority<U, R, P> {
+    policy: PolicyEvaluationService<U, R, P>,
     tokens: Arc<UserApiTokenService>,
-    users: Arc<dyn UserRepository>,
+    /// The single user repository owner: the policy resolver reads a clone of
+    /// it and a deferred request re-reads the same owner.
+    users: Arc<U>,
+    service_principals: Arc<dyn ServicePrincipalRepository>,
 }
 
-impl<U, R, P> PolicyRequestCommitAuthority<U, R, P>
+impl<U, R, P> PolicyPrincipalAuthority<U, R, P>
 where
     U: UserRepository,
     R: RoleRepository,
     P: PolicyRepository,
 {
     pub fn new(
-        policy: Arc<PolicyEvaluationService<U, R, P>>,
+        users: Arc<U>,
+        roles: R,
+        policies: P,
         tokens: Arc<UserApiTokenService>,
-        users: Arc<dyn UserRepository>,
-    ) -> Self {
+        service_principals: Arc<dyn ServicePrincipalRepository>,
+    ) -> Self
+    where
+        U: Clone,
+    {
         Self {
-            policy,
+            policy: PolicyEvaluationService::new(AccessControlService::new(
+                (*users).clone(),
+                roles,
+                policies,
+            )),
             tokens,
             users,
+            service_principals,
         }
     }
 
     /// Rebuild the request context from current durable state.
     ///
-    /// The request's own snapshot is kept for subject and correlation metadata
-    /// only; the ceilings that decide the boundary are re-read.
+    /// Re-read account and PAT state. A request has no durable session ID here.
     async fn current_request(&self, request: &RequestContext) -> Result<RequestContext, AppError> {
         let user_id = request
             .user_id
@@ -187,11 +359,7 @@ where
         let mut current = request.clone();
         match request.auth_method.as_str() {
             "api_token" => {
-                let token_id = request
-                    .api_token_id
-                    .as_deref()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    .ok_or_else(|| unrepresentable("token_unrepresentable"))?;
+                let token_id = request_token_id(request)?;
                 // The token service re-checks status, expiry, the owning user
                 // and the current scopes. Anything it refuses stays refused.
                 let token = self
@@ -224,9 +392,138 @@ where
         }
         Ok(current)
     }
+
+    async fn ensure_inventory_access(
+        &self,
+        principal: &CommitPrincipal,
+        action: Action,
+        resource_id: Option<&str>,
+        attributes: Option<HashMap<String, Value>>,
+    ) -> Result<(), AppError> {
+        match principal {
+            CommitPrincipal::User(request) => {
+                let current = self.current_request(request).await?;
+                self.policy
+                    .ensure_access_with_attributes(
+                        &current,
+                        action,
+                        ResourceType::Inventory,
+                        resource_id,
+                        attributes,
+                    )
+                    .await
+            }
+            CommitPrincipal::InventorySource {
+                service_principal_id,
+                domain_id,
+            } => {
+                let actor = load_service_principal(
+                    self.service_principals.as_ref(),
+                    *service_principal_id,
+                    ServicePrincipalScope::InventorySource {
+                        domain_id: *domain_id,
+                    },
+                )
+                .await?;
+                // Only operation-level checks use the validated operation domain.
+                // Object checks must get their domain from the target binding.
+                let attributes = if resource_id.is_none() {
+                    Some(HashMap::from([(
+                        SYNC_DOMAIN_CONDITION_KEY.to_owned(),
+                        Value::String(domain_id.to_string()),
+                    )]))
+                } else {
+                    attributes
+                };
+                self.policy
+                    .ensure_access_for_principal(
+                        &actor,
+                        action,
+                        ResourceType::Inventory,
+                        resource_id,
+                        attributes,
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn ensure_object_access(
+        &self,
+        principal: &CommitPrincipal,
+        action: Action,
+        target: Uuid,
+        attributes: &Value,
+    ) -> Result<(), AppError> {
+        let attributes = serde_json::from_value(attributes.clone())?;
+        self.ensure_inventory_access(
+            principal,
+            action,
+            Some(&format!("inventory:{target}")),
+            Some(attributes),
+        )
+        .await
+    }
+
+    /// Re-check a whole-collection inventory grant from current durable state.
+    ///
+    /// A user's collection grant is a genuinely global one: an object-level
+    /// grant must not stand in for it. A service principal's preset carries its
+    /// own domain condition, so it is evaluated as the operation-level grant.
+    async fn ensure_collection_grant(
+        &self,
+        principal: &CommitPrincipal,
+        action: Action,
+    ) -> Result<(), AppError> {
+        match principal {
+            CommitPrincipal::User(request) => {
+                let current = self.current_request(request).await?;
+                self.policy
+                    .ensure_inventory_collection_access(&current, action)
+                    .await
+            }
+            CommitPrincipal::InventorySource { .. } => {
+                self.ensure_inventory_access(principal, action, None, None)
+                    .await
+            }
+        }
+    }
+
+    /// Re-check `action` on the whole `resource_type` collection.
+    async fn ensure_resource_grant(
+        &self,
+        principal: &CommitPrincipal,
+        action: Action,
+        resource_type: ResourceType,
+    ) -> Result<(), AppError> {
+        match principal {
+            CommitPrincipal::User(request) => {
+                let current = self.current_request(request).await?;
+                self.policy
+                    .ensure_access(&current, action, resource_type, None)
+                    .await
+            }
+            CommitPrincipal::InventorySource {
+                service_principal_id,
+                domain_id,
+            } => {
+                let actor = load_service_principal(
+                    self.service_principals.as_ref(),
+                    *service_principal_id,
+                    ServicePrincipalScope::InventorySource {
+                        domain_id: *domain_id,
+                    },
+                )
+                .await?;
+                self.policy
+                    .ensure_access_for_principal(&actor, action, resource_type, None, None)
+                    .await
+            }
+        }
+    }
 }
 
-impl<U, R, P> RequestCommitAuthority for PolicyRequestCommitAuthority<U, R, P>
+impl<U, R, P> PrincipalAuthority for PolicyPrincipalAuthority<U, R, P>
 where
     U: UserRepository,
     R: RoleRepository,
@@ -234,61 +531,73 @@ where
 {
     fn ensure_commit_allowed<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
     ) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let current = self.current_request(request).await?;
-            // The same decision the route made before dispatching the job, now
-            // against the principal's current grants.
-            self.policy
-                .ensure_access_with_attributes(
-                    &current,
-                    Action::Execute,
-                    ResourceType::Inventory,
-                    None,
-                    None,
-                )
+            self.ensure_inventory_access(principal, Action::Execute, None, None)
                 .await
         })
     }
 
     fn ensure_operation_allowed<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
         operation: InventoryCommitOperation,
     ) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            let current = self.current_request(request).await?;
             let action = match operation {
+                InventoryCommitOperation::Update => Action::Update,
                 InventoryCommitOperation::Delete => Action::Delete,
             };
-            self.policy
-                .ensure_access_with_attributes(
-                    &current,
-                    action,
-                    ResourceType::Inventory,
-                    None,
-                    None,
-                )
+            self.ensure_inventory_access(principal, action, None, None)
                 .await
         })
     }
 
     fn ensure_reference_read<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
         target: Uuid,
         attributes: &'a Value,
     ) -> BoxFuture<'a, Result<(), AppError>> {
         Box::pin(async move {
-            self.ensure_object_access(request, Action::Read, target, attributes)
+            self.ensure_object_access(principal, Action::Read, target, attributes)
                 .await
+        })
+    }
+
+    fn ensure_scope_allowed<'a>(
+        &'a self,
+        principal: &'a CommitPrincipal,
+        scope: &'a TransferScope,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            // A prepared row may be inserted or updated, and a business owner or
+            // owner group is an inventory row created under the same collection
+            // grant as any other row; neither is an access-control user.
+            if scope.creates || scope.owner_assignments {
+                self.ensure_collection_grant(principal, Action::Create)
+                    .await?;
+            }
+            // Reference resolution needs the collection grant here and the
+            // persisted target's own per-object access at the writer boundary.
+            if scope_requires_inventory_read(scope) {
+                self.ensure_collection_grant(principal, Action::Read)
+                    .await?;
+            }
+            self.ensure_collection_grant(principal, Action::Update)
+                .await?;
+            if scope.secret_intents {
+                self.ensure_resource_grant(principal, Action::Secret, ResourceType::SecretVariable)
+                    .await?;
+            }
+            Ok(())
         })
     }
 
     fn ensure_mutation_allowed<'a>(
         &'a self,
-        request: &'a RequestContext,
+        principal: &'a CommitPrincipal,
         action: Action,
         target: Uuid,
         attributes: &'a Value,
@@ -300,43 +609,9 @@ where
             if !matches!(action, Action::Create | Action::Update | Action::Delete) {
                 return Err(unrepresentable("unsupported_mutation_action"));
             }
-            self.ensure_object_access(request, action, target, attributes)
+            self.ensure_object_access(principal, action, target, attributes)
                 .await
         })
-    }
-}
-
-impl<U, R, P> PolicyRequestCommitAuthority<U, R, P>
-where
-    U: UserRepository,
-    R: RoleRepository,
-    P: PolicyRepository,
-{
-    /// The one object-level inventory decision.
-    ///
-    /// READ and CREATE/UPDATE/DELETE share this path so they use the same
-    /// `inventory:<id>` resource id, the same resolved-attribute merge and the
-    /// same policy/token interpreter as the native inventory routes. Only the
-    /// action and the caller's choice of attributes differ.
-    async fn ensure_object_access(
-        &self,
-        request: &RequestContext,
-        action: Action,
-        target: Uuid,
-        attributes: &Value,
-    ) -> Result<(), AppError> {
-        let current = self.current_request(request).await?;
-        let attributes: HashMap<String, Value> = serde_json::from_value(attributes.clone())?;
-        let resource_id = format!("inventory:{target}");
-        self.policy
-            .ensure_access_with_attributes(
-                &current,
-                action,
-                ResourceType::Inventory,
-                Some(&resource_id),
-                Some(attributes),
-            )
-            .await
     }
 }
 
@@ -346,6 +621,15 @@ fn unrepresentable(reason: &str) -> AppError {
     AppError::Forbidden(format!("deferred_authorisation:{reason}"))
 }
 
+/// Whether a scope needs an inventory READ for the rows it resolves.
+///
+/// The effective scope marks `object_references` for every reference-shaped
+/// effect, including custom-field JSON intent, so this single predicate gates
+/// the collection READ grant.
+fn scope_requires_inventory_read(scope: &TransferScope) -> bool {
+    scope.object_references || scope.owner_assignments
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -353,7 +637,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::contexts::shared::request_context::RequestAuth;
+    use piping_inventory_domain::shared::request_context::RequestAuth;
 
     /// A lease that either holds or reports the canonical lost-ownership error.
     struct FakeLease {
@@ -361,8 +645,8 @@ mod tests {
         renewals: AtomicUsize,
     }
 
-    impl InventoryCommitAuthorisation for FakeLease {
-        fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+    impl LivenessFence for FakeLease {
+        fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
             self.renewals.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 if self.owned {
@@ -370,31 +654,6 @@ mod tests {
                 } else {
                     Err(AppError::Conflict("Sync lease ownership was lost".into()))
                 }
-            })
-        }
-
-        fn ensure_reference_access(
-            &self,
-            _id: Uuid,
-            _attributes: Value,
-        ) -> BoxFuture<'_, Result<(), AppError>> {
-            Box::pin(async {
-                Err(AppError::Forbidden(
-                    "Provider lease is not a request authorisation".into(),
-                ))
-            })
-        }
-
-        fn ensure_mutation_access(
-            &self,
-            _action: Action,
-            _id: Uuid,
-            _attributes: Value,
-        ) -> BoxFuture<'_, Result<(), AppError>> {
-            Box::pin(async {
-                Err(AppError::Forbidden(
-                    "Provider lease is not a request authorisation".into(),
-                ))
             })
         }
     }
@@ -408,10 +667,10 @@ mod tests {
         mutation_calls: AtomicUsize,
     }
 
-    impl RequestCommitAuthority for FakeAuthority {
+    impl PrincipalAuthority for FakeAuthority {
         fn ensure_operation_allowed<'a>(
             &'a self,
-            _request: &'a RequestContext,
+            _principal: &'a CommitPrincipal,
             _operation: InventoryCommitOperation,
         ) -> BoxFuture<'a, Result<(), AppError>> {
             Box::pin(async { Ok(()) })
@@ -419,7 +678,7 @@ mod tests {
 
         fn ensure_commit_allowed<'a>(
             &'a self,
-            _request: &'a RequestContext,
+            _principal: &'a CommitPrincipal,
         ) -> BoxFuture<'a, Result<(), AppError>> {
             Box::pin(async move {
                 if self.commit_allowed {
@@ -432,7 +691,7 @@ mod tests {
 
         fn ensure_reference_read<'a>(
             &'a self,
-            _request: &'a RequestContext,
+            _principal: &'a CommitPrincipal,
             target: Uuid,
             _attributes: &'a Value,
         ) -> BoxFuture<'a, Result<(), AppError>> {
@@ -449,7 +708,7 @@ mod tests {
 
         fn ensure_mutation_allowed<'a>(
             &'a self,
-            _request: &'a RequestContext,
+            _principal: &'a CommitPrincipal,
             _action: Action,
             target: Uuid,
             _attributes: &'a Value,
@@ -484,7 +743,7 @@ mod tests {
     ) -> (
         Arc<FakeLease>,
         Arc<FakeAuthority>,
-        RequestCommitAuthorisation,
+        PrincipalCommitAuthorisation,
     ) {
         let lease = Arc::new(FakeLease {
             owned: lease_owned,
@@ -497,7 +756,8 @@ mod tests {
             reference_calls: AtomicUsize::new(0),
             mutation_calls: AtomicUsize::new(0),
         });
-        let composed = RequestCommitAuthorisation::new(lease.clone(), authority.clone(), request());
+        let composed =
+            PrincipalCommitAuthorisation::new(lease.clone(), authority.clone(), request().into());
         (lease, authority, composed)
     }
 
@@ -585,14 +845,5 @@ mod tests {
             1,
             "a mutation check must retain lease ownership"
         );
-
-        let lease_only = FakeLease {
-            owned: true,
-            renewals: AtomicUsize::new(0),
-        };
-        lease_only
-            .ensure_mutation_access(Action::Update, target, attributes)
-            .await
-            .expect_err("lease ownership alone is not a mutation grant");
     }
 }

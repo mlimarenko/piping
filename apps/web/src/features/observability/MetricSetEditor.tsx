@@ -2,14 +2,17 @@ import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Loader2, Plus, Trash2 } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
-import type { ApiError } from "@/shared/api/client";
+import { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import { Switch } from "@/shared/ui-primitives/switch";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
@@ -48,14 +51,20 @@ const { base: METRIC_SETS_BASE, view: METRIC_SETS_VIEW } = OBSERVABILITY_ENTITY_
 
 const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const requiredAction = item ? "UPDATE" : "CREATE";
   const [name, setName] = useState(item?.name ?? "");
   const [slug, setSlug] = useState(item?.slug ?? "");
   const [slugTouched, setSlugTouched] = useState(!!item);
   const [description, setDescription] = useState(item?.description ?? "");
   const [enabled, setEnabled] = useState(item?.enabled ?? true);
   const [addQueryId, setAddQueryId] = useState("");
+  // One reorder is one owning pending operation: a single mutation observer's
+  // `isPending` only tracks its latest call, so sequential writes need their
+  // own lock until every write and the authoritative refresh settles.
+  const [reorderPending, setReorderPending] = useState(false);
 
   const back = () => {
     if (busy) return;
@@ -71,7 +80,6 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
     staleTime: 60_000,
   });
   const metricQueries = useMemo(() => queriesQuery.data?.items ?? [], [queriesQuery.data]);
-  const queryName = (id: string) => metricQueries.find((q) => q.id === id)?.name ?? id;
 
   // Re-read the edited set from the live list cache so item add/remove/toggle
   // mutations (which invalidate METRIC_SETS_KEY) reflect immediately — the
@@ -100,8 +108,11 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
   };
 
   const setMutation = useApiMutation({
-    mutationFn: (body: MetricSetRequest) =>
-      item ? updateMetricSet(item.id, body) : createMetricSet(body),
+    mutationFn: (body: MetricSetRequest) => {
+      // Re-check at submit: the right can be revoked while the editor is open.
+      if (!can(requiredAction, "MONITORING", "entry")) throw new Error("Permission removed");
+      return item ? updateMetricSet(item.id, body) : createMetricSet(body);
+    },
     onSuccess: (saved) => {
       qc.setQueryData<MetricSetListResponse>(METRIC_SETS_KEY, (current) => {
         const rows = current?.items ?? [];
@@ -121,15 +132,17 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
   });
 
   const addItemMutation = useApiMutation({
-    mutationFn: (metricQueryId: string) =>
-      createMetricSetItem(item!.id, {
+    mutationFn: (metricQueryId: string) => {
+      if (!can("UPDATE", "MONITORING", "entry")) throw new Error("Permission removed");
+      return createMetricSetItem(item!.id, {
         metric_query_id: metricQueryId,
         show_in_inspector: true,
         show_in_list: true,
         show_in_hover: false,
         list_render: "auto",
         sort_order: items.length,
-      }),
+      });
+    },
     onSuccess: async () => {
       await invalidateSets();
       setAddQueryId("");
@@ -144,30 +157,38 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
     }: {
       entry: MetricSetItemEntry;
       patch: Partial<
-        Pick<MetricSetItemEntry, "show_in_inspector" | "show_in_list" | "show_in_hover" | "list_render">
+        Pick<
+          MetricSetItemEntry,
+          "show_in_inspector" | "show_in_list" | "show_in_hover" | "list_render" | "sort_order"
+        >
       >;
-    }) =>
-      updateMetricSetItem(item!.id, entry.id, {
+    }) => {
+      if (!can("UPDATE", "MONITORING", "entry")) throw new Error("Permission removed");
+      return updateMetricSetItem(item!.id, entry.id, {
         metric_query_id: entry.metric_query_id,
         show_in_inspector: patch.show_in_inspector ?? entry.show_in_inspector,
         show_in_list: patch.show_in_list ?? entry.show_in_list,
         show_in_hover: patch.show_in_hover ?? entry.show_in_hover,
         list_render: patch.list_render ?? entry.list_render,
-        sort_order: entry.sort_order,
+        sort_order: patch.sort_order ?? entry.sort_order,
         label_override: entry.label_override,
         unit_override: entry.unit_override,
-      }),
+      });
+    },
     onSuccess: () => invalidateSets(),
     onError: (err: ApiError) => notify("error", err.message),
   });
 
   const removeItemMutation = useApiMutation({
-    mutationFn: (itemId: string) => deleteMetricSetItem(item!.id, itemId),
+    mutationFn: (itemId: string) => {
+      if (!can("UPDATE", "MONITORING", "entry")) throw new Error("Permission removed");
+      return deleteMetricSetItem(item!.id, itemId);
+    },
     onSuccess: () => invalidateSets(),
     onError: (err: ApiError) => notify("error", err.message),
   });
 
-  const busy = setMutation.isPending || addItemMutation.isPending || patchItemMutation.isPending || removeItemMutation.isPending;
+  const busy = reorderPending || setMutation.isPending || addItemMutation.isPending || patchItemMutation.isPending || removeItemMutation.isPending;
   const saveSet = () => {
     if (!canSaveSet) return;
     setMutation.mutate({
@@ -179,6 +200,44 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
   };
 
   const canSaveSet = !!name.trim() && !!effectiveSlug && !busy;
+
+  // Adjacent reorder against the RENDERED order. Derive each target position
+  // from the reordered list and assign distinct values from the first row's
+  // baseline, writing only rows whose persisted value actually changes. This
+  // remains correct when seeded/added rows share a `sort_order` (the add path
+  // can collide after a delete); swapping two equal integers would be a no-op.
+  const moveItem = async (entry: MetricSetItemEntry, offset: -1 | 1) => {
+    if (busy) return;
+    const index = items.findIndex((candidate) => candidate.id === entry.id);
+    if (index < 0 || !items[index + offset]) return;
+    const reordered = [...items];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(index + offset, 0, moved!);
+    const base = items[0]?.sort_order ?? 0;
+    const changes = reordered
+      .map((candidate, position) => ({ candidate, sortOrder: base + position }))
+      .filter(({ candidate, sortOrder }) => candidate.sort_order !== sortOrder);
+    setReorderPending(true);
+    try {
+      // Sequential bounded writes: one canonical per-item update at a time, so
+      // no out-of-order completion can clear the lock against a half-written
+      // order. A rejection stops the remaining writes; the existing onError
+      // reports the real partial failure and the final refresh shows it.
+      for (const { candidate, sortOrder } of changes) {
+        try {
+          await patchItemMutation.mutateAsync({ entry: candidate, patch: { sort_order: sortOrder } });
+        } catch {
+          break;
+        }
+      }
+    } finally {
+      try {
+        await invalidateSets();
+      } finally {
+        setReorderPending(false);
+      }
+    }
+  };
 
   // Only the editable detail fields participate in the unsaved-changes guard:
   // item add/remove/toggle persist immediately, so they must not mark the page
@@ -213,7 +272,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
     >
       <fieldset disabled={busy} className="grid min-w-0 gap-4">
         <div className="grid gap-3">
-          <div className="grid gap-4 sm:grid-cols-2">
+          <FormGrid className="gap-4 sm:grid-cols-2">
             <FormField htmlFor="metric-set-name" label={t("observability.set.name", { defaultValue: "Name" })} required>
               <Input id="metric-set-name" value={name} onChange={(e) => { if (!busy) setName(e.target.value); }} />
             </FormField>
@@ -229,7 +288,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
                 }}
               />
             </FormField>
-          </div>
+          </FormGrid>
           <FormField htmlFor="metric-set-description" label={t("observability.set.description", { defaultValue: "Description" })}>
             <Input
               value={description}
@@ -252,25 +311,32 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
               {t("observability.set.items", { defaultValue: "Metrics in this set" })}
             </p>
 
-            <div className="space-y-1.5">
-              {items.length === 0 && (
-                <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
-                  {t("observability.set.noItems", { defaultValue: "No metrics yet." })}
-                </p>
-              )}
-              {items.map((entry) => {
+            {items.length === 0 && (
+              <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+                {t("observability.set.noItems", { defaultValue: "No metrics yet." })}
+              </p>
+            )}
+            <div
+              role="list"
+              aria-label={t("observability.set.items", { defaultValue: "Metrics in this set" })}
+              className="space-y-1.5"
+            >
+              {items.map((entry, index) => {
                 // Keep membership writes locked through the cache refresh so
                 // the next patch uses the persisted row, not its old snapshot.
                 const itemBusy = busy;
+                const moveUpLabel = t("observability.set.moveUp", { defaultValue: "Move metric up" });
+                const moveDownLabel = t("observability.set.moveDown", { defaultValue: "Move metric down" });
                 return (
                 <div
                   key={entry.id}
-                  className="flex items-center gap-2.5 rounded-md border border-input/30 bg-accent px-3 py-2"
+                  role="listitem"
+                  className="flex flex-wrap items-center gap-2.5 rounded-md border border-input/30 bg-accent px-3 py-2"
                 >
                   <span className="w-8 text-center font-mono text-xs text-muted-foreground tabular-nums">
                     {entry.sort_order}
                   </span>
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 basis-40">
                     <p className="truncate text-xs font-medium">
                       {entry.label_override || entry.metric_query_name}
                     </p>
@@ -332,6 +398,34 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
                       }
                     />
                   </label>
+                  <span className="inline-flex items-center gap-0.5">
+                    <Hint content={moveUpLabel}>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-11 w-11 sm:h-8 sm:w-8"
+                        aria-label={moveUpLabel}
+                        disabled={itemBusy || index === 0}
+                        onClick={() => void moveItem(entry, -1)}
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" />
+                      </Button>
+                    </Hint>
+                    <Hint content={moveDownLabel}>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-11 w-11 sm:h-8 sm:w-8"
+                        aria-label={moveDownLabel}
+                        disabled={itemBusy || index === items.length - 1}
+                        onClick={() => void moveItem(entry, 1)}
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" />
+                      </Button>
+                    </Hint>
+                  </span>
                   <Button
                     variant="ghost"
                     size="icon"
@@ -384,11 +478,6 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
                 {t("add", { defaultValue: "Add", count: 1 })}
               </Button>
             </div>
-            {addQueryId && (
-              <p className="text-xs text-muted-foreground">
-                {queryName(addQueryId)}
-              </p>
-            )}
           </div>
         ) : (
           <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
@@ -410,21 +499,30 @@ const MetricSetEditor = () => {
   const { id } = useParams();
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const query = useQuery({ queryKey: METRIC_SETS_KEY, queryFn: () => listMetricSets() });
+  // Create needs no collection read: the form starts empty and only the submit
+  // route decides availability. Edit still resolves its record through the
+  // actual backend list read.
+  const query = useQuery({
+    queryKey: METRIC_SETS_KEY,
+    queryFn: () => listMetricSets(),
+    enabled: !!id,
+  });
   const item = query.data?.items.find(candidate => candidate.id === id) ?? null;
-  if (query.isPending || query.isError || (id && !item)) {
+  if (id && (query.isPending || query.isError || !item)) {
+    const denied = query.isError && query.error instanceof ApiError && query.error.status === 403;
     return <EntityEditorPage scope="routed"
       title={t(id ? "observability.set.editTitle" : "observability.set.createTitle")}
       onBack={() => { void navigate(observabilityListHref(METRIC_SETS_VIEW)); }}
       backLabel={t("back")} cancelLabel={t("cancel")}>
       <PageState kind={query.isPending ? "loading" : query.isError ? "error" : "empty"}
-        title={t(query.isPending ? "loading" : query.isError ? "observability.entityLoadFailed" : "observability.entityNotFound")}
-        action={query.isError ? <Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button> : undefined} />
+        title={denied ? t("accessDenied.title") : t(query.isPending ? "loading" : query.isError ? "observability.entityLoadFailed" : "observability.entityNotFound")}
+        description={denied ? t("accessDenied.body") : undefined}
+        action={query.isError && !denied ? <Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button> : undefined} />
     </EntityEditorPage>;
   }
 
   return (
-    <RequireCapability check={(p) => p.can(id ? "UPDATE" : "CREATE", "MONITORING")}>
+    <RequireCapability check={(p) => p.can(id ? "UPDATE" : "CREATE", "MONITORING", "entry")}>
       <MetricSetForm key={id ?? "new"} item={item} />
     </RequireCapability>
   );

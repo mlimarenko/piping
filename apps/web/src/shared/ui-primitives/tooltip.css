@@ -1,0 +1,65 @@
+@layer properties, theme, base, components, utilities;
+
+@layer components {
+  [data-slot="tooltip-content"] {
+    z-index: 50;
+    max-width: min(24rem, calc(100vw - 1rem));
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    border-radius: calc(var(--radius, 0.625rem) - 2px);
+    padding: 0.375rem 0.75rem;
+    font-size: 0.9375rem;
+    line-height: 1.375rem;
+    color: hsl(var(--popover-foreground, 218 16% 92%));
+    background-color: hsl(var(--popover, 222 14% 17%));
+    border: 1px solid hsl(var(--border, 222 12% 18%));
+    box-shadow: var(--shadow-md, 0 4px 12px hsl(218 28% 15% / 0.08));
+    isolation: isolate;
+    --tooltip-slide-x: 0px;
+    --tooltip-slide-y: 0px;
+  }
+
+  [data-slot="tooltip-content"].piping-desktop-tooltip {
+    z-index: 2147483646;
+  }
+
+  [data-slot="tooltip-content"][data-side="bottom"] {
+    --tooltip-slide-y: -0.5rem;
+  }
+
+  [data-slot="tooltip-content"][data-side="top"] {
+    --tooltip-slide-y: 0.5rem;
+  }
+
+  [data-slot="tooltip-content"][data-side="left"] {
+    --tooltip-slide-x: 0.5rem;
+  }
+
+  [data-slot="tooltip-content"][data-side="right"] {
+    --tooltip-slide-x: -0.5rem;
+  }
+
+  [data-slot="tooltip-content"][data-state="delayed-open"],
+  [data-slot="tooltip-content"][data-state="instant-open"] {
+    animation: piping-tooltip-in 150ms ease-out;
+  }
+
+  [data-slot="tooltip-content"][data-state="closed"] {
+    animation: piping-tooltip-out 150ms ease-in;
+  }
+
+  @keyframes piping-tooltip-in {
+    from { opacity: 0; transform: translate(var(--tooltip-slide-x), var(--tooltip-slide-y)) scale(0.95); }
+    to { opacity: 1; transform: translate(0, 0) scale(1); }
+  }
+
+  @keyframes piping-tooltip-out {
+    from { opacity: 1; transform: scale(1); }
+    to { opacity: 0; transform: scale(0.95); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-slot="tooltip-content"][data-state] { animation: none; }
+  }
+}

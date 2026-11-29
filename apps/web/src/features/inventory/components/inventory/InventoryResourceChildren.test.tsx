@@ -72,6 +72,44 @@ beforeEach(() => {
 });
 
 describe("metadata-derived read-only resource children", () => {
+  it("shows absence without removing a child link or inventing absence for an unowned row", async () => {
+    api.get.mockImplementation((path: string) => {
+      if (path === routes.interfaces) return Promise.resolve(page([
+        { id: "interface-1", name: "eth0", enabled: true, collected_presence: { state: "absent", source_kind: "playbook_run", source_id: "source-1", observed_at: "2026-01-01T00:00:00Z" } },
+        { id: "interface-2", name: "eth1", enabled: false, collected_presence: null },
+      ]));
+      if (path === routes.modules) return Promise.resolve(page([]));
+      if (path === "/api/v1/inventory/content-types") return Promise.resolve({ data: contentTypes });
+      throw new Error(`Unexpected read route ${path}`);
+    });
+    mount(children("Devices"));
+    expect(await screen.findByRole("link", { name: "eth0" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "eth1" })).toBeInTheDocument();
+    expect(screen.getAllByText("Not observed")).toHaveLength(1);
+    const disclosure = screen.getByText("Not observed").closest("summary");
+    expect(disclosure?.parentElement).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByText("Not observed"));
+    expect(disclosure?.parentElement).toHaveAttribute("open");
+    expect(screen.getByText("Source: playbook_run / source-1")).toBeVisible();
+    expect(screen.getByText(/Observed at:/)).toBeVisible();
+    expect(screen.getByText(/Observed at:/).querySelector("time")).toHaveAttribute("datetime", "2026-01-01T00:00:00Z");
+  });
+
+  it("shows a present observation on the same child without changing enabled", async () => {
+    api.get.mockImplementation((path: string) => {
+      if (path === routes.interfaces) return Promise.resolve(page([
+        { id: "interface-1", name: "eth0", enabled: false, collected_presence: { state: "present", source_kind: "playbook_run", source_id: "source-1", observed_at: "2026-01-02T00:00:00Z" } },
+      ]));
+      if (path === routes.modules) return Promise.resolve(page([]));
+      if (path === "/api/v1/inventory/content-types") return Promise.resolve({ data: contentTypes });
+      throw new Error(`Unexpected read route ${path}`);
+    });
+    mount(children("Devices"));
+    expect(await screen.findByRole("link", { name: "eth0" })).toBeInTheDocument();
+    expect(screen.getByText("Observed")).toBeInTheDocument();
+    expect(screen.queryByText("Not observed")).not.toBeInTheDocument();
+    expect(api.put).not.toHaveBeenCalled();
+  });
   it.each([
     ["Devices", routes.interfaces, "device_id"],
     ["Devices", routes.modules, "device_id"],
@@ -171,13 +209,13 @@ describe("metadata-derived read-only resource children", () => {
     await screen.findByRole("heading", { level: 1, name: portName });
     fireEvent.click(screen.getByRole("link", { name: "Back" }));
     await screen.findByRole("heading", { level: 1, name });
-    expect(api.detail).toHaveBeenCalledWith("IP Addresses", "ip-1");
+    expect(api.detail).toHaveBeenCalledWith("IP Addresses", "ip-1", expect.any(AbortSignal));
     expect(api.post).not.toHaveBeenCalled(); expect(api.put).not.toHaveBeenCalled(); expect(api.patch).not.toHaveBeenCalled(); expect(api.remove).not.toHaveBeenCalled();
     expect(within(screen.getByRole("region", { name: new RegExp(`^${child}$`, "i") })).getByText(name)).toBeInTheDocument();
   });
 
   it("does not mount children or read data without READ INVENTORY", () => {
-    render(<QueryClientProvider client={client()}><PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false }}><MemoryRouter>{children("Devices")}</MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
+    render(<QueryClientProvider client={client()}><PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: () => false, canAny: () => false, hasRole: () => false }}><MemoryRouter>{children("Devices")}</MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
     expect(screen.queryByRole("table")).toBeNull();
     expect(api.get).not.toHaveBeenCalled();
     expect(settings.read).not.toHaveBeenCalled();

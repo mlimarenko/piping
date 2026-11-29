@@ -65,6 +65,8 @@ const CollectorConfigPanel = ({ collectorUrl, targets, subject }: CollectorConfi
             <SelectContent>
               <SelectItem value="http_sd">{t("observability.monitoring.config.modeHttpSd")}</SelectItem>
               <SelectItem value="direct">{t("observability.monitoring.config.modeDirect")}</SelectItem>
+              <SelectItem value="mtls_gateway">{t("observability.monitoring.config.modeMtlsGateway")}</SelectItem>
+              <SelectItem value="blackbox">{t("observability.monitoring.config.modeBlackbox")}</SelectItem>
             </SelectContent>
           </Select>
           <Button variant="outline" size="sm" className="gap-1.5" onClick={() => void copy()}>

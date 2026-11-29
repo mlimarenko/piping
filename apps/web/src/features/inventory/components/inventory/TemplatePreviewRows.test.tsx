@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import "@/shared/i18n";
 import TemplatePreviewRows from "./TemplatePreviewRows";
@@ -31,6 +31,8 @@ describe("template launch presentation", () => {
     const items = screen.getAllByRole("listitem");
     expect(within(items[2]!).getByText("West · will be created at step 2")).toBeInTheDocument();
     expect(within(items[2]!).getByText("Server role · Production")).toBeInTheDocument();
+    fireEvent.focus(within(items[2]!).getByText("Server role · Production"));
+    expect(screen.getByRole("tooltip")).toHaveTextContent(id);
     expect(within(items[2]!).getByText(id)).toBeInTheDocument();
     expect(within(items[3]!).getByText(`${id} · will be created at step 3`)).toBeInTheDocument();
     expect(within(items[3]!).getByText("No")).toBeInTheDocument();

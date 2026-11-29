@@ -9,23 +9,24 @@ use super::*;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::inventory::{
     PaginationQuery, ensure_access, parse_required_string, parse_uuid,
 };
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::application::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::inventory::application::{
     TemplatePreview, TemplateResponse, TemplateRunResponse, TemplateRunStepResponse,
     TemplateUpsertInput,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::native::template_repository::{
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::template_repository::{
     INVENTORY_TEMPLATE_COLUMNS, INVENTORY_TEMPLATE_RUN_COLUMNS, TemplateRunListFilter,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 use uuid::Uuid;
 
 fn map_template(t: TemplateResponse) -> InventoryTemplateResponse {
@@ -111,7 +112,7 @@ pub async fn list_inventory_templates(
         return handle_app_error(e);
     }
     let (limit, offset) =
-        crate::contexts::shared::pagination::normalize_page(query.limit, query.offset);
+        piping_inventory_domain::shared::pagination::normalize_page(query.limit, query.offset);
     let status_filter = parse_csv_strings(query.status.as_deref());
     let search_filter = normalize(query.search);
     let sort = match SortSpec::parse_columns(
@@ -217,13 +218,21 @@ pub async fn get_inventory_template(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let ctx = build_request_context(&request_id, auth_context, &headers);
-    if let Err(e) = ensure_access(&state, &ctx, Action::Read, ResourceType::Inventory).await {
-        return handle_app_error(e);
-    }
     let template_id = match parse_uuid(&id, "template_id") {
         Ok(v) => v,
         Err(e) => return handle_app_error(e),
     };
+    if let Err(e) = ensure_access_with_resource(
+        &state,
+        &ctx,
+        Action::Read,
+        ResourceType::Inventory,
+        Some(&format!("inventory:{template_id}")),
+    )
+    .await
+    {
+        return handle_app_error(e);
+    }
 
     match state
         .services
@@ -421,13 +430,21 @@ pub async fn create_inventory_template_run(
     EnvelopeJson(payload): EnvelopeJson<TemplateRunPayload>,
 ) -> impl IntoResponse {
     let ctx = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(e) = ensure_access(&state, &ctx, Action::Create, ResourceType::Inventory).await {
-        return handle_app_error(e);
-    }
     let template_id = match parse_uuid(&id, "template_id") {
         Ok(v) => v,
         Err(e) => return handle_app_error(e),
     };
+    if let Err(e) = ensure_access_with_resource(
+        &state,
+        &ctx,
+        Action::Read,
+        ResourceType::Inventory,
+        Some(&format!("inventory:{template_id}")),
+    )
+    .await
+    {
+        return handle_app_error(e);
+    }
     let requested_by = match parse_actor_user_id(&ctx) {
         Ok(v) => v,
         Err(e) => return handle_app_error(e),
@@ -436,7 +453,14 @@ pub async fn create_inventory_template_run(
     match state
         .services
         .inventory_templates
-        .create_run(template_id, requested_by, payload.variables)
+        .create_run(
+            template_id,
+            requested_by,
+            payload.variables,
+            &mut crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+                &state, &ctx,
+            ),
+        )
         .await
     {
         Ok(r) => (StatusCode::ACCEPTED, Json(map_run(r))).into_response(),
@@ -479,7 +503,7 @@ pub async fn list_inventory_template_runs(
         Err(e) => return handle_app_error(e),
     };
     let (limit, offset) =
-        crate::contexts::shared::pagination::normalize_page(query.limit, query.offset);
+        piping_inventory_domain::shared::pagination::normalize_page(query.limit, query.offset);
     let search_filter = normalize(query.search);
 
     match state
@@ -528,7 +552,7 @@ pub async fn list_inventory_template_runs_global(
         return handle_app_error(e);
     }
     let (limit, offset) =
-        crate::contexts::shared::pagination::normalize_page(query.limit, query.offset);
+        piping_inventory_domain::shared::pagination::normalize_page(query.limit, query.offset);
     let status_filter = parse_csv_strings(query.status.as_deref());
     let template_filter = match parse_csv_uuids(query.template_id.as_deref(), "template_id") {
         Ok(values) => values,

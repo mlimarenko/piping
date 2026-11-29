@@ -90,7 +90,7 @@ describe("locales cover the keys the code asks for", () => {
     expect(requested.size).toBeGreaterThan(200);
   });
 
-  it("has no key that resolves to its inline English fallback", () => {
+  it("has every requested key in both locales", () => {
     const missing: string[] = [];
     for (const key of [...requested.keys()].sort(byCodeUnit)) {
       const absentIn = [!enKeys.has(key) && "en", !ruKeys.has(key) && "ru"].filter(
@@ -108,8 +108,8 @@ describe("locales cover the keys the code asks for", () => {
 
     expect(
       missing,
-      `These keys fall back to the English string written at the call site, so a\n` +
-        `non-English UI silently renders English. Add them to both locale files:\n` +
+      `These keys have no translation. The UI renders an inline fallback when\n` +
+        `provided, or the untranslated key otherwise. Add them to both locale files:\n` +
         missing.join("\n"),
     ).toEqual([]);
   });

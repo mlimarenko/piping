@@ -1,0 +1,9 @@
+---
+- name: Normalize the current provider observations
+  ansible.builtin.set_fact:
+    piping_inventory_current_facts: >-
+      {{ piping_inventory_current_facts | combine({
+           item.key | regex_replace('^ansible_', ''): item.value}) }}
+  loop: "{{ piping_provider_facts | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"

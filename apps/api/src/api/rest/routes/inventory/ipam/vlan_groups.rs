@@ -1,7 +1,13 @@
 //! VLAN groups REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `VlanGroupRepository` on `AppState`.
+//! `VlanGroupRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate, and the materialized polymorphic scope label is
+//! resolved through the canonical per-type visible association resolver, so a
+//! grant for a VLAN group never renders the name of a scope row the caller
+//! cannot read. Every mutation is decided by the canonical authorizer inside the
+//! repository's write transaction — no coarse Inventory preflight stands in for
+//! a per-object decision.
 
 use axum::{
     Extension, Json,
@@ -12,30 +18,35 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::resolve_association_refs;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ObjectRef;
-use crate::contexts::inventory::domain::content_type::VLAN_GROUP_SCOPE_OBJECT_TYPES;
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_group_repository::{
-    VLAN_GROUP_COLUMNS, VlanGroupFilter,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::ObjectRef;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::domain::content_type::VLAN_GROUP_SCOPE_OBJECT_TYPES;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_group_repository::{
+    VLAN_GROUP_COLUMNS, VLAN_GROUP_CONTENT_TYPE, VlanGroupFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkVlanGroupResult, NewVlanGroup, SqlxObjectRefResolver, UpdateVlanGroup, VlanGroupRecord,
-    VlanGroupRepository,
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCreateResult, NewVlanGroup, UpdateVlanGroup, VlanGroupRecord, VlanGroupRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
-    InventoryListEnvelope, ObjectRefInput, ensure_access, parse_required_string, parse_uuid,
-    resolve_object_type,
+    InventoryListEnvelope, ObjectRefInput, parse_required_string, parse_uuid, resolve_object_type,
 };
 
 /// Query parameters for VLAN group listing.
@@ -61,7 +72,8 @@ pub struct VlanGroupCreatePayload {
     pub slug: Option<String>,
     /// Canonical polymorphic scope: `{ object_type: "app_label.model",
     /// object_id }`. `null`/absent leaves the group global. Allowed targets:
-    /// region, sitegroup, site, location, rack, cluster, clustergroup.
+    /// region, sitegroup, site, location, rack, cluster, clustergroup. The
+    /// referenced row must exist and be readable by the caller.
     pub scope: Option<ObjectRefInput>,
     pub vid_ranges: Option<Vec<String>>,
     pub tenant_id: Option<Uuid>,
@@ -73,7 +85,9 @@ pub struct VlanGroupCreatePayload {
 pub struct VlanGroupUpdatePayload {
     pub name: Option<String>,
     pub slug: Option<String>,
-    /// When present, re-points the polymorphic scope.
+    /// When present, re-points the polymorphic scope; that new target must exist
+    /// and be readable. An absent scope keeps the stored pair; this payload has
+    /// no documented scope clear.
     pub scope: Option<ObjectRefInput>,
     pub vid_ranges: Option<Vec<String>>,
     pub tenant_id: Option<Uuid>,
@@ -123,21 +137,15 @@ fn map_vlan_group(record: VlanGroupRecord, scope: Option<ObjectRef>) -> VlanGrou
     }
 }
 
-/// Resolve a single record's scope pair into a response.
-async fn map_one_vlan_group(
-    resolver: &SqlxObjectRefResolver,
-    record: VlanGroupRecord,
-) -> Result<VlanGroupResponse, AppError> {
-    let scope = match (record.scope_type_id, record.scope_id) {
-        (Some(type_id), Some(object_id)) => Some(resolver.resolve_one(type_id, object_id).await?),
-        _ => None,
-    };
-    Ok(map_vlan_group(record, scope))
-}
-
-/// Batch-resolve a page of records (one resolver round-trip, no N+1).
-async fn map_vlan_groups(
-    resolver: &SqlxObjectRefResolver,
+/// Resolve each record's stored scope pair through the canonical visible
+/// association resolver: one policy resolution per request and type, one batch
+/// label query per distinct model, no per-row lookups. The structural
+/// `object_type`/`object_id` pair always survives; only a label whose target row
+/// the caller may not read (or whose target is gone) is withheld. An unknown
+/// type id has no token to report and stays label-less, never a raw lookup.
+async fn map_visible_vlan_groups(
+    state: &AppState,
+    context: &RequestContext,
     records: Vec<VlanGroupRecord>,
 ) -> Result<Vec<VlanGroupResponse>, AppError> {
     let pairs: Vec<(Uuid, Uuid)> = records
@@ -147,7 +155,7 @@ async fn map_vlan_groups(
             _ => None,
         })
         .collect();
-    let refs = resolver.resolve(&pairs).await?;
+    let refs = resolve_association_refs(state, context, &pairs).await?;
     Ok(records
         .into_iter()
         .map(|record| {
@@ -168,12 +176,26 @@ async fn map_vlan_groups(
         .collect())
 }
 
+/// Resolve one record's scope pair through the same visible association
+/// resolver, so a detail read and the batch read of the same row agree.
+async fn map_visible_vlan_group(
+    state: &AppState,
+    context: &RequestContext,
+    record: VlanGroupRecord,
+) -> Result<VlanGroupResponse, AppError> {
+    map_visible_vlan_groups(state, context, vec![record])
+        .await?
+        .pop()
+        .ok_or_else(|| AppError::Internal("VLAN group mapping returned no record".to_string()))
+}
+
 async fn map_bulk_vlan_group_result(
-    resolver: &SqlxObjectRefResolver,
-    result: BulkVlanGroupResult,
+    state: &AppState,
+    context: &RequestContext,
+    result: BulkCreateResult<VlanGroupRecord>,
 ) -> Result<BulkVlanGroupResponse, AppError> {
     Ok(BulkVlanGroupResponse {
-        created: map_vlan_groups(resolver, result.created).await?,
+        created: map_visible_vlan_groups(state, context, result.created).await?,
         errors: result.errors,
     })
 }
@@ -204,6 +226,35 @@ async fn resolve_scope(
     }
 }
 
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `ipam.vlangroup` derives a
+/// coarse public policy row and declares no attribute keys today; deriving keeps
+/// a future typed key from being silently dropped from the read predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one VLAN-group read. No applicable read
+/// grant is refused like the native collections; a hidden row reads as missing.
+async fn vlan_group_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(VLAN_GROUP_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(state, context, VLAN_GROUP_CONTENT_TYPE, &facets)
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
 /// List VLAN groups.
 #[utoipa::path(
     get,
@@ -224,16 +275,10 @@ pub async fn list_vlan_groups(
     Query(query): Query<VlanGroupListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match vlan_group_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let scope_id = match parse_csv_uuids(query.scope_id.as_deref(), "scope_id") {
         Ok(v) => v,
@@ -264,7 +309,9 @@ pub async fn list_vlan_groups(
         scope_type_id,
         tenant_id,
         owner_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
     };
 
@@ -273,11 +320,11 @@ pub async fn list_vlan_groups(
     match state
         .repositories
         .vlan_groups
-        .list(filter, query.limit, query.offset)
+        .list(filter, visibility.as_ref(), query.limit, query.offset)
         .await
     {
         Ok((records, total)) => {
-            match map_vlan_groups(&state.repositories.object_ref_resolver, records).await {
+            match map_visible_vlan_groups(&state, &request_context, records).await {
                 Ok(items) => (
                     StatusCode::OK,
                     Json(InventoryListEnvelope {
@@ -318,27 +365,24 @@ pub async fn get_vlan_group(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match vlan_group_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.vlan_groups.get_by_id(id).await {
-        Ok(Some(record)) => {
-            match map_one_vlan_group(&state.repositories.object_ref_resolver, record).await {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+    match state
+        .repositories
+        .vlan_groups
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
+        Ok(Some(record)) => match map_visible_vlan_group(&state, &request_context, record).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Ok(None) => handle_app_error(AppError::NotFound("VLAN group not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -364,16 +408,6 @@ pub async fn create_vlan_group(
     EnvelopeJson(payload): EnvelopeJson<VlanGroupCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -397,13 +431,17 @@ pub async fn create_vlan_group(
         owner_id: None,
     };
 
-    match state.repositories.vlan_groups.create(&new_group).await {
-        Ok(record) => {
-            match map_one_vlan_group(&state.repositories.object_ref_resolver, record).await {
-                Ok(body) => (StatusCode::CREATED, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .vlan_groups
+        .create(&new_group, &mut access)
+        .await
+    {
+        Ok(record) => match map_visible_vlan_group(&state, &request_context, record).await {
+            Ok(body) => (StatusCode::CREATED, Json(body)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Err(error) => handle_app_error(error),
     }
 }
@@ -433,16 +471,6 @@ pub async fn update_vlan_group(
     EnvelopeJson(payload): EnvelopeJson<VlanGroupUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -463,13 +491,17 @@ pub async fn update_vlan_group(
         description: payload.description,
     };
 
-    match state.repositories.vlan_groups.update(id, &changes).await {
-        Ok(Some(record)) => {
-            match map_one_vlan_group(&state.repositories.object_ref_resolver, record).await {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .vlan_groups
+        .update(id, &changes, &mut access)
+        .await
+    {
+        Ok(Some(record)) => match map_visible_vlan_group(&state, &request_context, record).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Ok(None) => handle_app_error(AppError::NotFound("VLAN group not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -497,23 +529,16 @@ pub async fn delete_vlan_group(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.vlan_groups.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.vlan_groups.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -537,16 +562,6 @@ pub async fn bulk_create_vlan_groups(
     EnvelopeJson(payload): EnvelopeJson<VlanGroupBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -576,14 +591,17 @@ pub async fn bulk_create_vlan_groups(
         });
     }
 
-    match state.repositories.vlan_groups.bulk_create(&items).await {
-        Ok(result) => {
-            match map_bulk_vlan_group_result(&state.repositories.object_ref_resolver, result).await
-            {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .vlan_groups
+        .bulk_create(&items, &mut access)
+        .await
+    {
+        Ok(result) => match map_bulk_vlan_group_result(&state, &request_context, result).await {
+            Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Err(error) => handle_app_error(error),
     }
 }

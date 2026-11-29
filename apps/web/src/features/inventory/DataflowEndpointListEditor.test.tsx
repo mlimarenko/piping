@@ -4,6 +4,7 @@ import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import { AllPermissions } from "@/test/permissions";
 import DataflowEndpointListEditor, { DATAFLOW_SIDE_LIMIT } from "./DataflowEndpointListEditor";
 import type { DataflowEndpoint } from "./dataflows-api";
 
@@ -26,7 +27,7 @@ function Harness({ initial, onChange, showErrors = false }: { initial: DataflowE
 
 function mount(initial: DataflowEndpoint[], onChange: (value: DataflowEndpoint[]) => void = vi.fn(), showErrors = false) {
   render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <Harness initial={initial} onChange={onChange} showErrors={showErrors} />
+    <AllPermissions><Harness initial={initial} onChange={onChange} showErrors={showErrors} /></AllPermissions>
   </QueryClientProvider>);
   return onChange;
 }

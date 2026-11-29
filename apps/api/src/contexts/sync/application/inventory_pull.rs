@@ -1,47 +1,38 @@
-//! Canonical local-inventory pull orchestration (PIP-86).
-//!
-//! One path: resolve the immutable mapping configuration, reject unsupported
-//! job shapes before any read, take the provider lease, read the full enabled
-//! source manifest page by page, hand the snapshot to the typed local target,
-//! and let the target commit rows, bindings, the report and the job's terminal
-//! state in one transaction.
-//!
-//! The pull is read-only towards the remote provider: it never issues a
-//! POST/PATCH/DELETE, never bootstraps a webhook, and never auto-adopts a row by
-//! matching a mutable name.
+//! Pull under an immutable mapping and a domain lease. Commit rows, bindings,
+//! the report and terminal job state together.
+//! No remote writes, webhook bootstrap or adoption by name.
 
 use futures_util::future::BoxFuture;
 use redis::aio::ConnectionManager;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::commit_authorisation::{RequestCommitAuthorisation, RequestCommitAuthority};
-use super::lock::{ProviderLease, ProviderLeaseError};
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::shared::request_context::RequestContext;
+use super::commit_authorisation::{
+    CommitPrincipal, PrincipalAuthority, PrincipalCommitAuthorisation,
+};
+use super::lock::{DomainLease, DomainLeaseError, LivenessFence};
+use crate::contexts::sync::domain::inventory_selection::CompiledPullSelection;
+use crate::contexts::sync::domain::inventory_sync::SelectedPullSnapshot;
 use crate::contexts::sync::domain::{
-    CommitPull, FieldMapping, InventoryCommitAuthorisation, InventoryEntity, InventorySource,
-    LocalInventoryTarget, MappingConfigDocument, MappingRef, SourceEntity, SourceSnapshot, SyncJob,
-    SyncStatus, TransformDirection, evaluate_expression,
+    AccessGrant, CapabilityGrant, CommitPull, FieldMapping, InventoryCommitAuthorisation,
+    InventoryEntity, InventorySource, LocalInventoryTarget, MappingConfigDocument, MappingRef,
+    SourceEntity, SourceOperation, SourcePullActor, SourceSnapshot, SyncJob, SyncStatus,
+    TransformDirection, evaluate_expression, piping_policy_grant,
 };
 use crate::contexts::sync::infrastructure::persistence::{
     MappingConfigurationRepository, SqlxSyncJobRepository, SyncJobRepository,
 };
-use crate::errors::AppError;
-use crate::observability::{instrument_span, operation_span};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{instrument_span, operation_span};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 pub use crate::contexts::sync::domain::inventory_sync::collect_snapshot;
 
-/// The enabled source entities of a local pull, after checking the
-/// configuration maps every entity the source exposes.
-///
-/// A local pull ingests the whole enabled manifest; a mapping that skips an
-/// entity is rejected before any write so a later withdrawal pass cannot delete
-/// rows the operator never mapped. The optional `data-flows` namespace is the
-/// one exception: when the provider does not expose the plugin, a mapping that
-/// still names those entities is withheld rather than rejected, and the
-/// snapshot records the capability so no absence can be confirmed for them.
+/// Require coverage before writes so an unmapped entity cannot be treated as
+/// absent. If `data-flows` is unavailable, withhold its mappings and record
+/// that capability in the snapshot instead of confirming absence.
 pub fn require_full_manifest_coverage(
     document: &MappingConfigDocument,
     supported: &[SourceEntity],
@@ -80,6 +71,111 @@ pub fn require_full_manifest_coverage(
     }
 
     Ok(enabled)
+}
+
+/// A mapping may address a nested path (`custom_fields.site`, `tagged[0]`); the
+/// catalogue declares the root field, so the gate asks for that root. Record
+/// identity travels as the opaque `SourceIdentity`, never as a catalogue field,
+/// so a derived resource need not declare an `id` field it does not contain.
+pub fn requested_source_fields(
+    document: &MappingConfigDocument,
+) -> Result<BTreeMap<SourceEntity, BTreeSet<String>>, AppError> {
+    let mut requested: BTreeMap<SourceEntity, BTreeSet<String>> = BTreeMap::new();
+    for entity_mapping in document
+        .entity_mappings
+        .iter()
+        .filter(|mapping| mapping.enabled)
+    {
+        let entity = SourceEntity::new(&entity_mapping.source_entity)?;
+        let fields = requested.entry(entity).or_default();
+        for field in document
+            .field_mappings
+            .iter()
+            .filter(|field| field.entity_mapping_id == entity_mapping.id)
+        {
+            let root = field
+                .source_field
+                .split(['.', '['])
+                .next()
+                .unwrap_or(field.source_field.as_str());
+            if !root.is_empty() {
+                fields.insert(root.to_string());
+            }
+        }
+    }
+    Ok(requested)
+}
+
+/// Evaluate object selection before projecting the data allowed to feed mappings.
+/// Predicate values read for selection do not become writable inputs.
+pub(crate) async fn collect_selected_snapshot(
+    source: &impl InventorySource,
+    document: &MappingConfigDocument,
+) -> Result<SelectedPullSnapshot, AppError> {
+    document.target_sync_request().ensure_supported()?;
+    if document.absence_policy.removes_source_owned_units() {
+        return Err(AppError::Validation(
+            "sync.selection_requires_non_destructive_policy".into(),
+        ));
+    }
+    let selection = document
+        .selection
+        .as_ref()
+        .ok_or_else(|| AppError::Validation("sync.selection:not_configured".into()))?;
+    let catalogue = source.catalogue()?;
+    let compiled = CompiledPullSelection::compile(document, &catalogue)?;
+    let entities = source.supported_entities();
+    let mapped = requested_source_fields(document)?;
+    if mapped.keys().any(|entity| !entities.contains(entity)) {
+        return Err(AppError::Validation(
+            "sync.selection:resource_unavailable".into(),
+        ));
+    }
+    let mut requested = mapped.clone();
+    let mut unavailable = BTreeMap::<_, BTreeSet<_>>::new();
+    let credential = source.credential_grant();
+    let policy = piping_policy_grant(&catalogue.resources);
+    for entity in selection.filters.keys() {
+        let resource = catalogue
+            .resource(entity)
+            .ok_or_else(|| AppError::Validation("sync.selection:resource_unavailable".into()))?;
+        let fields: BTreeSet<_> = selection.filter_fields(entity).map(str::to_owned).collect();
+        let rule = CapabilityGrant::new(
+            AccessGrant::known([SourceOperation::ReadPage]),
+            AccessGrant::known(fields.iter().cloned()),
+        );
+        let capability = resource.effective_capability(&credential, &rule, &policy);
+        for field in fields {
+            if capability.as_ref().is_ok_and(|capability| {
+                capability.allows_operation(SourceOperation::ReadPage)
+                    && capability.allows_field(&field)
+            }) {
+                requested.entry(entity.clone()).or_default().insert(field);
+            } else {
+                unavailable.entry(entity.clone()).or_default().insert(field);
+            }
+        }
+    }
+    let collected = collect_snapshot(source, &entities, Some(&requested)).await?;
+    Ok(SelectedPullSnapshot::evaluate(
+        document,
+        &compiled,
+        collected.snapshot,
+        &unavailable,
+        &mapped,
+    ))
+}
+
+/// The selected job consumes the exact batch its read-only preview pinned.
+pub(crate) async fn preview_selected_pull<Target: LocalInventoryTarget>(
+    source: &impl InventorySource,
+    target: &Target,
+    document: &MappingConfigDocument,
+) -> Result<(SelectedPullSnapshot, Target::Batch), AppError> {
+    let selected = collect_selected_snapshot(source, document).await?;
+    let mut batch = target.prepare_selected_pull(document, &selected)?;
+    target.preview_selected_pull(&mut batch).await?;
+    Ok((selected, batch))
 }
 
 /// Whether a mapping entity belongs to the optional plugin namespace.
@@ -147,54 +243,37 @@ pub fn validate_forward_expressions(
 /// A busy provider was rejected before a sync job was created.
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryPullError {
-    #[error("Sync already running for provider {0}")]
+    #[error("Sync already running for domain {0}")]
     Busy(Uuid),
     #[error(transparent)]
     Failed(#[from] AppError),
 }
 
-/// The occurrence is recorded only after the shared provider lease is held.
+/// The occurrence is recorded only after the shared domain lease is held.
 pub trait ScheduledPullAdmission: Send + Sync {
     fn record_job(&self, job_id: Uuid) -> BoxFuture<'_, Result<(), AppError>>;
     fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>>;
 }
 
-struct ScheduledLease {
-    provider: Arc<dyn InventoryCommitAuthorisation>,
+struct ScheduledFence {
+    lease: Arc<DomainLease>,
     occurrence: Arc<dyn ScheduledPullAdmission>,
 }
 
-impl InventoryCommitAuthorisation for ScheduledLease {
-    fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+impl LivenessFence for ScheduledFence {
+    fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
-            self.provider.ensure_owned().await?;
+            self.lease.ensure_live().await?;
             self.occurrence.ensure_owned().await
         })
     }
-
-    fn ensure_reference_access(
-        &self,
-        id: Uuid,
-        attributes: Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        self.provider.ensure_reference_access(id, attributes)
-    }
-
-    fn ensure_mutation_access(
-        &self,
-        action: Action,
-        id: Uuid,
-        attributes: Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        self.provider.ensure_mutation_access(action, id, attributes)
-    }
 }
 
-impl From<ProviderLeaseError> for InventoryPullError {
-    fn from(error: ProviderLeaseError) -> Self {
+impl From<DomainLeaseError> for InventoryPullError {
+    fn from(error: DomainLeaseError) -> Self {
         match error {
-            ProviderLeaseError::Busy(provider) => Self::Busy(provider),
-            ProviderLeaseError::Unavailable(error) => Self::Failed(error),
+            DomainLeaseError::Busy(domain_id) => Self::Busy(domain_id),
+            DomainLeaseError::Unavailable(error) => Self::Failed(error),
         }
     }
 }
@@ -202,7 +281,7 @@ impl From<ProviderLeaseError> for InventoryPullError {
 impl From<InventoryPullError> for AppError {
     fn from(error: InventoryPullError) -> Self {
         match error {
-            InventoryPullError::Busy(provider) => ProviderLeaseError::Busy(provider).into(),
+            InventoryPullError::Busy(domain_id) => DomainLeaseError::Busy(domain_id).into(),
             InventoryPullError::Failed(error) => error,
         }
     }
@@ -216,7 +295,7 @@ pub struct InventoryPullService<CRepo, Source, Target> {
     target: Target,
     redis: ConnectionManager,
     lock_ttl_seconds: usize,
-    request_authority: Arc<dyn RequestCommitAuthority>,
+    authority: Arc<dyn PrincipalAuthority>,
 }
 
 impl<CRepo, Source, Target> InventoryPullService<CRepo, Source, Target>
@@ -232,7 +311,7 @@ where
         target: Target,
         redis: ConnectionManager,
         lock_ttl_seconds: usize,
-        request_authority: Arc<dyn RequestCommitAuthority>,
+        authority: Arc<dyn PrincipalAuthority>,
     ) -> Self {
         Self {
             configs,
@@ -241,7 +320,7 @@ where
             target,
             redis,
             lock_ttl_seconds,
-            request_authority,
+            authority,
         }
     }
 
@@ -250,7 +329,7 @@ where
     /// version.
     ///
     /// The caller's request travels with the job: the lease is wrapped in a
-    /// [`RequestCommitAuthorisation`] so the writer re-checks the caller's
+    /// [`PrincipalCommitAuthorisation`] so the writer re-checks the caller's
     /// current ceilings instead of trusting the lease alone.
     pub async fn run(
         &self,
@@ -270,7 +349,7 @@ where
         mapping_version: &str,
         request_context: RequestContext,
     ) -> Result<SyncJob, InventoryPullError> {
-        self.run_internal(provider_id, mapping_version, request_context, None)
+        self.run_internal(provider_id, mapping_version, request_context.into(), None)
             .await
     }
 
@@ -278,7 +357,7 @@ where
         &self,
         provider_id: Uuid,
         mapping_version: &str,
-        request_context: RequestContext,
+        principal: CommitPrincipal,
         occurrence: Option<Arc<dyn ScheduledPullAdmission>>,
     ) -> Result<SyncJob, InventoryPullError> {
         let span = operation_span("sync.pull", &[("provider_id", provider_id.to_string())]);
@@ -296,6 +375,30 @@ where
                 )
                 .into());
             }
+            if document.source_domain_id.is_nil() {
+                return Err(AppError::Validation(
+                    "mapping configuration has no resolved source domain".to_string(),
+                )
+                .into());
+            }
+            // Attribute the scheduled receipt to the admitted source principal.
+            let completion_actor = match &principal {
+                CommitPrincipal::InventorySource {
+                    service_principal_id,
+                    domain_id,
+                } => {
+                    if *domain_id != document.source_domain_id {
+                        return Err(AppError::Forbidden(
+                            "Schedule principal does not own the mapping domain".into(),
+                        )
+                        .into());
+                    }
+                    Some(SourcePullActor {
+                        service_principal_id: *service_principal_id,
+                    })
+                }
+                CommitPrincipal::User(_) => None,
+            };
             if document.status != crate::contexts::sync::domain::MappingConfigurationStatus::Active
             {
                 return Err(
@@ -308,9 +411,12 @@ where
             // any source read.
             request.ensure_supported()?;
 
-            let lease =
-                ProviderLease::acquire(self.redis.clone(), provider_id, self.lock_ttl_seconds)
-                    .await?;
+            let lease = DomainLease::acquire(
+                self.redis.clone(),
+                document.source_domain_id,
+                self.lock_ttl_seconds,
+            )
+            .await?;
             let job = SyncJob {
                 id: Uuid::now_v7(),
                 provider_id,
@@ -321,25 +427,21 @@ where
                 stats: serde_json::json!({}),
             };
             let result = lease
-                .run(|lease_authorisation| async {
-                    let lease_authorisation: Arc<dyn InventoryCommitAuthorisation> =
-                        if let Some(occurrence) = occurrence {
-                            occurrence.record_job(job.id).await?;
-                            Arc::new(ScheduledLease {
-                                provider: lease_authorisation,
-                                occurrence,
-                            })
-                        } else {
-                            lease_authorisation
-                        };
-                    let authorisation: Arc<dyn InventoryCommitAuthorisation> =
-                        Arc::new(RequestCommitAuthorisation::new(
-                            lease_authorisation,
-                            self.request_authority.clone(),
-                            request_context.clone(),
-                        ));
+                .run(|lease| async {
+                    let fence: Arc<dyn LivenessFence> = if let Some(occurrence) = occurrence {
+                        occurrence.record_job(job.id).await?;
+                        Arc::new(ScheduledFence { lease, occurrence })
+                    } else {
+                        lease
+                    };
+                    let authorisation = Arc::new(PrincipalCommitAuthorisation::new(
+                        fence,
+                        self.authority.clone(),
+                        principal,
+                    ));
                     let job = self.jobs.create(job.clone()).await?;
-                    self.run_locked(job, &document, authorisation).await
+                    self.run_locked(job, &document, authorisation, completion_actor)
+                        .await
                 })
                 .await;
             self.finish_run(job, result).await.map_err(Into::into)
@@ -352,19 +454,29 @@ where
         job: SyncJob,
         document: &MappingConfigDocument,
         authorisation: Arc<dyn InventoryCommitAuthorisation>,
+        completion_actor: Option<SourcePullActor>,
     ) -> Result<SyncJob, AppError> {
-        let supported = self.source.supported_entities();
-        let enabled = require_full_manifest_coverage(document, &supported)?;
-        let snapshot = collect_snapshot(&self.source, &enabled).await?;
-        validate_forward_expressions(document, &snapshot)?;
-
-        let batch = self.target.prepare(document, &snapshot)?;
+        authorisation.ensure_owned().await?;
+        let (batch, traversal) = if document.selection.is_some() {
+            let (_, batch) = preview_selected_pull(&self.source, &self.target, document).await?;
+            (batch, None)
+        } else {
+            let supported = self.source.supported_entities();
+            let enabled = require_full_manifest_coverage(document, &supported)?;
+            let requested = requested_source_fields(document)?;
+            let collected = collect_snapshot(&self.source, &enabled, Some(&requested)).await?;
+            validate_forward_expressions(document, &collected.snapshot)?;
+            let batch = self.target.prepare(document, &collected.snapshot)?;
+            (batch, Some(collected.receipt))
+        };
         authorisation.ensure_owned().await?;
         self.target
             .commit_pull(CommitPull {
                 job,
                 batch,
+                traversal,
                 authorisation,
+                completion_actor,
             })
             .await
     }
@@ -406,7 +518,7 @@ pub trait InventoryPullRunner: Send + Sync {
         &'a self,
         provider_id: Uuid,
         mapping_version: &'a str,
-        request: RequestContext,
+        principal: CommitPrincipal,
         occurrence: Arc<dyn ScheduledPullAdmission>,
     ) -> BoxFuture<'a, Result<SyncJob, InventoryPullError>>;
 
@@ -443,10 +555,10 @@ where
         &'a self,
         provider_id: Uuid,
         mapping_version: &'a str,
-        request: RequestContext,
+        principal: CommitPrincipal,
         occurrence: Arc<dyn ScheduledPullAdmission>,
     ) -> BoxFuture<'a, Result<SyncJob, InventoryPullError>> {
-        Box::pin(self.run_internal(provider_id, mapping_version, request, Some(occurrence)))
+        Box::pin(self.run_internal(provider_id, mapping_version, principal, Some(occurrence)))
     }
 
     fn run_pull_with_admission<'a>(
@@ -474,19 +586,19 @@ mod tests {
 
     #[test]
     fn only_lease_contention_is_a_busy_pull() {
-        let provider = Uuid::now_v7();
+        let domain = Uuid::now_v7();
         assert!(matches!(
-            InventoryPullError::from(ProviderLeaseError::Busy(provider)),
-            InventoryPullError::Busy(id) if id == provider
+            InventoryPullError::from(DomainLeaseError::Busy(domain)),
+            InventoryPullError::Busy(id) if id == domain
         ));
         assert!(matches!(
-            InventoryPullError::from(ProviderLeaseError::Unavailable(AppError::Conflict(
+            InventoryPullError::from(DomainLeaseError::Unavailable(AppError::Conflict(
                 "other conflict".into()
             ))),
             InventoryPullError::Failed(AppError::Conflict(_))
         ));
         assert!(matches!(
-            AppError::from(InventoryPullError::Busy(provider)),
+            AppError::from(InventoryPullError::Busy(domain)),
             AppError::Conflict(_)
         ));
     }
@@ -543,10 +655,20 @@ mod tests {
                 },
             ],
         };
-        let snapshot = collect_snapshot(&source, &[entity("dcim.sites")])
+        let collected = collect_snapshot(&source, &[entity("dcim.sites")], None)
             .await
             .expect("snapshot");
-        assert_eq!(snapshot.len(), 2);
+        assert_eq!(collected.snapshot.len(), 2);
+        assert_eq!(collected.receipt.traversed().len(), 1);
+        assert_eq!(
+            collected.receipt.counts(),
+            &[crate::contexts::sync::domain::EntityTraversal {
+                entity: entity("dcim.sites"),
+                pages: 2,
+                records: 2,
+            }],
+            "two fetched pages and both records are counted for the read entity"
+        );
     }
 
     #[tokio::test]
@@ -570,7 +692,7 @@ mod tests {
             ],
         };
         assert!(
-            collect_snapshot(&duplicate, &duplicate.entities)
+            collect_snapshot(&duplicate, &duplicate.entities, None)
                 .await
                 .is_err()
         );
@@ -587,7 +709,11 @@ mod tests {
                 },
             ],
         };
-        assert!(collect_snapshot(&stalled, &stalled.entities).await.is_err());
+        assert!(
+            collect_snapshot(&stalled, &stalled.entities, None)
+                .await
+                .is_err()
+        );
         let failed_page = FakeSource {
             entities: vec![entity("dcim.sites")],
             pages: vec![SourcePage {
@@ -596,7 +722,7 @@ mod tests {
             }],
         };
         assert!(
-            collect_snapshot(&failed_page, &failed_page.entities)
+            collect_snapshot(&failed_page, &failed_page.entities, None)
                 .await
                 .is_err()
         );
@@ -608,16 +734,19 @@ mod tests {
         };
         let logical_id = Uuid::now_v7();
         let entity_id = Uuid::now_v7();
+        let source_domain_id = Uuid::now_v7();
         MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical_id, 1),
             name: "preset".to_string(),
             description: None,
-            source_provider_id: Uuid::now_v7(),
+            source_provider_id: source_domain_id,
+            source_domain_id,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: chrono::Utc::now(),
             retired_at: None,
@@ -641,6 +770,178 @@ mod tests {
                 created_at: chrono::Utc::now(),
             }],
         }
+    }
+
+    struct SelectionFixtureSource {
+        catalogue: crate::contexts::sync::domain::SourceCatalogue,
+        records: Vec<SourceRecord>,
+        readable_fields: BTreeSet<String>,
+    }
+
+    impl crate::contexts::sync::domain::inventory_sync::inventory_source_seal::Sealed
+        for SelectionFixtureSource
+    {
+    }
+
+    impl InventorySource for SelectionFixtureSource {
+        fn supported_entities(&self) -> Vec<SourceEntity> {
+            self.catalogue
+                .resources
+                .iter()
+                .map(|resource| resource.entity.clone())
+                .collect()
+        }
+
+        fn catalogue(&self) -> Result<crate::contexts::sync::domain::SourceCatalogue, AppError> {
+            Ok(self.catalogue.clone())
+        }
+
+        fn credential_grant(&self) -> CapabilityGrant {
+            CapabilityGrant::new(
+                AccessGrant::known([SourceOperation::ReadPage]),
+                AccessGrant::known(self.readable_fields.iter().cloned()),
+            )
+        }
+
+        async fn fetch_page(
+            &self,
+            entity: &SourceEntity,
+            _cursor: Option<&str>,
+        ) -> Result<SourcePage, AppError> {
+            Ok(SourcePage {
+                records: self
+                    .records
+                    .iter()
+                    .filter(|record| record.entity() == entity)
+                    .cloned()
+                    .collect(),
+                next_cursor: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_selection_source_projection_and_mapping_pin() {
+        use crate::contexts::sync::domain::inventory_selection::{
+            FieldPredicate, ObjectSelection, PullSelection, SelectionReason,
+        };
+        use crate::contexts::sync::domain::{
+            InventoryValue, ScalarType, SourceCatalogue, SourceCoverage, SourceFieldSchema,
+            SourceResourceSchema, SourceValueSchema, TypedInventoryBatch, TypedInventoryRow,
+        };
+        use crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
+
+        let entity = entity("virtualization.virtual-machines");
+        let mut config = document(
+            entity.as_str(),
+            json!({"op":"identity","args":[{"field":"name"}]}),
+        );
+        config.entity_mappings[0].target_entity = InventoryEntity::VirtualMachine.target_key();
+        config.selection = Some(PullSelection {
+            filters: BTreeMap::from([(
+                entity.clone(),
+                ObjectSelection {
+                    include: vec![FieldPredicate {
+                        field: "pool".into(),
+                        equals: Some(json!("prod")),
+                        contains: None,
+                    }],
+                    ..ObjectSelection::default()
+                },
+            )]),
+        });
+        let mut source = SelectionFixtureSource {
+            catalogue: SourceCatalogue {
+                resources: [
+                    entity.clone(),
+                    SourceEntity::new("virtualization.clusters").unwrap(),
+                ]
+                .into_iter()
+                .map(|entity| SourceResourceSchema {
+                    entity,
+                    operations: BTreeSet::from([SourceOperation::ReadPage]),
+                    unmapped_operations: BTreeSet::new(),
+                    fields: ["name", "pool"]
+                        .into_iter()
+                        .map(|name| SourceFieldSchema {
+                            name: name.into(),
+                            value: SourceValueSchema::Scalar {
+                                scalar: ScalarType::Text,
+                            },
+                            required: true,
+                            nullable: false,
+                            read_only: true,
+                            constraints: Default::default(),
+                            unit: None,
+                            description: String::new(),
+                        })
+                        .collect(),
+                    event_model: None,
+                })
+                .collect(),
+                coverage: SourceCoverage::Complete,
+            },
+            records: [config.source_domain_id, Uuid::now_v7()]
+                .into_iter()
+                .map(|domain| {
+                    SourceRecord::new(
+                    SourceIdentity::new(domain, entity.clone(), "42").unwrap(),
+                        json!({"name":"selected", "pool":"prod", "notes":"not a mapping input", "tags":["retained"]})
+                    .as_object().unwrap().clone(),
+                )
+                })
+                .collect(),
+            readable_fields: ["name".into(), "pool".into()].into_iter().collect(),
+        };
+
+        let selected = collect_selected_snapshot(&source, &config).await.unwrap();
+        assert_eq!(selected.stats().included, 1);
+        assert_eq!(selected.stats().excluded, 1);
+        assert!(selected.snapshot().coverage.is_none());
+        assert_eq!(
+            Value::Object(selected.snapshot().records[0].fields.clone()),
+            json!({"name":"selected"})
+        );
+        let target = LocalInventoryCatalog::new(
+            sqlx::PgPool::connect_lazy("postgres://127.0.0.1/pip486-not-used").unwrap(),
+        );
+        let batch = target.prepare_selected_pull(&config, &selected).unwrap();
+        let [row] = batch.rows() else {
+            panic!("one VM must be prepared");
+        };
+        let vm = InventoryEntity::VirtualMachine;
+        assert_eq!(
+            row.value(vm.field("name").unwrap()),
+            Some(&InventoryValue::Text {
+                value: "selected".into()
+            })
+        );
+        assert!(row.value(vm.field("comments").unwrap()).is_none());
+        assert!(selected.matches(&config));
+
+        source.readable_fields.remove("pool");
+        let limited = collect_selected_snapshot(&source, &config).await.unwrap();
+        assert_eq!(limited.stats().unknown, 1);
+        assert_eq!(limited.stats().excluded, 1);
+        assert!(limited.snapshot().records.is_empty());
+        assert!(matches!(
+            &limited.decisions()[0].reason,
+            SelectionReason::IncludeUnknown { field } if field == "pool"
+        ));
+
+        let mut revised_filter = config.clone();
+        revised_filter
+            .selection
+            .as_mut()
+            .unwrap()
+            .filters
+            .get_mut(&entity)
+            .unwrap()
+            .include[0]
+            .equals = Some(json!("stage"));
+        assert!(!selected.matches(&revised_filter));
+        config.field_mappings.clear();
+        assert!(!selected.matches(&config));
     }
 
     struct EmptyManifestSource {
@@ -689,14 +990,16 @@ mod tests {
                 .map(|entity| SourceEntity::new(entity.source_key()).expect("catalog key"))
                 .collect(),
         };
-        let snapshot = collect_snapshot(&source, &source.entities)
+        let collected = collect_snapshot(&source, &source.entities, None)
             .await
             .expect("complete manifest");
+        let receipt = collected.receipt.clone();
+        let snapshot = collected.snapshot;
         let coverage = snapshot.coverage.as_ref().expect("collector evidence");
         assert_eq!(coverage.completed_entities().len(), source.entities.len());
         assert!(snapshot.records.is_empty());
         assert!(
-            collect_snapshot(&source, &source.entities[1..])
+            collect_snapshot(&source, &source.entities[1..], None)
                 .await
                 .is_err()
         );

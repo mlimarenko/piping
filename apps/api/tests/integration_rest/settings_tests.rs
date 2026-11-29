@@ -295,7 +295,7 @@ async fn settings_routes_validate_keys_and_value_size() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let oversized = "x".repeat(
-        piping_backend::contexts::access_control::application::settings_service::SETTING_VALUE_MAX_BYTES
+        piping_inventory_domain::access_control::application::settings_service::SETTING_VALUE_MAX_BYTES
             + 1,
     );
     let body = serde_json::json!({ "value": oversized }).to_string();

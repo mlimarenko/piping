@@ -1,4 +1,186 @@
+use serde_json::json;
+
 use super::*;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn event_history_excludes_inventory_host_outside_connection_grant()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = isolated_app::harness("pip756_host_history", 18).await?;
+    let pool = &harness.state.db_pool;
+    let (visible, _) = common::seed_device(pool, "history-visible").await?;
+    let (hidden, _) = common::seed_device(pool, "history-hidden").await?;
+    let user = Uuid::now_v7();
+    let name = format!("history-{user}");
+    sqlx::query("INSERT INTO identity_user (id, username, email, status, auth_source) VALUES ($1, $2, $3, 'active', 'local')")
+        .bind(user).bind(&name).bind(format!("{name}@test.local")).execute(pool).await?;
+    sqlx::query("INSERT INTO auth_user_credential (user_id, password_hash, password_changed_at) SELECT $1, c.password_hash, now() FROM auth_user_credential c JOIN identity_user u ON u.id = c.user_id WHERE u.username = $2")
+        .bind(user).bind(TEST_ADMIN_USERNAME).execute(pool).await?;
+    for (resource, resources) in [
+        (
+            "INVENTORY",
+            json!([
+                format!("inventory:{visible}"),
+                format!("inventory:{hidden}")
+            ]),
+        ),
+        (
+            "CONNECTION_TARGET",
+            json!([format!("connection_target:{visible}")]),
+        ),
+    ] {
+        sqlx::query("INSERT INTO rbac_policy (name, effect, actions, resource_types, subjects, resources) VALUES ($1, 'allow', '[\"READ\"]', $2, $3, $4)")
+            .bind(format!("{name}-{resource}")).bind(json!([resource]))
+            .bind(json!([format!("user:{user}")])).bind(resources).execute(pool).await?;
+    }
+    let mut redis = harness.state.redis.clone();
+    let _: i64 = redis::cmd("INCR")
+        .arg("access_control:policies:version")
+        .query_async(&mut redis)
+        .await?;
+    let cookie = login_and_get_cookie(&harness.app, &name, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("login failed")?;
+    let (status, bytes) = request(
+        &harness.app,
+        "GET",
+        "/api/v1/event-outbox",
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let items = body["items"].as_array().ok_or("missing items")?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["object_id"], json!(visible));
+    assert_eq!(body["total"], 1);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn historical_native_delivery_retry_is_refused_and_cancel_keeps_typed_principal()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = isolated_app::harness("pip756_event_delivery", 17).await?;
+    let pool = &harness.state.db_pool;
+    let suffix = Uuid::now_v7();
+    let payload = json!({
+        "name": format!("delivery-{suffix}"),
+        "slug": format!("delivery-{suffix}"),
+        "status": "active",
+    })
+    .to_string();
+    let (status, body) = request(
+        &harness.app,
+        "POST",
+        "/api/v1/inventory/sites",
+        Some(&payload),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let site: Uuid = serde_json::from_value(body["id"].clone())?;
+    let event: Uuid = sqlx::query_scalar(
+        "SELECT id FROM inventory_event_outbox WHERE object_id=$1 AND action='create'",
+    )
+    .bind(site)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("INSERT INTO service_principal(id, name, slug, kind) VALUES ($1,$2,$2,'playbook')")
+        .bind(suffix)
+        .bind(format!("delivery-{suffix}"))
+        .execute(pool)
+        .await?;
+    let rule: Uuid = sqlx::query_scalar(
+        "INSERT INTO inventory_event_rule(name,action_type) VALUES ($1,'native_job') RETURNING id",
+    )
+    .bind(format!("delivery-{suffix}"))
+    .fetch_one(pool)
+    .await?;
+    // Historical native deliveries predate managed captures, so they carry no
+    // pinned rule revision. One is failed (retry candidate) and one is queued
+    // (cancel candidate).
+    let failed: Uuid = sqlx::query_scalar(
+        "INSERT INTO inventory_event_delivery(event_id,rule_id,action_type,idempotency_key,principal_kind,principal_id,status) \
+         VALUES ($1,$2,'native_job',$3,'service_principal',$4,'failed') RETURNING id",
+    )
+    .bind(event).bind(rule).bind(format!("event-delivery-failed-{suffix}")).bind(suffix)
+    .fetch_one(pool).await?;
+    let queued: Uuid = sqlx::query_scalar(
+        "INSERT INTO inventory_event_delivery(event_id,rule_id,action_type,idempotency_key,principal_kind,principal_id,status) \
+         VALUES ($1,$2,'native_job',$3,'service_principal',$4,'queued') RETURNING id",
+    )
+    .bind(event).bind(rule).bind(format!("event-delivery-queued-{suffix}")).bind(suffix)
+    .fetch_one(pool).await?;
+    let base = "/api/v1/event-rules/deliveries";
+    let (listed, body) = request(&harness.app, "GET", base, None, Some(&harness.cookie)).await?;
+    assert_eq!(listed, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body)?;
+    let listed_item = |id: Uuid| {
+        body["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+            .cloned()
+            .ok_or_else(|| format!("delivery {id} missing from list"))
+    };
+    let failed_item = listed_item(failed)?;
+    let queued_item = listed_item(queued)?;
+    for item in [&failed_item, &queued_item] {
+        assert_eq!(item["principal_kind"], "service_principal");
+        assert_eq!(item["principal_id"], json!(suffix));
+    }
+
+    // A historical native delivery has no managed rule revision, so retry is
+    // refused instead of queueing it for the dispatcher.
+    let (retried, _) = request(
+        &harness.app,
+        "POST",
+        &format!("{base}/{failed}/retry"),
+        None,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(retried, StatusCode::CONFLICT);
+    let (failed_status, failed_group): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, run_group_id FROM inventory_event_delivery WHERE id = $1")
+            .bind(failed)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(failed_status, "failed");
+
+    // The queued historical row can still be canceled, without dispatching and
+    // without losing its typed principal.
+    let (canceled, cancel_bytes) = request(
+        &harness.app,
+        "POST",
+        &format!("{base}/{queued}/cancel"),
+        None,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(canceled, StatusCode::OK);
+    let cancel_body: serde_json::Value = serde_json::from_slice(&cancel_bytes)?;
+    assert_eq!(cancel_body["status"], "canceled");
+    assert_eq!(cancel_body["principal_kind"], queued_item["principal_kind"]);
+    assert_eq!(cancel_body["principal_id"], queued_item["principal_id"]);
+    assert_eq!(
+        cancel_body["idempotency_key"],
+        queued_item["idempotency_key"]
+    );
+    let (queued_status, queued_group): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, run_group_id FROM inventory_event_delivery WHERE id = $1")
+            .bind(queued)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(queued_status, "canceled");
+    assert_eq!(failed_group, None);
+    assert_eq!(queued_group, None);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
 
 async fn get_with_encoding(
     app: &Router,
@@ -961,6 +1143,7 @@ async fn lists_connection_targets_with_pagination_and_target_kind_filter()
 async fn virtual_machine_connection_targets_fall_back_to_interface_ip_when_primary_is_missing()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = build_test_app_state().await.expect("app state");
+    let pool = state.db_pool.clone();
     let config_contexts = state.repositories.config_contexts.clone();
     let app = piping_backend::app::build_router(state);
     let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
@@ -993,7 +1176,7 @@ async fn virtual_machine_connection_targets_fall_back_to_interface_ip_when_prima
     assert_eq!(payload["items"][0]["address_bound"], true);
 
     let namespace =
-        piping_backend::contexts::inventory::infrastructure::persistence::ConfigContextRepository::load_target_variable_namespace(
+        piping_inventory_domain::inventory::infrastructure::persistence::ConfigContextRepository::load_target_variable_namespace(
             &config_contexts,
             Uuid::parse_str(&vm_id).expect("vm uuid"),
         )
@@ -1006,6 +1189,46 @@ async fn virtual_machine_connection_targets_fall_back_to_interface_ip_when_prima
         namespace.get("primary_ip6").is_none(),
         "no IPv6 fallback should be injected when only IPv4 is assigned"
     );
+    let ipv4_id = Uuid::parse_str(
+        &create_inventory_ip_address(&app, &cookie, "198.18.20.20/24", &vm_interface_id).await?,
+    )?;
+    let ipv6_id = Uuid::parse_str(
+        &create_inventory_ip_address(&app, &cookie, "2001:db8:747::10/64", &vm_interface_id)
+            .await?,
+    )?;
+    for (primary_ipv4, primary_ipv6, expected_address) in [
+        (None, Some(ipv6_id), "2001:db8:747::10"),
+        (Some(ipv4_id), Some(ipv6_id), "198.18.20.20"),
+        (None, None, "198.18.20.10"),
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL piping.inventory_origin='native'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE virtualization_virtualmachine SET primary_ip4_id=$2, primary_ip6_id=$3 WHERE id=$1",
+        )
+        .bind(Uuid::parse_str(&vm_id)?)
+        .bind(primary_ipv4)
+        .bind(primary_ipv6)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let (status, body) = request(
+            &app,
+            "GET",
+            &format!("/api/v1/connections/targets?search={vm_name}&target_kind=virtual_machine"),
+            None,
+            Some(&cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(payload["total"], 1);
+        assert_eq!(payload["items"][0]["address"], expected_address);
+        assert_eq!(payload["items"][0]["address_bound"], true);
+    }
     Ok(())
 }
 
@@ -1966,10 +2189,10 @@ async fn get_sync_job_nonexistent_returns_404() {
 /// provider points at the local NetBox stack (`ensure_test_provider`). It needs
 /// that service up — a database alone yields 502 — so it belongs to the
 /// `make netbox-test` lane, and its name carries `netbox` so the DB lane's
-/// `--skip netbox` filter excludes it.
+/// `--skip requires_external_runtime_` filter excludes it.
 #[tokio::test]
 #[ignore = "requires a live NetBox (run via `make netbox-test`)"]
-async fn post_providers_validate_returns_200_against_live_netbox() {
+async fn requires_external_runtime_post_providers_validate_returns_200_against_live_netbox() {
     let state = build_test_app_state().await.expect("app state");
     let app = piping_backend::app::build_router(state);
     let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)

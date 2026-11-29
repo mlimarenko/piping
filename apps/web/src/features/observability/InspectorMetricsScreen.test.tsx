@@ -15,14 +15,20 @@ const api = vi.hoisted(() => ({
   listAlertSources: vi.fn(), listAlertSourceAssignments: vi.fn(), deleteQuerySource: vi.fn(),
 }));
 vi.mock("./api", async original => ({ ...await original<typeof Api>(), ...api }));
-vi.mock("./useScopeEntities", () => ({ useScopeEntities: () => ({ resolveName: () => "Global", options: [], loading: false }) }));
+const scopeEntityCalls = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown> | undefined> }));
+vi.mock("./useScopeEntities", () => ({
+  useScopeEntities: (_label: string, options?: Record<string, unknown>) => {
+    scopeEntityCalls.options.push(options);
+    return { resolveName: () => "Global", options: [], loading: false };
+  },
+}));
 // The live inspector preview has independent requests, not list or dialog state.
 vi.mock("./InspectorPreviewPanel", () => ({ default: () => null }));
 
 function mount(view = "profiles", writable = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const tree = () => <QueryClientProvider client={client}><PermissionsContext.Provider value={{
-    roles: [], isAdmin: false, can: action => action === "READ" || writable, canAny: () => false, hasRole: () => false,
+    roles: [], isAdmin: false, can: action => action === "READ" || writable, canAny: () => false, hasRole: () => false, userId: null, scopeKey: `test:inspector-metrics:${writable}`,
   }}><MemoryRouter initialEntries={[`/observability?view=${view}`]}><InspectorMetricsScreen /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>;
   const mounted = render(tree());
   return { client, setWritable: (next: boolean) => { writable = next; mounted.rerender(tree()); } };
@@ -30,6 +36,7 @@ function mount(view = "profiles", writable = true) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  scopeEntityCalls.options = [];
   Object.entries(api).forEach(([key, mock]) => { if (key.startsWith("list")) mock.mockResolvedValue({ items: [] }); });
   api.deleteQuerySource.mockResolvedValue(undefined);
 });
@@ -57,7 +64,8 @@ it("cancels source deletion with Escape and returns focus without mutation", asy
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
   fireEvent.click(await screen.findByRole("menuitem", { name: /^delete$/i }));
   const dialog = await screen.findByRole("alertdialog");
-  expect(dialog).toHaveAccessibleDescription("Source A (source-a)");
+  expect(dialog).toHaveAccessibleDescription(/Delete "Source A"/);
+  expect(dialog).not.toHaveTextContent("source-a");
   fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   await waitFor(() => expect(trigger).toHaveFocus());
@@ -87,9 +95,29 @@ it("keeps the frozen source callback after list replacement and closes before th
   const dialog = await screen.findByRole("alertdialog");
   act(() => { client.setQueryData(QUERY_SOURCES_KEY, { items: [{ id: "source-b", name: "Source B", source_type: "prometheus", enabled: true }] }); });
   await screen.findByText("Source B");
-  expect(dialog).toHaveAccessibleDescription("Source A (source-a)");
+  expect(dialog).toHaveAccessibleDescription(/Delete "Source A"/);
   fireEvent.click(within(dialog).getByRole("button", { name: /^delete$/i }));
   await waitFor(() => expect(api.deleteQuerySource).toHaveBeenCalledWith("source-a"));
   expect(screen.queryByRole("alertdialog")).toBeNull();
   await act(async () => { finish(); await Promise.resolve(); });
+});
+
+it("hands the shared scope dictionaries only the IP addresses its assignment rows reference", async () => {
+  api.listQuerySourceAssignments.mockResolvedValue({ items: [{
+    id: "qa-1",
+    query_source_id: "source-a",
+    query_source_name: "Source A",
+    query_source_slug: "source-a",
+    options: {},
+    scope_type: "ip_address",
+    scope_id: "ip-ref",
+    weight: 0,
+    enabled: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  }] });
+  mount();
+  await waitFor(() => expect(scopeEntityCalls.options).toContainEqual({ ipAddressIds: ["ip-ref"] }));
+  const referenced = scopeEntityCalls.options.flatMap(options => (options?.ipAddressIds as string[] | undefined) ?? []);
+  expect(referenced).toEqual(["ip-ref"]);
 });

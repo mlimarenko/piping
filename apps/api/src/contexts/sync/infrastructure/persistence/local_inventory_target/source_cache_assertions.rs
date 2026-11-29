@@ -5,16 +5,17 @@
 //! retained before admitting a cache field.
 
 use serde_json::Value;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use super::PreparedRow;
-use crate::contexts::inventory::domain::decimal::scaled_decimal;
 use crate::contexts::sync::domain::inventory_preflight::{Capability, Finding, FindingCode};
 use crate::contexts::sync::domain::inventory_sync::InventoryValue;
 use crate::contexts::sync::domain::inventory_target_schema::{
     InventoryEntity as E, SourceCacheKind,
 };
 use crate::contexts::sync::domain::{SourceEntity, SourceIdentity, SourceRecord, SourceSnapshot};
+use piping_inventory_domain::inventory::domain::decimal::scaled_decimal;
 
 fn row<'a>(rows: &'a [PreparedRow], entity: E, external_id: &str) -> Result<&'a PreparedRow, ()> {
     let mut matches = rows
@@ -118,7 +119,7 @@ fn path(record: &SourceRecord, rows: &[PreparedRow], snapshot: &SourceSnapshot) 
     let Ok(interface) = row(rows, E::Interface, &record.identity.external_id) else {
         return Assertion::DependencyUnavailable;
     };
-    let provider = record.identity.source_provider_id;
+    let provider = record.identity.source_domain_id;
     let Ok(Some(cable)) = relation(interface, "cable", E::Cable, provider) else {
         return Assertion::DependencyUnavailable;
     };
@@ -131,7 +132,7 @@ fn path(record: &SourceRecord, rows: &[PreparedRow], snapshot: &SourceSnapshot) 
         .iter()
         .filter(|candidate| candidate.identity.entity.as_str() == E::CableTermination.source_key())
     {
-        if termination.identity.source_provider_id != provider {
+        if termination.identity.source_domain_id != provider {
             return Assertion::DependencyUnavailable;
         }
         let Some(raw_cable) = termination.fields.get("cable") else {
@@ -183,7 +184,7 @@ fn path(record: &SourceRecord, rows: &[PreparedRow], snapshot: &SourceSnapshot) 
     // endpoint absent from the termination census. The graph owner separately
     // checks positions, connectors and the persisted opposite-side fence.
     for source in snapshot.records.iter().filter(|candidate| {
-        candidate.identity.source_provider_id == provider
+        candidate.identity.source_domain_id == provider
             && candidate.identity.entity.as_str() == E::Interface.source_key()
     }) {
         let Some(raw_cable) = source.fields.get("cable") else {
@@ -220,6 +221,193 @@ fn path(record: &SourceRecord, rows: &[PreparedRow], snapshot: &SourceSnapshot) 
     Assertion::Matches
 }
 
+fn provider_accounts(
+    record: &SourceRecord,
+    raw: &Value,
+    rows: &[PreparedRow],
+    snapshot: &SourceSnapshot,
+    provider: Uuid,
+) -> Assertion {
+    use crate::contexts::sync::domain::inventory_sync::{InventoryIdentity, normalize_netbox_id};
+
+    if record.identity.source_domain_id != provider {
+        return Assertion::DependencyUnavailable;
+    }
+    let Some(items) = raw.as_array() else {
+        return Assertion::Invalid;
+    };
+    let mut observed = BTreeSet::new();
+    for item in items {
+        let Some(id) = item.as_object().and_then(|item| item.get("id")) else {
+            return Assertion::Invalid;
+        };
+        let Ok(id) = normalize_netbox_id(id) else {
+            return Assertion::Invalid;
+        };
+        if !observed.insert(id) {
+            return Assertion::Invalid;
+        }
+    }
+
+    let mut source_ids = BTreeSet::new();
+    let mut expected = BTreeSet::new();
+    for account in snapshot.records.iter().filter(|candidate| {
+        candidate.identity.source_domain_id == provider
+            && candidate.identity.entity.as_str() == E::ProviderAccount.source_key()
+    }) {
+        let id = &account.identity.external_id;
+        if !source_ids.insert(id.clone()) {
+            return Assertion::Invalid;
+        }
+        let local_id = InventoryIdentity {
+            domain_id: provider,
+            entity: E::ProviderAccount,
+            external_id: id.clone(),
+        }
+        .local_id();
+        let mut matches = rows.iter().filter(|row| {
+            row.entity == E::ProviderAccount && row.external_id == *id && row.local_id == local_id
+        });
+        let Some(mapped) = matches.next() else {
+            return Assertion::DependencyUnavailable;
+        };
+        if matches.next().is_some() {
+            return Assertion::Invalid;
+        }
+        let Ok(Some(owner)) = relation(mapped, "provider", E::Provider, provider) else {
+            return Assertion::DependencyUnavailable;
+        };
+        if owner.external_id == record.identity.external_id {
+            expected.insert(id.clone());
+        }
+    }
+    // Rows carry the source namespace in their deterministic local identity.
+    // Do not let a foreign provider's row affect this snapshot's assertion.
+    for mapped in rows.iter().filter(|row| row.entity == E::ProviderAccount) {
+        let local_id = InventoryIdentity {
+            domain_id: provider,
+            entity: E::ProviderAccount,
+            external_id: mapped.external_id.clone(),
+        }
+        .local_id();
+        if mapped.local_id == local_id && !source_ids.contains(&mapped.external_id) {
+            return Assertion::DependencyUnavailable;
+        }
+    }
+    if observed == expected {
+        Assertion::Matches
+    } else {
+        Assertion::Invalid
+    }
+}
+
+fn vlan_count(
+    record: &SourceRecord,
+    raw: &Value,
+    rows: &[PreparedRow],
+    snapshot: &SourceSnapshot,
+    provider: Uuid,
+) -> Assertion {
+    let Some(expected) = raw.as_u64() else {
+        return Assertion::Invalid;
+    };
+    if record.identity.source_domain_id != provider
+        || row(rows, E::VlanGroup, &record.identity.external_id).is_err()
+    {
+        return Assertion::DependencyUnavailable;
+    }
+    let mut count = 0u64;
+    let mut seen = BTreeSet::new();
+    for vlan in snapshot.records.iter().filter(|vlan| {
+        vlan.identity.source_domain_id == provider
+            && vlan.identity.entity.as_str() == E::Vlan.source_key()
+    }) {
+        if !seen.insert(&vlan.identity.external_id) {
+            return Assertion::Invalid;
+        }
+        let Ok(mapped) = row(rows, E::Vlan, &vlan.identity.external_id) else {
+            return Assertion::DependencyUnavailable;
+        };
+        let Ok(group) = relation(mapped, "group", E::VlanGroup, provider) else {
+            return Assertion::DependencyUnavailable;
+        };
+        if group.is_some_and(|group| group.external_id == record.identity.external_id) {
+            count += 1;
+        }
+    }
+    if count == expected {
+        Assertion::Matches
+    } else {
+        Assertion::Invalid
+    }
+}
+
+fn vlan_utilization(
+    record: &SourceRecord,
+    raw: &Value,
+    rows: &[PreparedRow],
+    snapshot: &SourceSnapshot,
+    provider: Uuid,
+) -> Assertion {
+    let Some(count) = record.fields.get("vlan_count").and_then(Value::as_u64) else {
+        return Assertion::DependencyUnavailable;
+    };
+    match vlan_count(record, &serde_json::json!(count), rows, snapshot, provider) {
+        Assertion::Matches => {}
+        failure => return failure,
+    }
+    let Some(ranges) = row(rows, E::VlanGroup, &record.identity.external_id)
+        .ok()
+        .and_then(|row| scalar(row, "vid_ranges"))
+    else {
+        return Assertion::DependencyUnavailable;
+    };
+    let Ok((_, total)) = super::vlan_ranges(&ranges) else {
+        return Assertion::Invalid;
+    };
+    if total == 0 {
+        return if raw.is_null() {
+            Assertion::Matches
+        } else {
+            Assertion::Invalid
+        };
+    }
+    let text = match raw {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return Assertion::Invalid,
+    };
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let fraction = fraction.trim_end_matches('0');
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() > 2
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Assertion::Invalid;
+    }
+    let Some(actual) = whole
+        .parse::<u128>()
+        .ok()
+        .and_then(|whole| whole.checked_mul(100))
+        .and_then(|whole| {
+            format!("{fraction:0<2}")
+                .parse::<u128>()
+                .ok()
+                .and_then(|fraction| whole.checked_add(fraction))
+        })
+    else {
+        return Assertion::Invalid;
+    };
+    // NetBox 4.7.1 annotates Round(vlan_count * 100 / total_vlan_ids, 2).
+    let expected = (u128::from(count) * 10000 + (total as u128) / 2) / (total as u128);
+    if actual == expected {
+        Assertion::Matches
+    } else {
+        Assertion::Invalid
+    }
+}
+
 /// Validate source caches against the *mapped* graph, so a transform cannot
 /// preserve the assertion while changing the native quantity or owner beneath it.
 pub(super) fn assess(
@@ -237,6 +425,11 @@ pub(super) fn assess(
             let Some(kind) = entity.source_cache_kind(name) else {
                 continue;
             };
+            if matches!(kind, SourceCacheKind::ProviderAccounts)
+                && record.identity.source_domain_id != provider
+            {
+                continue;
+            }
             let result = match kind {
                 SourceCacheKind::DeviceScope { field, target } => {
                     let expected = device(record, entity, rows, provider).and_then(|owner| {
@@ -274,6 +467,25 @@ pub(super) fn assess(
                     )
                 }
                 SourceCacheKind::CablePath => path(record, rows, snapshot),
+                SourceCacheKind::ProviderAccounts => {
+                    provider_accounts(record, raw, rows, snapshot, provider)
+                }
+                SourceCacheKind::VlanCount => vlan_count(record, raw, rows, snapshot, provider),
+                SourceCacheKind::VlanUtilization => {
+                    vlan_utilization(record, raw, rows, snapshot, provider)
+                }
+                SourceCacheKind::VlanRangeCount => {
+                    match row(rows, entity, &record.identity.external_id)
+                        .ok()
+                        .and_then(|row| scalar(row, "vid_ranges"))
+                    {
+                        Some(value) => match super::vlan_ranges(&value) {
+                            Ok((_, count)) if raw.as_i64() == Some(count) => Assertion::Matches,
+                            _ => Assertion::Invalid,
+                        },
+                        None => Assertion::DependencyUnavailable,
+                    }
+                }
                 _ => {
                     let (quantity, value_name, unit_name) = match kind {
                         SourceCacheKind::AbsoluteLength => {
@@ -463,7 +675,7 @@ pub(super) fn assert_reference(
             Assertion::Invalid
         };
     };
-    if expected.source_provider_id != provider || expected.entity.as_str() != expected_entity {
+    if expected.source_domain_id != provider || expected.entity.as_str() != expected_entity {
         return Assertion::Invalid;
     }
     if raw.is_null() {
@@ -505,6 +717,149 @@ mod tests {
     use super::*;
     use crate::contexts::sync::domain::SourceEntity;
     use serde_json::json;
+
+    fn accounts_graph() -> (SourceSnapshot, Vec<PreparedRow>, Uuid) {
+        let provider = Uuid::from_u128(81);
+        let make_record = |entity: E, id: &str, fields: Value| {
+            SourceRecord::new(
+                SourceIdentity::new(
+                    provider,
+                    SourceEntity::new(entity.source_key()).unwrap(),
+                    id,
+                )
+                .unwrap(),
+                fields.as_object().unwrap().clone(),
+            )
+        };
+        let records = vec![
+            make_record(E::Provider, "1", json!({"accounts": [{"id": 10}]})),
+            make_record(E::Provider, "2", json!({"accounts": [{"id": 11}]})),
+            make_record(E::ProviderAccount, "10", json!({"provider": 1})),
+            make_record(E::ProviderAccount, "11", json!({"provider": 2})),
+        ];
+        let mapping = super::super::tests::identity("provider", "provider");
+        let rows = records[2..]
+            .iter()
+            .map(|record| {
+                super::super::prepare_row(E::ProviderAccount, provider, record, &[&mapping])
+                    .unwrap()
+            })
+            .collect();
+        (SourceSnapshot::unsealed(records), rows, provider)
+    }
+
+    #[test]
+    fn provider_accounts_asserts_complete_mapped_reverse_graph() {
+        let (snapshot, rows, provider) = accounts_graph();
+        assert_eq!(
+            provider_accounts(
+                &snapshot.records[0],
+                &json!([{"id": 10}]),
+                &rows,
+                &snapshot,
+                provider
+            ),
+            Assertion::Matches
+        );
+        assert!(assess(&snapshot, &rows, provider).0.is_empty());
+        let mut omitted = snapshot.clone();
+        omitted.records[0].fields.remove("accounts");
+        assert!(assess(&omitted, &rows, provider).0.is_empty());
+
+        for raw in [
+            json!(null),
+            json!([10]),
+            json!([{"id": 0}]),
+            json!([{"id": true}]),
+            json!([{"id": 10}, {"id": "010"}]),
+            json!([]),
+            json!([{"id": 11}]),
+        ] {
+            assert_eq!(
+                provider_accounts(&snapshot.records[0], &raw, &rows, &snapshot, provider),
+                Assertion::Invalid,
+                "{raw}"
+            );
+        }
+        let mut transformed = rows.clone();
+        transformed[0]
+            .references
+            .iter_mut()
+            .find(|(field, _)| field.name() == "provider")
+            .unwrap()
+            .1
+            .external_id = "2".into();
+        assert_eq!(
+            provider_accounts(
+                &snapshot.records[0],
+                &json!([{"id": 10}]),
+                &transformed,
+                &snapshot,
+                provider
+            ),
+            Assertion::Invalid
+        );
+        assert_eq!(
+            provider_accounts(
+                &snapshot.records[0],
+                &json!([{"id": 10}]),
+                &rows[1..],
+                &snapshot,
+                provider
+            ),
+            Assertion::DependencyUnavailable
+        );
+
+        let mut duplicate = snapshot.clone();
+        duplicate.records.push(duplicate.records[2].clone());
+        assert_eq!(
+            provider_accounts(
+                &duplicate.records[0],
+                &json!([{"id": 10}]),
+                &rows,
+                &duplicate,
+                provider
+            ),
+            Assertion::Invalid
+        );
+        let mut duplicate_rows = rows.clone();
+        duplicate_rows.push(rows[0].clone());
+        assert_eq!(
+            provider_accounts(
+                &snapshot.records[0],
+                &json!([{"id": 10}]),
+                &duplicate_rows,
+                &snapshot,
+                provider
+            ),
+            Assertion::Invalid
+        );
+
+        let foreign = Uuid::from_u128(82);
+        let mut mixed = snapshot.clone();
+        let mut foreign_account = mixed.records[2].clone();
+        foreign_account.identity.source_domain_id = foreign;
+        mixed.records.push(foreign_account);
+        let mut foreign_rows = rows.clone();
+        let mut foreign_row = rows[0].clone();
+        foreign_row.local_id = crate::contexts::sync::domain::inventory_sync::InventoryIdentity {
+            domain_id: foreign,
+            entity: E::ProviderAccount,
+            external_id: "10".into(),
+        }
+        .local_id();
+        foreign_rows.push(foreign_row);
+        assert_eq!(
+            provider_accounts(
+                &mixed.records[0],
+                &json!([{"id": 10}]),
+                &foreign_rows,
+                &mixed,
+                provider
+            ),
+            Assertion::Matches
+        );
+    }
 
     fn graph() -> (SourceSnapshot, Vec<PreparedRow>, Uuid) {
         let provider = Uuid::from_u128(81);

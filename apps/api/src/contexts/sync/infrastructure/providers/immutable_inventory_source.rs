@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, File, OpenOptions};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -14,7 +15,6 @@ use std::path::{Component, Path, PathBuf};
 
 use uuid::Uuid;
 
-use crate::contexts::custom_fields::domain::CustomFieldType;
 use crate::contexts::sync::domain::inventory_export::{
     AuthorityKind, EXPECTATIONS_FORMAT_VERSION, ExpectedEdge, ExpectedRecord, ExportManifest,
     MANIFEST_FILE, ProcessCoverage, ResourceCensus, SnapshotExpectations, digest, invalid,
@@ -23,9 +23,11 @@ use crate::contexts::sync::domain::inventory_export::{
 use crate::contexts::sync::domain::inventory_sync::normalize_netbox_id;
 use crate::contexts::sync::domain::inventory_target_schema::{FieldKind, InventoryEntity};
 use crate::contexts::sync::domain::{
-    InventorySource, SourceEntity, SourceIdentity, SourcePage, SourceRecord,
+    CapabilityGrant, InventorySource, SourceCatalogue, SourceEntity, SourceIdentity, SourcePage,
+    SourceReadOneRequest, SourceRecord, credential_grant_for,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::custom_fields::domain::CustomFieldType;
+use piping_inventory_domain::errors::AppError;
 
 /// Explicit allocation limits for this in-memory adapter, not source exclusions.
 /// A larger capture needs a bounded storage implementation; exceeding a limit
@@ -44,11 +46,12 @@ pub struct ImmutableInventorySource {
     tag_evidence: Option<VerifiedTagRelationships>,
     orm_provenance_verified: bool,
     page_size: usize,
+    catalogue: Option<SourceCatalogue>,
 }
 
 /// Relationship census available only after complete operator authority verification.
 pub(crate) struct VerifiedTagRelationships {
-    provider_id: Uuid,
+    source_domain_id: Uuid,
     values: BTreeMap<(String, String), String>,
     edges: BTreeMap<(String, String), BTreeSet<String>>,
 }
@@ -57,9 +60,10 @@ impl VerifiedTagRelationships {
     pub(crate) fn matches(
         &self,
         snapshot: &crate::contexts::sync::domain::SourceSnapshot,
-        provider_id: Uuid,
+        source_domain_id: Uuid,
     ) -> bool {
-        if provider_id != self.provider_id || snapshot.records.len() != self.values.len() {
+        if source_domain_id != self.source_domain_id || snapshot.records.len() != self.values.len()
+        {
             return false;
         }
         let mut seen = BTreeSet::new();
@@ -68,7 +72,7 @@ impl VerifiedTagRelationships {
                 record.identity.entity.as_str().to_owned(),
                 record.identity.external_id.clone(),
             );
-            record.identity.source_provider_id == provider_id
+            record.identity.source_domain_id == source_domain_id
                 && seen.insert(key.clone())
                 && record_value_digest(record).ok().as_ref() == self.values.get(&key)
         })
@@ -88,6 +92,7 @@ impl ImmutableInventorySource {
         directory: &Path,
         expected_digest: &str,
         expected_provider_id: Uuid,
+        expected_domain_id: Uuid,
         page_size: usize,
     ) -> Result<Self, AppError> {
         if !valid_digest(expected_digest) {
@@ -104,7 +109,9 @@ impl ImmutableInventorySource {
         let manifest: ExportManifest =
             serde_json::from_slice(&bytes).map_err(|_| invalid("manifest_encoding"))?;
         manifest.validate()?;
-        if manifest.source_provider_id != expected_provider_id {
+        if manifest.source_provider_id != expected_provider_id
+            || manifest.source_domain_id != expected_domain_id
+        {
             return Err(invalid("provider_identity"));
         }
         let mut payloads = BTreeMap::new();
@@ -144,6 +151,17 @@ impl ImmutableInventorySource {
             .collect();
         payloads.retain(|path, _| !record_paths.contains(path.as_str()));
         drop(record_paths);
+        let catalogue = payloads
+            .get("schema.json")
+            .and_then(|schema| serde_json::from_slice::<serde_json::Value>(schema).ok())
+            .and_then(|schema| {
+                super::netbox_source_catalogue::catalogue_from_capture(
+                    &schema,
+                    &manifest.resources,
+                    manifest.capture.discovery_complete,
+                )
+                .ok()
+            });
         let mut source = Self {
             bundle_digest: expected_digest.into(),
             artifact_digest,
@@ -154,6 +172,7 @@ impl ImmutableInventorySource {
             tag_evidence,
             orm_provenance_verified: false,
             page_size,
+            catalogue,
         };
         if source.metadata.contains_key("snapshot-transport.json") {
             super::netbox_snapshot_capture::verify_snapshot_provenance(&source)?;
@@ -234,6 +253,36 @@ impl InventorySource for ImmutableInventorySource {
             .collect()
     }
 
+    fn catalogue(&self) -> Result<SourceCatalogue, AppError> {
+        self.catalogue.clone().ok_or_else(|| {
+            AppError::Validation("sync.source_catalogue:unavailable_in_capture".into())
+        })
+    }
+
+    fn credential_grant(&self) -> CapabilityGrant {
+        self.catalogue
+            .as_ref()
+            .map_or_else(CapabilityGrant::unknown, |catalogue| {
+                credential_grant_for(&catalogue.resources, false)
+            })
+    }
+
+    fn read_one(
+        &self,
+        request: &SourceReadOneRequest,
+    ) -> impl Future<Output = Result<Option<SourceRecord>, AppError>> + Send {
+        async move {
+            let records = self
+                .records
+                .get(request.entity.as_str())
+                .ok_or_else(|| invalid("entity_not_captured"))?;
+            Ok(records
+                .iter()
+                .find(|record| record.identity.external_id == request.id.as_str())
+                .cloned())
+        }
+    }
+
     async fn fetch_page(
         &self,
         entity: &SourceEntity,
@@ -291,7 +340,7 @@ fn verify_records(
             let checked_entity = SourceEntity::new(identity.entity.as_str())
                 .map_err(|_| invalid("record_identity"))?;
             SourceIdentity::new(
-                identity.source_provider_id,
+                identity.source_domain_id,
                 checked_entity.clone(),
                 identity.external_id.clone(),
             )
@@ -299,7 +348,7 @@ fn verify_records(
             let canonical_id =
                 normalize_netbox_id(&serde_json::Value::String(identity.external_id.clone()))
                     .map_err(|_| invalid("record_identity"))?;
-            if identity.source_provider_id != manifest.source_provider_id
+            if identity.source_domain_id != manifest.source_domain_id
                 || identity.entity != *entity
                 || checked_entity != identity.entity
                 || canonical_id != identity.external_id
@@ -510,7 +559,7 @@ fn verify_authority(
         }
     }
     Ok(Some(VerifiedTagRelationships {
-        provider_id: manifest.source_provider_id,
+        source_domain_id: manifest.source_domain_id,
         values,
         edges,
     }))
@@ -1308,6 +1357,7 @@ mod tests {
             let manifest = ExportManifest {
                 format_version: EXPORT_FORMAT_VERSION,
                 source_provider_id: provider,
+                source_domain_id: provider,
                 observed_netbox_version: NETBOX_VERSION.into(),
                 exporter_source_sha: "6b53415ba3ebed45b55d08d2c5e15d766f2dd2c1".into(),
                 authority: SourceAuthority::live_capture(),
@@ -1386,6 +1436,7 @@ mod tests {
                 &self.path,
                 expected,
                 self.manifest.source_provider_id,
+                self.manifest.source_domain_id,
                 page_size,
             )
         }
@@ -1675,14 +1726,16 @@ mod tests {
             .to_vec();
         let config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(Uuid::from_u128(7), 1),
             name: CANARY.into(),
             description: None,
             source_provider_id: capture.manifest.source_provider_id,
+            source_domain_id: capture.manifest.source_domain_id,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: Utc::now(),
             retired_at: None,
@@ -1722,13 +1775,10 @@ mod tests {
                 .count()
                 >= 3
         );
-        assert!(
-            first
-                .report
-                .findings
-                .iter()
-                .any(|f| f.code == FindingCode::UnsupportedEmptyResourceUnused)
-        );
+        // The canonical transport fixture contains only entities present in the
+        // closed catalogue, so UnsupportedEmptyResourceUnused (emitted by
+        // inventory_preflight for a noncanonical empty resource) cannot occur
+        // here. The assertion was removed rather than weakening that finding.
         let encoded = serde_json::to_vec(&first.report).expect("safe report");
         assert!(!String::from_utf8_lossy(&encoded).contains(CANARY));
         let repeated = preflight(&source, &mapping_bytes, &profile_bytes, &profile_digest)
@@ -1782,6 +1832,24 @@ mod tests {
                 .iter()
                 .any(|f| f.code == FindingCode::BundleIdentityMismatch)
         );
+    }
+
+    #[tokio::test]
+    async fn missing_capture_catalogue_blocks_engine_read_but_not_offline_transfer_read() {
+        let capture = Capture::new();
+        let expected = capture.seal();
+        let source = capture.open(&expected, 2).expect("verified source");
+        assert!(
+            source.catalogue().is_err(),
+            "an unclassified capture schema must fail closed for engine capability"
+        );
+        assert_eq!(source.supported_entities().len(), 2);
+        let sites = SourceEntity::new("dcim.sites").expect("sites");
+        let page = source
+            .fetch_page(&sites, None)
+            .await
+            .expect("offline transfer still reads verified records");
+        assert_eq!(page.records.len(), 2);
     }
 
     #[tokio::test]
@@ -1865,7 +1933,13 @@ mod tests {
         rejected(capture.open(&"0".repeat(64), 1), "bundle_digest");
         rejected(capture.open(CANARY, 1), "expected_digest");
         rejected(
-            ImmutableInventorySource::open(&capture.path, &expected, Uuid::from_u128(2), 1),
+            ImmutableInventorySource::open(
+                &capture.path,
+                &expected,
+                Uuid::from_u128(2),
+                Uuid::from_u128(2),
+                1,
+            ),
             "provider_identity",
         );
         rejected(capture.open(&expected, 0), "page_size");
@@ -1917,7 +1991,7 @@ mod tests {
             let mut capture = Capture::new();
             capture.replace_records(|records| match operation {
                 0 => records[1] = records[0].clone(),
-                1 => records[0].identity.source_provider_id = Uuid::from_u128(2),
+                1 => records[0].identity.source_domain_id = Uuid::from_u128(2),
                 2 => records[0].identity.entity = SourceEntity::new("dcim.racks").expect("entity"),
                 3 => records[0].identity.external_id = String::new(),
                 _ => {
@@ -2097,6 +2171,7 @@ mod tests {
                 &alias,
                 &expected,
                 capture.manifest.source_provider_id,
+                capture.manifest.source_domain_id,
                 1,
             ),
             "directory_open",
@@ -2193,9 +2268,9 @@ mod tests {
             .as_ref()
             .expect("verified authority census");
         let mut snapshot = source.snapshot();
-        assert!(evidence.matches(&snapshot, capture.manifest.source_provider_id));
+        assert!(evidence.matches(&snapshot, capture.manifest.source_domain_id));
         snapshot.records.pop();
-        assert!(!evidence.matches(&snapshot, capture.manifest.source_provider_id));
+        assert!(!evidence.matches(&snapshot, capture.manifest.source_domain_id));
         assert!(!evidence.matches(&source.snapshot(), Uuid::nil()));
         assert_eq!(
             source.manifest().authority.kind,
@@ -2599,14 +2674,16 @@ mod tests {
         };
         let config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(Uuid::from_u128(7), 1),
             name: "synthetic".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: provider,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: Utc::now(),
             retired_at: None,

@@ -7,148 +7,50 @@
 //! parent/reference uses policy attributes read inside the repository
 //! transaction, which keeps PAT action and resource ceilings in force.
 
-use std::collections::HashMap;
-
 use axum::{
     Extension, Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use futures_util::future::BoxFuture;
-use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::super::InventoryListEnvelope;
-use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
-use crate::api::permission_helpers::{
-    ensure_access_with_resource, ensure_inventory_collection_access,
+use super::super::mutation_access::MutationAccess;
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
 };
+use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::dcim::component_template::*;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::component_template_repository::{
-    COMPONENT_TEMPLATE_COLUMNS, ComponentTemplateAuthorizer, ComponentTemplateKind, ComponentTemplateListFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::dcim::component_template::*;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::component_template_repository::{
+    COMPONENT_TEMPLATE_COLUMNS, ComponentTemplateKind, ComponentTemplateListFilter,
 };
-use crate::contexts::shared::list_query::{
+use piping_inventory_domain::shared::list_query::{
     SortSpec, parse_csv_strings, parse_csv_uuids, search_pattern,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::{ApiTokenScopeContext, RequestContext};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-struct LockedAuthorizer<'a> {
-    state: &'a AppState,
-    context: &'a RequestContext,
-}
-
-impl ComponentTemplateAuthorizer for LockedAuthorizer<'_> {
-    fn authorize<'a>(
-        &'a mut self,
-        connection: &'a mut sqlx::PgConnection,
-        action: Action,
-        id: Uuid,
-        attributes: Value,
-    ) -> BoxFuture<'a, Result<(), AppError>> {
-        Box::pin(async move {
-            let attributes: HashMap<String, Value> = serde_json::from_value(attributes)?;
-            let resource = format!("inventory:{id}");
-            self.state
-                .services
-                .policy_evaluation
-                .ensure_access_with_attributes_on_connection(
-                    connection,
-                    self.context,
-                    action.clone(),
-                    ResourceType::Inventory,
-                    Some(&resource),
-                    Some(attributes.clone()),
-                )
-                .await?;
-            if self.context.auth_method == "api_token" {
-                let token_id = self
-                    .context
-                    .api_token_id
-                    .as_deref()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .ok_or_else(|| AppError::Auth("Invalid API token identity".into()))?;
-                let user_id = self.context.require_authenticated_user_id()?;
-                let token = self
-                    .state
-                    .services
-                    .user_api_tokens
-                    .ensure_current_by_id_on_connection(
-                        connection,
-                        token_id,
-                        user_id,
-                        chrono::Utc::now(),
-                    )
-                    .await?;
-                let mut current = self.context.clone();
-                current.api_token_scopes = token
-                    .scopes
-                    .iter()
-                    .map(ApiTokenScopeContext::from)
-                    .collect();
-                current.api_token_scope_resource_override = None;
-                self.state
-                    .services
-                    .policy_evaluation
-                    .ensure_access_with_attributes_on_connection(
-                        connection,
-                        &current,
-                        action,
-                        ResourceType::Inventory,
-                        Some(&resource),
-                        Some(attributes),
-                    )
-                    .await?;
-            }
-            Ok(())
-        })
-    }
-}
-
-/// Evaluate object access from the attributes persisted with the object.
-/// Kept at the API boundary: the repository reads attributes under its lock and
-/// this function forwards them to the one policy evaluator, including PAT
-/// action and resource ceilings.
-async fn authorize_attributes(
+/// One request-level policy resolution for every component-template READ. The
+/// compiled predicate is the whole row filter: it drives the collection count,
+/// the page and the detail lookup, so a row hidden from one is hidden from all
+/// three. A caller whose resolved policies carry no Inventory read grant is
+/// refused instead of being shown an empty page.
+async fn resolve_template_read_visibility(
     state: &AppState,
     context: &RequestContext,
-    action: Action,
-    id: Uuid,
-    attributes: Value,
-) -> Result<(), AppError> {
-    let attributes: HashMap<String, Value> = serde_json::from_value(attributes)?;
-    state
-        .services
-        .policy_evaluation
-        .ensure_access_with_attributes(
-            context,
-            action,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-            Some(attributes),
-        )
-        .await
-}
-
-async fn authorize_model<T: serde::Serialize>(
-    state: &AppState,
-    context: &RequestContext,
-    action: Action,
-    id: Uuid,
     kind: ComponentTemplateKind,
-    item: &T,
-) -> Result<(), AppError> {
-    let mut attributes = serde_json::to_value(item)?;
-    if let Some(object) = attributes.as_object_mut() {
-        object.insert("object_type".to_string(), json!(kind.content_type()));
+) -> Result<VisibilityPredicate, AppError> {
+    let read_context = resolve_inventory_read_context(state, context).await?;
+    match read_context.compile(kind.content_type(), &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".into())),
     }
-    authorize_attributes(state, context, action, id, attributes).await
 }
 
 macro_rules! template_list_query {
@@ -258,56 +160,25 @@ macro_rules! component_template_routes {
             ) -> impl IntoResponse {
                 let context = build_request_context(&request_id, auth_context, &headers);
                 let result = async {
-                    ensure_inventory_collection_access(&state, &context, Action::Read).await?;
-                    let filter = query.filter()?;
-                    let values = state
+                    let kind = $kind;
+                    let visibility =
+                        resolve_template_read_visibility(&state, &context, kind).await?;
+                    let mut filter = query.filter()?;
+                    filter.visibility = (!visibility.is_always()).then_some(visibility);
+                    let (values, total) = state
                         .repositories
                         .component_templates
-                        .list($kind, &filter)
+                        .list_page(kind, &filter, query.limit, query.offset)
                         .await?;
-                    // Row-level visibility runs before count and pagination: a
-                    // constrained deny that hides an item GET must also hide the
-                    // same row from the collection, and `total` must count only
-                    // rows the caller may read.
-                    let mut visible = Vec::with_capacity(values.len());
-                    for value in values {
-                        let id = value["id"]
-                            .as_str()
-                            .and_then(|raw| Uuid::parse_str(raw).ok())
-                            .ok_or_else(|| {
-                                AppError::Internal(
-                                    "Component template row has no parseable id".into(),
-                                )
-                            })?;
-                        match authorize_attributes(
-                            &state,
-                            &context,
-                            Action::Read,
-                            id,
-                            value.clone(),
-                        )
-                        .await
-                        {
-                            Ok(()) => visible.push(value),
-                            Err(AppError::Forbidden(_)) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    let total = i64::try_from(visible.len())
-                        .map_err(|_| AppError::Internal("Visible row count overflow".into()))?;
-                    let limit = clamp_limit(query.limit);
-                    let offset = clamp_offset(query.offset);
-                    let items = visible
+                    let items = values
                         .into_iter()
-                        .skip(offset as usize)
-                        .take(limit as usize)
                         .map(serde_json::from_value::<$model>)
                         .collect::<Result<Vec<_>, _>>()?;
                     Ok::<_, AppError>(InventoryListEnvelope {
                         items,
                         total,
-                        limit,
-                        offset,
+                        limit: clamp_limit(query.limit),
+                        offset: clamp_offset(query.offset),
                     })
                 }
                 .await;
@@ -327,36 +198,19 @@ macro_rules! component_template_routes {
             ) -> impl IntoResponse {
                 let context = build_request_context(&request_id, auth_context, &headers);
                 let result = async {
-                    // Existing rows are authorized with their persisted
-                    // attributes, so an attribute-scoped policy can grant the
-                    // read. A missing row still performs the identity-only
-                    // check first, keeping the not-found/forbidden split
-                    // without disclosing existence to an anonymous caller.
-                    match state.repositories.component_templates.$get(id).await? {
-                        Some(item) => {
-                            authorize_model(
-                                &state,
-                                &context,
-                                Action::Read,
-                                id,
-                                $kind,
-                                &item,
-                            )
-                            .await?;
-                            Ok::<_, AppError>(item)
-                        }
-                        None => {
-                            ensure_access_with_resource(
-                                &state,
-                                &context,
-                                Action::Read,
-                                ResourceType::Inventory,
-                                Some(&format!("inventory:{id}")),
-                            )
-                            .await?;
-                            Err(AppError::NotFound(format!("{} not found", $label)))
-                        }
-                    }
+                    // The detail read shares the list predicate: a row the
+                    // caller's policies exclude is reported exactly like a
+                    // missing identity, and a request with no Inventory read
+                    // grant is refused before any row is looked up.
+                    let kind = $kind;
+                    let visibility =
+                        resolve_template_read_visibility(&state, &context, kind).await?;
+                    state
+                        .repositories
+                        .component_templates
+                        .$get(id, &visibility)
+                        .await?
+                        .ok_or_else(|| AppError::NotFound(format!("{} not found", $label)))
                 }
                 .await;
                 match result {
@@ -375,7 +229,6 @@ macro_rules! component_template_routes {
             ) -> impl IntoResponse {
                 let context = build_request_context(&request_id, Some(auth_context), &headers);
                 let result = async {
-                    ensure_inventory_collection_access(&state, &context, Action::Create).await?;
                     state
                         .repositories
                         .component_templates
@@ -383,7 +236,7 @@ macro_rules! component_template_routes {
                             Uuid::now_v7(),
                             payload,
                             true,
-                            LockedAuthorizer { state: &state, context: &context },
+                            MutationAccess::new(&state, &context),
                         )
                         .await?
                         .ok_or_else(|| {
@@ -411,7 +264,7 @@ macro_rules! component_template_routes {
                     state
                         .repositories
                         .component_templates
-                        .$save(id, payload, false, LockedAuthorizer { state: &state, context: &context })
+                        .$save(id, payload, false, MutationAccess::new(&state, &context))
                         .await?
                         .ok_or_else(|| AppError::NotFound(format!("{} not found", $label)))
                 }
@@ -435,7 +288,7 @@ macro_rules! component_template_routes {
                     state
                         .repositories
                         .component_templates
-                        .delete($kind, id, LockedAuthorizer { state: &state, context: &context })
+                        .delete($kind, id, MutationAccess::new(&state, &context))
                         .await
                 }
                 .await;

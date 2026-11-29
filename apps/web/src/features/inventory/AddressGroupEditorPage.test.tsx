@@ -29,8 +29,10 @@ const office = {
   ],
 };
 
+// The limit counts rows, so the 64 fixtures stay unresolvable: an object id
+// would add 64 member-resolution requests and their previews to this render.
 function member(index: number) {
-  return { object_type: "dcim.device", object_id: `device-${index}`, label: `Host ${index}`, address_mode: "default", ipaddresses: [] };
+  return { object_type: "dcim.device", object_id: null, label: `Host ${index}`, address_mode: "default", ipaddresses: [] };
 }
 
 function mount(path: string) {

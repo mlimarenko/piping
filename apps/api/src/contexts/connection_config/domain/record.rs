@@ -4,7 +4,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::scope::ConnConfProtocol;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+
+/// The exact `{"unset": true}` marker that removes an inherited value.
+pub(crate) fn is_unset_sentinel(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.len() == 1 && map.get("unset") == Some(&Value::Bool(true)))
+}
 
 /// Parse the explicit native inventory trust scope. Record inheritance is applied
 /// before calling this for dispatch; the unset sentinel is accepted on writes.
@@ -13,10 +20,7 @@ pub(crate) fn native_host_key_endpoints(params: &Value) -> Result<Vec<(String, u
     let Some(value) = params.get("native_host_key_endpoints") else {
         return Ok(Vec::new());
     };
-    if value
-        .as_object()
-        .is_some_and(|o| o.len() == 1 && o.get("unset") == Some(&Value::Bool(true)))
-    {
+    if is_unset_sentinel(value) {
         return Ok(Vec::new());
     }
     let entries = value.as_array().ok_or_else(invalid)?;
@@ -64,6 +68,57 @@ pub(crate) fn native_host_key_endpoints(params: &Value) -> Result<Vec<(String, u
         .collect()
 }
 
+/// Validate SSH record params before save or update.
+/// Enforces that options, if present, contains only supported shell and exact OpenSSH keywords
+/// with valid types and values.
+pub(crate) fn validate_ssh_record_params(params: &Value) -> Result<(), AppError> {
+    if !params.is_object() {
+        return Err(AppError::Validation(
+            "Connection record params must be a JSON object".into(),
+        ));
+    }
+    if let Some(options) = params.get("options") {
+        piping_contracts::ssh_options::validate_ssh_options_value(options)
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+    }
+    if let Some(timeout) = params.get("timeout_secs") {
+        piping_contracts::connection_timeout::extract_connect_timeout_seconds(
+            &serde_json::json!({"timeout": timeout}),
+        )
+        .map_err(|error| AppError::Validation(error.to_string()))?;
+    }
+    if let Some(jump) = params.get("jump") {
+        let hops = jump
+            .as_array()
+            .ok_or_else(|| AppError::Validation("SSH jump must be an array".into()))?;
+        if hops.len() > 8 {
+            return Err(AppError::Validation(
+                "SSH jump supports at most 8 hops".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for hop in hops {
+            let reference = hop
+                .as_object()
+                .filter(|object| object.len() == 1)
+                .and_then(|object| object.get("connconf_record_id"))
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .ok_or_else(|| {
+                    AppError::Validation(
+                        "Each SSH jump must reference one connection configuration".into(),
+                    )
+                })?;
+            if !seen.insert(reference) {
+                return Err(AppError::Validation(
+                    "SSH jump contains a duplicate configuration".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod native_endpoint_tests {
     use super::native_host_key_endpoints;
@@ -90,6 +145,55 @@ mod native_endpoint_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ssh_record_params_validates_openssh_options_strictly() {
+        use super::validate_ssh_record_params;
+
+        let valid = json!({
+            "host": "192.0.2.1",
+            "port": 22,
+            "options": {
+                "shell": "powershell",
+                "openssh": {
+                    "ServerAliveInterval": "15",
+                    "TCPKeepAlive": "yes",
+                    "Compression": "yes",
+                    "Ciphers": "chacha20-poly1305@openssh.com"
+                }
+            },
+            "jump": [{"connconf_record_id": uuid::Uuid::now_v7()}]
+        });
+        assert!(validate_ssh_record_params(&valid).is_ok());
+
+        // Non-object params
+        assert!(validate_ssh_record_params(&json!("not-object")).is_err());
+
+        // Unknown option field
+        let mut invalid_field = valid.clone();
+        invalid_field["options"]["arbitrary_key"] = json!("value");
+        assert!(validate_ssh_record_params(&invalid_field).is_err());
+
+        // Unsupported openssh directive
+        let mut unsupported_dir = valid.clone();
+        unsupported_dir["options"]["openssh"]["ProxyCommand"] = json!("touch /tmp/bad");
+        assert!(validate_ssh_record_params(&unsupported_dir).is_err());
+
+        // Out of range integer
+        let mut out_of_range = valid.clone();
+        out_of_range["options"]["openssh"]["ServerAliveInterval"] = json!("99999");
+        assert!(validate_ssh_record_params(&out_of_range).is_err());
+
+        // Invalid type (number instead of string)
+        let mut bad_type = valid.clone();
+        bad_type["options"]["openssh"]["ServerAliveInterval"] = json!(15);
+        assert!(validate_ssh_record_params(&bad_type).is_err());
+
+        // Jump hop with terminal-only option
+        let mut jump_terminal = valid.clone();
+        jump_terminal["jump"][0]["options"]["openssh"]["RemoteCommand"] = json!("whoami");
+        assert!(validate_ssh_record_params(&jump_terminal).is_err());
     }
 }
 

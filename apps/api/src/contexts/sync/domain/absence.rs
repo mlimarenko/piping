@@ -1,17 +1,16 @@
 //! Absence policy, configured source generation and two-observation
 //! confirmation for source-owned reconciliation (PIP-606).
 //!
-//! The authoritative universe is the inventory visible to the configured token
-//! at the fixed trusted source. A single completed traversal therefore states an
-//! absence, not a deletion: the operator contract requires two consecutive
-//! successful traversals of the *same* source generation before an absence may
-//! be considered confirmed. This module owns that vocabulary; `sync_inventory_absence`
-//! owns the durable state, and its upsert is the only implementation of the
-//! counting rule.
+//! A traversal sees only the inventory visible to the configured token.
+//! Missing records do not enter the absence counter: the same local generation
+//! does not prove the external access scope stayed the same. For units of a
+//! present record, `sync_inventory_absence` stores observations of absences from
+//! fields the traversal actually observed; its upsert owns the counting rule.
 //!
 //! A failed, partial or access-denied traversal never increments a count: only
-//! the writer that completed every collection reports absences at all. Seeing the
-//! unit again clears the row, and a generation change restarts the count from one.
+//! the writer that completed every collection reports absences at all. A
+//! completed pull clears the counter if it sees the unit again or cannot
+//! observe it. A generation change also invalidates prior counts.
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -20,7 +19,7 @@ use crate::contexts::sync::domain::MappingRef;
 use crate::contexts::sync::domain::inventory_export::digest;
 use crate::contexts::sync::domain::ownership::NativeUnit;
 use crate::contexts::sync::domain::{ProviderType, SourceEntity};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Revision of the credential returned by the secret owner with its value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,7 +289,7 @@ pub struct ReconciliationReport {
     pub retained: u64,
     /// Refusals that prevented a proven removal from being applied.
     pub protected: u64,
-    /// Pending absences cleared because the unit was observed again.
+    /// Existing counters cleared because this pull found the unit or could not observe it.
     pub cleared: u64,
     /// Closed reason codes, with how many units each accounted for.
     pub reason_codes: std::collections::BTreeMap<String, u64>,

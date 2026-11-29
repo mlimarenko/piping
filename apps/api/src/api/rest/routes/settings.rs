@@ -12,30 +12,12 @@ use serde_json::Value;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_settings_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::application::{EffectiveSetting, SettingOverride};
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-
-async fn ensure_admin_settings_access(
-    state: &AppState,
-    request_context: &RequestContext,
-    action: Action,
-) -> Result<(), AppError> {
-    state
-        .services
-        .policy_evaluation
-        .ensure_access(
-            request_context,
-            action,
-            ResourceType::Settings,
-            Some("settings"),
-        )
-        .await
-}
+use piping_inventory_domain::access_control::application::{EffectiveSetting, SettingOverride};
+use piping_inventory_domain::access_control::domain::Action;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct EffectiveSettingsQuery {
@@ -235,7 +217,7 @@ pub async fn list_admin_setting_defaults(
     if let Err(error) = request_context.require_authenticated_user_id() {
         return handle_app_error(error);
     }
-    if let Err(error) = ensure_admin_settings_access(&state, &request_context, Action::Read).await {
+    if let Err(error) = ensure_settings_access(&state, &request_context, Action::Read).await {
         return handle_app_error(error);
     }
 
@@ -274,8 +256,7 @@ pub async fn upsert_admin_setting_default(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_admin_settings_access(&state, &request_context, Action::Update).await
-    {
+    if let Err(error) = ensure_settings_access(&state, &request_context, Action::Update).await {
         return handle_app_error(error);
     }
 
@@ -315,8 +296,7 @@ pub async fn delete_admin_setting_default(
     if let Err(error) = request_context.require_authenticated_user_id() {
         return handle_app_error(error);
     }
-    if let Err(error) = ensure_admin_settings_access(&state, &request_context, Action::Update).await
-    {
+    if let Err(error) = ensure_settings_access(&state, &request_context, Action::Update).await {
         return handle_app_error(error);
     }
 

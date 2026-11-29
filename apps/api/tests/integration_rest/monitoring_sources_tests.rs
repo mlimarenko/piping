@@ -42,6 +42,281 @@ fn body_text(body: &[u8]) -> String {
     String::from_utf8_lossy(body).to_string()
 }
 
+async fn seed_machine_sd_profile(
+    pool: &sqlx::PgPool,
+) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+    let id = sqlx::query_scalar(
+        "INSERT INTO monitoring_profile (name, slug, enabled) VALUES ('Machine SD test', $1, true) RETURNING id",
+    )
+    .bind(format!("itest-machine-sd-{}", unique_suffix()))
+    .fetch_one(pool)
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO monitoring_profile_item (profile_id, exporter_id, enabled, sort_order, labels) SELECT $1, id, true, 0, '{}'::jsonb FROM monitoring_exporter WHERE slug = 'node'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    assert_eq!(inserted, 1, "fixture requires the seeded node exporter");
+    Ok(id)
+}
+
+#[tokio::test]
+#[ignore]
+async fn machine_sd_rejects_pagination_without_changing_preview_authorization()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = crate::isolated_app::harness("machine_sd_auth", 10).await?;
+    let mut state = harness.state.clone();
+    Arc::make_mut(&mut state.settings).monitoring.sd_token = Some("itest-sd-token".to_string());
+    let app = piping_backend::app::build_router(state.clone());
+    let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("admin login failed")?;
+    let (status, _) = request(&app, "GET", "/api/v1/monitoring/sd?offset=0", None, None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for parameter in ["limit=1", "offset=0"] {
+        let path = format!("/api/v1/monitoring/sd?{parameter}");
+        let (status, _) =
+            request_with_auth(&app, "GET", &path, None, None, Some("itest-sd-token")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = request(
+        &app,
+        "GET",
+        "/api/v1/monitoring/sd/preview?limit=1&offset=0",
+        None,
+        None,
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK);
+    let (status, body) = request(
+        &app,
+        "GET",
+        "/api/v1/monitoring/sd/preview?limit=1&offset=0",
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{}", body_text(&body));
+    crate::isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn machine_sd_database_failure_is_not_an_empty_success()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = crate::isolated_app::harness("machine_sd_error", 11).await?;
+    let mut state = harness.state.clone();
+    Arc::make_mut(&mut state.settings).monitoring.sd_token = Some("itest-sd-token".to_string());
+    state.db_pool.close().await;
+    let app = piping_backend::app::build_router(state);
+    let (status, _) = request_with_auth(
+        &app,
+        "GET",
+        "/api/v1/monitoring/sd",
+        None,
+        None,
+        Some("itest-sd-token"),
+    )
+    .await?;
+    assert_ne!(status, StatusCode::OK);
+    crate::isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn machine_sd_target_budget_never_returns_a_partial_feed()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = crate::isolated_app::harness("machine_sd_budget", 12).await?;
+    let mut state = harness.state.clone();
+    let pool = state.db_pool.clone();
+    let prefix = format!("itest-sd-budget-{}", unique_suffix());
+    let (_, first_name) = seed_device(&pool, &prefix).await?;
+    let (_, second_name) = seed_device(&pool, &prefix).await?;
+    let settings = Arc::make_mut(&mut state.settings);
+    settings.monitoring.sd_token = Some("itest-sd-token".to_string());
+    settings.monitoring.sd_max_limit = 1;
+    let app = piping_backend::app::build_router(state);
+    for name in [&first_name, &second_name] {
+        let path = format!("/api/v1/monitoring/sd?search={name}");
+        let (status, body) =
+            request_with_auth(&app, "GET", &path, None, None, Some("itest-sd-token")).await?;
+        assert_eq!(status, StatusCode::OK, "{}", body_text(&body));
+        let groups: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            groups
+                .as_array()
+                .ok_or("groups")?
+                .iter()
+                .map(|g| g["targets"].as_array().map_or(0, Vec::len))
+                .sum::<usize>(),
+            1
+        );
+    }
+    let path = format!("/api/v1/monitoring/sd?search={prefix}");
+    let (status, _) =
+        request_with_auth(&app, "GET", &path, None, None, Some("itest-sd-token")).await?;
+    assert_ne!(status, StatusCode::OK);
+    crate::isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn machine_sd_snapshot_keeps_inventory_and_assignments_at_one_revision()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use piping_backend::contexts::config::infrastructure::persistence::SqlxMonitoringSdLabelSettingsRepository;
+    use piping_monitoring::application::{
+        discovery_hosts_from_rows, enrich_hosts_with_monitoring_on,
+    };
+    use piping_inventory_domain::inventory::domain::DiscoveryHostFilters;
+    use piping_inventory_domain::inventory::infrastructure::persistence::SqlxDiscoveryRepository;
+
+    let harness = crate::isolated_app::harness("machine_sd_revision", 13).await?;
+    let state = harness.state.clone();
+    let pool = &state.db_pool;
+    let (host_id, original_name) =
+        seed_device(pool, &format!("itest-sd-snapshot-{}", unique_suffix())).await?;
+    let profile_id = seed_machine_sd_profile(pool).await?;
+    let assignment_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO monitoring_profile_assignment (profile_id, scope_type, scope_id, weight, enabled, target) VALUES ($1, 'connection_target', $2, 0, true, 'before.example') RETURNING id",
+    ).bind(profile_id).bind(host_id).fetch_one(pool).await?;
+    let filters = DiscoveryHostFilters {
+        host_id: Some(host_id),
+        fetch_limit: 1,
+        ..Default::default()
+    };
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    SqlxMonitoringSdLabelSettingsRepository::get_on(&mut *tx).await?;
+    sqlx::query("UPDATE dcim_device SET name = $2 WHERE id = $1")
+        .bind(host_id)
+        .bind("changed-after-snapshot")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE monitoring_profile_assignment SET target = 'after.example' WHERE id = $1")
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    let rows = SqlxDiscoveryRepository::list_discovery_hosts_on(&mut tx, &filters, None).await?;
+    let hosts = enrich_hosts_with_monitoring_on(
+        &mut tx,
+        &state.settings.monitoring,
+        discovery_hosts_from_rows(rows),
+    )
+    .await?;
+    assert_eq!(hosts[0].host_name, original_name);
+    assert!(
+        hosts[0]
+            .monitoring
+            .scrapes
+            .iter()
+            .any(|s| s.target.as_deref() == Some("before.example"))
+    );
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let rows = SqlxDiscoveryRepository::list_discovery_hosts_on(&mut tx, &filters, None).await?;
+    let hosts = enrich_hosts_with_monitoring_on(
+        &mut tx,
+        &state.settings.monitoring,
+        discovery_hosts_from_rows(rows),
+    )
+    .await?;
+    assert_eq!(hosts[0].host_name, "changed-after-snapshot");
+    assert!(
+        hosts[0]
+            .monitoring
+            .scrapes
+            .iter()
+            .any(|s| s.target.as_deref() == Some("after.example"))
+    );
+    tx.commit().await?;
+    crate::isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn machine_sd_reads_past_first_batch_in_deterministic_order()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let harness = crate::isolated_app::harness("machine_sd_batches", 14).await?;
+    let mut state = harness.state.clone();
+    let prefix = format!("itest-sd-batches-{}", unique_suffix());
+    let (host_id, _) = seed_device(&state.db_pool, &prefix).await?;
+    sqlx::query(
+        "INSERT INTO dcim_device (id, custom_field_data, name, serial, status, comments, description, role_id, device_type_id, site_id, console_port_count, console_server_port_count, power_port_count, power_outlet_count, interface_count, front_port_count, rear_port_count, device_bay_count, module_bay_count, inventory_item_count) SELECT gen_random_uuid(), '{}'::jsonb, $2 || '-' || lpad(n::text, 4, '0'), '', 'active', '', '', role_id, device_type_id, site_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 FROM dcim_device CROSS JOIN generate_series(1, 256) n WHERE id = $1",
+    ).bind(host_id).bind(&prefix).execute(&state.db_pool).await?;
+    let settings = Arc::make_mut(&mut state.settings);
+    settings.monitoring.sd_token = Some("itest-sd-token".to_string());
+    settings.monitoring.sd_max_limit = 257;
+    let app = piping_backend::app::build_router(state.clone());
+    let path = format!("/api/v1/monitoring/sd?search={prefix}&group_by=none");
+    let mut previous = None;
+    for _ in 0..2 {
+        let (status, body) =
+            request_with_auth(&app, "GET", &path, None, None, Some("itest-sd-token")).await?;
+        assert_eq!(status, StatusCode::OK, "{}", body_text(&body));
+        let groups: serde_json::Value = serde_json::from_slice(&body)?;
+        let count = groups
+            .as_array()
+            .ok_or("groups")?
+            .iter()
+            .map(|g| g["targets"].as_array().map_or(0, Vec::len))
+            .sum::<usize>();
+        assert_eq!(count, 257);
+        if let Some(previous) = previous {
+            assert_eq!(groups, previous);
+        }
+        previous = Some(groups);
+    }
+    let profile_id = seed_machine_sd_profile(&state.db_pool).await?;
+    sqlx::query("INSERT INTO monitoring_profile_assignment (profile_id, scope_type, scope_id, weight, enabled, target) VALUES ($1, 'connection_target', $2, 0, true, 'last.example')")
+        .bind(profile_id).bind(host_id).execute(&state.db_pool).await?;
+    let disabled: Vec<Uuid> = sqlx::query_scalar("UPDATE monitoring_profile_assignment SET enabled = false WHERE scope_type = 'global' AND enabled = true RETURNING id")
+        .fetch_all(&state.db_pool).await?;
+    let settings = Arc::make_mut(&mut state.settings);
+    settings.monitoring.default_set_fallback_enabled = false;
+    settings.monitoring.sd_max_limit = 30;
+    let roomy = piping_backend::app::build_router(state.clone());
+    Arc::make_mut(&mut state.settings).monitoring.sd_max_limit = 25;
+    let limited = piping_backend::app::build_router(state.clone());
+    let complete =
+        request_with_auth(&roomy, "GET", &path, None, None, Some("itest-sd-token")).await;
+    let overflow =
+        request_with_auth(&limited, "GET", &path, None, None, Some("itest-sd-token")).await;
+    sqlx::query(
+        "UPDATE monitoring_profile_assignment SET enabled = true WHERE id = ANY($1::uuid[])",
+    )
+    .bind(&disabled)
+    .execute(&state.db_pool)
+    .await?;
+    let (status, body) = complete?;
+    assert_eq!(status, StatusCode::OK, "{}", body_text(&body));
+    let groups: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        groups
+            .as_array()
+            .ok_or("groups")?
+            .iter()
+            .map(|g| g["targets"].as_array().map_or(0, Vec::len))
+            .sum::<usize>(),
+        1
+    );
+    assert!(body_text(&body).contains("last.example"));
+    let (status, _) = overflow?;
+    assert_ne!(status, StatusCode::OK);
+    crate::isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
 /// Percent-encode a query-string value, used to pass a PromQL descriptor back
 /// to the history endpoint without pulling in a URL crate.
 fn encode_query_param(raw: &str) -> String {

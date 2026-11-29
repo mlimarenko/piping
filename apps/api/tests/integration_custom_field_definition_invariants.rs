@@ -206,13 +206,19 @@ async fn a_secret_definition_stays_secret_across_an_unrelated_update()
         "an unrelated edit must not demote a secret field"
     );
 
-    let _ = request(
+    let (status, body) = request(
         &app,
         "DELETE",
         &format!("{DEFINITIONS}/{id}"),
         None,
         Some(&cookie),
     )
-    .await;
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     Ok(())
 }

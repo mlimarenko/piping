@@ -5,8 +5,8 @@ use serde_json::json;
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 use super::interface_graph::assess_observed;
-use crate::contexts::inventory::domain::dcim::interface::InterfaceCableEnd;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::cabling_repository::{CableAssociation, CableEndpointKind};
+use piping_inventory_domain::inventory::domain::dcim::interface::InterfaceCableEnd;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::cabling_repository::{CableAssociation, CableEndpointKind};
 
 fn endpoint_plan(id: Uuid, cable: Option<Uuid>, end: Option<InterfaceCableEnd>) -> PlannedRow {
     PlannedRow {
@@ -320,7 +320,7 @@ fn config(snapshot: &SourceSnapshot) -> MappingConfigDocument {
         let names: Vec<_> = entity.field_iter().map(|field| field.name()).collect();
         Some(assessment_config(
             entity,
-            record.identity.source_provider_id,
+            record.identity.source_domain_id,
             &names,
         ))
     });
@@ -464,7 +464,10 @@ fn captured_full_maps_prepare_sixteen_hardware_models_and_four_interfaces() {
             .column(),
         "attribute_data"
     );
-    assert!(InventoryEntity::from_source_key("dcim.cable-terminations").is_none());
+    assert!(
+        InventoryEntity::from_source_key("dcim.cable-terminations")
+            .is_some_and(InventoryEntity::is_membership)
+    );
 }
 
 #[test]
@@ -637,7 +640,7 @@ fn captured_cable_sides_reject_bad_types_id_mismatches_duplicates_conflicts_and_
             "provider" => {
                 record_mut(&mut snapshot, InventoryEntity::Interface, "2")
                     .identity
-                    .source_provider_id = Uuid::from_u128(79)
+                    .source_domain_id = Uuid::from_u128(79)
             }
             field => {
                 record_mut(&mut snapshot, InventoryEntity::Interface, "2")
@@ -760,7 +763,7 @@ async fn captured_full_maps_use_actual_row_planner_and_scheduler_without_executi
             ids.entry((entity.source_key().into(), reference.external_id.clone()))
                 .or_insert_with(|| {
                     derive_local_id(
-                        batch.source_provider_id,
+                        batch.source_domain_id,
                         entity.source_key(),
                         &reference.external_id,
                         &entity.target_key(),

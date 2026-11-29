@@ -3,11 +3,12 @@
 mod common;
 
 use axum::http::StatusCode;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::{
     NewTag, TagAuthorizer, UpdateTag,
 };
-use piping_backend::contexts::inventory::domain::extras::tag::Tag;
-use piping_backend::errors::AppError;
+use piping_inventory_domain::inventory::domain::extras::tag::Tag;
+use piping_inventory_domain::errors::AppError;
 use serde_json::{Value, json};
 use sqlx::Connection;
 use std::time::Duration;
@@ -777,7 +778,7 @@ async fn direct_writers_and_scope_restrictions_share_the_catalog_lock_and_rollba
         state
             .repositories
             .tags
-            .get_by_id(tag.id)
+            .get_visible(tag.id, &VisibilityPredicate::Always)
             .await?
             .ok_or("Tag disappeared")?
             .object_types

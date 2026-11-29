@@ -2,7 +2,7 @@ use crate::contexts::playbooks::domain::{
     PlaybookAssignmentScopeKind, PlaybookRunStatus, PlaybookScheduleConcurrencyPolicy,
     PlaybookTargetSetMode,
 };
-use crate::contexts::shared::list_query::{ListColumn, SortSpec};
+use piping_inventory_domain::shared::list_query::{ListColumn, SortSpec};
 use uuid::Uuid;
 
 /// Declarative sort columns for playbook-run lists.
@@ -197,8 +197,8 @@ pub struct PlaybookTargetSetListFilter {
     pub sort: Option<SortSpec>,
 }
 
-/// List parameters for playbook assignments: FK filters and an allowlisted sort
-/// directive.
+/// List parameters for playbook assignments: FK filters, a case-insensitive
+/// name search and an allowlisted sort directive.
 #[derive(Debug, Clone, Default)]
 pub struct PlaybookAssignmentListFilter {
     pub job_template_id: Vec<Uuid>,
@@ -206,16 +206,46 @@ pub struct PlaybookAssignmentListFilter {
     pub scope_kind: Vec<PlaybookAssignmentScopeKind>,
     pub enabled: Vec<bool>,
     pub quick_action_enabled: Vec<bool>,
+    /// Case-insensitive `name` search bound as an `ILIKE '%term%'` pattern.
+    pub search: Option<String>,
     pub sort: Option<SortSpec>,
 }
 
 /// List parameters for playbook schedules: the template filter, multi-value
-/// policy filters, and an allowlisted sort directive.
+/// policy filters, a case-insensitive name search and an allowlisted sort
+/// directive.
 #[derive(Debug, Clone, Default)]
 pub struct PlaybookScheduleListFilter {
     pub template_id: Vec<Uuid>,
     pub concurrency_policy: Vec<PlaybookScheduleConcurrencyPolicy>,
     /// Multi-value `enabled` IN filter (matches any).
     pub enabled: Vec<bool>,
+    /// Case-insensitive `name` search bound as an `ILIKE '%term%'` pattern.
+    pub search: Option<String>,
     pub sort: Option<SortSpec>,
+}
+
+/// One bounded identity search of a playbook list owner.
+///
+/// `whole_query` is the request's normalized text: every source ranks its label
+/// with the portal record order, so this is the same string the later merge
+/// orders by. `terms` are the request's own terms; the owner only matches its
+/// display label against them, never a description, payload or value. `fetch`
+/// is the window the merge needs (the validated search page's `offset + limit`),
+/// not a page of the owner's own.
+#[derive(Debug, Clone)]
+pub struct PlaybookIdentitySearch {
+    pub whole_query: String,
+    pub terms: Vec<String>,
+    pub fetch: i64,
+}
+
+/// One identity-search row: the record id and the display label it is found by.
+#[derive(Debug, Clone)]
+pub struct PlaybookIdentitySearchItem {
+    pub id: Uuid,
+    pub label: String,
+    /// Owning run group of a run; `None` for every other record. It is the run's
+    /// own metadata and the destination focus the run panel needs.
+    pub run_group_id: Option<Uuid>,
 }

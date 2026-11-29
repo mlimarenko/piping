@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::contexts::sync::domain::inventory_selection::PullSelection;
 use crate::contexts::sync::domain::{AbsencePolicy, ArgKind, MappingTarget, Operator};
 
 /// Severity of a validation diagnostic.
@@ -72,6 +73,11 @@ pub struct MappingConfigurationDraft {
     pub conflict_mode: String,
     #[serde(default)]
     pub absence_policy: AbsencePolicy,
+    /// Deliberate pull selection. An omitted field keeps the full rule on create
+    /// and preserves the current value on patch; an explicit `null` disables a
+    /// stored selection.
+    #[serde(default)]
+    pub selection: Option<PullSelection>,
     #[serde(default)]
     pub entity_mappings: Vec<EntityMappingDraft>,
 }
@@ -132,7 +138,7 @@ pub fn validate_mapping_configuration(
 
     if !matches!(
         draft.conflict_mode.as_str(),
-        "netbox_wins" | "piping_wins" | "last_write_wins" | "field_level"
+        "source_wins" | "target_wins" | "last_write_wins" | "field_level"
     ) {
         errors.push(MappingValidationError {
             severity: ValidationSeverity::Error,
@@ -140,6 +146,40 @@ pub fn validate_mapping_configuration(
             code: "invalid_enum".to_string(),
             message: format!("unknown conflict_mode '{}'", draft.conflict_mode),
         });
+    }
+
+    if draft.selection.is_some() {
+        // A selection narrows one local pull rule. The selected resources are
+        // validated against the SourceCatalogue at run time by the pull engine;
+        // these checks keep the version from claiming semantics it cannot have.
+        if draft.direction != "pull" {
+            errors.push(MappingValidationError::error(
+                "direction",
+                "selection_requires_pull",
+                "a mapping selection is only defined for the pull direction",
+            ));
+        }
+        if !matches!(&draft.target, MappingTarget::LocalInventory) {
+            errors.push(MappingValidationError::error(
+                "target",
+                "selection_requires_local_inventory",
+                "a mapping selection is only defined for the local inventory target",
+            ));
+        }
+        if draft.conflict_mode != "source_wins" {
+            errors.push(MappingValidationError::error(
+                "conflict_mode",
+                "selection_requires_source_wins",
+                "a mapping selection requires source_wins conflict handling",
+            ));
+        }
+        if draft.absence_policy.removes_source_owned_units() {
+            errors.push(MappingValidationError::error(
+                "absence_policy",
+                "selection_requires_retain_and_report",
+                "a mapping selection requires the non-destructive absence policy",
+            ));
+        }
     }
 
     if draft.entity_mappings.is_empty() {

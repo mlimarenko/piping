@@ -15,7 +15,7 @@ use super::preview::{
 };
 use super::row_mappers::{
     assignment_from_row, execution_environment_from_row, read, run_from_row, run_group_from_row,
-    schedule_from_row, service_principal_from_row, target_preview_item_from_row,
+    schedule_from_row, service_principal_summary_from_row, target_preview_item_from_row,
     target_set_from_row, target_set_member_from_row,
 };
 use super::run_metadata::{
@@ -26,8 +26,9 @@ use super::scheduling::apply_scheduled_run_concurrency_policy;
 use super::selector::{prune_role_from_selector, run_event_host};
 use super::sql_strings::{
     ARTIFACT_COLUMNS, ASSIGNMENT_COLUMNS, ASSIGNMENT_COLUMNS_A, EXECUTION_ENVIRONMENT_COLUMNS,
-    JOB_TOKEN_COLUMNS, RUN_COLUMNS, RUN_EVENT_COLUMNS, RUN_GROUP_COLUMNS, SCHEDULE_COLUMNS,
-    SERVICE_PRINCIPAL_COLUMNS, TARGET_PREVIEW_BASE_SQL, TARGET_SET_COLUMNS,
+    JOB_TOKEN_COLUMNS, PLAYBOOK_PRINCIPAL_ROWS, RUN_COLUMNS, RUN_EVENT_COLUMNS, RUN_GROUP_COLUMNS,
+    SCHEDULE_COLUMNS, TARGET_PREVIEW_BASE_SQL, TARGET_SET_COLUMNS, sandbox_job_owner_predicate,
+    sandbox_sp_scope_ceiling,
 };
 use super::target_set_lock;
 use super::target_set_summary;
@@ -36,49 +37,57 @@ use super::{
     CompleteRunRecord, CompletedRunGroupBatchRecord, CompletedRunRecord, CreateArtifactRecord,
     CreateAssignmentRecord, CreateExecutionEnvironmentRecord, CreateJobTemplateRecord,
     CreateJobTokenRecord, CreateProjectRecord, CreateRunEventRecord, CreateRunGroupEventRecord,
-    CreateRunGroupRecord, CreateScheduleRecord,
-    CreateTargetSetRecord, CreatedRunGroupRecord, DueScheduleRecord, FinalizeRunGroupCancelRecord,
-    FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
-    LeasedScheduleOccurrenceRecord, PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS,
-    PLAYBOOK_RUN_GROUP_COLUMNS, PLAYBOOK_SCHEDULE_COLUMNS,
-    PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter, PlaybookRepository,
-    PlaybookRunListFilter, PlaybookScheduleListFilter,
-    PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord,
+    CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord, CreatedRunGroupRecord,
+    DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
+    LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
+    PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS, PLAYBOOK_RUN_GROUP_COLUMNS,
+    PLAYBOOK_SCHEDULE_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter,
+    PlaybookIdentitySearch, PlaybookIdentitySearchItem, PlaybookRepository, PlaybookRunListFilter,
+    PlaybookScheduleListFilter, PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord,
     RunGroupWithRuns, SetActiveRunTimeoutsRecord, SqlxPlaybookRepository, StartLeasedRunsRecord,
     StartedRunRecord, TargetAssignmentRecord, TargetAssignmentsRecord, TimedOutRunsRecord,
     TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
     page_result,
 };
-use crate::contexts::audit::domain::AuditEmitterKind;
-use crate::contexts::playbooks::application::playbook_service::PlaybookRunGroupEventListFilter;
+use crate::contexts::event_rules::SourceEvent;
+use crate::contexts::playbooks::application::playbook_service::{
+    EventRunLaunch, PlaybookLaunchAuthorizer, PlaybookRunGroupEventListFilter,
+};
 use crate::contexts::playbooks::domain::{
     InventorySelection, JobTokenAudience, PlaybookArtifact, PlaybookAssignment,
     PlaybookCancelOutcome, PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun,
     PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule,
-    PlaybookServicePrincipal, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
+    PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
     PlaybookTargetSet, PlaybookTargetSetListItem, PlaybookTargetSetMember, PlaybookTargetSetMode,
-    PlaybookTargetSetPreview, PlaybookTargetSetUsage,
-};
-use crate::contexts::secrets::application::{
-    PLAYBOOK_PROJECT_SCM_CREDENTIAL_CONSUMER_TYPE, PLAYBOOK_PROJECT_SCM_CREDENTIAL_FIELD_KEY,
-};
-use crate::contexts::secrets::domain::SECRET_KIND_NAMED;
-use crate::contexts::shared::delete_guard::{
-    BlockerTableMetadata, delete_record_guarded_in_transaction, no_blocker_metadata,
-};
-use crate::contexts::shared::list_query::{
-    WhereState, push_order_by, push_search_ilike, push_string_in, push_uuid_in, search_pattern,
-};
-use crate::contexts::shared::pagination::{PageResult, clamp_limit, clamp_offset};
-use crate::errors::{
-    AppError, DeleteBlockedDetails, DeleteBlockedExample, DeleteBlockedGroup,
-    classify_sqlx_error_owned,
+    PlaybookTargetSetPreview, PlaybookTargetSetUsage, automation_lifecycle_event,
 };
 use async_trait::async_trait;
 use piping_contracts::playbook_runner::{ConsoleAck, ConsolePage, RunnerConsoleBatch};
+use piping_inventory_domain::access_control::domain::principal::{
+    ServicePrincipalIdentity, ServicePrincipalRepository,
+};
+use piping_inventory_domain::access_control::infrastructure::persistence::repositories::service_principal_repository::get_service_principal_identity;
+use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditOutcome};
+use piping_inventory_domain::audit::infrastructure::persistence::insert_audit_event;
+use piping_inventory_domain::errors::{
+    AppError, DeleteBlockedDetails, DeleteBlockedExample, DeleteBlockedGroup,
+    classify_sqlx_error_owned,
+};
+use piping_inventory_domain::secrets::application::{
+    PLAYBOOK_PROJECT_SCM_CREDENTIAL_CONSUMER_TYPE, PLAYBOOK_PROJECT_SCM_CREDENTIAL_FIELD_KEY,
+};
+use piping_inventory_domain::secrets::domain::SECRET_KIND_NAMED;
+use piping_inventory_domain::shared::delete_guard::{
+    BlockerTableMetadata, delete_record_guarded_in_transaction, no_blocker_metadata,
+};
+use piping_inventory_domain::shared::list_query::{
+    WhereState, push_order_by, push_search_ilike, push_string_in, push_uuid_in, search_pattern,
+};
+use piping_inventory_domain::shared::pagination::{PageResult, clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::PlaybookJobBinding;
 use serde_json::Value;
 use serde_json::json;
-use sqlx::{Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, Postgres, QueryBuilder, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -138,6 +147,156 @@ fn target_set_usage_blockers(usage: PlaybookTargetSetUsage) -> DeleteBlockedDeta
     DeleteBlockedDetails {
         total_count,
         blockers,
+    }
+}
+
+/// Current-liveness predicate shared by the initial raw-token validation and
+/// the locked-transaction binding recheck.
+///
+/// `$3` is the evaluation instant and `$4` is the token audience. The token row
+/// is referenced as `playbook_job_token`. Both callers must bind those numbers
+/// in the same positions; the identity columns ($1/$2 and, for the binding
+/// recheck, $5/$6) stay in each caller's own `WHERE`.
+fn active_job_token_predicate() -> String {
+    let sandbox_owner = sandbox_job_owner_predicate("$4", false);
+    format!(
+        r#"
+    status = 'active'
+    AND revoked_at IS NULL
+    AND expires_at > $3
+    AND metadata->>'audience' = $4
+    AND EXISTS (
+        SELECT 1
+        FROM playbook_run AS run
+        JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
+        WHERE run.id = playbook_job_token.run_id
+          AND run.target_kind = playbook_job_token.target_kind
+          AND run.target_id = playbook_job_token.target_id
+          AND run.source_kind = playbook_job_token.source_kind
+          AND run.source_id = playbook_job_token.source_id
+          AND run.status IN ('leased', 'dispatching', 'running')
+          AND run.finished_at IS NULL
+          AND run_group.status IN ('leased', 'dispatching', 'running')
+          AND run_group.finished_at IS NULL
+           AND {sandbox_owner}
+     )
+ "#
+    )
+}
+
+impl SqlxPlaybookRepository {
+    /// Revalidate a middleware-authenticated job binding on the caller's
+    /// already-locked connection.
+    ///
+    /// Middleware authenticated the opaque token id together with its run and
+    /// target binding, and never puts raw token material into the request
+    /// context. This query therefore matches that exact binding instead of
+    /// re-deriving a hash, while applying the same liveness predicate as the
+    /// initial validation: active/unrevoked/unexpired token, live run and run
+    /// group, matching target/source binding, and an active sandbox owner.
+    /// It returns the CURRENT row, so the caller enforces the current scope
+    /// ceiling rather than the scopes captured before a lock wait.
+    pub(crate) async fn revalidate_current_job_binding(
+        &self,
+        connection: &mut PgConnection,
+        binding: &PlaybookJobBinding,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<PlaybookJobToken, AppError> {
+        let active = active_job_token_predicate();
+        let sql = format!(
+            r#"
+            SELECT {JOB_TOKEN_COLUMNS}
+            FROM playbook_job_token
+            WHERE id = $1
+              AND run_id = $2
+              AND target_kind = $5
+              AND target_id = $6
+              AND {active}
+            "#
+        );
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(binding.token_id)
+            .bind(binding.run_id)
+            .bind(now)
+            .bind(JobTokenAudience::Sandbox.as_str())
+            .bind(binding.target_kind.as_str())
+            .bind(binding.target_id)
+            .fetch_optional(connection)
+            .await
+            .map_err(classify_sqlx_error_owned)?
+        else {
+            return Err(AppError::Auth("TOKEN_INVALID".to_string()));
+        };
+        job_token_from_row(&row)
+    }
+
+    /// The one artifact insertion path: token binding, run and group callback
+    /// quotas and the artifact row. The transaction belongs to the caller, which
+    /// commits it together with any projection the artifact authorises; the
+    /// standalone callback below is the same entrypoint with its own commit.
+    pub(crate) async fn create_artifact_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        auth: &CallbackTokenAuth,
+        record: CreateArtifactRecord,
+        audience: JobTokenAudience,
+    ) -> Result<(PlaybookArtifact, Uuid), AppError> {
+        let run_group_id =
+            authorize_run_callback_tx(tx, auth, record.run_id, "artifact:create", audience).await?;
+        let usage = CallbackUsage {
+            artifact_count: 1,
+            content_size_bytes: record.content_size_bytes,
+            request_count: 1,
+            ..CallbackUsage::default()
+        };
+        charge_run_callback_quota_tx(tx, record.run_id, run_group_id, auth.now, usage).await?;
+        charge_group_callback_quota_tx(tx, run_group_id, auth.now, usage).await?;
+        let sql = format!(
+            r#"
+            INSERT INTO playbook_artifact (
+                run_id, artifact_type, name, content_type, content_json,
+                content_text, content_sha256, content_size_bytes
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING {ARTIFACT_COLUMNS}
+            "#
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(record.run_id)
+            .bind(record.artifact_type)
+            .bind(record.name)
+            .bind(record.content_type)
+            .bind(record.content_json)
+            .bind(record.content_text)
+            .bind(record.content_sha256)
+            .bind(record.content_size_bytes)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        Ok((artifact_from_row(&row)?, run_group_id))
+    }
+
+    pub(crate) async fn get_run_group_on_executor<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+        run_group_id: Uuid,
+    ) -> Result<Option<PlaybookRunGroup>, AppError> {
+        let sql = format!("SELECT {RUN_GROUP_COLUMNS} FROM playbook_run_group WHERE id = $1");
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(run_group_id)
+            .fetch_optional(executor)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        row.as_ref().map(run_group_from_row).transpose()
+    }
+}
+
+#[async_trait]
+impl ServicePrincipalRepository for SqlxPlaybookRepository {
+    async fn get_service_principal(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ServicePrincipalIdentity>, AppError> {
+        get_service_principal_identity(&self.pool, id).await
     }
 }
 
@@ -207,17 +366,40 @@ impl PlaybookRepository for SqlxPlaybookRepository {
     }
     async fn list_execution_environments(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<PlaybookExecutionEnvironment>, AppError> {
         let limit = clamp_limit(Some(limit));
         let offset = clamp_offset(Some(offset));
-        let sql = format!(
-            "SELECT {EXECUTION_ENVIRONMENT_COLUMNS} FROM playbook_execution_environment ORDER BY name ASC, id LIMIT $1 OFFSET $2"
+        let search = search_pattern(search.as_deref());
+        // An aggregate count survives an empty page at or beyond the last row.
+        let mut count_builder = QueryBuilder::<Postgres>::new(
+            "SELECT COUNT(*)::bigint FROM playbook_execution_environment",
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(i64::from(limit))
-            .bind(i64::from(offset))
+        let mut count_state = WhereState::new();
+        push_search_ilike(
+            &mut count_builder,
+            &mut count_state,
+            &["name"],
+            search.as_deref(),
+        );
+        let total: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let mut builder = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {EXECUTION_ENVIRONMENT_COLUMNS} FROM playbook_execution_environment"
+        ));
+        let mut where_state = WhereState::new();
+        push_search_ilike(&mut builder, &mut where_state, &["name"], search.as_deref());
+        builder.push(" ORDER BY name ASC, id LIMIT ");
+        builder.push_bind(i64::from(limit));
+        builder.push(" OFFSET ");
+        builder.push_bind(i64::from(offset));
+        let rows = builder
+            .build()
             .fetch_all(&self.pool)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -225,11 +407,6 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .iter()
             .map(execution_environment_from_row)
             .collect::<Result<_, _>>()?;
-        let total =
-            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM playbook_execution_environment")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(classify_sqlx_error_owned)?;
         page_result(
             items,
             total,
@@ -237,6 +414,13 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             offset,
             "Playbook execution environment",
         )
+    }
+
+    async fn search_execution_environments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::execution_environments(&self.pool, search).await
     }
 
     async fn get_execution_environment(
@@ -287,15 +471,36 @@ impl PlaybookRepository for SqlxPlaybookRepository {
 
     async fn list_projects(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<crate::contexts::playbooks::domain::Project>, AppError> {
         let limit = clamp_limit(Some(limit));
         let offset = clamp_offset(Some(offset));
-        let sql = "SELECT * FROM playbook_project ORDER BY name ASC, id LIMIT $1 OFFSET $2";
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(i64::from(limit))
-            .bind(i64::from(offset))
+        let search = search_pattern(search.as_deref());
+        let mut count_builder =
+            QueryBuilder::<Postgres>::new("SELECT COUNT(*)::bigint FROM playbook_project");
+        let mut count_state = WhereState::new();
+        push_search_ilike(
+            &mut count_builder,
+            &mut count_state,
+            &["name"],
+            search.as_deref(),
+        );
+        let total: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let mut builder = QueryBuilder::<Postgres>::new("SELECT * FROM playbook_project");
+        let mut where_state = WhereState::new();
+        push_search_ilike(&mut builder, &mut where_state, &["name"], search.as_deref());
+        builder.push(" ORDER BY name ASC, id LIMIT ");
+        builder.push_bind(i64::from(limit));
+        builder.push(" OFFSET ");
+        builder.push_bind(i64::from(offset));
+        let rows = builder
+            .build()
             .fetch_all(&self.pool)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -303,11 +508,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .iter()
             .map(super::workspace_revision::project_from_row)
             .collect::<Result<_, _>>()?;
-        let total = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM playbook_project")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(classify_sqlx_error_owned)?;
         page_result(items, total, limit, offset, "Playbook project")
+    }
+
+    async fn search_projects(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::projects(&self.pool, search).await
     }
 
     async fn get_project(
@@ -333,15 +541,36 @@ impl PlaybookRepository for SqlxPlaybookRepository {
 
     async fn list_job_templates(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<crate::contexts::playbooks::domain::JobTemplate>, AppError> {
         let limit = clamp_limit(Some(limit));
         let offset = clamp_offset(Some(offset));
-        let sql = "SELECT * FROM playbook_job_template ORDER BY name ASC, id LIMIT $1 OFFSET $2";
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(i64::from(limit))
-            .bind(i64::from(offset))
+        let search = search_pattern(search.as_deref());
+        let mut count_builder =
+            QueryBuilder::<Postgres>::new("SELECT COUNT(*)::bigint FROM playbook_job_template");
+        let mut count_state = WhereState::new();
+        push_search_ilike(
+            &mut count_builder,
+            &mut count_state,
+            &["name"],
+            search.as_deref(),
+        );
+        let total: i64 = count_builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let mut builder = QueryBuilder::<Postgres>::new("SELECT * FROM playbook_job_template");
+        let mut where_state = WhereState::new();
+        push_search_ilike(&mut builder, &mut where_state, &["name"], search.as_deref());
+        builder.push(" ORDER BY name ASC, id LIMIT ");
+        builder.push_bind(i64::from(limit));
+        builder.push(" OFFSET ");
+        builder.push_bind(i64::from(offset));
+        let rows = builder
+            .build()
             .fetch_all(&self.pool)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -349,11 +578,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .iter()
             .map(super::workspace_revision::template_from_row)
             .collect::<Result<_, _>>()?;
-        let total = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM playbook_job_template")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(classify_sqlx_error_owned)?;
         page_result(items, total, limit, offset, "Playbook job template")
+    }
+
+    async fn search_job_templates(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::job_templates(&self.pool, search).await
     }
 
     async fn get_job_template(
@@ -376,22 +608,6 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         record: CreateJobTemplateRecord,
     ) -> Result<crate::contexts::playbooks::domain::JobTemplate, AppError> {
         super::workspace_revision::create_template(&self.pool, record).await
-    }
-
-    async fn list_job_templates_for_project(
-        &self,
-        project_id: Uuid,
-    ) -> Result<Vec<crate::contexts::playbooks::domain::JobTemplate>, AppError> {
-        let rows = sqlx::query(
-            "SELECT * FROM playbook_job_template WHERE project_id = $1 ORDER BY name ASC, id",
-        )
-        .bind(project_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(classify_sqlx_error_owned)?;
-        rows.iter()
-            .map(super::workspace_revision::template_from_row)
-            .collect()
     }
 
     async fn update_execution_environment(
@@ -516,8 +732,9 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         &self,
         id: Uuid,
         record: CreateJobTemplateRecord,
+        enabled: Option<bool>,
     ) -> Result<Option<crate::contexts::playbooks::domain::JobTemplate>, AppError> {
-        super::workspace_revision::update_template(&self.pool, id, record).await
+        super::workspace_revision::update_template(&self.pool, id, record, enabled).await
     }
 
     async fn delete_job_template(&self, id: Uuid) -> Result<bool, AppError> {
@@ -843,6 +1060,13 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             })
             .collect();
         Ok((items, total))
+    }
+
+    async fn search_target_sets(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::target_sets(&self.pool, search).await
     }
 
     async fn get_target_set(&self, id: Uuid) -> Result<Option<PlaybookTargetSet>, AppError> {
@@ -1175,6 +1399,8 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             }
             builder.push(")");
         }
+        let search = search_pattern(filter.search.as_deref());
+        push_search_ilike(&mut builder, &mut where_state, &["name"], search.as_deref());
         push_order_by(
             &mut builder,
             PLAYBOOK_ASSIGNMENT_COLUMNS,
@@ -1206,6 +1432,34 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .map(assignment_from_row)
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, total))
+    }
+
+    async fn search_assignments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::assignments(&self.pool, search).await
+    }
+
+    async fn search_service_principals(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::service_principals(&self.pool, search).await
+    }
+
+    async fn search_run_groups(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::run_groups(&self.pool, search).await
+    }
+
+    async fn search_runs(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::runs(&self.pool, search).await
     }
 
     async fn list_target_assignments(
@@ -1297,6 +1551,11 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         &self,
         record: CreateScheduleRecord,
     ) -> Result<PlaybookSchedule, AppError> {
+        if record.owner_user_id.is_some() == record.service_principal_id.is_some() {
+            return Err(AppError::Validation(
+                "Schedule must have exactly one owner".to_string(),
+            ));
+        }
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
         if let Some(target_set_id) = target_set_lock::schedule_target_set_id(&record.targets) {
             target_set_lock::lock_target_sets_for_reference_tx(&mut tx, &[target_set_id]).await?;
@@ -1304,7 +1563,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         let sql = format!(
             r#"
             INSERT INTO playbook_schedule (
-                template_id, targets, overrides, owner_user_id, name,
+                template_id, targets, overrides, owner_user_id, service_principal_id, name,
                 cron_expression, timezone, misfire_policy, concurrency_policy,
                 enabled, next_run_at, created_by_user_id, updated_by_user_id, metadata
             )
@@ -1321,8 +1580,9 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 $10,
                 $11,
                 $12,
-                $12,
-                $13
+                $13,
+                $13,
+                $14
             FROM playbook_job_template AS template
             WHERE template.id = $1
             RETURNING {SCHEDULE_COLUMNS}
@@ -1333,6 +1593,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .bind(serde_json::to_value(record.targets)?)
             .bind(serde_json::to_value(&record.overrides)?)
             .bind(record.owner_user_id)
+            .bind(record.service_principal_id)
             .bind(record.name)
             .bind(record.cron_expression)
             .bind(record.timezone)
@@ -1354,21 +1615,48 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         Ok(schedule)
     }
 
-    async fn get_service_principal(
+    async fn list_service_principals(
         &self,
-        id: Uuid,
-    ) -> Result<Option<PlaybookServicePrincipal>, AppError> {
-        let sql = format!(
-            "SELECT {SERVICE_PRINCIPAL_COLUMNS} FROM playbook_service_principal WHERE id = $1"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(id)
-            .fetch_optional(&self.pool)
+        terms: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<PageResult<PlaybookServicePrincipalSummary>, AppError> {
+        let limit = clamp_limit(Some(limit));
+        let offset = clamp_offset(Some(offset));
+        // A window count would vanish on a page past the last match.
+        let mut count_builder =
+            QueryBuilder::<Postgres>::new("SELECT COUNT(*)::bigint AS total FROM ");
+        count_builder.push(PLAYBOOK_PRINCIPAL_ROWS);
+        let mut count_state = WhereState::new();
+        for_term_patterns(&mut count_builder, &mut count_state, terms);
+        let count_row = count_builder
+            .build()
+            .fetch_one(&self.pool)
             .await
-            .map_err(classify_sqlx_error_owned)?
-            .as_ref()
-            .map(service_principal_from_row)
-            .transpose()
+            .map_err(classify_sqlx_error_owned)?;
+        let total: i64 = count_row.try_get("total").map_err(|error| {
+            AppError::Database(format!("Failed to read service principal total: {error}"))
+        })?;
+
+        let mut builder =
+            QueryBuilder::<Postgres>::new("SELECT id, name, description, status FROM ");
+        builder.push(PLAYBOOK_PRINCIPAL_ROWS);
+        let mut where_state = WhereState::new();
+        for_term_patterns(&mut builder, &mut where_state, terms);
+        builder.push(" ORDER BY name ASC, id LIMIT ");
+        builder.push_bind(i64::from(limit));
+        builder.push(" OFFSET ");
+        builder.push_bind(i64::from(offset));
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let items = rows
+            .iter()
+            .map(service_principal_summary_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        page_result(items, total, limit, offset, "Playbook service principal")
     }
 
     async fn get_schedule(&self, id: Uuid) -> Result<Option<PlaybookSchedule>, AppError> {
@@ -1420,6 +1708,8 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             }
             builder.push(")");
         }
+        let search = search_pattern(filter.search.as_deref());
+        push_search_ilike(&mut builder, &mut where_state, &["name"], search.as_deref());
         push_order_by(
             &mut builder,
             PLAYBOOK_SCHEDULE_COLUMNS,
@@ -1451,6 +1741,13 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .map(schedule_from_row)
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, total))
+    }
+
+    async fn search_schedules(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        super::identity_search::schedules(&self.pool, search).await
     }
 
     async fn list_due_schedules(&self, limit: i64) -> Result<Vec<DueScheduleRecord>, AppError> {
@@ -1766,6 +2063,29 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         &self,
         record: CreateRunGroupRecord,
     ) -> Result<CreatedRunGroupRecord, AppError> {
+        self.create_run_group_guarded(record, None)
+            .await?
+            .ok_or_else(|| AppError::Database("Unconditional run insertion was skipped".into()))
+    }
+
+    async fn create_run_group_guarded(
+        &self,
+        record: CreateRunGroupRecord,
+        event: Option<(EventRunLaunch, &dyn PlaybookLaunchAuthorizer)>,
+    ) -> Result<Option<CreatedRunGroupRecord>, AppError> {
+        match &event {
+            Some((event, _))
+                if record.trigger_kind
+                    == crate::contexts::playbooks::domain::PlaybookRunTriggerKind::Event
+                    && record.launch_spec.template_id == event.template_id
+                    && record.requested_by_user_id.is_none()
+                    && record.service_principal_id == Some(event.service_principal_id)
+                    && record.schedule_id.is_none()
+                    && record.scheduled_for.is_none() => {}
+            None if record.trigger_kind
+                != crate::contexts::playbooks::domain::PlaybookRunTriggerKind::Event => {}
+            _ => return Err(AppError::Validation("Invalid event run insertion".into())),
+        }
         let template_id = record.launch_spec.template_id;
         let spec = record.launch_spec;
         let total_runs = i32::try_from(spec.targets.len()).map_err(|_| {
@@ -1817,15 +2137,97 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         let launch_spec = serde_json::to_value(&spec)?;
 
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
-        apply_scheduled_run_concurrency_policy(&mut tx, record.schedule_id, template_id).await?;
+        if let Some((event, authorizer)) = &event {
+            let rule = sqlx::query(
+                r#"SELECT id FROM inventory_event_rule
+                   WHERE id = $1 AND enabled AND action_type = 'native_job'
+                     AND revision = $2 AND native_job_template_id = $3
+                     AND native_job_service_principal_id = $4
+                     AND native_job_author_user_id = $5
+                     AND native_job_activated_at IS NOT NULL
+                   FOR UPDATE"#,
+            )
+            .bind(event.rule_id)
+            .bind(event.rule_revision)
+            .bind(event.template_id)
+            .bind(event.service_principal_id)
+            .bind(event.author_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+            if rule.is_none() {
+                return Ok(None);
+            }
+            let source = sqlx::query_as::<_, SourceEvent>(
+                r#"SELECT e.id, e.object_type, e.object_id, e.action, e.actor_id, e.request_id,
+                          e.safe_projection, e.correlation_depth, e.created_at
+                   FROM inventory_event_delivery d
+                   JOIN inventory_event_outbox e ON e.id = d.event_id
+                   JOIN inventory_event_rule r ON r.id = d.rule_id
+                   WHERE d.id = $1 AND d.rule_id = $2 AND d.event_id = $3
+                     AND d.action_type = 'native_job' AND d.status = 'queued'
+                     AND d.attempts < d.max_attempts AND d.run_group_id IS NULL
+                     AND d.native_job_rule_revision = $4
+                     AND d.principal_kind = 'service_principal' AND d.principal_id = $5
+                      AND e.native_job_eligible AND e.created_at > r.native_job_activated_at
+                     AND d.correlation_depth = $6 AND e.correlation_depth + 1 = $6
+                     AND $6 BETWEEN 1 AND 3
+                   FOR UPDATE OF d FOR SHARE OF e"#,
+            )
+            .bind(event.delivery_id)
+            .bind(event.rule_id)
+            .bind(event.event_id)
+            .bind(event.rule_revision)
+            .bind(event.service_principal_id)
+            .bind(event.correlation_depth)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+            let Some(source) = source else {
+                return Ok(None);
+            };
+            if source.initiator().ok() != Some(event.source_actor_id)
+                || source.source_request_id() != event.source_request_id
+            {
+                return Ok(None);
+            }
+            let live = sqlx::query(
+                r#"SELECT t.id
+                   FROM playbook_job_template t, service_principal sp, identity_user u
+                   WHERE t.id = $1 AND t.enabled
+                     AND sp.id = $2 AND sp.kind = 'playbook'
+                     AND sp.status = 'active' AND sp.revoked_at IS NULL
+                     AND u.id = $3 AND u.status = 'active'
+                   FOR SHARE OF t, sp, u"#,
+            )
+            .bind(event.template_id)
+            .bind(event.service_principal_id)
+            .bind(event.author_user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+            if live.is_none() {
+                return Ok(None);
+            }
+            authorizer
+                .recheck_event_enqueue(&mut tx, event, &source)
+                .await?;
+        }
+        apply_scheduled_run_concurrency_policy(
+            &mut tx,
+            record.schedule_id,
+            template_id,
+            (record.requested_by_user_id, record.service_principal_id),
+        )
+        .await?;
         let group_sql = format!(
             r#"
             INSERT INTO playbook_run_group (
                 template_id, launch_spec, target_set_id, schedule_id, scheduled_for,
                 requested_by_user_id, service_principal_id, trigger_kind, status,
-                total_runs, metadata
+                total_runs, metadata, requested_by_api_token_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11)
             RETURNING {RUN_GROUP_COLUMNS}
             "#
         );
@@ -1840,6 +2242,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .bind(record.trigger_kind.as_str())
             .bind(total_runs)
             .bind(&group_metadata)
+            .bind(record.requested_by_api_token_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -2009,8 +2412,33 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             }
             runs
         };
+        let mut audit_events = Vec::new();
+        if let Some((event, _)) = &event {
+            sqlx::query(
+                r#"UPDATE inventory_event_delivery
+                   SET status = 'delivered', attempts = attempts + 1, last_error = '',
+                       last_status_code = NULL, run_group_id = $2, updated_at = clock_timestamp()
+                   WHERE id = $1"#,
+            )
+            .bind(event.delivery_id)
+            .bind(run_group.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+            let audit = automation_lifecycle_event(
+                "playbook.event.queued",
+                &run_group,
+                None,
+                AuditOutcome::Succeeded,
+                AuditEmitterKind::Worker,
+                chrono::Utc::now(),
+            )?;
+            insert_audit_event(&mut *tx, &audit).await?;
+            audit_events.push(audit);
+        }
         tx.commit().await.map_err(classify_sqlx_error_owned)?;
-        Ok(CreatedRunGroupRecord { run_group, runs })
+        self.fanout_recorded_events(audit_events);
+        Ok(Some(CreatedRunGroupRecord { run_group, runs }))
     }
 
     async fn get_run(&self, run_id: Uuid) -> Result<Option<PlaybookRun>, AppError> {
@@ -2023,6 +2451,35 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .as_ref()
             .map(run_from_row)
             .transpose()
+    }
+
+    async fn get_owned_run_status(
+        &self,
+        template_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<
+        Option<(
+            crate::contexts::playbooks::domain::LaunchSpec,
+            PlaybookRunStatus,
+        )>,
+        AppError,
+    > {
+        let row = sqlx::query(
+            "SELECT launch_spec, status FROM playbook_run_group WHERE id = $1 AND template_id = $2 AND requested_by_user_id = $3 AND requested_by_api_token_id = $4 AND trigger_kind = 'manual' AND total_runs = 1"
+        )
+        .bind(group_id).bind(template_id).bind(user_id).bind(token_id)
+        .fetch_optional(&self.pool).await.map_err(classify_sqlx_error_owned)?;
+        row.map(|row| {
+            let spec = serde_json::from_value(read(&row, "launch_spec")?)?;
+            let status: String = read(&row, "status")?;
+            Ok((
+                spec,
+                crate::contexts::playbooks::domain::parse_run_status(&status)?,
+            ))
+        })
+        .transpose()
     }
 
     async fn list_runs(
@@ -2152,16 +2609,10 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         run_group_id: Uuid,
         limit: i64,
     ) -> Result<Option<RunGroupWithRuns>, AppError> {
-        let group_sql = format!("SELECT {RUN_GROUP_COLUMNS} FROM playbook_run_group WHERE id = $1");
-        let Some(group_row) = sqlx::query(sqlx::AssertSqlSafe(group_sql))
-            .bind(run_group_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(classify_sqlx_error_owned)?
+        let Some(run_group) = Self::get_run_group_on_executor(&self.pool, run_group_id).await?
         else {
             return Ok(None);
         };
-        let run_group = run_group_from_row(&group_row)?;
         let runs_sql = format!(
             r#"
             SELECT {RUN_COLUMNS}
@@ -2417,6 +2868,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         &self,
         record: CreateJobTokenRecord,
     ) -> Result<PlaybookJobToken, AppError> {
+        let max_scopes = sandbox_sp_scope_ceiling();
         let sql = format!(
             r#"
             INSERT INTO playbook_job_token (
@@ -2436,11 +2888,22 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 $6,
                 $7::jsonb || jsonb_build_object(
                     'audience', $8::text,
-                    'owner_user_id', run_group.requested_by_user_id
+                    'owner_user_id', run_group.requested_by_user_id,
+                    'service_principal_id', run_group.service_principal_id,
+                    'dispatch_id', run_group.dispatch_id,
+                    'dispatch_attempt', run_group.dispatch_attempt
                 )
             FROM playbook_run AS run
             JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
             WHERE run.id = $2
+              AND ($8 <> 'sandbox' OR run_group.service_principal_id IS NULL OR (
+                  run_group.requested_by_user_id IS NULL AND run_group.dispatch_id IS NOT NULL
+                   AND $5::jsonb <@ {max_scopes}
+                  AND EXISTS (SELECT 1 FROM service_principal AS principal
+                      WHERE principal.id = run_group.service_principal_id
+                        AND principal.kind = 'playbook' AND principal.status = 'active'
+                        AND principal.revoked_at IS NULL)
+              ))
             RETURNING {JOB_TOKEN_COLUMNS}
             "#
         );
@@ -2469,36 +2932,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         audience: JobTokenAudience,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<PlaybookJobToken, AppError> {
+        let active = active_job_token_predicate();
         let sql = format!(
             r#"
             UPDATE playbook_job_token
             SET last_used_at = $3
             WHERE id = $1
               AND token_hash = $2
-              AND status = 'active'
-              AND revoked_at IS NULL
-              AND expires_at > $3
-              AND metadata->>'audience' = $4
-              AND EXISTS (
-                  SELECT 1
-                  FROM playbook_run AS run
-                  JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
-                  WHERE run.id = playbook_job_token.run_id
-                    AND run.target_kind = playbook_job_token.target_kind
-                    AND run.target_id = playbook_job_token.target_id
-                    AND run.source_kind = playbook_job_token.source_kind
-                    AND run.source_id = playbook_job_token.source_id
-                    AND run.status IN ('leased', 'dispatching', 'running')
-                    AND run.finished_at IS NULL
-                    AND run_group.status IN ('leased', 'dispatching', 'running')
-                    AND run_group.finished_at IS NULL
-                    AND ($4 <> 'sandbox' OR EXISTS (
-                        SELECT 1 FROM identity_user AS owner
-                        WHERE owner.id = run_group.requested_by_user_id
-                          AND owner.status = 'active'
-                          AND owner.id::text = playbook_job_token.metadata->>'owner_user_id'
-                    ))
-              )
+              AND {active}
             RETURNING {JOB_TOKEN_COLUMNS}
             "#
         );
@@ -2523,40 +2964,9 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         audience: JobTokenAudience,
     ) -> Result<PlaybookArtifact, AppError> {
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
-        let run_group_id =
-            authorize_run_callback_tx(&mut tx, &auth, record.run_id, "artifact:create", audience)
-                .await?;
-        let usage = CallbackUsage {
-            artifact_count: 1,
-            content_size_bytes: record.content_size_bytes,
-            request_count: 1,
-            ..CallbackUsage::default()
-        };
-        charge_run_callback_quota_tx(&mut tx, record.run_id, run_group_id, auth.now, usage).await?;
-        charge_group_callback_quota_tx(&mut tx, run_group_id, auth.now, usage).await?;
-        let sql = format!(
-            r#"
-            INSERT INTO playbook_artifact (
-                run_id, artifact_type, name, content_type, content_json,
-                content_text, content_sha256, content_size_bytes
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            RETURNING {ARTIFACT_COLUMNS}
-            "#
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(record.run_id)
-            .bind(record.artifact_type)
-            .bind(record.name)
-            .bind(record.content_type)
-            .bind(record.content_json)
-            .bind(record.content_text)
-            .bind(record.content_sha256)
-            .bind(record.content_size_bytes)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(classify_sqlx_error_owned)?;
-        let artifact = artifact_from_row(&row)?;
+        let (artifact, _) = self
+            .create_artifact_in_tx(&mut tx, &auth, record, audience)
+            .await?;
         tx.commit().await.map_err(classify_sqlx_error_owned)?;
         Ok(artifact)
     }
@@ -3319,7 +3729,8 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                     .push_bind(token.audience.as_str())
                     .push_bind(token.metadata.clone());
             });
-            token_insert.push(
+            let max_scopes = sandbox_sp_scope_ceiling();
+            token_insert.push(format!(
                 r#"
                 )
                 INSERT INTO playbook_job_token (
@@ -3339,14 +3750,25 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                     token_input.expires_at,
                     token_input.metadata || jsonb_build_object(
                         'audience', token_input.audience,
-                        'owner_user_id', run_group.requested_by_user_id
+                        'owner_user_id', run_group.requested_by_user_id,
+                        'service_principal_id', run_group.service_principal_id,
+                        'dispatch_id', run_group.dispatch_id,
+                        'dispatch_attempt', run_group.dispatch_attempt
                     )
                 FROM token_input
                 JOIN playbook_run AS run ON run.id = token_input.run_id
                 JOIN playbook_run_group AS run_group ON run_group.id = run.run_group_id
+                WHERE token_input.audience <> 'sandbox' OR run_group.service_principal_id IS NULL OR (
+                    run_group.requested_by_user_id IS NULL AND run_group.dispatch_id IS NOT NULL
+                     AND token_input.scopes <@ {max_scopes}
+                    AND EXISTS (SELECT 1 FROM service_principal AS principal
+                        WHERE principal.id = run_group.service_principal_id
+                          AND principal.kind = 'playbook' AND principal.status = 'active'
+                          AND principal.revoked_at IS NULL)
+                )
                 RETURNING
                 "#,
-            );
+            ));
             token_insert.push(JOB_TOKEN_COLUMNS);
             let token_rows = token_insert
                 .build()
@@ -3769,26 +4191,43 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         // non-terminal worker state. `start_leased_run` nulls
         // `lease_expires_at` for `running` rows, so lease reclaim alone never
         // frees a crashed run — this reaper is the only path that does.
+        // Claim at most one batch of groups in stable order before any run.
+        // Locked groups are skipped so another reaper can still make progress.
+        let locked_groups = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT g.id FROM playbook_run_group g
+            WHERE EXISTS (
+                SELECT 1 FROM playbook_run r
+                WHERE r.run_group_id = g.id
+                  AND r.status IN ('dispatching', 'running')
+                  AND r.finished_at IS NULL AND r.cancel_requested_at IS NULL
+                  AND COALESCE(r.started_at, r.leased_at, r.queued_at)
+                      + make_interval(secs => GREATEST(r.timeout_seconds, 1)) < $1
+            )
+            ORDER BY g.id
+            LIMIT $2
+            FOR UPDATE OF g SKIP LOCKED
+            "#,
+        )
+        .bind(record.now)
+        .bind(record.limit)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
         let run_sql = format!(
             r#"
-            WITH candidate AS (
-                SELECT id
-                FROM playbook_run
-                WHERE status IN ('dispatching', 'running')
-                  AND finished_at IS NULL
-                  AND cancel_requested_at IS NULL
-                  -- Clock defensively: every reachable transition into these
-                  -- states sets `started_at`, so COALESCE picks it and the
-                  -- behaviour is unchanged. The fallbacks exist so a row that
-                  -- somehow reaches a worker state without one is still
-                  -- reapable instead of hanging forever — `started_at IS NOT
-                  -- NULL` made that row permanently invisible to the only
-                  -- path that can terminalise it.
-                  AND COALESCE(started_at, leased_at, queued_at)
-                      + make_interval(secs => GREATEST(timeout_seconds, 1)) < $1
-                ORDER BY COALESCE(started_at, leased_at, queued_at) ASC, id ASC
+            WITH locked_runs AS MATERIALIZED (
+                SELECT run.id
+                FROM playbook_run run
+                WHERE run.run_group_id = ANY($3)
+                  AND run.status IN ('dispatching', 'running')
+                  AND run.finished_at IS NULL
+                  AND run.cancel_requested_at IS NULL
+                  AND COALESCE(run.started_at, run.leased_at, run.queued_at)
+                      + make_interval(secs => GREATEST(run.timeout_seconds, 1)) < $1
+                ORDER BY COALESCE(run.started_at, run.leased_at, run.queued_at), run.id
                 LIMIT $2
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF run SKIP LOCKED
             )
             UPDATE playbook_run AS run
             SET status = 'timed_out',
@@ -3798,13 +4237,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                     run.error_message,
                     'Run exceeded timeout_seconds and was reaped by the executor'
                 )
-            WHERE run.id IN (SELECT id FROM candidate)
+            WHERE run.id IN (SELECT id FROM locked_runs)
             RETURNING {RUN_COLUMNS}
             "#
         );
         let run_rows = sqlx::query(sqlx::AssertSqlSafe(run_sql))
             .bind(record.now)
             .bind(record.limit)
+            .bind(&locked_groups)
             .fetch_all(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -3981,4 +4421,22 @@ async fn delete_project_usage_bindings_tx(
     .map_err(classify_sqlx_error_owned)?;
 
     Ok(())
+}
+
+/// Applies the portal all-terms rule over the service-principal identity
+/// columns: every term occurs in the name or the description.
+fn for_term_patterns(
+    builder: &mut QueryBuilder<Postgres>,
+    where_state: &mut WhereState,
+    terms: &[String],
+) {
+    for term in terms {
+        let pattern = format!("%{term}%");
+        push_search_ilike(
+            builder,
+            where_state,
+            &["name", "description"],
+            Some(pattern.as_str()),
+        );
+    }
 }

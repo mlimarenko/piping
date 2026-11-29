@@ -18,7 +18,7 @@ const apiMocks = vi.hoisted(() => ({
 }));
 
 const viewerCalls = vi.hoisted(() => ({
-  sessions: [] as Array<{ sessionId: string; protocol: string; websocketUrl: string; token: string }>,
+  sessions: [] as Array<{ sessionId: string; protocol: string; websocketUrl: string }>,
 }));
 
 const healthCalls = vi.hoisted(() => ({
@@ -37,16 +37,14 @@ vi.mock("@/features/connections/components/connections/LiveSessionViewer", () =>
     sessionId,
     protocol,
     websocketUrl,
-    token,
     onReconnect,
   }: {
     sessionId: string;
     protocol: string;
     websocketUrl: string;
-    token: string;
     onReconnect?: () => void;
   }) => {
-    viewerCalls.sessions.push({ sessionId, protocol, websocketUrl, token });
+    viewerCalls.sessions.push({ sessionId, protocol, websocketUrl });
     return <div data-testid="live-session-viewer" data-session-id={sessionId}><button onClick={onReconnect}>Retry viewer</button></div>;
   },
 }));
@@ -95,7 +93,6 @@ describe("DetachedSession", () => {
       hostName: "cash-1",
       protocol: "vnc",
       websocketUrl: "/api/v1/ws/vnc/session-1",
-      token: "token-1",
     });
 
     renderDetached("session-1");
@@ -111,14 +108,13 @@ describe("DetachedSession", () => {
       sessionId: "session-1",
       protocol: "vnc",
       websocketUrl: "/api/v1/ws/vnc/session-1",
-      token: "token-1",
     });
   });
 
   it("manual Retry fresh-launches the current saved account and replaces the route/handoff without resume", async () => {
-    writeDetachedHandoff("old-retry", { sessionId: "old-retry", hostId: "host-a", hostName: "SSH A", protocol: "ssh", websocketUrl: "/ssh/old", token: "fixture" });
+    writeDetachedHandoff("old-retry", { sessionId: "old-retry", hostId: "host-a", hostName: "SSH A", protocol: "ssh", websocketUrl: "/ssh/old" });
     apiMocks.getConnectionLaunchOptions.mockResolvedValue({ protocols: [{ protocol: "ssh", accounts: [{ entryId: "current-account", kind: "shared", label: "Operator", username: "qa", requiresInput: false }] }] });
-    apiMocks.openSession.mockResolvedValue({ session: { id: "new-retry", hostId: "host-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new", token: "fixture" } });
+    apiMocks.openSession.mockResolvedValue({ session: { id: "new-retry", hostId: "host-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new" } });
     renderDetached("old-retry");
     await screen.findByTestId("live-session-viewer");
     fireEvent.click(screen.getByRole("button", { name: "Retry viewer" }));
@@ -140,7 +136,6 @@ describe("DetachedSession", () => {
       },
       proxy: {
         websocketUrl: "/api/v1/ws/ssh/session-2",
-        token: "token-2",
       },
     });
 
@@ -155,7 +150,6 @@ describe("DetachedSession", () => {
       sessionId: "session-2",
       protocol: "ssh",
       websocketUrl: "/api/v1/ws/ssh/session-2",
-      token: "token-2",
     });
   });
 
@@ -166,7 +160,6 @@ describe("DetachedSession", () => {
       hostName: "cash-3",
       protocol: "ssh",
       websocketUrl: "/api/v1/ws/ssh/session-3",
-      token: "token-3",
       username: "root",
     };
 
@@ -184,14 +177,12 @@ describe("DetachedSession", () => {
       sessionId: "session-3",
       protocol: "ssh",
       websocketUrl: "/api/v1/ws/ssh/session-3",
-      token: "token-3",
       username: "root",
     });
     expect(viewerCalls.sessions.at(-1)).toMatchObject({
       sessionId: "session-3",
       protocol: "ssh",
       websocketUrl: "/api/v1/ws/ssh/session-3",
-      token: "token-3",
     });
   });
 
@@ -202,7 +193,6 @@ describe("DetachedSession", () => {
       hostName: "spb-hv5",
       protocol: "rdp",
       websocketUrl: "/api/v1/ws/rdp/session-rdp",
-      token: "token-rdp",
     });
 
     renderDetached("session-rdp");
@@ -223,7 +213,6 @@ describe("DetachedSession", () => {
       hostName: "Регистратор 1-1",
       protocol: "cctv",
       websocketUrl: "",
-      token: "",
     });
 
     renderDetached("cctv:target-9");

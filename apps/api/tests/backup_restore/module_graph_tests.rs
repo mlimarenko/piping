@@ -1,4 +1,4 @@
-use piping_backend::contexts::inventory::application::{BackupService, FullBackupImportRequest};
+use piping_inventory_domain::inventory::application::{BackupService, FullBackupImportRequest};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -100,7 +100,7 @@ async fn full_restore_retains_disabled_occupied_device_bay_atomically() -> Resul
 #[ignore = "requires isolated PostgreSQL; selective device bay graph restore"]
 async fn selective_device_bay_inserts_stage_without_overriding_existing_policy()
 -> Result<(), TestError> {
-    use piping_backend::contexts::inventory::application::FullBackupSelection;
+    use piping_inventory_domain::inventory::application::FullBackupSelection;
     let _guard = suite_guard().await;
     let db = migrated_pool().await?;
     let service = BackupService::new(db.clone());
@@ -268,7 +268,7 @@ async fn selective_device_bay_inserts_stage_without_overriding_existing_policy()
 #[ignore = "requires isolated PostgreSQL; INSERT references versus update-only selective policies"]
 async fn selective_insert_deferred_references_ignore_update_only_policies() -> Result<(), TestError>
 {
-    use piping_backend::contexts::inventory::application::FullBackupSelection;
+    use piping_inventory_domain::inventory::application::FullBackupSelection;
     let _guard = suite_guard().await;
     let db = migrated_pool().await?;
     let service = BackupService::new(db.clone());
@@ -415,7 +415,7 @@ async fn selective_insert_deferred_references_ignore_update_only_policies() -> R
 #[ignore = "requires isolated PostgreSQL; existing installation dependencies and atomic policy-aware replay"]
 async fn selective_existing_bay_dependencies_precede_missing_module_installation()
 -> Result<(), TestError> {
-    use piping_backend::contexts::inventory::application::FullBackupSelection;
+    use piping_inventory_domain::inventory::application::FullBackupSelection;
     let _guard = suite_guard().await;
     let db = migrated_pool().await?;
     let service = BackupService::new(db.clone());
@@ -701,7 +701,7 @@ async fn full_archive_preserves_valid_archived_bay_bookkeeping_order() -> Result
 #[ignore = "requires isolated PostgreSQL; real selective replay of existing cooling edges with a transient cycle"]
 async fn selective_existing_cooling_edges_validate_the_final_graph_not_intermediate_upserts()
 -> Result<(), TestError> {
-    use piping_backend::contexts::inventory::application::FullBackupSelection;
+    use piping_inventory_domain::inventory::application::FullBackupSelection;
     let _guard = suite_guard().await;
     let db = migrated_pool().await?;
     let service = BackupService::new(db.clone());
@@ -839,7 +839,7 @@ async fn selective_existing_cooling_edges_validate_the_final_graph_not_intermedi
 #[ignore = "requires isolated PostgreSQL; canonical selective replay with explicit template-derived identities"]
 async fn selective_explicit_hardware_graph_replay_preserves_ids_and_does_not_run_factory()
 -> Result<(), TestError> {
-    use piping_backend::contexts::inventory::application::FullBackupSelection;
+    use piping_inventory_domain::inventory::application::FullBackupSelection;
     let _guard = suite_guard().await;
     let db = migrated_pool().await?;
     let service = BackupService::new(db.clone());

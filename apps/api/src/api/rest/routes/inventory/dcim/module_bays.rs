@@ -1,7 +1,9 @@
 //! Module bays REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `ModuleBayRepository` on `AppState`.
+//! `ModuleBayRepository` on `AppState`. Reads resolve the caller's typed
+//! Inventory row predicate once per request; writes pass the transaction-bound
+//! `MutationAccess` decision port.
 
 use axum::{
     Extension, Json,
@@ -12,23 +14,26 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::{ensure_inventory_collection_access, ensure_access_with_resource};
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::module_bay_repository::{
-    MODULE_BAY_COLUMNS, ModuleBayFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_bay_repository::{
+    MODULE_BAY_COLUMNS, MODULE_BAY_CONTENT_TYPE, ModuleBayFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkModuleBayResult, ModuleBayRecord, ModuleBayRepository, NewModuleBay, UpdateModuleBay,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
@@ -58,7 +63,7 @@ pub struct ModuleBayCreatePayload {
     pub enabled: Option<bool>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub module_bay_types: Option<Option<Vec<Uuid>>>,
 }
@@ -73,7 +78,7 @@ pub struct ModuleBayUpdatePayload {
     pub enabled: Option<bool>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub module_bay_types: Option<Option<Vec<Uuid>>>,
 }
@@ -94,7 +99,7 @@ pub struct ModuleBayResponse {
     pub enabled: bool,
     pub module_bay_types: Vec<Uuid>,
     pub occupied: bool,
-    pub installed_module: Option<crate::contexts::inventory::infrastructure::persistence::repositories::dcim::module_bay_repository::InstalledModule>,
+    pub installed_module: Option<piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::module_bay_repository::InstalledModule>,
     pub is_module_compatible: bool,
     pub name: String,
     pub label: String,
@@ -133,6 +138,21 @@ fn map_bulk_module_bay_result(result: BulkModuleBayResult) -> BulkModuleBayRespo
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one module-bay read. The class is coarse, so
+/// only the identity and the `dcim.modulebay` discriminator are representable.
+fn module_bay_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(MODULE_BAY_CONTENT_TYPE, &[])?)
+}
+
 /// List module bays.
 #[utoipa::path(
     get,
@@ -153,11 +173,14 @@ pub async fn list_module_bays(
     Query(query): Query<ModuleBayListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match module_bay_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(v) => v,
@@ -178,8 +201,11 @@ pub async fn list_module_bays(
     let filter = ModuleBayFilter {
         device_id,
         module_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     let resolved_limit = clamp_limit(query.limit);
@@ -230,22 +256,24 @@ pub async fn get_module_bay(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    let visibility = match module_bay_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let id = match parse_uuid(&id, "id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .module_bays
+        .get_visible_by_id(id, &visibility)
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.module_bays.get_by_id(id).await {
         Ok(Some(record)) => (StatusCode::OK, Json(map_module_bay(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Module bay not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -272,11 +300,6 @@ pub async fn create_module_bay(
     EnvelopeJson(payload): EnvelopeJson<ModuleBayCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -303,7 +326,12 @@ pub async fn create_module_bay(
         module_bay_types: payload.module_bay_types,
     };
 
-    match state.repositories.module_bays.create(&new_bay).await {
+    match state
+        .repositories
+        .module_bays
+        .create(&new_bay, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_module_bay(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -335,20 +363,9 @@ pub async fn update_module_bay(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let changes = UpdateModuleBay {
         name: payload.name,
@@ -359,7 +376,16 @@ pub async fn update_module_bay(
         module_bay_types: payload.module_bay_types,
     };
 
-    match state.repositories.module_bays.update(id, &changes).await {
+    match state
+        .repositories
+        .module_bays
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_module_bay(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Module bay not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -389,21 +415,15 @@ pub async fn delete_module_bay(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
     let id = match parse_uuid(&id, "id") {
-        Ok(id) => id,
-        Err(e) => return handle_app_error(e),
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
+    match state
+        .repositories
+        .module_bays
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
     {
-        return handle_app_error(error);
-    }
-    match state.repositories.module_bays.delete(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
@@ -431,11 +451,6 @@ pub async fn bulk_create_module_bays(
     EnvelopeJson(payload): EnvelopeJson<ModuleBayBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -470,7 +485,12 @@ pub async fn bulk_create_module_bays(
         });
     }
 
-    match state.repositories.module_bays.bulk_create(&items).await {
+    match state
+        .repositories
+        .module_bays
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_module_bay_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

@@ -7,7 +7,7 @@ use crate::contexts::sync::domain::inventory_export::digest;
 use crate::contexts::sync::domain::inventory_preflight::{
     Capability, EdgeContext, Finding, FindingCode,
 };
-use crate::contexts::sync::domain::{InventoryEntity, SourceSnapshot};
+use crate::contexts::sync::domain::{InventoryEntity, MappingConfigDocument, SourceSnapshot};
 use crate::contexts::sync::infrastructure::providers::immutable_inventory_source::VerifiedTagRelationships;
 
 use super::PreparationFacts;
@@ -18,6 +18,99 @@ fn external_id(value: &Value) -> Option<String> {
         .filter(|text| !text.is_empty() && text.trim() == *text)
         .map(str::to_owned)
         .or_else(|| value.as_u64().map(|id| id.to_string()))
+}
+
+fn source_owner_type(token: &str) -> Option<InventoryEntity> {
+    match token {
+        "netbox_data_flows.dataflow" => Some(InventoryEntity::Dataflow),
+        "netbox_data_flows.objectalias" => Some(InventoryEntity::AddressGroup),
+        _ => InventoryEntity::from_content_type_token(token),
+    }
+}
+
+fn withheld_entities(
+    snapshot: &SourceSnapshot,
+    config: Option<&MappingConfigDocument>,
+) -> BTreeSet<InventoryEntity> {
+    let Some((coverage, config)) = snapshot.coverage.as_ref().zip(config) else {
+        return BTreeSet::new();
+    };
+    if !coverage.matches(snapshot, config) {
+        return BTreeSet::new();
+    }
+    coverage
+        .withheld_entities()
+        .iter()
+        .filter_map(|entity| InventoryEntity::from_source_key(entity.as_str()))
+        .filter(|entity| entity.is_optional_source())
+        .collect()
+}
+
+pub(super) fn count(
+    snapshot: &SourceSnapshot,
+    evidence: Option<&VerifiedTagRelationships>,
+    config: &MappingConfigDocument,
+) -> u64 {
+    let withheld = withheld_entities(snapshot, Some(config));
+    let records: Vec<_> = snapshot
+        .records
+        .iter()
+        .filter(|record| {
+            record.identity.entity.as_str() == InventoryEntity::TaggedObject.source_key()
+        })
+        .collect();
+    if records.is_empty() {
+        evidence.map_or(0, |evidence| {
+            evidence
+                .edges()
+                .iter()
+                .filter(|((entity, _), _)| {
+                    !InventoryEntity::from_source_key(entity)
+                        .is_some_and(|entity| withheld.contains(&entity))
+                })
+                .map(|(_, tags)| tags.len() as u64)
+                .sum()
+        })
+    } else {
+        records
+            .iter()
+            .filter(|record| {
+                !record
+                    .fields
+                    .get("object_type")
+                    .and_then(Value::as_str)
+                    .and_then(source_owner_type)
+                    .is_some_and(|entity| withheld.contains(&entity))
+            })
+            .count() as u64
+    }
+}
+
+#[cfg(test)]
+mod owner_type_tests {
+    use super::*;
+
+    #[test]
+    fn netbox_plugin_tag_owner_types_resolve_without_admitting_unknown_types() {
+        assert_eq!(
+            source_owner_type("netbox_data_flows.dataflow"),
+            Some(InventoryEntity::Dataflow)
+        );
+        assert_eq!(
+            source_owner_type("netbox_data_flows.objectalias"),
+            Some(InventoryEntity::AddressGroup)
+        );
+        assert_eq!(
+            source_owner_type("dcim.device"),
+            Some(InventoryEntity::Device)
+        );
+        assert_eq!(
+            source_owner_type("circuits.providernetwork"),
+            Some(InventoryEntity::ProviderNetwork)
+        );
+        assert_eq!(source_owner_type("circuits.unknown"), None);
+        assert_eq!(source_owner_type("netbox_data_flows.dataflow.extra"), None);
+    }
 }
 
 /// NetBox embeds Tag objects. Display names and slugs are not identities.
@@ -50,6 +143,7 @@ fn mismatch(owner: &(InventoryEntity, String), tag_id: &str) -> Finding {
 /// Compare each independently observable owner, not the success of unrelated
 /// rows. Unknown owner identities prevent claims about absent membership edges,
 /// but cannot erase a positively observed edge missing from a known tag list.
+#[cfg(test)]
 pub(super) fn assess(
     snapshot: &SourceSnapshot,
     facts: &[PreparationFacts],
@@ -58,12 +152,39 @@ pub(super) fn assess(
     assess_with_evidence(snapshot, facts, provider_id, None)
 }
 
+#[cfg(test)]
 pub(super) fn assess_with_evidence(
     snapshot: &SourceSnapshot,
     facts: &[PreparationFacts],
     provider_id: Uuid,
     evidence: Option<&VerifiedTagRelationships>,
 ) -> (Vec<Finding>, bool) {
+    assess_inner(snapshot, facts, provider_id, evidence, None)
+}
+
+pub(super) fn assess_with_coverage(
+    snapshot: &SourceSnapshot,
+    facts: &[PreparationFacts],
+    config: &MappingConfigDocument,
+    evidence: Option<&VerifiedTagRelationships>,
+) -> (Vec<Finding>, bool) {
+    assess_inner(
+        snapshot,
+        facts,
+        config.source_domain_id,
+        evidence,
+        Some(config),
+    )
+}
+
+fn assess_inner(
+    snapshot: &SourceSnapshot,
+    facts: &[PreparationFacts],
+    provider_id: Uuid,
+    evidence: Option<&VerifiedTagRelationships>,
+    config: Option<&MappingConfigDocument>,
+) -> (Vec<Finding>, bool) {
+    let withheld = withheld_entities(snapshot, config);
     let mut findings = Vec::new();
     let mut complete = true;
     let tag_ids: BTreeSet<_> = facts
@@ -94,8 +215,7 @@ pub(super) fn assess_with_evidence(
                     Some(FindingCode::TagMembershipDuplicate)
                 }
                 Some(id)
-                    if record.identity.source_provider_id != provider_id
-                        || !tag_ids.contains(id) =>
+                    if record.identity.source_domain_id != provider_id || !tag_ids.contains(id) =>
                 {
                     Some(FindingCode::TargetReferenceMissing)
                 }
@@ -150,6 +270,9 @@ pub(super) fn assess_with_evidence(
                 let Some(entity) = InventoryEntity::from_source_key(&key.0) else {
                     continue;
                 };
+                if withheld.contains(&entity) {
+                    continue;
+                }
                 let owner = (entity, key.1.clone());
                 let empty = BTreeSet::new();
                 let wanted = evidence.edges().get(&key).unwrap_or(&empty);
@@ -181,7 +304,7 @@ pub(super) fn assess_with_evidence(
     }) {
         *identity_counts
             .entry((
-                record.identity.source_provider_id,
+                record.identity.source_domain_id,
                 record.identity.external_id.clone(),
             ))
             .or_insert(0usize) += 1;
@@ -197,7 +320,7 @@ pub(super) fn assess_with_evidence(
             .fields
             .get("object_type")
             .and_then(Value::as_str)
-            .and_then(InventoryEntity::from_content_type_token);
+            .and_then(source_owner_type);
         let object_id = record.fields.get("object_id").and_then(external_id);
         let tag_id = record.fields.get("tag").and_then(embedded_id);
         for (invalid, field) in [
@@ -219,7 +342,7 @@ pub(super) fn assess_with_evidence(
         if let (Some(entity), Some(object_id), Some(tag_id)) = (entity, &object_id, &tag_id) {
             memberships
                 .entry((
-                    record.identity.source_provider_id,
+                    record.identity.source_domain_id,
                     entity,
                     object_id.clone(),
                     tag_id.clone(),
@@ -227,9 +350,9 @@ pub(super) fn assess_with_evidence(
                 .or_default()
                 .push(record);
         }
-        if record.identity.source_provider_id != provider_id
+        if record.identity.source_domain_id != provider_id
             || identity_counts.get(&(
-                record.identity.source_provider_id,
+                record.identity.source_domain_id,
                 record.identity.external_id.clone(),
             )) != Some(&1)
         {
@@ -269,6 +392,9 @@ pub(super) fn assess_with_evidence(
             findings.push(finding);
             uncertain_owners.insert(owner);
             complete = false;
+            continue;
+        }
+        if withheld.contains(&entity) {
             continue;
         }
         expected.entry(owner).or_default().insert(tag_id);
@@ -375,11 +501,25 @@ mod tests {
             .unwrap();
         site["rows"] = json!([{"id": 1, "name": "Site", "slug": "site", "tags": []}]);
         let bytes = serde_json::to_vec(&transport).unwrap();
-        let capture = capture_snapshot(&bytes, provider, Uuid::now_v7(), &digest(&bytes)).unwrap();
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            &digest(&bytes),
+        )
+        .unwrap();
         let root = tempfile::tempdir().unwrap();
         let bundle = root.path().join("snapshot");
         let anchor = capture.seal(&bundle).unwrap();
-        let source = ImmutableInventorySource::open(&bundle, &anchor, provider, 100).unwrap();
+        let source = ImmutableInventorySource::open(
+            &bundle,
+            &anchor,
+            provider,
+            capture.manifest.source_domain_id,
+            100,
+        )
+        .unwrap();
         let evidence = source
             .verified_tag_relationships()
             .expect("canonical evidence");
@@ -400,5 +540,109 @@ mod tests {
                 .iter()
                 .any(|f| f.field_path.as_deref() == Some("tags.graph.authority"))
         );
+    }
+}
+
+#[cfg(test)]
+mod withheld_tests {
+    use super::*;
+    use crate::contexts::sync::domain::inventory_sync::{collect_snapshot, inventory_source_seal};
+    use crate::contexts::sync::domain::{InventorySource, SourceEntity, SourcePage, SourceRecord};
+    use piping_inventory_domain::errors::AppError;
+    use serde_json::json;
+
+    struct Source {
+        provider: Uuid,
+        records: Vec<SourceRecord>,
+    }
+
+    impl inventory_source_seal::Sealed for Source {}
+    impl InventorySource for Source {
+        fn supported_entities(&self) -> Vec<SourceEntity> {
+            [InventoryEntity::Tag, InventoryEntity::TaggedObject]
+                .into_iter()
+                .map(|entity| SourceEntity::new(entity.source_key()).unwrap())
+                .collect()
+        }
+        fn source_provider_id(&self) -> Option<Uuid> {
+            Some(self.provider)
+        }
+        fn withheld_entities(&self) -> Vec<SourceEntity> {
+            vec![SourceEntity::new(InventoryEntity::Dataflow.source_key()).unwrap()]
+        }
+        async fn fetch_page(
+            &self,
+            entity: &SourceEntity,
+            _: Option<&str>,
+        ) -> Result<SourcePage, AppError> {
+            Ok(SourcePage {
+                records: self
+                    .records
+                    .iter()
+                    .filter(|record| &record.identity.entity == entity)
+                    .cloned()
+                    .collect(),
+                next_cursor: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_withheld_plugin_edges_are_not_absences_or_committed() {
+        use super::super::tests::{assessment_config, provider_record};
+        let provider = Uuid::now_v7();
+        let mut config = assessment_config(InventoryEntity::Tag, provider, &[]);
+        config.entity_mappings.extend(
+            assessment_config(InventoryEntity::TaggedObject, provider, &[]).entity_mappings,
+        );
+        let tag = provider_record(provider, InventoryEntity::Tag, "1", json!({}));
+        let edge = |object_type: &str, object_id: Value| {
+            provider_record(
+                provider,
+                InventoryEntity::TaggedObject,
+                "2",
+                json!({"object_type": object_type, "object_id": object_id, "tag": {"id": 1}}),
+            )
+        };
+        let fact = PreparationFacts {
+            identity: tag.identity.clone(),
+            entity: InventoryEntity::Tag,
+            definition_key: None,
+            tags: None,
+            tags_relevant: false,
+        };
+        let source = |record| Source {
+            provider,
+            records: vec![tag.clone(), record],
+        };
+        let collect = |source: Source| async move {
+            collect_snapshot(&source, &source.supported_entities(), None)
+                .await
+                .unwrap()
+                .snapshot
+        };
+        let snapshot = collect(source(edge("netbox_data_flows.dataflow", json!(7)))).await;
+        assert_eq!(snapshot.records.len(), 2);
+        let (findings, complete) =
+            assess_with_coverage(&snapshot, std::slice::from_ref(&fact), &config, None);
+        assert!(complete && findings.is_empty(), "{findings:?}");
+        assert_eq!(count(&snapshot, None, &config), 0);
+        let unsealed = SourceSnapshot::unsealed(snapshot.records.clone());
+        assert!(!assess_with_coverage(&unsealed, std::slice::from_ref(&fact), &config, None).1);
+        let mut tampered = snapshot.clone();
+        tampered.records[1]
+            .fields
+            .insert("object_id".into(), json!(8));
+        assert!(!assess_with_coverage(&tampered, std::slice::from_ref(&fact), &config, None).1);
+        for record in [
+            edge("dcim.device", json!(7)),
+            edge("unknown.owner", json!(7)),
+            edge("netbox_data_flows.dataflow", Value::Null),
+        ] {
+            let snapshot = collect(source(record)).await;
+            let (findings, complete) =
+                assess_with_coverage(&snapshot, std::slice::from_ref(&fact), &config, None);
+            assert!(!complete && !findings.is_empty(), "{findings:?}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-import { useRef, useCallback, useEffect, useEffectEvent, useState, type CSSProperties } from "react";
+import { Suspense, useRef, useCallback, useEffect, useEffectEvent, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { X, XCircle, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, WifiOff, Loader2, RotateCcw, ExternalLink, PanelBottom, PanelRight, SquareStack, ListChecks } from "lucide-react";
 import { beginPanelPointerResize } from "@/shared/ui-shared/panelPointerResize";
@@ -6,6 +6,9 @@ import SessionPaneChrome, { PaneActionItems } from "./SessionPaneChrome";
 import { paneRectStyle, defaultSessionPaneLayout, normalizeSessionPaneLayout, reconcilePaneLayout, selectPaneSession, sessionPanes, paneGeometry, paneSplitBounds, resizePaneSplit, MIN_SESSION_PANE_SIZE, type SessionPaneLayout } from "./sessionPaneLayout";
 import SessionProtocolIcon from "./SessionProtocolIcon";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
+import { ErrorBoundary } from "@/shared/ui-shared/ErrorBoundary";
+import PageState from "@/shared/ui-shared/PageState";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
@@ -36,10 +39,12 @@ import { useSessionViewport } from "@/features/connections/hooks/useSessionViewp
 import { notify } from "@/shared/lib/notifications";
 import type { LiveSession } from "@/features/connections/ConnectionsWorkspace";
 import { isSessionWsConnectable } from "@/features/connections/adapters/ws/urls";
-import PlaybookTabViewer from "@/features/playbooks/PlaybookTabViewer";
+import { lazyRoute } from "@/shared/lib/routeLazy";
 import { playbookStatusDotClassName, type PlaybookTab } from "@/features/playbooks/playbookTabs";
 import { runStatusLabelKey } from "@/features/playbooks/runPhase";
 import { playbookRunGroupHref } from "@/features/playbooks/playbookNavigation";
+
+const PlaybookTabViewer = lazyRoute(() => import("@/features/playbooks/PlaybookTabViewer"));
 
 export type DockPosition = "bottom" | "right";
 
@@ -272,7 +277,7 @@ const ConnectionsPanel = ({
         ? () => onSessionStatusChange(session.id, "failed") : undefined} />
   );
   const activeSessionCanConnect = activeSession
-    ? isSessionWsConnectable(activeSession.websocketUrl, activeSession.token)
+    ? isSessionWsConnectable(activeSession.websocketUrl)
     : false;
   const resizeCleanup = useRef<(() => void) | null>(null);
   const [fileBrowserSessionId, setFileBrowserSessionId] = useState<string | null>(null);
@@ -633,25 +638,23 @@ const ConnectionsPanel = ({
         {/* Collapsed right-dock rail: vertical strip so labels/controls stay visible */}
         {collapsedRail ? (
           <div className="flex flex-1 flex-col items-center w-full py-1.5 gap-1 min-h-0">
-            <Button
+            <Hint content={t("connections.expand")}><Button
               variant="ghost"
               size="icon-sm"
               onClick={onToggleExpand}
               aria-label={t("connections.expand")}
-              title={t("connections.expand")}
             >
               <ChevronLeft className="h-4 w-4" />
-            </Button>
+            </Button></Hint>
             <div className="w-6 border-t border-border/30 my-0.5" />
             <div role="tablist" className="flex flex-col items-center gap-1 w-full overflow-y-auto min-h-0">
               {sessions.map(session => (
-                <button
-                  key={session.id}
+                <Hint key={session.id} content={`${session.protocol.toUpperCase()} · ${session.hostName} · ${statusLabel(session.status)}`}><button
                   type="button"
                   role="tab"
                   aria-selected={session.id === activeSessionId}
                   onClick={() => { onSelectSession(session.id); onToggleExpand(); }}
-                  title={`${session.protocol.toUpperCase()} · ${session.hostName} · ${statusLabel(session.status)}`}
+                  aria-label={`${session.protocol.toUpperCase()} · ${session.hostName} · ${statusLabel(session.status)}`}
                   className={cn(
                     "flex w-7 flex-col items-center gap-1 rounded-md py-1.5 transition-colors shrink-0",
                     session.id === activeSessionId
@@ -661,16 +664,15 @@ const ConnectionsPanel = ({
                 >
                   {statusIcon(session.status)}
                   <SessionProtocolIcon protocol={session.protocol} compact />
-                </button>
+                </button></Hint>
               ))}
               {playbookTabs.map(tab => (
-                <button
-                  key={tab.id}
+                <Hint key={tab.id} content={`${tab.playbookName} · ${tab.hostSummary} · ${t(runStatusLabelKey(tab.phase))}`}><button
                   type="button"
                   role="tab"
                   aria-selected={tab.id === activePlaybookTabId}
                   onClick={() => { onSelectPlaybookTab(tab.id); onToggleExpand(); }}
-                  title={`${tab.playbookName} · ${tab.hostSummary} · ${t(runStatusLabelKey(tab.phase))}`}
+                  aria-label={`${tab.playbookName} · ${tab.hostSummary} · ${t(runStatusLabelKey(tab.phase))}`}
                   className={cn(
                     "relative flex w-7 flex-col items-center gap-1 rounded-md py-1.5 transition-colors shrink-0",
                     tab.id === activePlaybookTabId
@@ -683,30 +685,28 @@ const ConnectionsPanel = ({
                     aria-hidden
                     className={cn("absolute right-1 top-1 h-1.5 w-1.5 rounded-full", playbookStatusDotClassName(tab.phase))}
                   />
-                </button>
+                </button></Hint>
               ))}
             </div>
             <div className="mt-auto flex flex-col items-center gap-1 w-full">
               <div className="w-6 border-t border-border/30 my-0.5" />
-              <Button
+              <Hint content={t("connections.dockBottom")}><Button
                 variant="ghost" size="icon-sm"
                 onClick={() => onChangeDock("bottom")}
                 aria-label={t("connections.dockBottom")}
-                title={t("connections.dockBottom")}
               >
                 <PanelBottom className="h-4 w-4" />
-              </Button>
+              </Button></Hint>
               {sessions.length > 0 && (
-                <Button
+                <Hint content={t("connections.closeAllSessions")}><Button
                   variant="ghost"
                   size="icon-sm"
                   className="text-muted-foreground hover:text-destructive"
                   onClick={handleCloseAllSessions}
                   aria-label={t("connections.closeAllSessions")}
-                  title={t("connections.closeAllSessions")}
                 >
                   <XCircle className="h-4 w-4" />
-                </Button>
+                </Button></Hint>
               )}
             </div>
           </div>
@@ -734,7 +734,7 @@ const ConnectionsPanel = ({
                   <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="max-h-[min(70dvh,24rem)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto">
+              <DropdownMenuContent align="start" className="w-80 max-w-[calc(100vw-1rem)]">
                 <DropdownMenuRadioGroup
                   value={activePlaybookTab ? `playbook:${activePlaybookTab.id}` : activeSession ? `session:${activeSession.id}` : "group"}
                   onValueChange={(value) => {
@@ -776,13 +776,12 @@ const ConnectionsPanel = ({
               </button>
             )}
             <div ref={tabBarRef} className="flex items-center w-full overflow-x-auto tab-strip-scroll gap-px px-1 min-w-0" role="tablist">
-            {panes.length > 1 && <button type="button" role="tab" aria-selected={!activePlaybookTabId && showingGroup}
-              title={groupedSessions.map(session => `${session.protocol.toUpperCase()} · ${session.hostName}`).join("\n")}
+            {panes.length > 1 && <Hint content={groupedSessions.map(session => `${session.protocol.toUpperCase()} · ${session.hostName}`).join("\n")}><button type="button" role="tab" aria-selected={!activePlaybookTabId && showingGroup}
               className="connection-tab flex min-w-0 shrink-0 items-center gap-1.5 rounded-t-md bg-accent px-3 py-1.5 text-sm font-medium"
               onClick={() => notifySessionSelection(focusedSessionId ?? null)}>
               <SquareStack className="size-4 shrink-0" aria-hidden="true" />
               {t("connections.panes.group")} · {groupedSessions.length}
-            </button>}
+            </button></Hint>}
             <TooltipProvider delayDuration={300}>
             {sessions.map((session, index) => groupedSessions.some(member => member.id === session.id) ? null : (
               <Tooltip key={session.id}>
@@ -914,7 +913,6 @@ const ConnectionsPanel = ({
                       onClick={() => window.open(playbookRunGroupHref(tab.groupId, tab.playbookName), "_blank")}
                       className="inline-flex size-9 shrink-0 items-center justify-center rounded-sm hover:bg-accent hover:text-primary transition-colors"
                       aria-label={t("playbookTab.detachTab")}
-                      title={t("playbookTab.detachTab")}
                     >
                       <ExternalLink className="h-3 w-3" />
                     </button>
@@ -923,7 +921,6 @@ const ConnectionsPanel = ({
                       onClick={() => onClosePlaybookTab(tab.id)}
                       className="inline-flex size-9 shrink-0 items-center justify-center rounded-sm hover:bg-accent hover:text-destructive transition-colors"
                       aria-label={t("playbookTab.closeTab")}
-                      title={t("playbookTab.closeTab")}
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -1002,18 +999,17 @@ const ConnectionsPanel = ({
                 <X className="size-4" aria-hidden="true" />
               </Button>
             </>}
-            {!activeSession && <Button
+            {!activeSession && <Hint content={isBottom ? t("connections.dockRight") : t("connections.dockBottom")}><Button
               variant="ghost" size="icon-sm"
               className={mobile ? "hidden" : undefined}
               onClick={() => onChangeDock(isBottom ? "right" : "bottom")}
               aria-label={isBottom ? t("connections.dockRight") : t("connections.dockBottom")}
-              title={isBottom ? t("connections.dockRight") : t("connections.dockBottom")}
             >
               {isBottom ? <PanelRight className="h-4 w-4" /> : <PanelBottom className="h-4 w-4" />}
-            </Button>}
-            <Button className={mobile ? "hidden" : undefined} variant="ghost" size="icon-sm" onClick={onToggleExpand} aria-label={expanded ? t("connections.collapse") : t("connections.expand")} title={expanded ? t("connections.collapse") : t("connections.expand")}>
+            </Button></Hint>}
+            <Hint content={expanded ? t("connections.collapse") : t("connections.expand")}><Button className={mobile ? "hidden" : undefined} variant="ghost" size="icon-sm" onClick={onToggleExpand} aria-label={expanded ? t("connections.collapse") : t("connections.expand")}>
               {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
-            </Button>
+            </Button></Hint>
           </div>
         </div>
         )}
@@ -1035,11 +1031,11 @@ const ConnectionsPanel = ({
                 }} />}
               {sessions.filter((session) => (
                 session.status !== "idle" &&
-                // A CCTV console renders a REST panel with no websocket/token, so
-                // it is exempt from the ws-connectable gate the proxied sessions
-                // must pass to mount their viewer.
+                // A CCTV console renders a REST panel with no websocket, so it is
+                // exempt from the ws-connectable gate the proxied sessions must
+                // pass to mount their viewer.
                 (session.protocol === "cctv" ||
-                  isSessionWsConnectable(session.websocketUrl, session.token))
+                  isSessionWsConnectable(session.websocketUrl))
               )).map((session) => {
                 const assignedPane = panes.find(pane => pane.sessionId === session.id);
                 const isVisible = !activePlaybookTab && (showingGroup
@@ -1105,7 +1101,6 @@ const ConnectionsPanel = ({
                                 sessionId={session.id}
                                 protocol={session.protocol}
                                 websocketUrl={session.websocketUrl}
-                                token={session.token}
                                 hostId={session.hostId}
                                 targetId={session.hostId}
                                 focusRequest={isActive ? focusRequest : 0}
@@ -1317,7 +1312,12 @@ const ConnectionsPanel = ({
         {activePlaybookTab && (
           <div className={cn("flex-1 min-h-0 min-w-0 flex-col", expanded ? "flex" : "hidden")}>
             <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
-              <PlaybookTabViewer tab={activePlaybookTab} />
+              <ErrorBoundary boundary="workspace" ownerRoute="connections" resetKey={activePlaybookTab.id}
+                fallback={<PageState kind="error" />}>
+                <Suspense fallback={<PageState kind="loading" />}>
+                  <PlaybookTabViewer tab={activePlaybookTab} />
+                </Suspense>
+              </ErrorBoundary>
             </div>
           </div>
         )}

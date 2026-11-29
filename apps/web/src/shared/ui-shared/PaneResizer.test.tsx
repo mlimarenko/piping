@@ -5,9 +5,12 @@ import PaneResizer from "./PaneResizer";
 
 function capture(handle: HTMLElement) {
   const captured = new Set<number>();
-  handle.setPointerCapture = vi.fn(id => { captured.add(id); });
+  const setPointerCapture = vi.fn((id: number) => { captured.add(id); });
+  const releasePointerCapture = vi.fn((id: number) => { captured.delete(id); });
+  handle.setPointerCapture = setPointerCapture;
   handle.hasPointerCapture = id => captured.has(id);
-  handle.releasePointerCapture = vi.fn(id => { captured.delete(id); });
+  handle.releasePointerCapture = releasePointerCapture;
+  return { setPointerCapture, releasePointerCapture };
 }
 
 function pointer(target: HTMLElement | Window, type: string, coordinate: number, pointerType = "mouse", button = 0) {
@@ -26,7 +29,7 @@ describe("panel resizing", () => {
     render(<Fixture />);
     const handle = screen.getByRole("slider", { name: "Session width" });
     const canvas = screen.getByTestId("remote");
-    capture(handle);
+    const { releasePointerCapture } = capture(handle);
     const remoteInput = vi.fn((event: Event) => event.stopPropagation());
     canvas.addEventListener("mousemove", remoteInput);
     canvas.addEventListener("mouseup", remoteInput);
@@ -37,7 +40,7 @@ describe("panel resizing", () => {
       expect(handle).toHaveAttribute("aria-valuenow", "380");
       expect(remoteInput).not.toHaveBeenCalled();
       pointer(canvas, "pointerup", 140);
-      expect(handle.releasePointerCapture).toHaveBeenCalledWith(7);
+      expect(releasePointerCapture).toHaveBeenCalledWith(7);
       expect(document.body.style.cursor).toBe("");
       fireEvent.mouseMove(canvas, { clientX: 150 });
       expect(remoteInput).toHaveBeenCalledOnce();
@@ -74,7 +77,7 @@ describe("panel resizing", () => {
     const resize = vi.fn();
     const { unmount } = render(<PaneResizer orientation="vertical" size={300} min={200} max={400} onResize={resize} label="Session height" />);
     const handle = screen.getByRole("slider", { name: "Session height" });
-    capture(handle);
+    const { releasePointerCapture } = capture(handle);
     pointer(handle, "pointerdown", 100, "touch");
     pointer(window, "pointermove", 150, "touch");
     expect(resize).toHaveBeenLastCalledWith(350);
@@ -83,7 +86,7 @@ describe("panel resizing", () => {
     unmount();
     pointer(window, "pointermove", 120, "touch");
     expect(resize).toHaveBeenCalledTimes(2);
-    expect(handle.releasePointerCapture).toHaveBeenCalledWith(7);
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
     expect(document.body.style.cursor).toBe("");
     const remoteInput = vi.fn();
     window.addEventListener("mousemove", remoteInput, { once: true });
@@ -95,10 +98,28 @@ describe("panel resizing", () => {
     const resize = vi.fn();
     render(<PaneResizer orientation="horizontal" size={300} onResize={resize} label="Session width" />);
     const handle = screen.getByRole("slider", { name: "Session width" });
-    capture(handle);
+    const { setPointerCapture } = capture(handle);
     pointer(handle, "pointerdown", 100, "mouse", 2);
     pointer(window, "pointermove", 150);
-    expect(handle.setPointerCapture).not.toHaveBeenCalled();
+    expect(setPointerCapture).not.toHaveBeenCalled();
     expect(resize).not.toHaveBeenCalled();
+  });
+
+  it("rejects a non-primary pointer but accepts an omitted primary flag", () => {
+    const resize = vi.fn();
+    render(<PaneResizer orientation="horizontal" size={300} onResize={resize} label="Session width" />);
+    const handle = screen.getByRole("slider", { name: "Session width" });
+    capture(handle);
+    const down = (primary?: boolean) => fireEvent(handle, Object.assign(
+      new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 100 }),
+      { pointerId: 7, pointerType: "mouse", ...(primary === undefined ? {} : { isPrimary: primary }) },
+    ));
+    down(false);
+    pointer(window, "pointermove", 150);
+    expect(resize).not.toHaveBeenCalled();
+    down();
+    pointer(window, "pointermove", 150);
+    expect(resize).toHaveBeenCalledWith(350);
+    pointer(window, "pointerup", 150);
   });
 });

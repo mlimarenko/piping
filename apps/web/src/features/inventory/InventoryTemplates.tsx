@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import { Hint } from "@/shared/ui-shared/Hint";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
@@ -437,7 +438,7 @@ const InventoryTemplates = () => {
     {
       key: "actions", label: "", excludeFromSettings: true, render: (r: InventoryTemplate) => (
         <div className="flex gap-1">
-          {canCreate && <Button variant="ghost" size="icon-sm" className="text-status-positive" aria-label={t("inventory.templates.runTemplate")} title={t("inventory.templates.runTemplate")} onClick={(e) => { e.stopPropagation(); setRunTarget(r); }}><Play className="h-4 w-4" /></Button>}
+          {canCreate && <Hint content={t("inventory.templates.runTemplate")}><Button variant="ghost" size="icon-sm" className="text-status-positive" aria-label={t("inventory.templates.runTemplate")} onClick={(e) => { e.stopPropagation(); setRunTarget(r); }}><Play className="h-4 w-4" /></Button></Hint>}
           {(canUpdate || canCreate || canDelete) && <RowActions label={`${t("actions")}: ${r.name}`} {...triggerProps(r.id)}>
             {canUpdate && <DropdownMenuItem onSelect={() => openEdit(r)}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
             {canCreate && <DropdownMenuItem onSelect={() => handleDuplicate(r)}><Copy className="size-4" />{t("duplicate")}</DropdownMenuItem>}

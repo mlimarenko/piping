@@ -83,6 +83,7 @@ async fn seed_run_chain(db: &sqlx::PgPool) -> Result<SeededRunChain, TestError> 
             scheduled_for: None,
             trigger_kind: PlaybookRunTriggerKind::Manual,
             requested_by_user_id: None,
+            requested_by_api_token_id: None,
             service_principal_id: None,
             metadata: serde_json::json!({}),
             secret_env_authorization: None,

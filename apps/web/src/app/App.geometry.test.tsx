@@ -17,10 +17,10 @@ import type * as SyncApi from "@/features/inventory/sync-api";
 import type * as SecretsApi from "@/features/automation-secrets/api";
 import type * as CustomFieldsApi from "@/features/inventory/custom-fields-api";
 
-// Settable initial route for the mocked BrowserRouter; each test mounts a fresh
-// MemoryRouter so a change here takes effect on the next render.
+// Each test mounts a data router with its own initial route.
 const router = vi.hoisted(() => ({ initialPath: "/connections/config", user: undefined as CurrentUser | undefined,
   client: undefined as QueryClient | undefined, state: "loaded" }));
+const querySourceReads = vi.hoisted(() => vi.fn(() => Promise.resolve({ items: [], total: 0 })));
 const customFieldsApi = vi.hoisted(() => ({
   listCustomFields: vi.fn(() => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 })),
   listChoiceSets: vi.fn(() => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 })),
@@ -60,7 +60,7 @@ vi.mock("@/features/inventory/sync-api", async original => ({
 }));
 vi.mock("@/features/inventory/sync-mapping-api", async original => ({
   ...await original<typeof MappingApi>(),
-  getMappingConfiguration: () => recordResponse({ id: "mapping-1", logical_id: "logical-1", name: "Inventory pull", version: 1, is_latest: true, provider_id: "provider-1", target: { kind: "local_inventory" }, status: "active", direction: "pull", conflict_mode: "netbox_wins", entity_mappings: [], created_at: "2026-01-01T00:00:00Z", in_flight_job_count: 0 }),
+  getMappingConfiguration: () => recordResponse({ id: "mapping-1", logical_id: "logical-1", name: "Inventory pull", version: 1, is_latest: true, provider_id: "provider-1", target: { kind: "local_inventory" }, status: "active", direction: "pull", conflict_mode: "source_wins", entity_mappings: [], created_at: "2026-01-01T00:00:00Z", in_flight_job_count: 0 }),
   listOperators: () => Promise.resolve([]),
 }));
 vi.mock("@/features/automation-secrets/api", async original => ({
@@ -69,12 +69,12 @@ vi.mock("@/features/automation-secrets/api", async original => ({
 vi.mock("@/features/connections/api", async original => ({
   ...await original<typeof ConnectionsApi>(),
   getConnectionTarget: () => new Promise(() => {}),
-  searchConnectionTargets: () => Promise.resolve({ items: [], total: 0 }),
+  searchConnectionTargets: () => Promise.resolve([]),
   listConnectionTargets: () => Promise.resolve({ items: [], total: 0 }),
 }));
 vi.mock("@/features/observability/api", async original => ({
   ...await original<typeof ObservabilityApi>(),
-  listQuerySources: () => Promise.resolve({ items: [], total: 0 }),
+  listQuerySources: querySourceReads,
   listMetricQueries: () => Promise.resolve({ items: [], total: 0 }),
   listMetricSets: () => Promise.resolve({ items: [], total: 0 }),
   listAlertSources: () => Promise.resolve({ items: [], total: 0 }),
@@ -108,29 +108,38 @@ vi.mock("@/features/auth/api", async original => ({
 
 vi.mock("react-router", async (orig) => {
   const actual = await orig<typeof ReactRouter>();
+  const React = await import("react");
+  let routes: Parameters<typeof actual.createMemoryRouter>[0] = [];
   return {
     ...actual,
-    BrowserRouter: ({ children }: { children: ReactNode }) => (
-      <actual.MemoryRouter initialEntries={[router.initialPath]}>{children}</actual.MemoryRouter>
-    ),
+    createBrowserRouter: (routeDefinitions: Parameters<typeof actual.createMemoryRouter>[0]) => {
+      routes = routeDefinitions;
+      return {} as ReturnType<typeof actual.createBrowserRouter>;
+    },
+    RouterProvider: () => {
+      const [memoryRouter] = React.useState(() => actual.createMemoryRouter(routes, { initialEntries: [router.initialPath] }));
+      return <actual.RouterProvider router={memoryRouter} />;
+    },
   };
 });
 
 // Minimal shell: the real geometry under test is the App route tree, not the
 // authenticated shell chrome. Allow-all permissions so every route gate passes.
 vi.mock("@/app/layout/AppShell", async () => {
-  const { Outlet } = await import("react-router");
+  const { Outlet, useLocation } = await import("react-router");
   const { PermissionsContext, buildPermissions } = await import("@/shared/auth/permissionsContext");
   const { PageChromeFixture } = await import("@/test/PageChromeFixture");
   const { useQueryClient } = await import("@tanstack/react-query");
-  const allowAll = { roles: [], isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true };
+  const allowAll = { roles: [], isAdmin: true, can: () => true, canAny: () => true, hasRole: () => true, userId: "test-allow-all", scopeKey: "test:allow-all" };
   return {
     default: function TestShell() {
       router.client = useQueryClient();
+      const location = useLocation();
       return (
       <PermissionsContext.Provider value={router.user ? buildPermissions(router.user) : allowAll}>
         <PageChromeFixture>
           <main id="main-content">
+            <span data-testid="current-route">{location.pathname}{location.search}</span>
             <Outlet />
           </main>
         </PageChromeFixture>
@@ -232,7 +241,7 @@ describe("shared management route canvas", () => {
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole("link", { name: /inspector metrics/i }));
+    fireEvent.click(screen.getByRole("link", { name: /metric display/i }));
     await screen.findByTestId("inspector-metrics-screen");
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     expect(container.querySelector('[data-slot="page-layout"]')).toBe(owner);
@@ -387,6 +396,15 @@ describe("shared management route canvas", () => {
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
   });
 
+  it("denies a configuration deep link without READ CONFIG_CONTEXT before the leaf can report not-found", async () => {
+    router.initialPath = "/connections/config/11111111-1111-4111-8111-111111111111";
+    router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "INVENTORY" }] };
+    render(<App />);
+    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("config-detail")).toBeNull();
+    expect(screen.queryByText("Configuration not found")).toBeNull();
+  });
+
   it.each(["/playbooks/settings/execution-environments/new", "/playbooks/projects/11111111-1111-4111-8111-111111111111/files"])("does not mount privileged content for a denied deep link: %s", async path => {
     router.initialPath = path;
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "INVENTORY" }] };
@@ -440,7 +458,8 @@ describe("access-control route capabilities", () => {
 
   it("admits a KEYCLOAK-only reader to the SSO workspace", async () => {
     router.user = { id: "sso-reader", username: "sso-reader", email: "sso@example.test", roles: [],
-      capabilities: [{ action: "READ", resourceType: "KEYCLOAK" }] };
+      capabilities: [{ action: "READ", resourceType: "KEYCLOAK" }],
+      uiCapabilities: [{ action: "READ", resourceType: "KEYCLOAK" }] };
     render(<App />);
     expect(await screen.findByTestId("access-workspace")).toBeInTheDocument();
   });
@@ -451,5 +470,64 @@ describe("access-control route capabilities", () => {
     render(<App />);
     expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
     expect(screen.queryByTestId("access-workspace")).not.toBeInTheDocument();
+  });
+});
+
+describe("capability-specific editor entry", () => {
+  it.each(["/connections/proxies/new", "/connections/proxies/node-1/edit"])(
+    "requires an admitted composite proxy operation, not a type-level hint: %s", async path => {
+      router.initialPath = path;
+      router.user = { id: "proxy-author", username: "proxy-author", email: "author@example.test", roles: [],
+        capabilities: [{ action: "CREATE", resourceType: "PROXY_NODE" }, { action: "UPDATE", resourceType: "PROXY_NODE" }],
+        uiCapabilities: [] };
+      render(<App />);
+      expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+      expect(screen.queryByTestId("entity-editor-page")).toBeNull();
+    },
+  );
+
+  it("opens a create-only query-source form without needing collection READ or issuing a preload", async () => {
+    router.initialPath = "/observability/sources/new";
+    router.user = { id: "source-author", username: "source-author", email: "author@example.test", roles: [],
+      capabilities: [{ action: "CREATE", resourceType: "MONITORING" }],
+      uiCapabilities: [{ action: "CREATE", resourceType: "MONITORING" }] };
+    querySourceReads.mockClear();
+    render(<App />);
+    expect(await screen.findByTestId("entity-editor-page")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create" })).toBeInTheDocument();
+    expect(querySourceReads).not.toHaveBeenCalled();
+  });
+
+  it.each(["/observability/sources/new", "/observability/sources/source-1/edit"])(
+    "denies a read-only direct editor before its record query mounts: %s",
+    async path => {
+      router.initialPath = path;
+      router.user = { id: "monitor", username: "monitor", email: "monitor@example.test", roles: [],
+        capabilities: [{ action: "READ", resourceType: "MONITORING" }],
+        uiCapabilities: [{ action: "READ", resourceType: "MONITORING" }] };
+      querySourceReads.mockClear();
+      render(<App />);
+      expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+      expect(querySourceReads).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("entity-editor-page")).toBeNull();
+    },
+  );
+
+  it("lands a job-template-only user on jobs instead of Connections", async () => {
+    router.initialPath = "/";
+    router.user = { id: "jobs", username: "jobs", email: "jobs@example.test", roles: [],
+      capabilities: [{ action: "READ", resourceType: "PLAYBOOK_JOB_TEMPLATE" }],
+      uiCapabilities: [{ action: "READ", resourceType: "PLAYBOOK_JOB_TEMPLATE" }] };
+    render(<App />);
+    expect(await screen.findByTestId("automation-workspace")).toBeInTheDocument();
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/playbooks/jobs");
+  });
+
+  it("denies a global audit page when the capability is only object-level availability", async () => {
+    router.initialPath = "/audit-logs";
+    router.user = { id: "audit", username: "audit", email: "audit@example.test", roles: ["admin"],
+      capabilities: [{ action: "VIEW_AUDIT", resourceType: "AUDIT_EVENT" }], uiCapabilities: [] };
+    render(<App />);
+    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
   });
 });

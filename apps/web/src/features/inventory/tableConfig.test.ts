@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { fieldsByTab, tabConfig } from "./components/inventory/inventoryTypes";
+import { fieldsByTab } from "./components/inventory/inventoryTypes";
+import { CATEGORIZED_ENTITIES } from "./components/inventory/inventoryCategories";
 import {
   CUSTOM_FIELD_CONTENT_TYPE_TOKEN_BY_ENTITY,
   customFieldContentTypeTokenFor,
@@ -13,7 +14,6 @@ import {
   inventoryTableConfigWithCustomFields,
 } from "./tableConfig";
 import type { InventoryFilterColumn } from "./tableConfig";
-import { buildInventoryTableParams } from "./api";
 import { inventoryEntityHasStatus, type InventoryEntityKey } from "@/shared/api/types";
 import { sanitizeDataTableColumnFilters } from "@/shared/ui-shared/tableState";
 import type {
@@ -90,6 +90,7 @@ function definition(
     search_weight: 0,
     filter_logic: "loose",
     object_types: ["ct-site"],
+    applicability: {},
     created_at: "2026-07-06T00:00:00Z",
     updated_at: "2026-07-06T00:00:00Z",
     ...overrides,
@@ -123,8 +124,8 @@ describe("inventoryTableConfigFor", () => {
   });
 
   it("declares sort coverage for the other inventory tabs", () => {
-    const missing = tabConfig
-      .map((tab) => tab.key)
+    const missing = CATEGORIZED_ENTITIES
+      .slice()
       // This endpoint accepts no sort or order parameters.
       .filter((entity) => entity !== "Module Bay Templates")
       .filter((entity) => inventoryTableConfigFor(entity).sortKeys.length === 0);
@@ -133,51 +134,51 @@ describe("inventoryTableConfigFor", () => {
   });
 
   it("keeps every filter column sortable or explicitly declared filter-only", () => {
-    const unsupportedFilters = tabConfig.flatMap((tab) => {
-      const config = inventoryTableConfigFor(tab.key);
+    const unsupportedFilters = CATEGORIZED_ENTITIES.flatMap((entity) => {
+      const config = inventoryTableConfigFor(entity);
       const sortKeys = new Set(config.sortKeys);
       return config.filterColumns
         .filter((column) => !sortKeys.has(column.colKey) && !config.unsortableKeys?.includes(column.colKey))
-        .map((column) => `${tab.key}.${column.colKey}`);
+        .map((column) => `${entity}.${column.colKey}`);
     });
 
     expect(unsupportedFilters).toEqual([]);
   });
 
   it("keeps every filter column bound to a rendered table column key", () => {
-    const detachedFilters = tabConfig.flatMap((tab) => {
-      const rendered = renderedColumnKeys(tab.key);
-      return inventoryTableConfigFor(tab.key).filterColumns
+    const detachedFilters = CATEGORIZED_ENTITIES.flatMap((entity) => {
+      const rendered = renderedColumnKeys(entity);
+      return inventoryTableConfigFor(entity).filterColumns
         .filter((column) => !rendered.has(column.colKey))
-        .map((column) => `${tab.key}.${column.colKey}`);
+        .map((column) => `${entity}.${column.colKey}`);
     });
 
     expect(detachedFilters).toEqual([]);
   });
 
   it("keeps filter query params unique per entity", () => {
-    const duplicateParams = tabConfig.flatMap((tab) => {
+    const duplicateParams = CATEGORIZED_ENTITIES.flatMap((entity) => {
       const seen = new Set<string>();
       const duplicates = new Set<string>();
-      for (const column of inventoryTableConfigFor(tab.key).filterColumns) {
+      for (const column of inventoryTableConfigFor(entity).filterColumns) {
         if (seen.has(column.param)) duplicates.add(column.param);
         else seen.add(column.param);
       }
-      return Array.from(duplicates).map((param) => `${tab.key}.${param}`);
+      return Array.from(duplicates).map((param) => `${entity}.${param}`);
     });
 
     expect(duplicateParams).toEqual([]);
   });
 
   it("keeps FK filter option sources inside the inventory entity catalog", () => {
-    const entities = new Set(tabConfig.map((tab) => tab.key));
-    const missingSources = tabConfig.flatMap((tab) =>
-      inventoryTableConfigFor(tab.key).filterColumns.flatMap((column) => {
+    const entities = new Set(CATEGORIZED_ENTITIES);
+    const missingSources = CATEGORIZED_ENTITIES.flatMap((entity) =>
+      inventoryTableConfigFor(entity).filterColumns.flatMap((column) => {
         if (column.type !== "fk") return [];
         const sources = Array.isArray(column.fkEntity) ? column.fkEntity : [column.fkEntity];
         return sources
           .filter((source) => !entities.has(source))
-          .map((source) => `${tab.key}.${column.colKey} -> ${source}`);
+          .map((source) => `${entity}.${column.colKey} -> ${source}`);
       }),
     );
 
@@ -185,29 +186,28 @@ describe("inventoryTableConfigFor", () => {
   });
 
   it("keeps enum filter options explicit and non-empty", () => {
-    const invalidEnums = tabConfig.flatMap((tab) =>
-      inventoryTableConfigFor(tab.key).filterColumns
+    const invalidEnums = CATEGORIZED_ENTITIES.flatMap((entity) =>
+      inventoryTableConfigFor(entity).filterColumns
         .filter((column) => column.type === "enum")
         .filter((column) => column.enumValues.length === 0)
-        .map((column) => `${tab.key}.${column.colKey}`),
+        .map((column) => `${entity}.${column.colKey}`),
     );
 
     expect(invalidEnums).toEqual([]);
   });
 
   it("keeps filter query params distinct from rendered column keys unless intentionally equal", () => {
-    const missingParams = tabConfig.flatMap((tab) =>
-      inventoryTableConfigFor(tab.key).filterColumns
+    const missingParams = CATEGORIZED_ENTITIES.flatMap((entity) =>
+      inventoryTableConfigFor(entity).filterColumns
         .filter((column) => column.param.trim().length === 0)
-        .map((column) => `${tab.key}.${column.colKey}`),
+        .map((column) => `${entity}.${column.colKey}`),
     );
 
     expect(missingParams).toEqual([]);
   });
 
   it("does not render identity fields again as data columns", () => {
-    const collisions = tabConfig.flatMap((tab) => {
-      const entity = tab.key;
+    const collisions = CATEGORIZED_ENTITIES.flatMap((entity) => {
       const identityKey = inventoryNameColumnKey(entity);
       const fields = fieldsByTab[entity] ?? [];
 
@@ -279,17 +279,19 @@ describe("inventoryTableConfigFor", () => {
       "status",
       "region",
       "site_group",
+      "site_type",
       "tenant",
       "facility",
       "time_zone",
       "latitude",
       "longitude",
     ]);
-    expect(config.columnKeyOverrides).toEqual({ siteGroupName: "site_group", timeZone: "time_zone" });
+    expect(config.columnKeyOverrides).toEqual({ siteGroupName: "site_group", siteTypeName: "site_type", timeZone: "time_zone" });
     const byKey = byColKey(config.filterColumns);
     expect(byKey.status).toMatchObject({ param: "status", type: "enum" });
     expect(byKey.region).toMatchObject({ param: "region_id", type: "fk", fkEntity: "Regions" });
     expect(byKey.site_group).toMatchObject({ param: "site_group_id", type: "fk", fkEntity: "Site Groups" });
+    expect(byKey.site_type).toMatchObject({ param: "site_type_id", type: "fk", fkEntity: "Site Types" });
     expect(byKey.tenant).toMatchObject({ param: "tenant_id", type: "fk", fkEntity: "Tenants" });
   });
 
@@ -359,7 +361,7 @@ describe("inventoryTableConfigFor", () => {
     expect(dynamic.cf_enabled).toMatchObject({ param: "cf_enabled", type: "enum" });
     expect(dynamic.cf_priority).toMatchObject({ param: "cf_priority", type: "enum" });
     expect(dynamic.cf_owner).toMatchObject({ param: "cf_owner", type: "fk", fkEntity: "Devices" });
-    expect(dynamic.cf_token).toMatchObject({ param: "cf_token__present", type: "enum" });
+    expect(dynamic.cf_token).toBeUndefined();
     expect(dynamic.cf_payload).toBeUndefined();
     expect(dynamic.cf_disabled_flag).toBeUndefined();
     expect(dynamic.cf_title).toBeUndefined();
@@ -393,10 +395,10 @@ describe("inventoryTableConfigFor", () => {
         },
         allowedKeys,
       ),
-    ).toEqual({ cf_token: ["true"] });
+    ).toEqual({});
   });
 
-  it("serializes secret filters as presence-only query params", () => {
+  it("does not offer secret presence filters", () => {
     const config = inventoryTableConfigWithCustomFields(
       inventoryTableConfigFor("Sites"),
       "Sites",
@@ -406,23 +408,7 @@ describe("inventoryTableConfigFor", () => {
     );
     const tokenFilter = byColKey(config.filterColumns).cf_token;
 
-    expect(tokenFilter).toMatchObject({ param: "cf_token__present" });
-    expect(tokenFilter?.type).toBe("enum");
-    if (!tokenFilter || tokenFilter.type !== "enum") {
-      throw new Error("expected secret custom-field filter to be an enum");
-    }
-    expect(tokenFilter.enumValues.map((value) => value.value)).toEqual(["true", "false"]);
-    expect(
-      buildInventoryTableParams({
-        limit: 25,
-        offset: 0,
-        filters: { [tokenFilter.param]: ["true"] },
-      }),
-    ).toEqual({
-      limit: 25,
-      offset: 0,
-      cf_token__present: "true",
-    });
+    expect(tokenFilter).toBeUndefined();
   });
 
   it("matches the device_type_sort_column allowlist (name column renders model)", () => {

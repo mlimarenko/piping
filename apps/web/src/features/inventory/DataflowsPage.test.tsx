@@ -9,6 +9,7 @@ import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import DataflowsPage from "./DataflowsPage";
 import en from "@/shared/i18n/locales/en";
 import { parseDataflowPorts } from "./dataflowPorts";
+import { dataflowEndpointKey } from "./dataflowEndpoints";
 import type { Dataflow, DataflowEndpointResolution } from "./dataflows-api";
 
 const TAG_CORE = "tag-core";
@@ -58,17 +59,18 @@ const policy = {
 function NavigationProbe() {
   const location = useLocation();
   const navigate = useNavigate();
-  return <><span data-testid="current-url">{location.pathname}{location.search}{location.hash}</span><button data-testid="browser-back" onClick={() => navigate(-1)}>Browser back</button><button data-testid="browser-forward" onClick={() => navigate(1)}>Browser forward</button></>;
+  return <><span data-testid="current-url">{location.pathname}{location.search}{location.hash}</span><button data-testid="browser-back" onClick={() => navigate(-1)}>Browser back</button><button data-testid="browser-forward" onClick={() => navigate(1)}>Browser forward</button><button data-testid="policy-link" onClick={() => void navigate("/inventory/dataflows?policy=1")}>Policy link</button><button data-testid="other-query" onClick={() => void navigate(`${location.pathname}?policy=1&q=other`)}>Other query</button><button data-testid="no-policy" onClick={() => void navigate("/inventory/dataflows")}>No policy</button></>;
 }
 
-function mount(path = "/inventory/dataflows", readOnly = false) {
+function mount(path = "/inventory/dataflows?view=list", readOnly = false, options: { cachedFlows?: Dataflow[]; previous?: string } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const content = <MemoryRouter initialEntries={[path]}><Routes>
+  if (options.cachedFlows) client.setQueryData(["inventory", "dataflows", "list"], options.cachedFlows);
+  const content = <MemoryRouter initialEntries={options.previous ? [options.previous, path] : [path]}><Routes>
     <Route path="/inventory/dataflows" element={<DataflowsPage />} />
     <Route path="/inventory/dataflows/new" element={<div>New dataflow editor</div>} />
     <Route path="/inventory/dataflows/:id/edit" element={<div>Edit dataflow editor</div>} />
   </Routes><NavigationProbe /></MemoryRouter>;
-  const view = render(<QueryClientProvider client={client}>{readOnly ? <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider> : <AllPermissions>{content}</AllPermissions>}</QueryClientProvider>);
+  const view = render(<QueryClientProvider client={client}>{readOnly ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test:read", isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider> : <AllPermissions>{content}</AllPermissions>}</QueryClientProvider>);
   return { ...view, client };
 }
 
@@ -118,7 +120,123 @@ beforeEach(() => {
   } satisfies DataflowEndpointResolution));
 });
 
+describe("dataflow topology URL context", () => {
+  const endpointValue = (object_id: string, label: string) => ({ object_type: "dcim.device" as const, object_id, label, address_mode: "default" as const, ipaddresses: [] });
+  const hub = endpointValue("hub", "Hub");
+  const hubKey = encodeURIComponent(dataflowEndpointKey(hub));
+  const spokes = (count: number): Dataflow[] => Array.from({ length: count }, (_, index) => ({
+    ...flow, id: `hub-${index}`, name: `Hub flow ${index}`,
+    sources: [hub], destinations: [endpointValue(`peer-${index}`, `Peer ${index}`)],
+  }));
+
+  it("restores the focused topology endpoint from the URL", async () => {
+    api.listDataflows.mockResolvedValue(spokes(2));
+    mount(`/inventory/dataflows?view=topology&focus=${hubKey}`);
+    const centre = await screen.findByRole("button", { name: "Highlight connections for Hub" });
+    expect(centre).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${hubKey}`);
+  });
+
+  it("restores a valid endpoint with a full address selection", async () => {
+    const selector = {
+      ...hub,
+      address_mode: "selected" as const,
+      ipaddresses: Array.from({ length: 32 }, (_, index) => `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`),
+    };
+    api.listDataflows.mockResolvedValue([{ ...flow, sources: [selector] }]);
+    const key = encodeURIComponent(dataflowEndpointKey(selector));
+    mount(`/inventory/dataflows?view=topology&focus=${key}`);
+    expect(await screen.findByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${key}`);
+  });
+
+  it("drops a deleted or forbidden focus only after the authorized result resolves", async () => {
+    api.listDataflows.mockResolvedValue(spokes(2));
+    mount("/inventory/dataflows?view=topology&focus=deleted-endpoint");
+    await screen.findByRole("region", { name: en.dataflows.topologyTitle });
+    await waitFor(() => expect(screen.getByTestId("current-url")).not.toHaveTextContent("focus="));
+    expect(screen.getByText(en.dataflows.focusUnavailable)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("keeps an unavailable focus in the URL while the result has not resolved", async () => {
+    api.listDataflows.mockRejectedValue(new Error("offline"));
+    mount("/inventory/dataflows?view=topology&focus=deleted-endpoint");
+    await screen.findByText(en.dataflows.loadFailed);
+    expect(screen.getByTestId("current-url")).toHaveTextContent("focus=deleted-endpoint");
+    expect(screen.queryByText(en.dataflows.focusUnavailable)).not.toBeInTheDocument();
+  });
+
+  it("does not discard a linked centre missing only from the cached result during refresh", async () => {
+    let resolve!: (value: Dataflow[]) => void;
+    api.listDataflows.mockImplementationOnce(() => new Promise<Dataflow[]>(done => { resolve = done; }));
+    mount(`/inventory/dataflows?view=topology&focus=${hubKey}`, false, { cachedFlows: [flow] });
+    await screen.findByRole("region", { name: en.dataflows.topologyTitle });
+    expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${hubKey}`);
+    expect(screen.queryByText(en.dataflows.focusUnavailable)).not.toBeInTheDocument();
+
+    act(() => resolve(spokes(2)));
+    expect(await screen.findByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${hubKey}`);
+  });
+
+  it("clears the unavailable notice when Back restores a valid centre", async () => {
+    api.listDataflows.mockResolvedValue(spokes(2));
+    mount("/inventory/dataflows?view=topology&focus=deleted-endpoint", false, {
+      previous: `/inventory/dataflows?view=topology&focus=${hubKey}`,
+    });
+    expect(await screen.findByText(en.dataflows.focusUnavailable)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("browser-back"));
+    await waitFor(() => expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${hubKey}`));
+    expect(screen.getByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(en.dataflows.focusUnavailable)).not.toBeInTheDocument();
+  });
+
+  it("removes an unavailable focus without inventing a centre for an empty result", async () => {
+    api.listDataflows.mockResolvedValue([]);
+    mount("/inventory/dataflows?view=topology&focus=deleted-endpoint&page=2");
+    expect(await screen.findByText(en.dataflows.empty)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("current-url")).not.toHaveTextContent(/focus=|page=/));
+    expect(screen.queryByRole("button", { name: /^Highlight connections for / })).not.toBeInTheDocument();
+  });
+
+  it("keeps the neighbour page in the URL and restores it after Back", async () => {
+    api.listDataflows.mockResolvedValue(spokes(8));
+    mount(`/inventory/dataflows?view=topology&focus=${hubKey}`);
+    await screen.findByRole("button", { name: "Highlight connections for Hub" });
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: en.dataflows.nextNeighbors }));
+    await waitFor(() => expect(screen.getByTestId("current-url")).toHaveTextContent("page=2"));
+    expect(screen.getByText("2 / 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("browser-back"));
+    await waitFor(() => expect(screen.getByTestId("current-url")).not.toHaveTextContent("page="));
+    expect(screen.getByText("1 / 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("writes a selected centre into the URL and Back restores the previous centre", async () => {
+    api.listDataflows.mockResolvedValue(spokes(4));
+    mount("/inventory/dataflows?view=topology");
+    await screen.findByRole("button", { name: "Highlight connections for Hub" });
+    fireEvent.click(screen.getByRole("button", { name: "Highlight connections for Peer 0" }));
+    await waitFor(() => expect(screen.getByTestId("current-url")).toHaveTextContent("focus="));
+    expect(screen.getByRole("button", { name: "Highlight connections for Peer 0" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Highlight connections for Peer 0" }));
+    fireEvent.click(screen.getByTestId("browser-back"));
+    await waitFor(() => expect(screen.getByTestId("current-url")).not.toHaveTextContent("focus="));
+    expect(screen.getByRole("button", { name: "Highlight connections for Hub" })).toHaveAttribute("aria-pressed", "true");
+  });
+});
+
 describe("dataflow catalog list", () => {
+  it("starts with the diagram and offers only the diagram and table views", async () => {
+    mount("/inventory/dataflows");
+    expect(await screen.findByRole("region", { name: en.dataflows.topologyTitle })).toBeVisible();
+    const views = screen.getByRole("navigation", { name: en.dataflows.viewLabel });
+    expect(within(views).getAllByRole("link").map(link => link.textContent)).toEqual([en.dataflows.topologyView, en.dataflows.listView]);
+    expect(within(views).getByRole("link", { name: en.dataflows.topologyView })).toHaveAttribute("aria-current", "page");
+  });
+
   it("opens the compact filter disclosure and keeps active filters in the URL", async () => {
     mount();
     await screen.findByRole("table");
@@ -155,10 +273,11 @@ describe("dataflow catalog list", () => {
     await screen.findByRole("table");
     expect(screen.getByText("Web host +2")).toBeInTheDocument();
     expect(screen.getByText("Database host")).toBeInTheDocument();
-    expect(screen.getByTitle("Blocked by group: Paused legacy")).toBeInTheDocument();
     const table = screen.getByRole("table");
     expect(within(table).queryByText("Active")).not.toBeInTheDocument();
     expect(within(table).getByText("Disabled")).toBeInTheDocument();
+    fireEvent.focus(within(table).getByText("Disabled"));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Blocked by group: Paused legacy");
   });
 
   it("filters client-side by application, group, transport, effective status and effective tag while preserving the URL", async () => {
@@ -169,6 +288,7 @@ describe("dataflow catalog list", () => {
     expect(screen.getByText("Database replication")).toBeInTheDocument();
     expect(screen.getByText("Fleet access")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: en.dataflows.filters }));
     fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.applicationFilter }), { target: { value: "app-data" } });
     await waitFor(() => expect(screen.getByText("Database replication")).toBeInTheDocument());
     expect(screen.queryByText("Web to database")).not.toBeInTheDocument();
@@ -208,14 +328,14 @@ describe("dataflow catalog list", () => {
     const deviceFlow: Dataflow = { ...flow, id: "tag-device", name: "Device tag flow", sources: [tagged("dcim.device")] };
     const vmFlow: Dataflow = { ...flow, id: "tag-vm", name: "VM tag flow", sources: [tagged("virtualization.virtualmachine")] };
     api.listDataflows.mockResolvedValue([deviceFlow, vmFlow]);
-    const first = mount("/inventory/dataflows?endpointType=extras.tag&endpointId=tag-shared&endpointTagObjectType=dcim.device");
+    const first = mount("/inventory/dataflows?view=list&endpointType=extras.tag&endpointId=tag-shared&endpointTagObjectType=dcim.device");
     await screen.findByText("Device tag flow");
     expect(screen.queryByText("VM tag flow")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("endpointTagObjectType=dcim.device");
     fireEvent.click(screen.getByRole("button", { name: en.dataflows.clearEndpointFilter }));
     await screen.findByText("VM tag flow");
     first.unmount();
-    mount("/inventory/dataflows?endpointType=extras.tag&endpointId=tag-shared");
+    mount("/inventory/dataflows?view=list&endpointType=extras.tag&endpointId=tag-shared");
     expect(await screen.findByText("Device tag flow")).toBeInTheDocument();
     expect(screen.getByText("VM tag flow")).toBeInTheDocument();
   });
@@ -231,14 +351,14 @@ describe("dataflow catalog list", () => {
       { ...flow, id: "child-flow", name: "Edge child flow", group_id: "group-edge" },
       { ...flow, id: "other-flow", name: "Other flow", group_id: "group-other" },
     ]);
-    mount("/inventory/dataflows?group=group-prod");
+    mount("/inventory/dataflows?view=list&group=group-prod");
     await screen.findByText("Web to database");
     expect(screen.getByText("Edge child flow")).toBeInTheDocument();
     expect(screen.queryByText("Other flow")).not.toBeInTheDocument();
   });
 
   it("reports unknown filter values without rewriting the URL", async () => {
-    mount("/inventory/dataflows?application=missing&transport=typo");
+    mount("/inventory/dataflows?view=list&application=missing&transport=typo");
     expect(await screen.findByText(en.dataflows.invalidFilter)).toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("application=missing&transport=typo");
     fireEvent.click(screen.getAllByRole("button", { name: en.dataflows.resetViewFilters })[0]!);
@@ -256,7 +376,7 @@ describe("dataflow catalog list", () => {
     fireEvent.change(screen.getByRole("textbox", { name: en.dataflows.search }), { target: { value: "" } });
     await waitFor(() => expect(screen.getByText("Web to database")).toBeInTheDocument());
     first.unmount();
-    mount("/inventory/dataflows?endpointType=dcim.device&endpointId=host-1");
+    mount("/inventory/dataflows?view=list&endpointType=dcim.device&endpointId=host-1");
     await waitFor(() => expect(screen.getByText("Web to database")).toBeInTheDocument());
     expect(screen.queryByText("Database replication")).not.toBeInTheDocument();
   });
@@ -273,7 +393,7 @@ describe("dataflow catalog bulk and row actions", () => {
     await waitFor(() => expect(api.bulkDataflows).toHaveBeenCalledWith(expect.objectContaining({
       action: "set_status", status: "active", ids: expect.arrayContaining(["flow-1", "flow-2"]),
     })));
-    expect(await screen.findByRole("status")).toHaveTextContent("Updated flows: 2.");
+    expect(await screen.findByText("Updated flows: 2.")).toHaveAttribute("role", "status");
     await waitFor(() => expect(screen.queryByRole("region", { name: "2 selected" })).not.toBeInTheDocument());
     await waitFor(() => expect(api.listDataflows).toHaveBeenCalledTimes(2));
   });
@@ -336,7 +456,7 @@ describe("dataflow catalog bulk and row actions", () => {
   });
 
   it("hides selection and mutating actions for a read-only user", async () => {
-    mount("/inventory/dataflows", true);
+    mount("/inventory/dataflows?view=list", true);
     await screen.findByRole("table");
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
     expect(screen.queryByRole("link", { name: en.dataflows.newTitle })).not.toBeInTheDocument();
@@ -345,12 +465,52 @@ describe("dataflow catalog bulk and row actions", () => {
 });
 
 describe("dataflow detail, focus and history", () => {
+  it("switches between flows without closing details and returns focus on Escape", async () => {
+    api.listDataflows.mockResolvedValue([flow, second]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect Web to database" }));
+    expect(await screen.findByRole("complementary", { name: flow.name })).toBeVisible();
+    const next = screen.getByRole("button", { name: "Inspect Database replication" });
+    fireEvent.click(next);
+    const details = await screen.findByRole("complementary", { name: second.name });
+    expect(screen.queryByRole("complementary", { name: flow.name })).not.toBeInTheDocument();
+    expect(screen.getByRole("table")).toBeVisible();
+    fireEvent.keyDown(within(details).getByRole("button", { name: "Close" }), { key: "Escape" });
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(next).toHaveFocus();
+  });
+
+  it("searches ports while keeping a selected flow readable", async () => {
+    api.listDataflows.mockResolvedValue([flow, { ...second, destination_ports: [5432] }]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect Web to database" }));
+    fireEvent.change(screen.getByRole("textbox", { name: en.dataflows.search }), { target: { value: "5432" } });
+    const table = screen.getByRole("table");
+    expect(within(table).getByText(second.name)).toBeInTheDocument();
+    expect(within(table).queryByText(flow.name)).not.toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: flow.name })).toBeVisible();
+    expect(screen.getByText(en.inspector.outsideFilter)).toBeVisible();
+  });
+
+  it("resolves endpoint members only when expanded and reports resolver failures", async () => {
+    api.resolveDataflowEndpoint.mockRejectedValue(new Error("resolution failed"));
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Inspect Web to database" }));
+    const details = screen.getByRole("complementary", { name: flow.name });
+    expect(api.resolveDataflowEndpoint).not.toHaveBeenCalled();
+    const summary = within(details).getByLabelText("Addresses and members of Web host");
+    fireEvent.click(summary);
+    expect(await within(details).findByText(en.dataflows.resolutionFailed)).toBeVisible();
+    expect(api.resolveDataflowEndpoint).toHaveBeenCalledOnce();
+    expect(within(details).getByRole("button", { name: en.retry })).toBeEnabled();
+  });
+
   it("shows readable endpoints, application, group, effective status, blocking group and tag labels without raw identity rows", async () => {
     api.listDataflows.mockResolvedValue([multi]);
     mount();
     await screen.findByRole("table");
     fireEvent.click(screen.getByRole("button", { name: "Inspect Fleet access" }));
-    const dialog = await screen.findByRole("dialog", { name: "Fleet access" });
+    const dialog = await screen.findByRole("complementary", { name: "Fleet access" });
     expect(within(dialog).getByText("Web platform")).toBeInTheDocument();
     expect(within(dialog).getByText("Production")).toBeInTheDocument();
     expect(within(dialog).getByText(en.dataflows.blockedByGroup.replace("{{name}}", "Paused legacy"))).toBeInTheDocument();
@@ -365,32 +525,34 @@ describe("dataflow detail, focus and history", () => {
     for (const name of ["Worker host", "Application host"]) expect(within(dialog).getByRole("heading", { name })).toBeInTheDocument();
   });
 
-  it("opens and closes with focus restoration and restores the dialog through browser back", async () => {
+  it("opens inline without blocking the list, restores focus and follows browser history", async () => {
     mount();
     const opener = await screen.findByRole("button", { name: "Inspect Web to database" });
     fireEvent.click(opener);
-    expect(await screen.findByRole("dialog", { name: flow.name })).toBeInTheDocument();
+    expect(await screen.findByRole("complementary", { name: flow.name })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("table")).toBeVisible();
     expect(screen.getByTestId("current-url")).toHaveTextContent("flow=flow-1");
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: flow.name })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: flow.name })).not.toBeInTheDocument());
     await waitFor(() => expect(opener).toHaveFocus());
     fireEvent.click(screen.getByTestId("browser-back"));
-    expect(await screen.findByRole("dialog", { name: flow.name })).toBeInTheDocument();
+    expect(await screen.findByRole("complementary", { name: flow.name })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("browser-back"));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: flow.name })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: flow.name })).not.toBeInTheDocument());
   });
 
   it("switches views with links and preserves query, hash and browser history", async () => {
-    mount("/inventory/dataflows?q=Web&status=active&endpointType=dcim.device&endpointId=host-1&other=keep#context");
+    mount("/inventory/dataflows?q=Web&status=active&endpointType=dcim.device&endpointId=host-1&other=keep&view=list#context");
     await screen.findByRole("table");
     const topology = screen.getByRole("link", { name: en.dataflows.topologyView });
     expect(topology).toHaveAttribute("href", expect.stringContaining("other=keep&view=topology#context"));
     fireEvent.click(topology);
     expect(topology).toHaveAttribute("aria-current", "page");
-    expect(await screen.findByRole("region", { name: "Scrollable connection topology" })).toBeInTheDocument();
+    expect(await screen.findByRole("region", { name: en.dataflows.explorerCanvas })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
     expect(await screen.findByRole("table")).toBeInTheDocument();
-    expect(screen.getByTestId("current-url")).toHaveTextContent("other=keep#context");
+    expect(screen.getByTestId("current-url")).toHaveTextContent("other=keep&view=list#context");
     fireEvent.click(screen.getByRole("button", { name: "Browser forward" }));
     expect(await screen.findByRole("link", { name: en.dataflows.topologyView })).toHaveAttribute("aria-current", "page");
   });
@@ -404,6 +566,35 @@ describe("dataflow detail, focus and history", () => {
 });
 
 describe("dataflow policy panel", () => {
+  it("opens deep links, dismisses them, and reopens on a new policy navigation", async () => {
+    mount("/inventory/dataflows?policy=1");
+    expect(await screen.findByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("other-query"));
+    expect(screen.getByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Host firewall policy" })).not.toBeInTheDocument());
+    expect(screen.getByTestId("current-url")).toHaveTextContent("/inventory/dataflows?q=other");
+    fireEvent.click(screen.getByTestId("policy-link"));
+    expect(await screen.findByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("no-policy"));
+    expect(screen.getByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Host firewall policy" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("browser-back"));
+    expect(await screen.findByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+  });
+
+  it("keeps manual opening and dismissal independent of unrelated navigation", async () => {
+    mount();
+    await openPolicy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Host firewall policy" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("no-policy"));
+    expect(screen.queryByRole("dialog", { name: "Host firewall policy" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("policy-link"));
+    expect(await screen.findByRole("dialog", { name: "Host firewall policy" })).toBeInTheDocument();
+  });
+
   it("restricts host policy types to Device and VM", async () => {
     mount();
     await openPolicy();
@@ -504,6 +695,7 @@ describe("dataflow utilities", () => {
     try {
       expect(await screen.findByRole("heading", { name: "Потоки данных" })).toBeInTheDocument();
       expect(screen.getByRole("navigation", { name: "Каталог потоков" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Фильтры" }));
       expect(screen.getByRole("combobox", { name: "Действующий статус" })).toBeInTheDocument();
     } finally {
       view.unmount();

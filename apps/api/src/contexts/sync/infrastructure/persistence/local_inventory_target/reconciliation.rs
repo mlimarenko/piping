@@ -1,15 +1,18 @@
 //! Source-owned absence reconciliation for one completed local pull (PIP-606).
 //!
-//! One pull is one observation. For every active claim this provider minted, the
-//! complete included-source selection is the evidence:
+//! One pull is one observation. For every active claim this provider minted:
 //!
 //! * the unit is still selected by the source record → a pending absence is
 //!   cleared;
-//! * the unit's source record is absent, or the record is present and no longer
-//!   selects the relation member → the durable two-observation counter in
-//!   `sync_inventory_absence` is advanced;
-//! * the field, the entity or the record scope was not observed at all → nothing
-//!   is recorded, because an unobserved unit is not an absent unit.
+//! * the source record is missing from a completed collection → neither the
+//!   record nor any of its units was observed. A completed traversal cannot
+//!   distinguish deletion from reduced visibility, so prior counters for
+//!   those units are cleared;
+//! * both inputs of a cable attachment were observed and no longer select it →
+//!   the durable two-observation counter is advanced;
+//! * a member missing from a selector, tag or junction list is unobserved.
+//!   Even an empty list does not establish that the provider showed every member;
+//! * an unobserved field or entity breaks the sequence and clears its counter.
 //!
 //! Only a confirmed absence of the *same* configured source generation may be
 //! considered for removal, and only under [`AbsencePolicy::DeleteSourceOwned`].
@@ -35,10 +38,10 @@ use uuid::Uuid;
 
 use super::interface_graph;
 use super::ownership;
-use super::{ColumnValue, InventoryEntity, PlannedRow};
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::inventory::domain::dcim::interface::InterfaceCableEnd;
-use crate::contexts::inventory::infrastructure::persistence::repositories::native_removal::{
+use super::{ColumnValue, FieldKind, InventoryEntity, InventoryField, PlannedRow, PreparedRow};
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::inventory::domain::dcim::interface::InterfaceCableEnd;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native_removal::{
     ApprovedNativeUnit, CableEndToken, DerivedStateRepair, NativeBlocker, NativeRelationKind,
     NativeRelationRemoval, execute_native_removal, plan_derived_state_repair, plan_native_removal,
 };
@@ -51,12 +54,24 @@ use crate::contexts::sync::domain::{
 use crate::contexts::sync::infrastructure::persistence::repositories::{
     OwnershipRepository, SqlxOwnershipRepository,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// How many confirmed absences one job may act on. A larger backlog is refused
 /// rather than silently truncated: every confirmed unit must be removed or the
 /// complete pull must refuse.
 const CONFIRMED_BATCH: i64 = 10_000;
+const CABLE_INPUT_COLUMNS: [&str; 2] = ["cable_id", "cable_end"];
+
+pub(super) fn uses_source_inputs(field: InventoryField) -> bool {
+    matches!(
+        field.kind(),
+        FieldKind::Tags
+            | FieldKind::Junction { .. }
+            | FieldKind::ContentTypeJunction { .. }
+            | FieldKind::SelectorRows { .. }
+    ) || field.entity() == InventoryEntity::Interface
+        && CABLE_INPUT_COLUMNS.contains(&field.column())
+}
 
 /// The immutable context of one reconciliation pass.
 pub(super) struct Pass<'a> {
@@ -68,7 +83,14 @@ pub(super) struct Pass<'a> {
     pub completed_entities: &'a [SourceEntity],
     /// The source's own selection, before locally retained members are merged in.
     pub source_selected: &'a [PlannedRow],
+    /// The matching prepared rows retain observations the resolved values cannot prove.
+    pub source_rows: &'a [PreparedRow],
     pub authorisation: &'a dyn InventoryCommitAuthorisation,
+}
+
+struct ObservedRow<'a> {
+    plan: &'a PlannedRow,
+    fields: &'a [InventoryField],
 }
 
 /// A refused pass: nothing this pass changed may become durable.
@@ -109,8 +131,19 @@ enum Presence {
     Present,
     /// The source record was observed and does not select the unit.
     Absent,
-    /// The field, the entity or the record shape was not observed.
+    /// The collection was read, but did not return the source record.
+    RecordNotObserved,
+    /// The observation does not establish whether the unit is present.
     Unobserved,
+}
+
+fn observed_member(included: bool) -> Presence {
+    // The provider does not attest that a returned member array is complete.
+    if included {
+        Presence::Present
+    } else {
+        Presence::Unobserved
+    }
 }
 
 /// Whether the claimed native unit still exists and still matches its proof.
@@ -125,12 +158,34 @@ enum Verified {
     Modified,
 }
 
+/// Permission inputs survive physical deletion only inside this transaction.
+pub(super) struct RemovalAuthority {
+    action: Action,
+    id: Uuid,
+    attributes: Value,
+}
+
+pub(super) async fn recheck_authority(
+    authorisation: &dyn InventoryCommitAuthorisation,
+    checks: &[RemovalAuthority],
+) -> Result<(), AppError> {
+    authorisation
+        .ensure_operation_access(InventoryCommitOperation::Delete)
+        .await?;
+    for check in checks {
+        authorisation
+            .ensure_mutation_access(check.action.clone(), check.id, check.attributes.clone())
+            .await?;
+    }
+    Ok(())
+}
+
 /// Advance the durable counters and, for a destructive policy, execute every
 /// confirmed removal inside the caller's transaction.
 pub(super) async fn reconcile(
     transaction: &mut Transaction<'_, Postgres>,
     pass: &Pass<'_>,
-) -> Result<ReconciliationReport, Refusal> {
+) -> Result<(ReconciliationReport, Vec<RemovalAuthority>), Refusal> {
     let repository = SqlxOwnershipRepository;
     let mut report = ReconciliationReport {
         policy: pass.policy.as_str().to_string(),
@@ -142,11 +197,37 @@ pub(super) async fn reconcile(
         .await
         .map_err(|error| Refusal::internal(&report, error))?;
 
-    let selected: HashMap<(&str, &str), &PlannedRow> = pass
+    // A capability may disappear and later return to the same generation. Do
+    // not let an observation from before that intervening generation count.
+    sqlx::query(
+        "DELETE FROM sync_inventory_absence WHERE provider_id = $1 AND source_generation <> $2",
+    )
+    .bind(pass.provider_id)
+    .bind(pass.generation.as_str())
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| Refusal::internal(&report, error.into()))?;
+
+    let mut selected: HashMap<(&str, &str), ObservedRow<'_>> = pass
         .source_selected
         .iter()
-        .map(|row| ((row.source_entity.as_str(), row.external_id.as_str()), row))
+        .map(|row| {
+            (
+                (row.source_entity.as_str(), row.external_id.as_str()),
+                ObservedRow {
+                    plan: row,
+                    fields: &[],
+                },
+            )
+        })
         .collect();
+    for row in pass.source_rows {
+        if let Some(observed) =
+            selected.get_mut(&(row.source_entity.as_str(), row.external_id.as_str()))
+        {
+            observed.fields = &row.observed_removal_fields;
+        }
+    }
     let completed: BTreeSet<&str> = pass
         .completed_entities
         .iter()
@@ -164,16 +245,23 @@ pub(super) async fn reconcile(
         let presence = classify(transaction, claim, &selected, &completed)
             .await
             .map_err(|error| Refusal::internal(&report, error))?;
+        // An earlier exclusion cannot confirm the next one across a completed
+        // pull that did not observe this unit's field, even on a visible record.
+        if !matches!(presence, Presence::Absent)
+            && repository
+                .clear_absent(transaction, pass.provider_id, &claim.unit)
+                .await
+                .map_err(|error| Refusal::internal(&report, error))?
+        {
+            report.cleared += 1;
+        }
         match presence {
             Presence::Present => {
-                let cleared = repository
-                    .clear_absent(transaction, pass.provider_id, &claim.unit)
-                    .await
-                    .map_err(|error| Refusal::internal(&report, error))?;
-                if cleared {
-                    report.cleared += 1;
-                }
                 increment(&mut report, "present");
+            }
+            Presence::RecordNotObserved => {
+                report.retained += 1;
+                increment(&mut report, "source_record_not_observed");
             }
             Presence::Unobserved => {
                 report.retained += 1;
@@ -216,7 +304,7 @@ pub(super) async fn reconcile(
         if report.confirmed > 0 {
             increment(&mut report, "retained_by_policy");
         }
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
 
     // The destructive operation is checked as an operation, independently of how
@@ -257,8 +345,7 @@ pub(super) async fn reconcile(
             continue;
         };
         if !absent_this_pass.contains(&key) {
-            // Confirmed by an earlier job, but this completed selection did not
-            // observe the unit as absent: keep the proof, remove nothing.
+            // A stored count alone cannot authorize a removal in this pass.
             report.retained += 1;
             increment(&mut report, "not_absent_this_pass");
             continue;
@@ -267,11 +354,11 @@ pub(super) async fn reconcile(
     }
 
     if candidates.is_empty() {
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
 
-    execute_removals(transaction, pass, &mut report, &candidates).await?;
-    Ok(report)
+    let authority = execute_removals(transaction, pass, &mut report, &candidates).await?;
+    Ok((report, authority))
 }
 
 /// One confirmed absence this pass may act on.
@@ -292,23 +379,48 @@ async fn ensure_delete_operation(
 
 /// Classify one claim against the completed source selection.
 async fn classify(
-    _tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     claim: &UnitOwnership,
-    selected: &HashMap<(&str, &str), &PlannedRow>,
+    selected: &HashMap<(&str, &str), ObservedRow<'_>>,
     completed: &BTreeSet<&str>,
 ) -> Result<Presence, AppError> {
     if !completed.contains(claim.source_entity.as_str()) {
         return Ok(Presence::Unobserved);
     }
-    let Some(row) = selected.get(&(claim.source_entity.as_str(), claim.external_id.as_str()))
+    let Some(ObservedRow { plan: row, fields }) =
+        selected.get(&(claim.source_entity.as_str(), claim.external_id.as_str()))
     else {
-        return Ok(Presence::Absent);
+        return Ok(Presence::RecordNotObserved);
     };
     let member = claim
         .unit
         .member()
         .ok_or_else(|| AppError::Internal("inventory_reconciliation:member".into()));
     match claim.unit.kind() {
+        NativeUnitKind::SelectorRow => {
+            let stored = piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::dataflow_repository::selectors::load_id(&mut **tx, claim.unit.id()).await?;
+            let Some(stored) = stored else {
+                return Ok(Presence::Unobserved);
+            };
+            if stored.owner_id != row.local_id
+                || !fields.iter().any(|field| {
+                    matches!(
+                        field.kind(),
+                        FieldKind::SelectorRows { side, .. } if side == stored.side
+                    )
+                })
+            {
+                return Ok(Presence::Unobserved);
+            }
+            let Some(field) = row
+                .selectors
+                .iter()
+                .find(|field| field.side() == stored.side)
+            else {
+                return Ok(Presence::Unobserved);
+            };
+            Ok(observed_member(field.contains(&stored)))
+        }
         NativeUnitKind::Record => {
             if row.local_id != claim.unit.id() {
                 // The binding that produced this claim no longer names the same
@@ -318,17 +430,19 @@ async fn classify(
             Ok(Presence::Present)
         }
         NativeUnitKind::TagMembership => {
+            if !fields
+                .iter()
+                .any(|field| matches!(field.kind(), FieldKind::Tags))
+            {
+                return Ok(Presence::Unobserved);
+            }
             let Some(tags) = row.columns.iter().find_map(|column| match &column.value {
                 ColumnValue::Tags(tags) if column.updatable => Some(tags),
                 _ => None,
             }) else {
                 return Ok(Presence::Unobserved);
             };
-            Ok(if tags.contains(&member?.to_string()) {
-                Presence::Present
-            } else {
-                Presence::Absent
-            })
+            Ok(observed_member(tags.contains(&member?.to_string())))
         }
         NativeUnitKind::JunctionMember => {
             let Some(junction) = row
@@ -338,13 +452,39 @@ async fn classify(
             else {
                 return Ok(Presence::Unobserved);
             };
-            Ok(if junction.refs.contains(&member?) {
-                Presence::Present
-            } else {
-                Presence::Absent
-            })
+            let inputs_observed = fields.iter().any(|field| match field.kind() {
+                FieldKind::Junction {
+                    table,
+                    local_column,
+                    remote_column,
+                    ..
+                }
+                | FieldKind::ContentTypeJunction {
+                    table,
+                    local_column,
+                    remote_column,
+                } => {
+                    (table, local_column, remote_column)
+                        == (
+                            junction.table,
+                            junction.local_column,
+                            junction.remote_column,
+                        )
+                }
+                _ => false,
+            });
+            if !inputs_observed {
+                return Ok(Presence::Unobserved);
+            }
+            Ok(observed_member(junction.refs.contains(&member?)))
         }
         NativeUnitKind::CableAttachment => {
+            if !CABLE_INPUT_COLUMNS
+                .iter()
+                .all(|column| fields.iter().any(|field| field.column() == *column))
+            {
+                return Ok(Presence::Unobserved);
+            }
             let Some(attachment) = interface_graph::attachment(row) else {
                 return Ok(Presence::Unobserved);
             };
@@ -378,8 +518,9 @@ async fn execute_removals(
     pass: &Pass<'_>,
     report: &mut ReconciliationReport,
     candidates: &[Candidate<'_>],
-) -> Result<(), Refusal> {
+) -> Result<Vec<RemovalAuthority>, Refusal> {
     let repository = SqlxOwnershipRepository;
+    let mut authority = Vec::new();
     let mut approved: Vec<ApprovedNativeUnit> = Vec::new();
     let mut relations: Vec<NativeRelationRemoval> = Vec::new();
     let mut applied_already: Vec<NativeUnit> = Vec::new();
@@ -388,12 +529,18 @@ async fn execute_removals(
 
     // Records first: a relation whose holder is removed by this same set needs no
     // separate holder update.
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| candidate.claim.unit.kind() == NativeUnitKind::Record)
-    {
-        let entity = entity_of_table(candidate.claim.unit.table())
-            .ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
+    for candidate in candidates.iter().filter(|candidate| {
+        matches!(
+            candidate.claim.unit.kind(),
+            NativeUnitKind::Record | NativeUnitKind::SelectorRow
+        )
+    }) {
+        let entity = if candidate.claim.unit.kind() == NativeUnitKind::SelectorRow {
+            InventoryEntity::from_source_key(&candidate.claim.source_entity)
+        } else {
+            entity_of_table(candidate.claim.unit.table())
+        }
+        .ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
         match verify(transaction, &candidate.claim.unit, entity, candidate.claim)
             .await
             .map_err(|error| Refusal::internal(report, error))?
@@ -420,14 +567,23 @@ async fn execute_removals(
         }
     }
 
-    for candidate in candidates
-        .iter()
-        .filter(|candidate| candidate.claim.unit.kind() != NativeUnitKind::Record)
-    {
+    for candidate in candidates.iter().filter(|candidate| {
+        !matches!(
+            candidate.claim.unit.kind(),
+            NativeUnitKind::Record | NativeUnitKind::SelectorRow
+        )
+    }) {
         let unit = &candidate.claim.unit;
-        let holder = unit.table();
-        let entity =
-            entity_of_table(holder).ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
+        let entity = if unit.kind() == NativeUnitKind::JunctionMember {
+            InventoryEntity::all().find(|entity| entity.field_iter().any(|field| {
+                matches!(field.kind(), super::FieldKind::Junction { table, .. } | super::FieldKind::ContentTypeJunction { table, .. } if table == unit.table())
+            }))
+        } else {
+            entity_of_table(unit.table())
+        }.ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
+        let holder = entity
+            .table()
+            .ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
         match verify(transaction, unit, entity, candidate.claim)
             .await
             .map_err(|error| Refusal::internal(report, error))?
@@ -465,7 +621,9 @@ async fn execute_removals(
                 end: CableEndToken::parse(unit.member_token_column())
                     .map_err(|_| Refusal::gate(report, "unsupported_unit"))?,
             },
-            NativeUnitKind::Record => unreachable!("records were handled first"),
+            NativeUnitKind::Record | NativeUnitKind::SelectorRow => {
+                unreachable!("physical rows were handled first")
+            }
         };
         relations.push(NativeRelationRemoval {
             holder_table: holder,
@@ -486,20 +644,47 @@ async fn execute_removals(
     }
 
     for unit in plan.approved() {
+        if unit.table == "inventory_dataflow_selector" {
+            let (entity, holder) = selector_holder(transaction, unit.id)
+                .await
+                .map_err(|error| Refusal::internal(report, error))?
+                .ok_or_else(|| Refusal::gate(report, "selector_holder_missing"))?;
+            let attributes = row_attributes(
+                transaction,
+                entity.table().expect("selector owner table"),
+                holder,
+            )
+            .await
+            .map_err(|error| Refusal::internal(report, error))?
+            .ok_or_else(|| Refusal::gate(report, "selector_holder_missing"))?;
+            let attributes = with_object_type(entity, attributes);
+            pass.authorisation
+                .ensure_mutation_access(Action::Update, holder, attributes.clone())
+                .await
+                .map_err(|error| Refusal::denied(report, "unauthorized", error))?;
+            authority.push(RemovalAuthority {
+                action: Action::Update,
+                id: holder,
+                attributes,
+            });
+            continue;
+        }
         let entity =
             entity_of_table(unit.table).ok_or_else(|| Refusal::gate(report, "unsupported_unit"))?;
         let attributes = row_attributes(transaction, unit.table, unit.id)
             .await
             .map_err(|error| Refusal::internal(report, error))?
             .ok_or_else(|| Refusal::gate(report, "native_row_missing"))?;
+        let attributes = with_object_type(entity, attributes);
         pass.authorisation
-            .ensure_mutation_access(
-                Action::Delete,
-                unit.id,
-                with_object_type(entity, attributes),
-            )
+            .ensure_mutation_access(Action::Delete, unit.id, attributes.clone())
             .await
             .map_err(|error| Refusal::denied(report, "unauthorized", error))?;
+        authority.push(RemovalAuthority {
+            action: Action::Delete,
+            id: unit.id,
+            attributes,
+        });
     }
     for relation in plan.relations() {
         let entity = entity_of_table(relation.holder_table)
@@ -508,14 +693,16 @@ async fn execute_removals(
             .await
             .map_err(|error| Refusal::internal(report, error))?
             .ok_or_else(|| Refusal::gate(report, "relation_holder_missing"))?;
+        let attributes = with_object_type(entity, attributes);
         pass.authorisation
-            .ensure_mutation_access(
-                Action::Update,
-                relation.holder_id,
-                with_object_type(entity, attributes),
-            )
+            .ensure_mutation_access(Action::Update, relation.holder_id, attributes.clone())
             .await
             .map_err(|error| Refusal::denied(report, "unauthorized", error))?;
+        authority.push(RemovalAuthority {
+            action: Action::Update,
+            id: relation.holder_id,
+            attributes,
+        });
     }
 
     // Derived state must be inspected while the owners still exist.
@@ -559,7 +746,15 @@ async fn execute_removals(
             .iter()
             .any(|approved| approved.table == unit.table() && approved.id == unit.id())
             || plan.relations().iter().any(|relation| {
-                relation.holder_table == unit.table() && relation.holder_id == unit.id()
+                relation.holder_id == unit.id()
+                    && match &relation.kind {
+                        NativeRelationKind::Junction { table, member_id } => {
+                            unit.kind() == NativeUnitKind::JunctionMember
+                                && *table == unit.table()
+                                && Some(*member_id) == unit.member()
+                        }
+                        _ => relation.holder_table == unit.table(),
+                    }
             })
             || applied_already.contains(unit)
             || subordinate.contains(unit);
@@ -590,7 +785,7 @@ async fn execute_removals(
         }
         retire(transaction, report, candidate.claim).await?;
     }
-    Ok(())
+    Ok(authority)
 }
 
 async fn retire(
@@ -616,7 +811,7 @@ async fn retire(
         // must not survive it: a later pull would resolve it to a missing row.
         sqlx::query(
             "DELETE FROM sync_inventory_binding \
-             WHERE source_provider_id = $1 AND source_entity = $2 \
+             WHERE domain_id = $1 AND source_entity = $2 \
                AND external_id = $3 AND local_id = $4",
         )
         .bind(claim.provider_id)
@@ -639,6 +834,12 @@ async fn verify(
 ) -> Result<Verified, AppError> {
     let repository = SqlxOwnershipRepository;
     let (present, current): (bool, Option<UnitDigest>) = match unit.kind() {
+        NativeUnitKind::SelectorRow => (
+            row_exists(transaction, unit.table(), unit.id()).await?,
+            ownership::selector_state(transaction, unit)
+                .await?
+                .map(|state| state.digest),
+        ),
         NativeUnitKind::Record => {
             let present = row_exists(transaction, unit.table(), unit.id()).await?;
             let current = ownership::record_state(transaction, entity, unit)
@@ -684,7 +885,110 @@ fn entity_of_table(table: &str) -> Option<InventoryEntity> {
     InventoryEntity::all().find(|entity| entity.table() == Some(table))
 }
 
-fn with_object_type(entity: InventoryEntity, mut attributes: Value) -> Value {
+async fn selector_holder(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<(InventoryEntity, Uuid)>, AppError> {
+    let row: Option<(Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("SELECT dataflow_id, group_id FROM inventory_dataflow_selector WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match row {
+        None => Ok(None),
+        Some((Some(flow), None)) => Ok(Some((InventoryEntity::Dataflow, flow))),
+        Some((None, Some(group))) => Ok(Some((InventoryEntity::AddressGroup, group))),
+        _ => Err(AppError::Conflict(
+            "inventory_reconciliation:selector_owner".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutableAuthority {
+        delete: AtomicBool,
+        update: AtomicBool,
+    }
+
+    impl InventoryCommitAuthorisation for MutableAuthority {
+        fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ensure_operation_access(
+            &self,
+            _: InventoryCommitOperation,
+        ) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async move {
+                if self.delete.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(AppError::Forbidden("revoked delete".into()))
+                }
+            })
+        }
+        fn ensure_reference_access(
+            &self,
+            _: Uuid,
+            _: Value,
+        ) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn ensure_mutation_access(
+            &self,
+            action: Action,
+            _: Uuid,
+            attributes: Value,
+        ) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async move {
+                assert_eq!(action, Action::Update);
+                assert_eq!(attributes["object_type"], "inventory.addressgroup");
+                if self.update.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(AppError::Forbidden("revoked holder update".into()))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn selector_removal_rechecks_holder_authority_at_final_boundary() {
+        let authority = MutableAuthority {
+            delete: AtomicBool::new(true),
+            update: AtomicBool::new(true),
+        };
+        let checks = vec![RemovalAuthority {
+            action: Action::Update,
+            id: Uuid::from_u128(1),
+            attributes: serde_json::json!({"object_type":"inventory.addressgroup"}),
+        }];
+        recheck_authority(&authority, &checks)
+            .await
+            .expect("initial permission");
+        authority.update.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            recheck_authority(&authority, &checks).await,
+            Err(AppError::Forbidden(_))
+        ));
+        authority.update.store(true, Ordering::SeqCst);
+        authority.delete.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            recheck_authority(&authority, &checks).await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            recheck_authority(&authority, &[]).await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+}
+
+pub(super) fn with_object_type(entity: InventoryEntity, mut attributes: Value) -> Value {
     if let Some((app, model)) = entity.content_type()
         && let Some(object) = attributes.as_object_mut()
     {
@@ -823,7 +1127,7 @@ async fn row_exists(
 ///
 /// The row is locked `FOR UPDATE` so the attributes that decide the policy
 /// decision cannot change between this read and the mutation it authorises.
-async fn row_attributes(
+pub(super) async fn row_attributes(
     transaction: &mut Transaction<'_, Postgres>,
     table: &'static str,
     id: Uuid,

@@ -48,15 +48,15 @@ use crate::api::rest::routes::cctv::{
 };
 use crate::api::rest::routes::validation::require_bulk_items;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::audit::application::AuditRecorder;
 use crate::contexts::device_management::application::{
     FleetPreview, FleetPreviewOutcome, FleetTargetOutcome, FleetWriteResult, FleetWriteService,
     WriteOp,
 };
 use crate::contexts::device_management::domain::NewUser;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::audit::application::AuditRecorder;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 use crate::api::access_control_helpers::build_device_management_service;
 
@@ -313,7 +313,10 @@ pub async fn fleet_preview_users(
         users: body.users,
         usernames: body.usernames,
     });
-    let service = FleetWriteService::new(build_device_management_service(&state));
+    let service = FleetWriteService::new(build_device_management_service(
+        &state,
+        Some(&request_context),
+    ));
     let preview = service.fleet_preview(&partition.permitted_ids, op).await;
     let response = build_preview_response(
         &body.target_ids,
@@ -364,7 +367,10 @@ pub async fn fleet_create_users(
         Err(response) => return *response,
     };
     let users: Vec<NewUser> = body.users.into_iter().map(NewUser::from).collect();
-    let service = FleetWriteService::new(build_device_management_service(&state));
+    let service = FleetWriteService::new(build_device_management_service(
+        &state,
+        Some(&request_context),
+    ));
     let result = service
         .fleet_create_users(&partition.permitted_ids, &users)
         .await;
@@ -418,7 +424,10 @@ pub async fn fleet_delete_users(
         Ok(partition) => partition,
         Err(response) => return *response,
     };
-    let service = FleetWriteService::new(build_device_management_service(&state));
+    let service = FleetWriteService::new(build_device_management_service(
+        &state,
+        Some(&request_context),
+    ));
     let result = service
         .fleet_delete_users(&partition.permitted_ids, &body.usernames)
         .await;
@@ -573,12 +582,12 @@ fn build_write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contexts::audit::domain::AuditEvent;
     use crate::contexts::device_management::application::{
         FleetTarget, PreviewAction, PreviewItem, WritePreview,
     };
     use crate::contexts::device_management::domain::{BulkOutcome, DriverError};
-    use crate::contexts::shared::request_context::RequestAuth;
+    use piping_inventory_domain::audit::domain::AuditEvent;
+    use piping_inventory_domain::shared::request_context::RequestAuth;
     use std::sync::Mutex;
 
     fn bulk_outcome() -> BulkOutcome {

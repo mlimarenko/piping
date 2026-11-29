@@ -107,6 +107,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.cohort.outputs.version }}
+            PIPING_GIT_REVISION=${{ steps.cohort.outputs.source_commit }}
             PIPING_LICENSE_BAKED_PUBLIC_KEY_PEM_B64=${{ secrets.PIPING_LICENSE_BAKED_PUBLIC_KEY_PEM_B64 }}
           cache-from: type=gha,scope=piping-backend
           cache-to: type=gha,mode=max,scope=piping-backend
@@ -199,13 +200,13 @@ jobs:
         run: python scripts/public_release.py desktop-context --version "$VERSION"
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '26'
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 12.16.1
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: '1.99.1'
+          toolchain: '1.100.0'
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux-x86_64'
         run: |
@@ -234,6 +235,9 @@ jobs:
           PY
       - name: Install locked desktop dependencies
         working-directory: apps/desktop
+        run: pnpm install --frozen-lockfile
+      - name: Install locked frontend dependencies
+        working-directory: apps/web
         run: pnpm install --frozen-lockfile
       - name: Test native desktop behavior
         continue-on-error: true

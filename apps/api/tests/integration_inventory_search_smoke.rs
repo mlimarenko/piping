@@ -8,18 +8,21 @@
 
 mod common;
 
-use piping_backend::contexts::inventory::infrastructure::persistence::{
-    CircuitFilter, CircuitRepository, ConsolePortRepository, ContactAssignmentFilter,
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    CircuitListParams, CircuitRepository, ConsolePortRepository, ContactAssignmentFilter,
     ContactAssignmentRepository, DeviceFilter,
     DeviceRepository, IpAddressListFilter, IpAddressRepository, LocationFilter, LocationRepository,
-    ProviderAccountRepository, ProviderNetworkRepository, ProviderRepository, SqlxCircuitRepository,
+    ProviderAccountListParams, ProviderAccountRepository, ProviderListParams,
+    ProviderNetworkListParams, ProviderNetworkRepository, ProviderRepository,
+    SqlxCircuitRepository,
     SqlxConsolePortRepository, SqlxContactAssignmentRepository, SqlxDeviceRepository,
     SqlxIpAddressRepository, SqlxLocationRepository, SqlxProviderAccountRepository,
     SqlxProviderNetworkRepository, SqlxProviderRepository, SqlxTemplateRepository,
     TemplateRepository,
 };
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::dcim::console_port_repository::ConsolePortFilter;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::native::template_repository::TemplateRunListFilter;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::console_port_repository::ConsolePortFilter;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::location_repository::LocationLabelVisibility;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::template_repository::TemplateRunListFilter;
 
 async fn migrated_pool() -> Result<sqlx::PgPool, Box<dyn std::error::Error + Send + Sync>> {
     let pool = common::build_test_db_pool().await?;
@@ -75,6 +78,7 @@ async fn inventory_search_queries_execute_against_live_schema()
                 cable_id: Vec::new(),
                 search: pattern.clone(),
                 sort: None,
+                ..ConsolePortFilter::default()
             },
             Some(5),
             Some(0),
@@ -84,45 +88,73 @@ async fn inventory_search_queries_execute_against_live_schema()
 
     let locations = SqlxLocationRepository::new(pool.clone());
     locations
-        .list(
+        .list_hydrated(
             LocationFilter {
                 search: pattern.clone(),
                 ..LocationFilter::default()
             },
             Some(5),
             Some(0),
+            None,
+            LocationLabelVisibility::default(),
         )
         .await
         .expect("location search SQL executes");
 
     let providers = SqlxProviderRepository::new(pool.clone());
     providers
-        .list_paginated(Some(5), Some(0), pattern.clone(), None)
+        .list_paginated(ProviderListParams {
+            limit: Some(5),
+            offset: Some(0),
+            search: pattern.clone(),
+            sort: None,
+            visibility: None,
+        })
         .await
         .expect("provider search SQL executes");
 
     let provider_accounts = SqlxProviderAccountRepository::new(pool.clone());
     provider_accounts
-        .list_paginated_hydrated(Vec::new(), pattern.clone(), None, Some(5), Some(0))
+        .list_hydrated(ProviderAccountListParams {
+            limit: Some(5),
+            offset: Some(0),
+            provider_ids: Vec::new(),
+            search: pattern.clone(),
+            sort: None,
+            visibility: None,
+            provider_visibility: None,
+        })
         .await
         .expect("provider account hydrated search SQL executes");
 
     let provider_networks = SqlxProviderNetworkRepository::new(pool.clone());
     provider_networks
-        .list_hydrated(Vec::new(), pattern.clone(), None, Some(5), Some(0))
+        .list_hydrated(ProviderNetworkListParams {
+            limit: Some(5),
+            offset: Some(0),
+            provider_ids: Vec::new(),
+            search: pattern.clone(),
+            sort: None,
+            visibility: None,
+            provider_visibility: None,
+        })
         .await
         .expect("provider network hydrated search SQL executes");
 
     let circuits = SqlxCircuitRepository::new(pool.clone());
     circuits
-        .list_hydrated(
-            CircuitFilter {
-                search: pattern.clone(),
-                ..CircuitFilter::default()
-            },
-            Some(5),
-            Some(0),
-        )
+        .list_hydrated(CircuitListParams {
+            limit: Some(5),
+            offset: Some(0),
+            provider_ids: Vec::new(),
+            tenant_ids: Vec::new(),
+            type_ids: Vec::new(),
+            status: Vec::new(),
+            search: pattern.clone(),
+            sort: None,
+            visibility: None,
+            labels: Default::default(),
+        })
         .await
         .expect("circuit hydrated search SQL executes");
 

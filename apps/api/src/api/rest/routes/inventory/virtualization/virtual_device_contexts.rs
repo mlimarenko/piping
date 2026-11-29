@@ -6,26 +6,30 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::VirtualDeviceContext;
-use crate::contexts::inventory::infrastructure::persistence::{
-    VIRTUAL_DEVICE_CONTEXT_COLUMNS, VirtualDeviceContextFilter, VirtualDeviceContextRepository,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::VirtualDeviceContext;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    VDC_CONTENT_TYPE, VIRTUAL_DEVICE_CONTEXT_COLUMNS, VirtualDeviceContextFilter,
+    VirtualDeviceContextRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
+    bump_host_config_cache_generation, masked_custom_fields, masked_custom_fields_page,
     parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -103,6 +107,35 @@ fn build_virtual_device_context(
     }
 }
 
+/// The typed Inventory row scope of one VDC read. `virtualization` VDC declares no
+/// extra attribute keys, so the projection is the closed `object_type` only.
+async fn vdc_read_visibility(
+    state: &AppState,
+    context: &piping_inventory_domain::shared::request_context::RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, "dcim.virtualdevicecontext", &[])
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The label scope of the primary-IP projections.
+async fn vdc_ip_label_visibility(
+    state: &AppState,
+    context: &piping_inventory_domain::shared::request_context::RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, "ipam.ipaddress", &[]).await? {
+        InventoryReadVisibility::NoGrant => Ok(Some(VisibilityPredicate::Never)),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
 /// List virtual device contexts.
 #[utoipa::path(
     get,
@@ -123,16 +156,10 @@ pub async fn list_virtual_device_contexts(
     Query(query): Query<VirtualDeviceContextListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match vdc_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let sort = match SortSpec::parse_columns(
@@ -159,8 +186,16 @@ pub async fn list_virtual_device_contexts(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let ip_address_visibility = match vdc_ip_label_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let filter = VirtualDeviceContextFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        visibility,
+        ip_address_visibility,
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         status: parse_csv_strings(query.status.as_deref()),
         device_id,
         primary_ip4_id,
@@ -174,16 +209,37 @@ pub async fn list_virtual_device_contexts(
         .list_paginated(query.limit, query.offset, filter)
         .await
     {
-        Ok((items, total)) => (
-            StatusCode::OK,
-            Json(InventoryListEnvelope {
-                items,
-                total,
-                limit: resolved_limit,
-                offset: resolved_offset,
-            }),
-        )
-            .into_response(),
+        Ok((mut items, total)) => {
+            let cf_entities: Vec<(Uuid, serde_json::Value)> = items
+                .iter()
+                .map(|item| {
+                    (
+                        item.id,
+                        item.custom_fields
+                            .clone()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .collect();
+            match masked_custom_fields_page(&state, VDC_CONTENT_TYPE, cf_entities).await {
+                Ok(masked) => {
+                    for (item, view) in items.iter_mut().zip(masked) {
+                        item.custom_fields = Some(view);
+                    }
+                }
+                Err(error) => return handle_app_error(error),
+            }
+            (
+                StatusCode::OK,
+                Json(InventoryListEnvelope {
+                    items,
+                    total,
+                    limit: resolved_limit,
+                    offset: resolved_offset,
+                }),
+            )
+        }
+        .into_response(),
         Err(error) => handle_app_error(error),
     }
 }
@@ -210,16 +266,10 @@ pub async fn get_virtual_device_context(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match vdc_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "virtual_device_context_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -227,10 +277,20 @@ pub async fn get_virtual_device_context(
     match state
         .repositories
         .virtual_device_contexts
-        .get_by_id(entity_id)
+        .get_by_id(entity_id, visibility.as_ref())
         .await
     {
-        Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
+        Ok(Some(mut item)) => {
+            let raw = item
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, VDC_CONTENT_TYPE, item.id, &raw).await {
+                Ok(view) => item.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
+            (StatusCode::OK, Json(item)).into_response()
+        }
         Ok(None) => handle_app_error(AppError::NotFound(
             "Virtual device context not found".to_string(),
         )),
@@ -259,30 +319,32 @@ pub async fn create_virtual_device_context(
     EnvelopeJson(payload): EnvelopeJson<VirtualDeviceContextPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let parsed = match parse_virtual_device_context_payload(&payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let item = build_virtual_device_context(Uuid::now_v7(), parsed, payload);
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
     match state
         .repositories
         .virtual_device_contexts
-        .create(&item)
+        .create(&item, Vec::new(), &mut access)
         .await
     {
-        Ok(()) => {
+        Ok(mut stored) => {
+            let raw = stored
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, VDC_CONTENT_TYPE, stored.id, &raw).await {
+                Ok(view) => stored.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(item)).into_response()
+            (StatusCode::CREATED, Json(stored)).into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -309,16 +371,17 @@ pub async fn bulk_create_virtual_device_contexts(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<VirtualDeviceContextPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
     };
 
-    let mut created = Vec::new();
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    let mut created: Vec<VirtualDeviceContext> = Vec::new();
     let mut errors = Vec::new();
 
     for (index, payload) in items.into_iter().enumerate() {
@@ -334,16 +397,36 @@ pub async fn bulk_create_virtual_device_contexts(
         match state
             .repositories
             .virtual_device_contexts
-            .create(&item)
+            .create(&item, Vec::new(), &mut access)
             .await
         {
-            Ok(()) => created.push(item),
+            Ok(stored) => created.push(stored),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
 
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+        // One canonical batched mask for the whole bulk response.
+        let cf_entities: Vec<(Uuid, serde_json::Value)> = created
+            .iter()
+            .map(|item| {
+                (
+                    item.id,
+                    item.custom_fields
+                        .clone()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect();
+        match masked_custom_fields_page(&state, VDC_CONTENT_TYPE, cf_entities).await {
+            Ok(masked) => {
+                for (item, view) in created.iter_mut().zip(masked) {
+                    item.custom_fields = Some(view);
+                }
+            }
+            Err(error) => return handle_app_error(error),
+        }
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -375,16 +458,6 @@ pub async fn update_virtual_device_context(
     EnvelopeJson(payload): EnvelopeJson<VirtualDeviceContextPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "virtual_device_context_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -394,31 +467,28 @@ pub async fn update_virtual_device_context(
         Err(error) => return handle_app_error(error),
     };
 
-    match state
-        .repositories
-        .virtual_device_contexts
-        .get_by_id(entity_id)
-        .await
-    {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound(
-                "Virtual device context not found".to_string(),
-            ));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
     let item = build_virtual_device_context(entity_id, parsed, payload);
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
     match state
         .repositories
         .virtual_device_contexts
-        .update(&item)
+        .update(&item, Vec::new(), &mut access)
         .await
     {
-        Ok(()) => {
+        Ok(mut stored) => {
+            let raw = stored
+                .custom_fields
+                .clone()
+                .unwrap_or(serde_json::Value::Null);
+            match masked_custom_fields(&state, VDC_CONTENT_TYPE, stored.id, &raw).await {
+                Ok(view) => stored.custom_fields = Some(view),
+                Err(error) => return handle_app_error(error),
+            }
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(item)).into_response()
+            (StatusCode::OK, Json(stored)).into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -446,16 +516,6 @@ pub async fn delete_virtual_device_context(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "virtual_device_context_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -463,7 +523,7 @@ pub async fn delete_virtual_device_context(
     match state
         .repositories
         .virtual_device_contexts
-        .get_by_id(entity_id)
+        .get_by_id(entity_id, None)
         .await
     {
         Ok(None) => {
@@ -474,16 +534,22 @@ pub async fn delete_virtual_device_context(
         Ok(Some(_)) => (),
         Err(error) => return handle_app_error(error),
     };
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
     match state
         .repositories
         .virtual_device_contexts
-        .delete(entity_id)
+        .delete(entity_id, &mut access)
         .await
     {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

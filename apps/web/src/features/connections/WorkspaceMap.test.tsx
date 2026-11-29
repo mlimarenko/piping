@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
 import type { ConnectionTarget, Resource } from "@/shared/api/types";
 import "@/shared/i18n";
 import WorkspaceMap from "./WorkspaceMap";
@@ -15,11 +16,15 @@ const targets: ConnectionTarget[] = [
 ];
 const sites: Resource[] = [{ id: "hq", name: "Headquarters", type: "site", latitude: "0", longitude: "0" }];
 const clients: QueryClient[] = [];
-function mount(selectedTarget: ConnectionTarget | null = null, input = targets) {
+function mount(
+  selectedTarget: ConnectionTarget | null = null,
+  input = targets,
+  renderActions?: ComponentProps<typeof WorkspaceMap>["renderActions"],
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   const onSelect = vi.fn();
-  render(<QueryClientProvider client={client}><WorkspaceMap targets={input} selectedTarget={selectedTarget} onSelect={onSelect} /></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><WorkspaceMap targets={input} selectedTarget={selectedTarget} onSelect={onSelect} renderActions={renderActions} /></QueryClientProvider>);
   return { onSelect, client };
 }
 beforeEach(() => mocks.sites.mockReset().mockResolvedValue(sites));
@@ -34,6 +39,35 @@ describe("WorkspaceMap", () => {
     fireEvent.click(screen.getByRole("button", { name: /Worker/ }));
     expect(onSelect).toHaveBeenLastCalledWith(targets[1]);
     expect(mocks.sites).toHaveBeenCalledWith("Sites");
+  });
+
+  it("provides active row intent to quick actions in the map list", async () => {
+    mount(null, targets, (target: ConnectionTarget, intent) =>
+      intent ? <button>Connect to {target.name}</button> : null,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Site hq: 2" }));
+    const worker = screen.getByRole("button", { name: /Worker/ });
+    expect(screen.queryByRole("button", { name: "Connect to Worker" })).not.toBeInTheDocument();
+
+    fireEvent.pointerEnter(worker);
+    expect(screen.getByRole("button", { name: "Connect to Worker" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Connect to Gateway" })).not.toBeInTheDocument();
+    fireEvent.pointerLeave(worker);
+    expect(screen.queryByRole("button", { name: "Connect to Worker" })).not.toBeInTheDocument();
+
+    act(() => worker.focus());
+    expect(screen.getByRole("button", { name: "Connect to Worker" })).toBeInTheDocument();
+
+    const gateway = screen.getByRole("button", { name: /Gateway/ });
+    fireEvent.pointerEnter(gateway);
+    expect(screen.getByRole("button", { name: "Connect to Gateway" })).toBeInTheDocument();
+    expect(worker).toHaveFocus();
+    fireEvent.pointerLeave(gateway);
+    expect(screen.queryByRole("button", { name: "Connect to Gateway" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Connect to Worker" })).toBeInTheDocument();
+
+    act(() => worker.blur());
+    expect(screen.queryByRole("button", { name: "Connect to Worker" })).not.toBeInTheDocument();
   });
 
   it("refetches retained locations after the Inventory editor invalidates Sites", async () => {

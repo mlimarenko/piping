@@ -11,16 +11,38 @@
 
 mod common;
 
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::dcim::device_repository::SqlxDeviceRepository;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::dcim::device_type_repository::SqlxDeviceTypeRepository;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::dcim::rack_type_repository::{
+use futures_util::future::BoxFuture;
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::device_repository::SqlxDeviceRepository;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::device_type_repository::SqlxDeviceTypeRepository;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::rack_type_repository::{
     RackTypeRepository, SqlxRackTypeRepository,
 };
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::repository::{
-    DeviceRepository, DeviceTypeRepository, VirtualMachineRepository,
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::repository::{
+    DeviceRepository, DeviceTypeReadScope, DeviceTypeRepository, VirtualMachineRepository,
 };
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::virtualization::virtual_machine_repository::SqlxVirtualMachineRepository;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::virtualization::virtual_machine_repository::SqlxVirtualMachineRepository;
 use uuid::Uuid;
+
+/// This suite pins numeric/`f64` conservation, not an authorization decision.
+/// The authorizer admits every decision so the roundtrip exercises the same
+/// single circuit writer path the product uses; it is a data-only test fixture
+/// and must never be reused as a production fallback.
+struct NumericConservationAuthorizer;
+
+impl InventoryMutationAuthorizer for NumericConservationAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: Action,
+        _id: Uuid,
+        _attributes: serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 #[tokio::test]
 #[ignore] // Requires PostgreSQL; run with: cargo test --test integration_numeric_columns -- --ignored
@@ -97,7 +119,8 @@ async fn device_type_u_height_and_weight_round_trip()
 
     let repo = SqlxDeviceTypeRepository::new(pool);
     let device_type = repo
-        .get_by_id(type_id)
+        // Numeric round-trip: the unscoped metadata read, no public row scope.
+        .get_by_id(type_id, &DeviceTypeReadScope::default())
         .await?
         .ok_or("seeded device type not found")?;
     assert_eq!(
@@ -139,7 +162,7 @@ async fn rack_type_weight_round_trips() -> Result<(), Box<dyn std::error::Error 
 
     let repo = SqlxRackTypeRepository::new(pool);
     let rack_type = repo
-        .get_by_id(type_id)
+        .get_by_id(type_id, None)
         .await?
         .ok_or("seeded rack type not found")?;
     assert_eq!(
@@ -160,8 +183,8 @@ async fn rack_type_weight_round_trips() -> Result<(), Box<dyn std::error::Error 
 #[ignore] // Requires PostgreSQL; run with: cargo test --test integration_numeric_columns -- --ignored
 async fn circuit_distance_survives_read_and_unrelated_update()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use piping_backend::contexts::inventory::infrastructure::persistence::repositories::circuits::circuit_repository::{
-        CircuitFilter, CircuitRepository, SqlxCircuitRepository, UpdateCircuit,
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::circuits::circuit_repository::{
+        CircuitListParams, CircuitRepository, SqlxCircuitRepository, UpdateCircuit,
     };
     let pool = common::build_test_db_pool().await?;
     let suffix = common::unique_suffix();
@@ -198,7 +221,7 @@ async fn circuit_distance_survives_read_and_unrelated_update()
 
     let repo = SqlxCircuitRepository::new(pool.clone());
     let read = repo
-        .get_by_id(circuit_id)
+        .get_by_id(circuit_id, None)
         .await?
         .ok_or("seeded circuit not found")?;
     assert_eq!(
@@ -209,14 +232,18 @@ async fn circuit_distance_survives_read_and_unrelated_update()
 
     // The hydrated list builds its own projection — the same cast must be there.
     let (rows, _total) = repo
-        .list_hydrated(
-            CircuitFilter {
-                search: Some(format!("num-cid-{suffix}")),
-                ..CircuitFilter::default()
-            },
-            Some(10),
-            Some(0),
-        )
+        .list_hydrated(CircuitListParams {
+            limit: Some(10),
+            offset: Some(0),
+            provider_ids: Vec::new(),
+            tenant_ids: Vec::new(),
+            type_ids: Vec::new(),
+            status: Vec::new(),
+            search: Some(format!("num-cid-{suffix}")),
+            sort: None,
+            visibility: None,
+            labels: Default::default(),
+        })
         .await?;
     let listed = rows
         .iter()
@@ -247,7 +274,8 @@ async fn circuit_distance_survives_read_and_unrelated_update()
         distance: None,
         distance_unit: None,
     };
-    repo.update(circuit_id, &changes).await?;
+    let mut authorize = NumericConservationAuthorizer;
+    repo.update(circuit_id, &changes, &mut authorize).await?;
 
     let stored: Option<f64> =
         sqlx::query_scalar("SELECT distance::float8 FROM circuits_circuit WHERE id = $1")
@@ -284,10 +312,10 @@ async fn circuit_distance_survives_read_and_unrelated_update()
 #[ignore] // Requires PostgreSQL; run with: cargo test --test integration_numeric_columns -- --ignored
 async fn custom_field_validation_bounds_round_trip()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use piping_backend::contexts::custom_fields::domain::{
+    use piping_inventory_domain::custom_fields::domain::{
         CustomFieldType, FilterLogic, NewCustomFieldDefinition, UiEditable, UiVisible,
     };
-    use piping_backend::contexts::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{
+    use piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::{
         CustomFieldDefinitionListFilter, CustomFieldDefinitionRepository,
         SqlxCustomFieldDefinitionRepository,
     };
@@ -319,6 +347,7 @@ async fn custom_field_validation_bounds_round_trip()
         search_weight: 1000,
         filter_logic: FilterLogic::Loose,
         object_types: Vec::new(),
+        applicability: Default::default(),
     };
 
     // Before the cast this call itself failed: RETURNING could not be parsed,

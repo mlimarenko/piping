@@ -1,7 +1,9 @@
 //! Integration test target.
 
-use piping_backend::config;
-use piping_backend::observability::{LogLevel, build_env_filter, build_event_record_for_contract};
+use piping_inventory_domain::config;
+use piping_inventory_domain::observability::{
+    LogLevel, build_env_filter, build_event_record_for_contract,
+};
 
 #[test]
 fn debug_toggle_expands_filter_without_changing_level_contract() {

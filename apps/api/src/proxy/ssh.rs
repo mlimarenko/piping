@@ -1,5 +1,5 @@
 //! SSH proxy sessions: attachable shell relays, one-shot exec, SCP and remote file transfer, host-key verification and agent-facing session helpers.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -22,12 +22,12 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
 
-use crate::contexts::shared::host_key_pins::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::shared::host_key_pins::{
     delete_pin_statement, known_hosts_lines_from_payload, mismatch_diagnosis,
     parse_known_hosts_line, write_seed_file,
 };
-use crate::errors::AppError;
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event};
 
 use super::metrics::{
     ConnectionMetricsState, LinkType, TrafficDirection, mark_connection_metrics_connected,
@@ -47,8 +47,11 @@ mod command_options;
 mod config;
 mod download;
 mod exec;
+mod forward;
 mod host_keys;
 mod material;
+#[cfg(test)]
+mod native_tests;
 mod observe;
 mod readiness;
 mod relay;
@@ -59,6 +62,7 @@ mod session_start;
 use agent::*;
 use attach::*;
 use command_options::*;
+pub(crate) use config::validate_ssh_record_options;
 use config::*;
 use download::*;
 use exec::*;
@@ -76,6 +80,7 @@ pub(super) use agent::{
     agent_ssh_preview_file, agent_ssh_session, agent_ssh_upload_file,
 };
 pub(super) use attach::{proxy_ws_ssh_attachable_loop, reap_detached_ssh_sessions};
+pub(crate) use forward::ws_forward_handler;
 pub(super) use observe::{proxy_ws_ssh_observe_loop, runtime_presence};
 pub(super) use remote_fs::remote_file_name;
 pub(super) use session_start::ssh_session_init_lock;
@@ -222,6 +227,7 @@ struct SshLaunchConfig {
     /// Ordered bastion/jump-host chain (least → most distant from the target).
     /// Empty for direct connections, which leaves the launch unchanged.
     jump: Vec<SshJumpHop>,
+    options: BTreeMap<String, String>,
 }
 
 /// A single resolved hop in an SSH `ProxyJump` chain. Built from the effective
@@ -233,6 +239,8 @@ struct SshJumpHop {
     port: u16,
     username: String,
     private_key: Option<String>,
+    options: BTreeMap<String, String>,
+    connect_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -868,7 +876,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
-    use crate::config::ProxyConfig;
+    use piping_inventory_domain::config::ProxyConfig;
     use serde_json::json;
     use tokio::sync::{Barrier, oneshot};
 
@@ -1535,6 +1543,7 @@ mod tests {
             password: None,
             private_key: None,
             jump: Vec::new(),
+            options: BTreeMap::new(),
         };
 
         assert_eq!(
@@ -3245,22 +3254,6 @@ mod tests {
     }
 
     #[test]
-    fn identities_only_is_added_only_when_private_keys_are_configured() {
-        let mut password_command = Command::new("ssh");
-        append_identities_only_when_keyed(&mut password_command, false);
-        assert!(password_command.as_std().get_args().next().is_none());
-
-        let mut keyed_command = Command::new("ssh");
-        append_identities_only_when_keyed(&mut keyed_command, true);
-        let args = keyed_command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(args, vec!["-o", "IdentitiesOnly=yes"]);
-    }
-
-    #[test]
     fn interactive_authentication_marker_uses_a_shell_safe_post_connect_command() {
         let marker = Path::new("/tmp/piping ssh/%h'authenticated");
         let local_command = ssh_authentication_marker_local_command(marker);
@@ -3824,6 +3817,7 @@ mod tests {
             password: None,
             private_key: None,
             jump: Vec::new(),
+            options: BTreeMap::new(),
         }
     }
 
@@ -3844,7 +3838,9 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_ssh_command_pins_known_hosts_and_never_disables_checking() {
-        let material = pin_test_material("/tmp/piping-ssh-pin-test");
+        let dir = tempfile::tempdir().expect("temporary SSH directory");
+        let material = pin_test_material(dir.path().to_str().expect("UTF-8 path"));
+        write_seed_file(&job_known_hosts_path(dir.path()), &[]).expect("seed known hosts");
         let launch = pin_test_launch();
         let key_paths = pin_test_key_paths();
 
@@ -3854,30 +3850,60 @@ mod tests {
         let args = pin_test_args(&command);
 
         assert!(
-            args.contains(&"UserKnownHostsFile=/tmp/piping-ssh-pin-test/known_hosts".to_string()),
-            "interactive ssh must pin the job known_hosts file: {args:?}"
+            args.windows(2)
+                .any(|pair| pair[0] == "-F" && pair[1] == "ssh_config"),
+            "direct interactive ssh must use private ssh_config: {args:?}"
         );
         assert!(
-            args.contains(&"StrictHostKeyChecking=accept-new".to_string()),
-            "interactive ssh must trust new hosts only on first use: {args:?}"
+            args.iter().any(|arg| arg == "piping-target"),
+            "direct interactive ssh must target route alias: {args:?}"
+        );
+        assert_eq!(command.as_std().get_current_dir(), Some(dir.path()));
+
+        let output = Command::new("ssh")
+            .current_dir(dir.path())
+            .args(["-G", "-F", "ssh_config", "piping-target"])
+            .output()
+            .await
+            .expect("ssh -G runs");
+        assert!(output.status.success());
+        let resolved = String::from_utf8(output.stdout).expect("UTF-8 output");
+
+        assert!(
+            resolved.lines().any(|line| line
+                == format!(
+                    "userknownhostsfile {}",
+                    job_known_hosts_path(dir.path()).display()
+                )),
+            "interactive ssh must pin the job known_hosts file: {resolved}"
         );
         assert!(
-            args.contains(&"GlobalKnownHostsFile=/dev/null".to_string()),
-            "interactive ssh must suppress the image global known_hosts: {args:?}"
+            resolved
+                .lines()
+                .any(|line| line == "stricthostkeychecking accept-new"),
+            "interactive ssh must trust new hosts only on first use: {resolved}"
         );
         assert!(
-            args.contains(&"HashKnownHosts=no".to_string()),
-            "interactive ssh must keep harvested lines readable: {args:?}"
+            resolved
+                .lines()
+                .any(|line| line == "globalknownhostsfile /dev/null"),
+            "interactive ssh must suppress the image global known_hosts: {resolved}"
         );
         assert!(
-            !args
-                .iter()
-                .any(|arg| arg == concat!("StrictHostKeyChecking", "=no")),
-            "interactive ssh must never disable host key checking: {args:?}"
+            resolved.lines().any(|line| line == "hashknownhosts no"),
+            "interactive ssh must keep harvested lines readable: {resolved}"
         );
         assert!(
-            !args.iter().any(|arg| arg == "UserKnownHostsFile=/dev/null"),
-            "interactive ssh must never disable the known_hosts file: {args:?}"
+            !resolved
+                .lines()
+                .any(|line| line == "stricthostkeychecking no"),
+            "interactive ssh must never disable host key checking: {resolved}"
+        );
+        assert!(
+            !resolved
+                .lines()
+                .any(|line| line == "userknownhostsfile /dev/null"),
+            "interactive ssh must never disable the known_hosts file: {resolved}"
         );
     }
 
@@ -3892,6 +3918,8 @@ mod tests {
             port: 2222,
             username: "jump".to_string(),
             private_key: Some("test-key".to_string()),
+            options: BTreeMap::new(),
+            connect_timeout_secs: None,
         });
         let key_paths = write_ssh_session_key_files(&material, &launch)
             .await
@@ -3918,6 +3946,180 @@ mod tests {
             resolved
                 .lines()
                 .any(|line| line == "proxyjump piping-jump-0")
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_ssh_applies_openssh_options_and_verifies_with_ssh_g() {
+        let dir = tempfile::tempdir().expect("temporary SSH directory");
+        let material = pin_test_material(dir.path().to_str().expect("UTF-8 path"));
+        write_seed_file(&job_known_hosts_path(dir.path()), &[]).expect("seed known hosts");
+        let mut launch = pin_test_launch();
+        launch
+            .options
+            .insert("ServerAliveInterval".into(), "7".into());
+        launch
+            .options
+            .insert("ServerAliveCountMax".into(), "2".into());
+        launch.options.insert("Compression".into(), "yes".into());
+        launch.options.insert("TCPKeepAlive".into(), "no".into());
+        launch
+            .options
+            .insert("Ciphers".into(), "chacha20-poly1305@openssh.com".into());
+        launch.options.insert("LogLevel".into(), "VERBOSE".into());
+        launch.options.insert("EscapeChar".into(), "none".into());
+        let key_paths = pin_test_key_paths();
+        let command = build_interactive_ssh_command(&material, &launch, &key_paths, None, 30)
+            .await
+            .expect("interactive route builds");
+        assert_eq!(command.as_std().get_current_dir(), Some(dir.path()));
+
+        let output = Command::new("ssh")
+            .current_dir(dir.path())
+            .args(["-G", "-F", "ssh_config", "piping-target"])
+            .output()
+            .await
+            .expect("ssh -G runs");
+        assert!(output.status.success());
+        let resolved = String::from_utf8(output.stdout).expect("UTF-8 output");
+        assert!(resolved.lines().any(|l| l == "serveraliveinterval 7"));
+        assert!(resolved.lines().any(|l| l == "serveralivecountmax 2"));
+        assert!(resolved.lines().any(|l| l == "compression yes"));
+        assert!(
+            resolved
+                .lines()
+                .any(|line| matches!(line, "tcpkeepalive no" | "tcpkeepalive false"))
+        );
+        assert!(
+            resolved
+                .lines()
+                .any(|l| l == "ciphers chacha20-poly1305@openssh.com")
+        );
+        assert!(
+            resolved
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("loglevel verbose"))
+        );
+        assert!(resolved.lines().any(|l| l == "escapechar none"));
+    }
+
+    #[tokio::test]
+    async fn per_hop_jump_options_are_distinct_and_verified_with_ssh_g() {
+        let dir = tempfile::tempdir().expect("temporary SSH directory");
+        let material = pin_test_material(dir.path().to_str().expect("UTF-8 path"));
+        write_seed_file(&job_known_hosts_path(dir.path()), &[]).expect("seed known hosts");
+        let mut launch = pin_test_launch();
+        launch
+            .options
+            .insert("ServerAliveInterval".into(), "11".into());
+        launch.options.insert("Compression".into(), "no".into());
+
+        let mut hop_options = BTreeMap::new();
+        hop_options.insert("ServerAliveInterval".into(), "19".into());
+        hop_options.insert("Compression".into(), "yes".into());
+        launch.jump.push(SshJumpHop {
+            host: "127.0.0.1".to_string(),
+            port: 2222,
+            username: "jump".to_string(),
+            private_key: Some("test-key".to_string()),
+            options: hop_options,
+            connect_timeout_secs: Some(7),
+        });
+
+        let key_paths = write_ssh_session_key_files(&material, &launch)
+            .await
+            .expect("materialize jump key");
+        let _ = build_interactive_ssh_command(&material, &launch, &key_paths, None, 30)
+            .await
+            .expect("interactive route builds");
+
+        let hop_out = Command::new("ssh")
+            .current_dir(dir.path())
+            .args(["-G", "-F", "ssh_config", "piping-jump-0"])
+            .output()
+            .await
+            .expect("ssh -G hop runs");
+        assert!(hop_out.status.success());
+        let hop_resolved = String::from_utf8(hop_out.stdout).expect("UTF-8 output");
+        assert!(hop_resolved.lines().any(|l| l == "serveraliveinterval 19"));
+        assert!(hop_resolved.lines().any(|l| l == "compression yes"));
+        assert!(hop_resolved.lines().any(|l| l == "connecttimeout 7"));
+        for expected in [
+            "batchmode yes",
+            "preferredauthentications publickey",
+            "passwordauthentication no",
+            "kbdinteractiveauthentication no",
+        ] {
+            assert!(
+                hop_resolved.lines().any(|line| line == expected),
+                "unsafe jump authentication: {expected}"
+            );
+        }
+        assert!(hop_resolved.lines().any(|line| matches!(
+            line,
+            "pubkeyauthentication true" | "pubkeyauthentication yes"
+        )));
+
+        let target_out = Command::new("ssh")
+            .current_dir(dir.path())
+            .args(["-G", "-F", "ssh_config", "piping-target"])
+            .output()
+            .await
+            .expect("ssh -G target runs");
+        assert!(target_out.status.success());
+        let target_resolved = String::from_utf8(target_out.stdout).expect("UTF-8 output");
+        assert!(
+            target_resolved
+                .lines()
+                .any(|l| l == "serveraliveinterval 11")
+        );
+        assert!(target_resolved.lines().any(|l| l == "compression no"));
+        assert!(target_resolved.lines().any(|l| l == "connecttimeout 30"));
+    }
+
+    #[tokio::test]
+    async fn one_shot_exec_rejects_terminal_only_options() {
+        let connection_id = Uuid::now_v7();
+        let payload_remote_cmd = json!({
+            "connection_type": "ssh",
+            "host": TEST_SSH_HOST,
+            "port": TEST_SSH_PORT,
+            "credentials": { "username": "operator" },
+            "known_hosts_lines": ["[127.0.0.1]:22 ssh-ed25519 SYNTHETIC"],
+            "options": {
+                "openssh": {
+                    "RemoteCommand": "echo injected"
+                }
+            }
+        });
+        let req = AgentSshExecRequest {
+            command: "echo test".into(),
+            timeout: Duration::from_secs(5),
+            max_bytes_per_stream: 1024,
+            stdin: None,
+        };
+        let res = prepare_exec(connection_id, &payload_remote_cmd, &req, None, false).await;
+        assert!(
+            res.is_err(),
+            "RemoteCommand must be rejected in one-shot exec"
+        );
+
+        let payload_request_tty = json!({
+            "connection_type": "ssh",
+            "host": TEST_SSH_HOST,
+            "port": TEST_SSH_PORT,
+            "credentials": { "username": "operator" },
+            "known_hosts_lines": ["[127.0.0.1]:22 ssh-ed25519 SYNTHETIC"],
+            "options": {
+                "openssh": {
+                    "RequestTTY": "force"
+                }
+            }
+        });
+        let res_tty = prepare_exec(connection_id, &payload_request_tty, &req, None, false).await;
+        assert!(
+            res_tty.is_err(),
+            "RequestTTY must be rejected in one-shot exec"
         );
     }
 
@@ -4189,12 +4391,11 @@ mod tests {
         let direct_args = pin_test_args(&direct.command);
         assert!(direct.material.private_key_path.is_some());
         assert!(direct.material.password.is_some());
-        assert_eq!(direct.material.material_paths.len(), 2);
+        assert!(direct.material.material_dir.join("ssh_config").is_file());
         assert!(
             direct_args
                 .contains(&"PreferredAuthentications=password,keyboard-interactive".to_string())
         );
-        assert!(direct_args.contains(&"IdentitiesOnly=yes".to_string()));
         assert_eq!(direct_args.last().map(String::as_str), Some("printf ready"));
         cleanup_ssh_transfer_material(
             &direct.material.material_dir,

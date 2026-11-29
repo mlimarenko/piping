@@ -1,0 +1,121 @@
+{
+  "schema": "piping.sqlx-source-history/v1",
+  "migrations": [
+    {
+      "name": "0001_init.sql",
+      "sha384": "55c65893bff52263eb225d3b54436be85a2fd7af3be2cd36b6c375adb9f154142c25f91d39431ea1610439b657c5081e"
+    },
+    {
+      "name": "0002_interface_networking.sql",
+      "sha384": "d742c8c7affa6a040db4d5ea383bacd7b877e1e0e26499cd1b50aafc2487012bff1c8c8c16d7883be29f149e0a59cf07"
+    },
+    {
+      "name": "0003_service_port_mappings.sql",
+      "sha384": "329c2fa002e8cd1b93db91bb63c5989ba7367f57799040bfc9a7349c002e4a3430495bb04fa4db8d80faa6abbba1a0a6"
+    },
+    {
+      "name": "0004_fhrp_auth_key_secret.sql",
+      "sha384": "4e448d34de9c0b8f3f47602caf7e1364dbe4bd57ce30e5655c11d0d7fdf0dadc74e1a431a1c21c77bab1ec0e45f22e17"
+    },
+    {
+      "name": "0005_module_bay_types.sql",
+      "sha384": "a7112aaa191bd822e823b5cfa19929d207ed9258a645147b91eec6f253cfa35ac47a727cc69bb4fb92778dd3b004b118"
+    },
+    {
+      "name": "0006_canonical_tag_ids.sql",
+      "sha384": "433906473689b082c2ea627cd5dd0b0a66b90d9c8c25378b2b89f5af4a20522d9506bc60e1e8edb5227faf7ed37c5859"
+    },
+    {
+      "name": "0007_cooling_hardware.sql",
+      "sha384": "7279c96caca50908c8d8b5d5b14eb021f5b30dc504363678cb628fd40395fbe882d1d4e174b130c5144c4b3669466c9f"
+    },
+    {
+      "name": "0008_module_type_profile_scope.sql",
+      "sha384": "f8735a77acc8ac59bc16184bb580cdeca6a46391c0ec2746bcd2bc03ed857b2fef0839abcaa545826c6be63fda539889"
+    },
+    {
+      "name": "0009_circuit_group_assignments.sql",
+      "sha384": "94f2af444b62a96feaa8b06ba98e96635167cea7034217909e5c9d5f3d60421830e820e1f78a2a2675b79fe15d4c560e"
+    },
+    {
+      "name": "0010_vlan_translation.sql",
+      "sha384": "846362e107c7f4c475e1c2df02bcc7fc2cf31c3b538110f5e3fdd45173c6b0dcd1a273596690d0e5a35f7480b6997081"
+    },
+    {
+      "name": "0011_termination_graph.sql",
+      "sha384": "9786c04a85f83c85b2efcfb2d7b49852180c0fe3651c185e800c8f1223185880355732743c09f96112fcaef20dcf40ef"
+    },
+    {
+      "name": "0012_inventory_transfer_run.sql",
+      "sha384": "77a3bae0baef94bc6fff3d5171a4d040bd689998cba291fa2ea79cd5995f1f4285b9652ef79b59919ea0e6f1f0eac544"
+    },
+    {
+      "name": "0013_component_template_instantiation.sql",
+      "sha384": "187898cf55116340ee6156faf5181983961a6d11d5c98f970105e0a923fd636b792afc3337b89b8609da2c747fc2405c"
+    },
+    {
+      "name": "0014_tag_object_type_scope.sql",
+      "sha384": "24bcd216407476d526dbc54c7a9975ee6b7564bf435b4f90226df51311a016c80fcac916cad73e321e0de66303cc0f89"
+    },
+    {
+      "name": "0015_device_bay_template_enabled.sql",
+      "sha384": "8d41638c8a534ec7ab6c693d2cd326a74ec3e9dbf0c11e95186139ab40af799fc35943a85fbe3ee0b9728831c65958a1"
+    },
+    {
+      "name": "0016_project_workspace.sql",
+      "sha384": "f40ecaf2eea00601d45e7445cda832cb59c785cf4d43234a7e01d40b5068d6b52f8ba336a76430c5c7f4cc3bd6845e7c"
+    },
+    {
+      "name": "0017_dataflow_catalog.sql",
+      "sha384": "0b82359e7fcf5a7c8cb7032bc2be46839ac6b2174312453377a46ce3484260cfe9be77f97870ff1f5d253d16e710c14f"
+    },
+    {
+      "name": "0018_target_set_delete_restrict.sql",
+      "sha384": "9c9a75d090fd046458937c382a37cfbe8586fbcf8ff311745cc7c8e374a0af0825d53cf84ac591ee382337d6d9633254"
+    },
+    {
+      "name": "0019_config_context_semantics.sql",
+      "sha384": "8c219a3ee012790bc6b4fb55c0ef6780ad3920299fbd8e8632cf598a93660fac02ed6e1b064718a6a2e5024d1e7afd4f"
+    },
+    {
+      "name": "0020_monitoring_profiles.sql",
+      "sha384": "2a685856b4a0f57992277f86d903a1fb5340cceea36ccea276412cb5827ff9f42b6ec2c808f283d30eb5879904b67442"
+    },
+    {
+      "name": "0021_playbook_schedule_owner.sql",
+      "sha384": "c1ebb5452cd722a2bc417c22ba8b911a4d3f25386b4224d679812005af778146343082cdca11ea90c4f4f4d046d27538"
+    },
+    {
+      "name": "0022_launch_parameters.sql",
+      "sha384": "ea0563cd2f461b0ea3f21e2a647f853d9d64a9516499646498017478d5c6fe868ebecc1aa2c96f0e4025cb47f58a03b0"
+    },
+    {
+      "name": "0023_collected_facts_provenance.sql",
+      "sha384": "9e4bc0b805ec71d9119aab95f95b0b4daf826542a73a1b8cf22db390b5a9645675f6834e58152a8f0154f3c4328bb39b"
+    },
+    {
+      "name": "0024_connconf_winrm_protocol.sql",
+      "sha384": "3b203a9b5a289835a8855744903897283f8125bfe4b23f8018d3f73d3e6a78c116328fc4240d82f8e68d6d22fbfd45b1"
+    },
+    {
+      "name": "0025_auth_session_remember_device.sql",
+      "sha384": "98702b3a8a6f87152cfbb8cc090de8a29d3cff809d04338dd2c68aaeb30054e3b9c60b0bba717388c7d52639e2c465a5"
+    },
+    {
+      "name": "0026_sync_pull_schedule.sql",
+      "sha384": "dd8d4b7995f5cb263b3a19c5faeab58eb39049a117d3c2d7a7b05c4c0aa6104eed8213520c72e1da97b483c370107261"
+    },
+    {
+      "name": "0027_source_ownership_reconciliation.sql",
+      "sha384": "6ae0ab7623f173dffbb4930dc7dfe79bac7e8bd59f5e0b1fa3bd83fbe69f7be9b895aad1b2b41a3e4e4ff1bd09d884b8"
+    },
+    {
+      "name": "0028_custom_field_lifecycle_coverage.sql",
+      "sha384": "250f47f0220103094746c2c0755b53fccad4352813bd2d833d944d5b7f0635ec0047828f85c680894141029e390433ec"
+    },
+    {
+      "name": "0029_release_1_0_1.sql",
+      "sha384": "632d447128d3b3f18d73d93884eefd950bfd8e9a4af0affa7d31c95e621df35b0d93173ae0e307daa5ca462b768880c3"
+    }
+  ]
+}

@@ -257,7 +257,7 @@ pub(in crate::api::mcp) async fn handle_cctv_snapshot_tool_call(
         Ok(value) => value,
         Err(error) => return jsonrpc_result(id, tool_error(error.to_value())),
     };
-    let snapshot = match build_device_management_service(&state)
+    let snapshot = match build_device_management_service(&state, Some(&request_context))
         .snapshot(target_uuid, channel)
         .await
     {
@@ -307,7 +307,7 @@ pub(in crate::api::mcp) async fn handle_cctv_snapshot_tool_call(
     let image_base64 = STANDARD.encode(&snapshot);
     let bytes = snapshot.len();
     let inline_image_included = include_image && bytes <= max_inline_bytes;
-    let blob = crate::storage::cache::mcp_capture::McpCaptureBlob {
+    let blob = piping_inventory_domain::cache::mcp_capture::McpCaptureBlob {
         capture_id: capture_id.clone(),
         target_id: target_id.clone(),
         session_id: "cctv-snapshot".to_string(),
@@ -324,9 +324,12 @@ pub(in crate::api::mcp) async fn handle_cctv_snapshot_tool_call(
         expires_at: expires_at.to_rfc3339(),
     };
     let mut redis = state.redis.clone();
-    if let Err(error) =
-        crate::storage::cache::mcp_capture::put(&mut redis, &blob, MCP_VNC_CAPTURE_TTL_SECONDS)
-            .await
+    if let Err(error) = piping_inventory_domain::cache::mcp_capture::put(
+        &mut redis,
+        &blob,
+        MCP_VNC_CAPTURE_TTL_SECONDS,
+    )
+    .await
     {
         return jsonrpc_result(
             id,

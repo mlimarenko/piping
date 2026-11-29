@@ -4,6 +4,14 @@ import { describe, expect, it, vi } from "vitest";
 import RemovableChip from "@/shared/ui-shared/RemovableChip";
 
 describe("RemovableChip", () => {
+  it("exposes the supplied detail without a native title", () => {
+    render(<RemovableChip label="admin" title="Administrator role" />);
+    const label = screen.getByText("admin");
+    expect(label).not.toHaveAttribute("title");
+    fireEvent.focus(label);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Administrator role");
+  });
+
   it("renders the label and a dimmed sublabel prefix", () => {
     render(<RemovableChip label="admin" sublabel="role" />);
     expect(screen.getByText("admin")).toBeInTheDocument();

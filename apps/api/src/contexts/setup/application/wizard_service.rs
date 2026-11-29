@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::contexts::setup::domain::{WizardProgress, WizardReadiness, WizardStatus};
 use crate::contexts::setup::infrastructure::persistence::WizardProgressRepository;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub const CONNECTION_SETUP_WIZARD_TYPE: &str = "connection_setup";
 
@@ -295,7 +295,7 @@ mod tests {
     use serde_json::json;
 
     use super::{ensure_step_data_object, normalize_step};
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
 
     #[test]
     fn normalize_step_rejects_empty_value() {

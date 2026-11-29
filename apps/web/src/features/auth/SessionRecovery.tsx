@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { me } from "./api";
 import { ApiError, refreshSession, subscribeSessionExpired } from "@/shared/api/client";
 import { resetSessionCache } from "./resetSessionCache";
+import { setConnectionWindowUser } from "@/shared/settings/local-cache";
 
 /** Mounted once for the shell and detached views, not once per failing table. */
 export default function SessionRecovery() {
@@ -16,6 +17,10 @@ export default function SessionRecovery() {
     retry: false, refetchOnWindowFocus: true,
   });
   const refetch = auth.refetch;
+
+  useEffect(() => {
+    if (auth.data?.id) setConnectionWindowUser(auth.data.id);
+  }, [auth.data?.id]);
 
   useEffect(() => {
     if (!protectedPage) return;

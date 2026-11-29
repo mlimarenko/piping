@@ -5,13 +5,13 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{PlaybookRun, PlaybookRunGroup, PlaybookRunStatus};
-use crate::contexts::audit::domain::safe_projection::project_metadata;
-use crate::contexts::audit::domain::{
+use piping_inventory_domain::audit::domain::safe_projection::project_metadata;
+use piping_inventory_domain::audit::domain::{
     AuditAutomationState, AuditContext, AuditCorrelation, AuditDelegatedPrincipal,
     AuditDelegatedPrincipalKind, AuditEmitter, AuditEmitterKind, AuditEvent, AuditLifecycleState,
     AuditOutcome,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub fn automation_audit_state(status: PlaybookRunStatus) -> AuditLifecycleState {
     AuditLifecycleState::Automation(match status {
@@ -89,7 +89,10 @@ pub fn automation_lifecycle_event(
             id: None,
         }),
         correlation: AuditCorrelation {
-            request_id: launch_context.and_then(|context| context.correlation.request_id),
+            request_id: launch_context
+                .as_ref()
+                .and_then(|context| context.correlation.request_id),
+            causation_id: launch_context.and_then(|context| context.correlation.causation_id),
             run_id: run.map(|run| run.id),
             run_group_id: Some(group.id),
             ..Default::default()
@@ -119,10 +122,10 @@ pub fn automation_lifecycle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contexts::audit::domain::{AuditDecision, AuditDisplaySnapshot};
     use crate::contexts::playbooks::domain::{
         InventorySelection, LaunchOptions, LaunchSpec, PlaybookRunTriggerKind,
     };
+    use piping_inventory_domain::audit::domain::{AuditDecision, AuditDisplaySnapshot};
 
     fn group(status: PlaybookRunStatus) -> PlaybookRunGroup {
         let id = Uuid::new_v4();
@@ -131,6 +134,7 @@ mod tests {
             id,
             template_id: id,
             launch_spec: LaunchSpec {
+                catalog_capability: None,
                 template_id: id,
                 project_id: id,
                 revision_id: id,

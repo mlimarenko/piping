@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { Button } from "@/shared/ui-primitives/button";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { searchDeviceRecordings } from "@/features/device-dashboard/api";
 import {
   dayBounds,
@@ -199,17 +200,16 @@ function TimelineBar({
         {t("deviceDashboard.timelineForDay", "Recorded footage for the selected day")}
       </legend>
       {segments.map((segment) => (
-        <button
-          key={`${segment.span.start}-${segment.span.end}`}
+        <Hint key={`${segment.span.start}-${segment.span.end}`} content={`${new Date(segment.span.start).toLocaleTimeString()} → ${new Date(segment.span.end).toLocaleTimeString()}`}><button
           type="button"
           className="absolute inset-y-0 bg-primary transition-colors hover:bg-primary/90"
           style={{
             left: `${segment.startFraction * 100}%`,
             width: barWidth(segment.startFraction, segment.endFraction),
           }}
-          title={`${new Date(segment.span.start).toLocaleTimeString()} → ${new Date(segment.span.end).toLocaleTimeString()}`}
+          aria-label={`${new Date(segment.span.start).toLocaleTimeString()} → ${new Date(segment.span.end).toLocaleTimeString()}`}
           onClick={() => onSelectSpan(windowFromSpan(segment.span))}
-        />
+        /></Hint>
       ))}
       {selectedRange && (
         <div

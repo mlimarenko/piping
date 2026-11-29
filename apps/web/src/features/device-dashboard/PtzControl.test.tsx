@@ -22,6 +22,14 @@ describe("PtzControl", () => {
     expect(apiMock.sendPtzCommand).not.toHaveBeenCalled();
   });
 
+  it("shows the direction hint on focus without a native title", () => {
+    render(<PtzControl targetId="cam-1" channel={3} />);
+    const right = screen.getByRole("button", { name: /Right/i });
+    expect(right).not.toHaveAttribute("title");
+    fireEvent.focus(right);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/Right/i);
+  });
+
   it("orders stop after an in-flight move when release is immediate", async () => {
     let resolveMove: (() => void) | undefined;
     apiMock.sendPtzCommand.mockImplementation(

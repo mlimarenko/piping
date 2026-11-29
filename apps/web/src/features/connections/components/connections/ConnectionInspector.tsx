@@ -4,6 +4,7 @@ import InspectorSection from "./InspectorSection";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import InspectorFieldLabel from "@/shared/ui-shared/InspectorFieldLabel";
+import { InspectorAction } from "@/shared/ui-shared/InspectorAction";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import { Button } from "@/shared/ui-primitives/button";
@@ -28,6 +29,8 @@ import { connectionTargetFallbackIcon } from "@/shared/entity-icon-utils";
 import { EntityIcon } from "@/shared/entity-icons";
 import HostMetricsDialog from "@/features/observability/HostMetricsDialog";
 import HostMetricsPreviewSection from "@/features/observability/HostMetricsPreviewSection";
+import { HostAlertList } from "@/features/observability/HostAlertList";
+import type { HostLabelEntry } from "@/features/observability/api";
 import HostPlaybooksPreviewSection from "@/features/playbooks/HostPlaybooksPreviewSection";
 import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
 import type { ConnectionTarget, InventoryEntityKey } from "@/shared/api/types";
@@ -42,6 +45,7 @@ import { InspectorFieldRow } from "./InspectorFieldRow";
 
 interface Props {
   host: ConnectionTarget;
+  monitoringEntry?: HostLabelEntry;
   onClose: () => void;
   onConnect: (host: ConnectionTarget, protocol: OpenableProtocol, entryId?: string, username?: string) => void;
   /** Opens the ad-hoc credentials dialog (mounted at the workspace level). */
@@ -59,6 +63,7 @@ interface Props {
 
 const ConnectionInspector = ({
   host,
+  monitoringEntry,
   onClose,
   onConnect,
   onOpenAdHoc,
@@ -110,7 +115,7 @@ const ConnectionInspector = ({
         {/* Identity shares the scroll viewport so long names cannot displace details. */}
         <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="shrink-0 border-b border-border bg-muted/40 p-3">
-          <div className="flex items-center justify-between mb-1.5">
+          <div className="group/inspector-row flex items-center justify-between mb-1.5">
             <div className="flex items-center gap-2 min-w-0">
               <div className="h-9 w-9 rounded-md surface-inset flex items-center justify-center shrink-0">
                 <EntityIcon
@@ -128,20 +133,20 @@ const ConnectionInspector = ({
             </div>
             <div className="flex shrink-0 items-center gap-1">
               {/* Shareable workspace deep-link to this host. */}
-              <button
-                type="button"
+              <InspectorAction
+                label={t("connections.inspector.copyLink")}
                 onClick={() => {
                   void writeBrowserClipboardText(connectionsHostUrl(host.id)).then(
                     () => notify("success", t("connections.inspector.linkCopied")),
-                    () => undefined,
+                    () => notify("warning", t("connections.clipboard.receiveUnavailable"), {
+                      description: t("connections.clipboard.receiveFailedDescription"),
+                      source: "connections",
+                    }),
                   );
                 }}
-                className="inline-flex h-9 w-9 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                aria-label={t("connections.inspector.copyLink")}
-                title={t("connections.inspector.copyLink")}
               >
-                <Link2 className="h-3.5 w-3.5" />
-              </button>
+                <Link2 aria-hidden />
+              </InspectorAction>
               <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label={t("close")}>
                 <X className="h-4 w-4" />
               </Button>
@@ -192,6 +197,7 @@ const ConnectionInspector = ({
 
           {(
             <InspectorSection title={t("observability.selectedMetrics")} icon={Gauge} sectionKey="metrics" expanded={expandedSections} onToggle={toggleSection}>
+              <HostAlertList entry={monitoringEntry} />
               <HostMetricsPreviewSection
                 host={host}
                 kind={host.targetKind === "virtual_machine" ? "vm" : "device"}

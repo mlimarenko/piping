@@ -12,7 +12,6 @@ const session: LiveSession = {
   protocol: "rdp",
   status: "connected",
   websocketUrl: "",
-  token: "",
 };
 
 function makeFilesystem() {

@@ -1,13 +1,18 @@
 //! Typed binding from approved inventory catalogue keys to NetBox's canonical
 //! REST surface.
 //!
-//! Most catalogue keys name their own NetBox REST collection. One does not:
-//! `dcim.port-template-mappings` is the ORM-only model behind the `rear_ports`
-//! items embedded in every `dcim.front-port-templates` record, and NetBox 4.7.x
-//! exposes no collection for it. The binding names the collection that really
-//! carries the relationship, and the projection flattens each embedded item into
-//! one mapping record. The catalogue therefore stays complete without inventing
-//! an endpoint, serving an empty collection or dropping the relationship.
+//! Most catalogue keys name their own NetBox REST collection. Two kinds do not:
+//!
+//! * `dcim.port-template-mappings` is the ORM-only model behind the `rear_ports`
+//!   items embedded in every `dcim.front-port-templates` record, and NetBox 4.7.x
+//!   exposes no collection for it. The binding names the collection that really
+//!   carries the relationship, and the projection flattens each embedded item into
+//!   one mapping record. The catalogue therefore stays complete without inventing
+//!   an endpoint, serving an empty collection or dropping the relationship.
+//! * the optional `data-flows` namespace is read through the closed projection in
+//!   [`super::netbox_dataflow_source`], which normalises relations and choices and
+//!   folds the `ObjectAlias` address arrays into one `members` array. The raw list
+//!   row is therefore never the record, and the binding admits no detail read.
 //!
 //! Only the canonical upstream shape is accepted. A parent record without
 //! `rear_ports`, a legacy scalar `rear_port` pair, a null or non-integer
@@ -19,18 +24,24 @@ use std::collections::HashSet;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use crate::contexts::inventory::domain::dcim::component_template::{
-    PORT_POSITION_MAX, PORT_POSITION_MIN,
-};
 use crate::contexts::sync::domain::inventory_sync::normalize_netbox_id;
 use crate::contexts::sync::domain::{InventoryEntity, SourceEntity, SourceIdentity, SourceRecord};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::dcim::component_template::{
+    PORT_POSITION_MAX, PORT_POSITION_MIN,
+};
+
+use super::netbox_dataflow_source::DataflowCollection;
 
 /// How one approved catalogue key is read from NetBox.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SourceBinding {
-    /// The catalogue key names its own NetBox REST collection.
+    /// The catalogue key names its own NetBox REST collection and each row is a
+    /// record.
     Collection,
+    /// A `data-flows` collection: rows are projected through the closed plugin
+    /// contract, never copied as they arrive.
+    Dataflow(DataflowCollection),
     /// `dcim.port-template-mappings`: the `rear_ports` items of
     /// `dcim.front-port-templates` records.
     FrontPortTemplateRearPorts,
@@ -39,7 +50,9 @@ pub(super) enum SourceBinding {
 impl SourceBinding {
     /// Bind one approved catalogue key to its canonical REST collection.
     pub(super) fn of(entity: &SourceEntity) -> Self {
-        if entity.as_str() == InventoryEntity::PortTemplateMapping.source_key() {
+        if let Some(collection) = DataflowCollection::of(entity) {
+            Self::Dataflow(collection)
+        } else if entity.as_str() == InventoryEntity::PortTemplateMapping.source_key() {
             Self::FrontPortTemplateRearPorts
         } else {
             Self::Collection
@@ -49,11 +62,19 @@ impl SourceBinding {
     /// The REST collection this binding reads pages from.
     pub(super) fn collection(self, entity: &SourceEntity) -> &str {
         match self {
-            Self::Collection => entity.as_str(),
+            Self::Collection | Self::Dataflow(_) => entity.as_str(),
             // The embedded relationship is only serialized on front port
             // templates; the rear port's `front_ports` is its reverse view.
             Self::FrontPortTemplateRearPorts => InventoryEntity::FrontPortTemplate.source_key(),
         }
+    }
+
+    /// Whether a direct detail response can supply this binding's source record.
+    pub(super) const fn supports_read_one(self) -> bool {
+        !matches!(
+            self,
+            Self::Dataflow(DataflowCollection::ObjectAliases) | Self::FrontPortTemplateRearPorts
+        )
     }
 }
 
@@ -207,6 +228,40 @@ mod tests {
             "module_type": null,
             "rear_ports": rear_ports,
         })
+    }
+
+    #[test]
+    fn object_alias_members_are_projected_on_the_list_path_only() {
+        for collection in DataflowCollection::ALL {
+            let entity = collection.entity().expect("canonical plugin key");
+            let binding = SourceBinding::of(&entity);
+            assert!(
+                matches!(binding, SourceBinding::Dataflow(bound) if bound == collection),
+                "{} is bound to its plugin projection",
+                entity.as_str()
+            );
+            assert_eq!(binding.collection(&entity), collection.key());
+            assert_eq!(
+                binding.supports_read_one(),
+                collection != DataflowCollection::ObjectAliases,
+                "only the changed ObjectAlias binding is newly list-only"
+            );
+        }
+
+        let mapping = mapping_entity();
+        let binding = SourceBinding::of(&mapping);
+        assert_eq!(
+            binding.collection(&mapping),
+            InventoryEntity::FrontPortTemplate.source_key(),
+            "the mapping record is flattened from its parent collection"
+        );
+        assert!(!binding.supports_read_one());
+
+        let template = SourceEntity::new(InventoryEntity::FrontPortTemplate.source_key())
+            .expect("canonical front port template key");
+        let binding = SourceBinding::of(&template);
+        assert!(binding.supports_read_one());
+        assert_eq!(binding.collection(&template), template.as_str());
     }
 
     #[test]

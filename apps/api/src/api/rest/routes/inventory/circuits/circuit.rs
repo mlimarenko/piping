@@ -1,7 +1,21 @@
 //! Circuits REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `CircuitRepository` on `AppState`.
+//! `CircuitRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate, each hydrated reference label (`provider_name`,
+//! `type_name`, `tenant_name`) is scoped by the referenced class's own predicate,
+//! and every mutation is decided by the canonical `InventoryMutationAuthorizer`
+//! inside the repository's own transaction. The route keeps no separate coarse
+//! Inventory preflight, so the object decision and the references it attaches are
+//! one write unit.
+//!
+//! The payload owns `cid`, `status`, `provider_id`, `type_id`, `tenant_id`,
+//! `provider_account_id`, `termination_a_id`, `termination_z_id`, `install_date`,
+//! `termination_date`, `commit_rate`, `description`, `comments`, `distance` and
+//! `distance_unit` only. `owner_id`, `tags`, the custom-field document and the
+//! import watermark are not in the request body, and neither response exposes a
+//! custom-field column: the collection row and the detail DTO are the stored
+//! scalar row. `provider_account_id` stays a structural id with no label.
 
 use axum::{
     Extension, Json,
@@ -13,23 +27,33 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkCircuitResult, CIRCUIT_COLUMNS, CircuitFilter, CircuitListItem, CircuitRecord,
-    CircuitRepository, NewCircuit, SortSpec, UpdateCircuit, parse_csv_strings, parse_csv_uuids,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCircuitResult, CIRCUIT_COLUMNS, CIRCUIT_CONTENT_TYPE, CIRCUIT_TENANT_CONTENT_TYPE,
+    CIRCUIT_TYPE_CONTENT_TYPE, CircuitLabelVisibility, CircuitListItem, CircuitListParams,
+    CircuitRecord, CircuitRepository, NewCircuit, PROVIDER_CONTENT_TYPE, SortSpec, UpdateCircuit,
+    parse_csv_strings, parse_csv_uuids,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for circuit listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -200,6 +224,94 @@ fn map_bulk_circuit_result(result: BulkCircuitResult) -> BulkCircuitResponse {
     }
 }
 
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `circuits.circuit` derives a
+/// coarse public policy row and declares no attribute keys today; deriving keeps
+/// a future typed key from being silently dropped from the read predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one circuit read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn circuit_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(CIRCUIT_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(state, context, CIRCUIT_CONTENT_TYPE, &facets)
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The label scopes of one circuit collection read. Every reference class is
+/// decided on its own through the canonical association helper, so a grant for
+/// circuits never renders a reference name the caller cannot read. No grant for a
+/// class stays the constant `Never` (label withheld).
+#[derive(Default)]
+struct CircuitLabelScopes {
+    provider: Option<VisibilityPredicate>,
+    circuit_type: Option<VisibilityPredicate>,
+    tenant: Option<VisibilityPredicate>,
+}
+
+impl CircuitLabelScopes {
+    fn borrow(&self) -> CircuitLabelVisibility<'_> {
+        CircuitLabelVisibility {
+            provider: self.provider.as_ref(),
+            circuit_type: self.circuit_type.as_ref(),
+            tenant: self.tenant.as_ref(),
+        }
+    }
+}
+
+async fn circuit_label_scopes(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<CircuitLabelScopes, AppError> {
+    let policy_context: InventoryReadPolicyContext =
+        resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let provider = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        PROVIDER_CONTENT_TYPE,
+    )
+    .await?;
+    let circuit_type = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CIRCUIT_TYPE_CONTENT_TYPE,
+    )
+    .await?;
+    let tenant = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CIRCUIT_TENANT_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(CircuitLabelScopes {
+        provider: (!provider.is_always()).then_some(provider),
+        circuit_type: (!circuit_type.is_always()).then_some(circuit_type),
+        tenant: (!tenant.is_always()).then_some(tenant),
+    })
+}
+
 /// List circuits.
 #[utoipa::path(
     get,
@@ -220,26 +332,24 @@ pub async fn list_circuits(
     Query(query): Query<CircuitListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match circuit_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let labels = match circuit_label_scopes(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
-    let provider_id = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
+    let provider_ids = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let tenant_id = match parse_csv_uuids(query.tenant_id.as_deref(), "tenant_id") {
+    let tenant_ids = match parse_csv_uuids(query.tenant_id.as_deref(), "tenant_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let type_id = match parse_csv_uuids(query.type_id.as_deref(), "type_id") {
+    let type_ids = match parse_csv_uuids(query.type_id.as_deref(), "type_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -257,20 +367,20 @@ pub async fn list_circuits(
     match state
         .repositories
         .circuits
-        .list_hydrated(
-            CircuitFilter {
-                provider_id,
-                tenant_id,
-                type_id,
-                status,
-                search: crate::contexts::shared::list_query::search_pattern(
-                    query.search.as_deref(),
-                ),
-                sort,
-            },
-            query.limit,
-            query.offset,
-        )
+        .list_hydrated(CircuitListParams {
+            limit: query.limit,
+            offset: query.offset,
+            provider_ids,
+            tenant_ids,
+            type_ids,
+            status,
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
+            sort,
+            visibility: visibility.as_ref(),
+            labels: labels.borrow(),
+        })
         .await
     {
         Ok((records, total)) => {
@@ -314,21 +424,20 @@ pub async fn get_circuit(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match circuit_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.circuits.get_by_id(id).await {
+    match state
+        .repositories
+        .circuits
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_circuit(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Circuit not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -355,16 +464,6 @@ pub async fn create_circuit(
     EnvelopeJson(payload): EnvelopeJson<CircuitCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let cid = match parse_required_string(&payload.cid, "cid") {
         Ok(value) => value,
@@ -417,7 +516,13 @@ pub async fn create_circuit(
         distance_unit: payload.distance_unit,
     };
 
-    match state.repositories.circuits.create(&new_circuit).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .circuits
+        .create(&new_circuit, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_circuit(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -448,16 +553,6 @@ pub async fn update_circuit(
     EnvelopeJson(payload): EnvelopeJson<CircuitUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -508,7 +603,13 @@ pub async fn update_circuit(
         distance_unit: payload.distance_unit,
     };
 
-    match state.repositories.circuits.update(id, &changes).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .circuits
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_circuit(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Circuit not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -541,18 +642,11 @@ pub async fn delete_circuit(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = crate::api::permission_helpers::ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    match state.repositories.circuits.delete(id).await {
+    // The canonical writer decides `Delete` on this requested identity inside
+    // its transaction; the route keeps no separate authority preflight. A
+    // missing row stays the existing authorized zero-row `204`.
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.circuits.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(
             crate::api::rest::request_context::project_inventory_delete_error(
@@ -585,16 +679,6 @@ pub async fn bulk_create_circuits(
     EnvelopeJson(payload): EnvelopeJson<CircuitBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -669,7 +753,13 @@ pub async fn bulk_create_circuits(
         });
     }
 
-    match state.repositories.circuits.bulk_create(&items).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .circuits
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_circuit_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

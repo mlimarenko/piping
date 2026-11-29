@@ -45,8 +45,6 @@ use crate::api::rest::error_mapping::build_error_response;
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::require_bulk_items;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::{application::AuditRecorder, domain::AuditEvent};
 use crate::contexts::device_management::application::{
     ClipStream, DeviceManagementService, DeviceResolveError, DeviceServiceError, LiveStreamOptions,
     PreviewAction, PreviewItem, WriteOp, WritePreview,
@@ -56,10 +54,12 @@ use crate::contexts::device_management::domain::{
     DriverError, ExportRequest, NewUser, PtzCommand, PtzSupport, PtzVector, RecordSpan,
     RecordingStatus, Secret, SnapshotRef, UserAccount, UserUpdate,
 };
-use crate::contexts::shared::domain::reason_codes::{self, ConnectionReasonCode};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::{application::AuditRecorder, domain::AuditEvent};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::shared::domain::reason_codes::{self, ConnectionReasonCode};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 const CONNECTION_FAILURE_MESSAGE: &str = "Unable to connect to the device";
 
@@ -931,7 +931,7 @@ pub async fn get_cctv_capabilities(
             "Missing CCTV permission for this target".to_owned(),
         ));
     }
-    let service = build_device_management_service(&state);
+    let service = build_device_management_service(&state, Some(&request_context));
     match service.capabilities(id).await {
         Ok(caps) => (
             StatusCode::OK,
@@ -2085,7 +2085,10 @@ async fn prepare_with(
     ensure_target_scoped_access(state, request_context, id, action)
         .await
         .map_err(|error| Box::new(handle_app_error(error)))?;
-    Ok((build_device_management_service(state), id))
+    Ok((
+        build_device_management_service(state, Some(request_context)),
+        id,
+    ))
 }
 
 /// The caller's RBAC verdict for one CCTV write action on this target: `true`
@@ -2216,6 +2219,13 @@ fn map_resolve_error(error: DeviceResolveError) -> Response {
             StatusCode::BAD_REQUEST,
             ConnectionReasonCode::ConnectionCredentialsRequired,
         ),
+        // Authorization, not configuration: 403, never 500/502.
+        DeviceResolveError::Denied(_) => {
+            return handle_app_error(AppError::Forbidden(
+                "Stored device credentials require Secret or DelegateCredentials on the connection target"
+                    .to_owned(),
+            ));
+        }
         DeviceResolveError::UnknownFamily(_) | DeviceResolveError::NoAddress(_) => {
             ConnectionErrorMapping::new(
                 StatusCode::BAD_REQUEST,
@@ -2318,7 +2328,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::contexts::shared::request_context::RequestAuth;
+    use piping_inventory_domain::shared::request_context::RequestAuth;
 
     #[derive(Clone, Default)]
     struct CctvAuditTestRecorder {
@@ -2588,8 +2598,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use std::str::FromStr;
 
-        use crate::contexts::audit::application::AuditService;
-        use crate::contexts::audit::infrastructure::SqlxAuditRepository;
+        use piping_inventory_domain::audit::application::AuditService;
+        use piping_inventory_domain::audit::infrastructure::SqlxAuditRepository;
 
         let url = std::env::var("PIPING_DATABASE__URL")?;
         let options = sqlx::postgres::PgConnectOptions::from_str(&url)?;

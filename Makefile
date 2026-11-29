@@ -7,6 +7,7 @@ COMPOSE_DEV := $(COMPOSE) -f compose-dev.yaml
 BACKEND_DIR := apps/api
 FRONTEND_DIR := apps/web
 BACKEND_MAKE := $(MAKE) -C $(BACKEND_DIR)
+NETBOX_TEST_PROFILE ?= seeded
 
 .PHONY: help up up-build deploy down down-volumes logs ps restart \
 	netbox-up netbox-down netbox-wait \
@@ -30,7 +31,8 @@ help:
 	@echo "  make netbox-up           - Start temporary NetBox profile"
 	@echo "  make netbox-down         - Stop NetBox profile"
 	@echo "  make netbox-seed         - Seed deterministic NetBox dataset"
-	@echo "  make netbox-test         - Run NetBox integration tests against local stack"
+	@echo "  make netbox-test         - Run the seeded NetBox matrix against the local stack"
+	@echo "  make netbox-test NETBOX_TEST_PROFILE=netbox-stock-site - Run the isolated stock Site round trip"
 	@echo "  make netbox-reset        - Stop NetBox profile and remove NetBox volumes"
 	@echo ""
 	@echo "  make keycloak-up         - Start temporary Keycloak profile"
@@ -82,6 +84,10 @@ ps:
 
 restart: down up
 
+netbox-up netbox-down netbox-wait netbox-seed netbox-test netbox-reset: export PIPING_DOCKER_GID ?= 0
+netbox-up netbox-down netbox-wait netbox-seed netbox-test netbox-reset: export PIPING_ANSIBLE_STATE_ROOT ?= /tmp/piping-netbox-unused-state
+netbox-up netbox-down netbox-wait netbox-seed netbox-test netbox-reset: export PIPING_ANSIBLE_JOB_ROOT ?= /tmp/piping-netbox-unused-jobs
+
 netbox-up:
 	@for key in API_TOKEN_PEPPER_1 NETBOX_SUPERUSER_API_KEY NETBOX_SUPERUSER_API_TOKEN NETBOX_API_TOKEN; do \
 		if [ -z "$${!key}" ]; then printf 'Set %s in a private fixture environment before starting NetBox.\n' "$$key" >&2; exit 2; fi; \
@@ -99,6 +105,17 @@ netbox-wait:
 netbox-seed: netbox-up
 	@python3 scripts/netbox-seed.py
 
+ifeq ($(NETBOX_TEST_PROFILE),netbox-stock-site)
+netbox-test:
+	@set -euo pipefail; \
+	test_bin="$$(SQLX_OFFLINE=true cargo test --locked -p piping-backend \
+		--no-default-features --features netbox-stock-site \
+		--test integration_netbox_stock_site --no-run --message-format=json-render-diagnostics \
+		| jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "integration_netbox_stock_site" and .profile.test) | .executable | strings] | if length == 1 then .[0] else error("expected one stock Site test executable") end')"; \
+	test -x "$$test_bin"; \
+	NETBOX_TEST_PROFILE=netbox-stock-site "$$test_bin" --nocapture
+else ifeq ($(NETBOX_TEST_PROFILE),seeded)
+netbox-test: export NETBOX_REAL_E2E := 1
 netbox-test: netbox-seed
 	@cd $(BACKEND_DIR) && \
 	PIPING_DATABASE__URL="$${PIPING_DATABASE__URL:-postgresql://piping:piping-dev-password@localhost:$${PIPING_POSTGRES_PORT:-5432}/piping}" \
@@ -114,6 +131,10 @@ netbox-test: netbox-seed
 	cargo test --test integration_netbox_webhook_security -- --ignored --test-threads=1 && \
 	cargo test --test integration_netbox_round_trip_test -- --ignored --test-threads=1 && \
 	cargo test --test integration_transform_round_trip -- --ignored --test-threads=1
+else
+netbox-test:
+	@printf 'NETBOX_TEST_PROFILE must be seeded or netbox-stock-site.\n' >&2; exit 2
+endif
 
 netbox-reset: netbox-down
 	@docker volume rm \

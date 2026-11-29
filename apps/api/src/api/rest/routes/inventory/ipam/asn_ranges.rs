@@ -1,8 +1,16 @@
 //! ASN range REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `AsnRangeRepository` on `AppState`.
+//! `AsnRangeRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate, and every mutation is decided by the canonical
+//! authorizer inside the repository's write transaction — no coarse Inventory
+//! preflight stands in for a per-object decision.
+//!
 //! Route base: `/api/v1/inventory/asn-ranges` (kebab-case per convention).
+//!
+//! `start` and `end` are the row's stored numeric boundaries, not a child
+//! membership or a count: the payload writes them as given and the response
+//! returns them as stored.
 
 use axum::{
     Extension, Json,
@@ -13,24 +21,32 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::asn_range_repository::AsnRangeListParams;
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::{
-    ASN_RANGE_COLUMNS, AsnRangeRecord, AsnRangeRepository, BulkAsnRangeResult, NewAsnRange,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::asn_range_repository::{
+    ASN_RANGE_CONTENT_TYPE, AsnRangeListParams,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    ASN_RANGE_COLUMNS, AsnRangeRecord, AsnRangeRepository, BulkCreateResult, NewAsnRange,
     UpdateAsnRange,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
 
 /// Query parameters for ASN range listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -67,6 +83,7 @@ pub struct AsnRangeUpdatePayload {
     pub start: Option<i64>,
     pub end: Option<i64>,
     /// Pass `null` explicitly to clear the tenant association.
+    #[serde(default, deserialize_with = "super::super::native::owners::present")]
     pub tenant_id: Option<Option<Uuid>>,
     pub description: Option<String>,
     pub comments: Option<String>,
@@ -116,7 +133,7 @@ fn map_asn_range(record: AsnRangeRecord) -> AsnRangeResponse {
     }
 }
 
-fn map_bulk_asn_range_result(result: BulkAsnRangeResult) -> BulkAsnRangeResponse {
+fn map_bulk_asn_range_result(result: BulkCreateResult<AsnRangeRecord>) -> BulkAsnRangeResponse {
     BulkAsnRangeResponse {
         created: result.created.into_iter().map(map_asn_range).collect(),
         errors: result.errors,
@@ -127,6 +144,31 @@ fn resolve_slug(slug: Option<String>, name: &str) -> String {
     slug.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| derive_slug(name))
+}
+
+/// The typed Inventory row scope of one ASN range read. No applicable read
+/// grant is refused like the native collections; a hidden row reads as missing.
+///
+/// The facets are derived from the canonical content-type registry rather than
+/// restated here: `ipam.asnrange` declares no attribute keys today, and deriving
+/// keeps a future typed key from being silently dropped from the read predicate.
+async fn asn_range_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets: Vec<Facet> = content_type::inventory_type_attribute_keys(ASN_RANGE_CONTENT_TYPE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect();
+    match resolve_typed_inventory_read_decision(state, context, ASN_RANGE_CONTENT_TYPE, &facets)
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
 }
 
 /// List ASN ranges.
@@ -149,16 +191,10 @@ pub async fn list_asn_ranges(
     Query(query): Query<AsnRangeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match asn_range_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let rir_ids = match parse_csv_uuids(query.rir_id.as_deref(), "rir_id") {
         Ok(value) => value,
@@ -189,10 +225,13 @@ pub async fn list_asn_ranges(
             rir_ids: &rir_ids,
             tenant_ids: &tenant_ids,
             owner_ids: &owner_ids,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             limit: query.limit,
             offset: query.offset,
             sort,
+            visibility: visibility.as_ref(),
         })
         .await
     {
@@ -236,24 +275,41 @@ pub async fn get_asn_range(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match asn_range_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.asn_ranges.get_by_id(id).await {
+    match state
+        .repositories
+        .asn_ranges
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_asn_range(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ASN range not found".to_string())),
         Err(error) => handle_app_error(error),
+    }
+}
+
+/// The candidate one payload describes. The route pins the owner to `None`: the
+/// payload cannot set an owner.
+fn build_new_asn_range(payload: AsnRangeCreatePayload, name: String) -> NewAsnRange {
+    let slug = resolve_slug(payload.slug, &name);
+    NewAsnRange {
+        id: Uuid::now_v7(),
+        name,
+        slug,
+        rir_id: payload.rir_id,
+        start: payload.start,
+        end: payload.end,
+        tenant_id: payload.tenant_id,
+        description: payload.description,
+        comments: payload.comments,
+        owner_id: None,
     }
 }
 
@@ -277,37 +333,19 @@ pub async fn create_asn_range(
     EnvelopeJson(payload): EnvelopeJson<AsnRangeCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let slug = resolve_slug(payload.slug, &name);
+    let new_asn_range = build_new_asn_range(payload, name);
 
-    let new_asn_range = NewAsnRange {
-        id: Uuid::now_v7(),
-        name,
-        slug,
-        rir_id: payload.rir_id,
-        start: payload.start,
-        end: payload.end,
-        tenant_id: payload.tenant_id,
-        description: payload.description,
-        comments: payload.comments,
-        owner_id: None,
-    };
-
-    match state.repositories.asn_ranges.create(&new_asn_range).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .asn_ranges
+        .create(&new_asn_range, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_asn_range(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -338,16 +376,6 @@ pub async fn update_asn_range(
     EnvelopeJson(payload): EnvelopeJson<AsnRangeUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -364,7 +392,13 @@ pub async fn update_asn_range(
         comments: payload.comments,
     };
 
-    match state.repositories.asn_ranges.update(id, &changes).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .asn_ranges
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_asn_range(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("ASN range not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -393,23 +427,16 @@ pub async fn delete_asn_range(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.asn_ranges.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.asn_ranges.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -433,41 +460,27 @@ pub async fn bulk_create_asn_ranges(
     EnvelopeJson(payload): EnvelopeJson<AsnRangeBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
-    let mut items = Vec::new();
-    for (index, p) in payload.items.into_iter().enumerate() {
-        let name = match parse_required_string(&p.name, "name") {
+    // The whole request is deserialized before the item savepoints start: an
+    // empty batch is a request error, not an empty partial result.
+    let mut items = Vec::with_capacity(payload.items.len());
+    for (index, item) in payload.items.into_iter().enumerate() {
+        let name = match parse_required_string(&item.name, "name") {
             Ok(value) => value,
             Err(error) => {
                 return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
             }
         };
-        let slug = resolve_slug(p.slug, &name);
-        items.push(NewAsnRange {
-            id: Uuid::now_v7(),
-            name,
-            slug,
-            rir_id: p.rir_id,
-            start: p.start,
-            end: p.end,
-            tenant_id: p.tenant_id,
-            description: p.description,
-            comments: p.comments,
-            owner_id: None,
-        });
+        items.push(build_new_asn_range(item, name));
     }
 
-    match state.repositories.asn_ranges.bulk_create(&items).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .asn_ranges
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_asn_range_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

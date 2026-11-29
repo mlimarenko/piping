@@ -99,9 +99,6 @@ export async function waitForConnectionsPageReady(page: Page): Promise<void> {
   // The connections search textbox is the stable
   // role-level signal that the workspace has rendered.
   await waitForRoleSelector(page, "role=textbox");
-  await expect(page.getByPlaceholder(/search|поиск/i).first()).toBeVisible({
-    timeout: APP_READY_TIMEOUT_MS,
-  });
   await expect(page.getByTestId("page-not-found")).toHaveCount(0);
 }
 

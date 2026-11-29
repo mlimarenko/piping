@@ -4,6 +4,7 @@ import { Check, ChevronsUpDown, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui-primitives/button";
+import { CONTROL_HEIGHT } from "@/shared/ui-primitives/controlSize";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import {
   CommandPickerContent,
@@ -13,6 +14,8 @@ import {
 export interface SearchableSelectOption<TId extends string = string> {
   id: TId;
   label: string;
+  /** Secondary line that distinguishes otherwise equal labels (site, VRF, parent). */
+  subtitle?: string;
   icon?: LucideIcon;
   searchText?: string;
   disabled?: boolean;
@@ -85,6 +88,7 @@ const SearchableSelect = <TId extends string = string>({
   );
   const effectiveSearch = searchValue ?? localSearch;
   const displayLabel = selected?.label ?? selectedLabel ?? (value ? selectedFallback(value) : null);
+  const selectedSubtitle = selected?.subtitle;
 
   const updateOpen = (next: boolean) => {
     setOpen(next);
@@ -107,7 +111,9 @@ const SearchableSelect = <TId extends string = string>({
       aria-expanded={open}
       disabled={disabled}
       className={cn(
-        "h-9 w-full min-w-0 justify-between gap-2 px-3 text-sm font-normal",
+        "w-full min-w-0 justify-between gap-2 px-3 text-sm font-normal",
+        CONTROL_HEIGHT,
+        selectedSubtitle && "h-auto min-h-9 py-1.5 max-md:h-auto max-md:min-h-11 pointer-coarse:h-auto pointer-coarse:min-h-11",
         !displayLabel && "text-muted-foreground",
         triggerClassName,
         className,
@@ -121,9 +127,20 @@ const SearchableSelect = <TId extends string = string>({
         {selected?.icon ? (
           <selected.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
         ) : null}
-        <span className="truncate">
-          {displayLabel ?? placeholder ?? t("select")}
-        </span>
+        {selectedSubtitle ? (
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+            <span className="truncate">
+              {displayLabel ?? placeholder ?? t("select")}
+            </span>
+            <span className="whitespace-normal break-words text-xs leading-4 text-muted-foreground">
+              {selectedSubtitle}
+            </span>
+          </span>
+        ) : (
+          <span className="truncate">
+            {displayLabel ?? placeholder ?? t("select")}
+          </span>
+        )}
       </span>
       {isLoading ? (
         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
@@ -158,7 +175,7 @@ const SearchableSelect = <TId extends string = string>({
             return (
               <CommandItem
                 key={item.id}
-                value={[item.label, item.id, item.searchText].filter(Boolean).join(" ")}
+                value={[item.label, item.id, item.searchText, item.subtitle].filter(Boolean).join(" ")}
                 disabled={item.disabled}
                 onSelect={() => {
                   onValueChange(item.id);
@@ -172,11 +189,16 @@ const SearchableSelect = <TId extends string = string>({
                     isSelected ? "opacity-100" : "opacity-0",
                   )}
                 />
-                <span className="inline-flex min-w-0 items-center gap-1.5">
-                  {item.icon ? (
-                    <item.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    {item.icon ? (
+                      <item.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                    ) : null}
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.subtitle ? (
+                    <span className="truncate text-xs text-muted-foreground">{item.subtitle}</span>
                   ) : null}
-                  <span className="truncate">{item.label}</span>
                 </span>
               </CommandItem>
             );

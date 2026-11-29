@@ -8,17 +8,11 @@ import {
   setTelemetryConsent,
   telemetryConsent,
 } from "./consent";
-import { boundedStack, routeSegment } from "./events";
-import {
-  flush,
-  resetTelemetryForTests,
-  startTelemetry,
-  trackApiFailure,
-  trackProductEvent,
-} from "./rum";
+import { resetTelemetryForTests, flush } from "./rum";
+import { captureClientError, initTelemetry, startTelemetryIfAllowed, trackApiFailure, trackProductEvent } from "./index";
+import { loadRouteModule } from "../routeLazy";
 import TelemetryConsentBanner from "@/app/layout/TelemetryConsentBanner";
 import TelemetryConsentSetting from "@/features/user-settings/TelemetryConsentSetting";
-import { initTelemetry } from "./index";
 
 const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
   () => Promise.resolve(new Response(null, { status: 202 })),
@@ -28,17 +22,26 @@ function policyResponse(enabled: boolean, defaultEnabled: boolean): Response {
   return Response.json({ enabled, default_enabled: defaultEnabled });
 }
 
-function reportBody(): unknown {
-  const call = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-  const body = call[1].body;
-  if (typeof body !== "string") throw new Error("report body is not a string");
-  return JSON.parse(body);
+/** Bodies of every report POST, in call order. */
+function reportBodies(): Array<{ version: number; release?: string; events: Array<Record<string, unknown>> }> {
+  return fetchMock.mock.calls
+    .filter(([input]) => input === "/api/v1/rum/report")
+    .map(([, init]) => {
+      if (typeof init?.body !== "string") throw new Error("report body is not a string");
+      return JSON.parse(init.body) as { version: number; events: Array<Record<string, unknown>> };
+    });
+}
+
+function reportedEvents(): Array<Record<string, unknown>> {
+  return reportBodies().flatMap((body) => body.events);
 }
 
 beforeEach(async () => {
   window.localStorage.clear();
+  window.history.replaceState({}, "", "/");
   resetTelemetryForTests();
   resetTelemetryConsentForTests();
+  vi.unstubAllGlobals();
   fetchMock.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockResolvedValueOnce(policyResponse(true, false));
@@ -57,7 +60,7 @@ describe("telemetry consent", () => {
     expect(telemetryConsent()).toBe("unset");
     expect(isTelemetryAllowed()).toBe(false);
 
-    startTelemetry();
+    startTelemetryIfAllowed();
     trackProductEvent("app_opened");
     trackApiFailure("/api/v1/connections/sessions?token=secret", 503);
     flush();
@@ -67,60 +70,174 @@ describe("telemetry consent", () => {
 
   it("sends nothing after an explicit denial", () => {
     setTelemetryConsent("denied");
-    startTelemetry();
-    trackProductEvent("playbook_run_started");
+    startTelemetryIfAllowed();
+    trackProductEvent("playbook_job_created");
     flush();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("sends only the bounded vocabulary after consent", () => {
+  it("sends only the bounded vocabulary after consent", async () => {
     setTelemetryConsent("granted");
-    startTelemetry();
-    trackProductEvent("connection_session_started");
+    startTelemetryIfAllowed();
+    trackProductEvent("connection_session_created");
     trackApiFailure("/api/v1/connections/sessions?token=secret", 503);
     trackApiFailure("/api/v1/connections", 404);
-    flush();
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const body = reportBody() as { version: number; events: unknown[] };
-    expect(body.version).toBe(1);
-    expect(body.events).toEqual([
+    const bodies = reportBodies();
+    expect(bodies.every((body) => body.version === 1)).toBe(true);
+    expect(bodies.flatMap((body) => body.events)).toEqual([
       { type: "product_event", event: "app_opened" },
-      { type: "product_event", event: "connection_session_started" },
+      { type: "product_event", event: "connection_session_created" },
       { type: "api_failure", route: "connections", status: 503 },
     ]);
-    expect(JSON.stringify(body)).not.toContain("secret");
-    expect(JSON.stringify(body)).not.toContain("/api/v1/connections");
+    expect(JSON.stringify(bodies)).not.toContain("secret");
+    expect(JSON.stringify(bodies)).not.toContain("/api/v1/connections");
   });
 
-  it("clears unsent data when consent is withdrawn", () => {
+  it("clears unsent data when consent is withdrawn", async () => {
     setTelemetryConsent("granted");
-    startTelemetry();
-    trackProductEvent("playbook_run_started");
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
+    trackProductEvent("playbook_job_created");
     setTelemetryConsent("denied");
     flush();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(reportedEvents()).not.toContainEqual({
+      type: "product_event",
+      event: "playbook_job_created",
+    });
+  });
+
+  it("stops collection when another tab revokes the stored choice", async () => {
+    setTelemetryConsent("granted");
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
+
+    act(() => {
+      window.localStorage.setItem("piping.telemetry.consent", "denied");
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "piping.telemetry.consent",
+          newValue: "denied",
+        }),
+      );
+    });
+    expect(telemetryConsent()).toBe("denied");
+    expect(isTelemetryAllowed()).toBe(false);
+
+    trackProductEvent("playbook_job_created");
+    flush();
+    expect(reportedEvents()).not.toContainEqual({
+      type: "product_event",
+      event: "playbook_job_created",
+    });
   });
 });
 
-describe("bounded report fields", () => {
-  it("keeps one path segment", () => {
-    expect(routeSegment("/connections/host-1?token=secret")).toBe("connections");
-    expect(routeSegment("/api/v1/playbooks/runs/123")).toBe("playbooks");
-    expect(routeSegment("/")).toBe("other");
-    expect(routeSegment("")).toBe("other");
+describe("client projection", () => {
+  it("never sends a thrown message, URL or error context", async () => {
+    window.history.pushState({}, "", "/connections/host-1?token=secret");
+    setTelemetryConsent("granted");
+    captureClientError(
+      "react",
+      new Error("SECRET_MARKER failed at https://app.example/connections/42?token=abc"),
+    );
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
+
+    const events = reportedEvents();
+    expect(events).toContainEqual({
+      type: "js_error",
+      source: "react",
+      route: "connections",
+    });
+    const serialised = JSON.stringify(reportBodies());
+    expect(serialised).not.toContain("SECRET_MARKER");
+    expect(serialised).not.toContain("token");
+    expect(serialised).not.toContain("host-1");
+    expect(serialised).not.toContain("app.example");
   });
 
-  it("drops a segment outside the shared allow-list", () => {
-    expect(routeSegment("/tenant-550e8400e29b41d4/inventory")).toBe("other");
-    expect(routeSegment("https://evil.example/connections")).toBe("other");
+  it("counts a network rejection as the zero-status API class", async () => {
+    setTelemetryConsent("granted");
+    trackApiFailure("/api/v1/inventory/sites?page=2", 0);
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportedEvents()).toContainEqual({
+        type: "api_failure",
+        route: "inventory",
+        status: 0,
+      });
+    });
   });
 
-  it("caps a stack before it leaves the tab", () => {
-    const stack = "x".repeat(5_000);
-    expect(boundedStack(stack)?.length).toBe(4_000);
-    expect(boundedStack(undefined)).toBeUndefined();
-    expect(boundedStack("   ")).toBeUndefined();
+  it("sends no boundary or fault attribution without consent", () => {
+    window.history.replaceState({}, "", "/playbooks/runs?token=secret");
+    captureClientError("react", new Error("boom"), { boundary: "page" });
+    startTelemetryIfAllowed();
+    flush();
+
+    expect(reportBodies()).toHaveLength(0);
+  });
+
+  it("reports the workspace boundary and its owning route while off-route", async () => {
+    window.history.replaceState({}, "", "/playbooks/runs?token=secret");
+    setTelemetryConsent("granted");
+    captureClientError(
+      "react",
+      new Error("SECRET_MARKER background workspace failure"),
+      { boundary: "workspace", route: "connections" },
+    );
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
+
+    expect(reportedEvents()).toContainEqual({
+      type: "js_error",
+      source: "react",
+      route: "connections",
+      boundary: "workspace",
+    });
+    const serialised = JSON.stringify(reportBodies());
+    expect(serialised).not.toContain("SECRET_MARKER");
+    expect(serialised).not.toContain("playbooks/runs");
+  });
+
+  it("reports a failed route chunk as a module_load fault", async () => {
+    window.history.replaceState({}, "", "/observability?token=secret");
+    setTelemetryConsent("granted");
+    const failure: unknown = await loadRouteModule(() =>
+      Promise.reject(new Error("chunk SECRET_MARKER failed to evaluate")),
+    ).catch((error: unknown) => error);
+    captureClientError("react", failure, { boundary: "page" });
+    startTelemetryIfAllowed();
+    await waitFor(() => {
+      flush();
+      expect(reportedEvents()).toContainEqual({
+        type: "js_error",
+        source: "react",
+        route: "observability",
+        boundary: "page",
+        fault: "module_load",
+      });
+    });
+
+    expect(JSON.stringify(reportBodies())).not.toContain("SECRET_MARKER");
   });
 });
 
@@ -145,6 +262,20 @@ describe("consent banner", () => {
 });
 
 describe("deployment policy", () => {
+  it("requests the policy without credentials or a referrer", async () => {
+    resetTelemetryConsentForTests();
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(policyResponse(true, false));
+    await loadTelemetryPolicy();
+
+    const call = fetchMock.mock.calls.find(([url]) => url === "/api/v1/rum/config");
+    expect(call?.[1]).toMatchObject({
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
+  });
+
   it("starts default-on users without writing a choice and hides the banner", async () => {
     resetTelemetryConsentForTests();
     fetchMock.mockResolvedValueOnce(policyResponse(true, true));
@@ -157,7 +288,7 @@ describe("deployment policy", () => {
     expect(screen.getByText("Allowed")).toBeInTheDocument();
     await waitFor(() => {
       flush();
-      expect(fetchMock).toHaveBeenCalledWith("/api/v1/rum/report", expect.objectContaining({ method: "POST" }));
+      expect(reportBodies()).not.toHaveLength(0);
     });
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/config")).toHaveLength(1);
   });
@@ -171,7 +302,7 @@ describe("deployment policy", () => {
     expect(telemetryConsent()).toBe("denied");
     expect(isTelemetryAllowed()).toBe(false);
     expect(screen.queryByRole("region", { name: /usage data/i })).not.toBeInTheDocument();
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/report")).toHaveLength(0);
+    expect(reportBodies()).toHaveLength(0);
   });
 
   it("overrides a stored grant when deployment disables telemetry", async () => {
@@ -187,7 +318,7 @@ describe("deployment policy", () => {
     fireEvent.click(screen.getByRole("button", { name: /turn off/i }));
     expect(telemetryConsent()).toBe("denied");
     expect(screen.getByRole("button", { name: /turn off/i })).toBeDisabled();
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/report")).toHaveLength(0);
+    expect(reportBodies()).toHaveLength(0);
   });
 
   it.each([
@@ -200,7 +331,7 @@ describe("deployment policy", () => {
     fetchMock.mockImplementationOnce(response);
     await act(async () => { initTelemetry(); await loadTelemetryPolicy(); });
     expect(isTelemetryAllowed()).toBe(false);
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/report")).toHaveLength(0);
+    expect(reportBodies()).toHaveLength(0);
   });
 
   it("lets default-on users opt out and discards pending reports", async () => {
@@ -208,18 +339,26 @@ describe("deployment policy", () => {
     fetchMock.mockResolvedValueOnce(policyResponse(true, true));
     await act(async () => { initTelemetry(); await loadTelemetryPolicy(); });
     render(<TelemetryConsentSetting />);
-    startTelemetry();
-    trackProductEvent("playbook_run_started");
+    await waitFor(() => {
+      flush();
+      expect(reportBodies()).not.toHaveLength(0);
+    });
+    trackProductEvent("playbook_job_created");
     fireEvent.click(screen.getByRole("button", { name: /turn off/i }));
     flush();
     expect(telemetryConsent()).toBe("denied");
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/report")).toHaveLength(0);
+    expect(reportedEvents()).not.toContainEqual({
+      type: "product_event",
+      event: "playbook_job_created",
+    });
     fireEvent.click(screen.getByRole("button", { name: /allow usage data/i }));
     await waitFor(() => {
       flush();
-      expect(fetchMock.mock.calls.filter(([url]) => url === "/api/v1/rum/report")).toHaveLength(1);
+      expect(reportBodies()).toHaveLength(2);
     });
-    const report = fetchMock.mock.calls.find(([url]) => url === "/api/v1/rum/report");
-    expect(report?.[1]?.body).not.toContain("playbook_run_started");
+    expect(reportBodies()[1]?.events).not.toContainEqual({
+      type: "product_event",
+      event: "playbook_job_created",
+    });
   });
 });

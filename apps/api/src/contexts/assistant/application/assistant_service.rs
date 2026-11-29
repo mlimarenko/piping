@@ -11,7 +11,7 @@ use crate::contexts::assistant::infrastructure::persistence::{
     AssistantRepository,
     repositories::assistant_repository::{AssistantSessionDraft, CreateAssistantSessionOutcome},
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub const DEFAULT_ASSISTANT_MAX_SESSIONS_PER_USER: i32 = 5;
 pub const MAX_ASSISTANT_MAX_SESSIONS_PER_USER: i32 = 20;

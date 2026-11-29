@@ -1,6 +1,6 @@
 use axum::http::HeaderMap;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub const IDEMPOTENCY_KEY_HEADER: &str = "x-idempotency-key";
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -41,7 +41,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
 
     use super::{IDEMPOTENCY_KEY_HEADER, MAX_IDEMPOTENCY_KEY_LEN, extract_idempotency_key};
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
 
     #[test]
     fn extracts_valid_header() {

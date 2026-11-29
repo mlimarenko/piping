@@ -1,9 +1,9 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, vi } from "vitest";
 import "@/shared/i18n";
 import CardsView from "./CardsView";
-import { DEFAULT_TREE_CONFIG } from "./treeConfig";
+import { DEFAULT_TREE_CONFIG } from "@/shared/settings/treeConfig";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { testUuid } from "@/test/ids";
 
@@ -193,8 +193,12 @@ describe("CardsView", () => {
     renderCards({ hosts: [{ ...host, platform: "Linux", deviceType: "Server" }] });
     const card = screen.getByTestId("host-card-host-1");
     expect(card).toHaveTextContent("Inventory");
-    expect(card).toHaveTextContent("Monitoring");
     expect(card).toHaveTextContent("Active");
+    // No monitoring configuration was supplied: the card must not invent a
+    // monitoring label, an unknown pill or a blank metric region.
+    expect(card).not.toHaveTextContent("Monitoring");
+    expect(card).not.toHaveTextContent("Unknown");
+    expect(card).not.toHaveTextContent("No data");
     expect(card).toHaveTextContent("Linux");
     expect(card).toHaveTextContent("Server");
     expect(card).toHaveTextContent("Germany");
@@ -205,10 +209,11 @@ describe("CardsView", () => {
     const { onConnect, onSelectHost } = renderCards();
 
     expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();
 
     fireEvent.pointerEnter(screen.getByTestId("host-card-host-1"));
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
     fireEvent.click(await screen.findByRole("menuitem", { name: /SSH.*root/i }));
 
     expect(screen.getByTestId("quick-access-host-1")).toBeInTheDocument();
@@ -216,12 +221,71 @@ describe("CardsView", () => {
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
-  it("drops quick-access intent when the pointer leaves without focus", () => {
+  it("drops quick-access intent when the pointer leaves without focus", async () => {
     renderCards();
-    const trigger = screen.getByTestId("quick-access-host-1");
+    const card = screen.getByTestId("host-card-host-1");
+    fireEvent.pointerEnter(card);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    fireEvent.pointerLeave(card);
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();
+  });
+
+  it("does not request connection accounts from a list card in inspector-only mode", () => {
+    renderCards({ quickAccessConfig: { ...DEFAULT_TREE_CONFIG.quickAccess, connectionPlacement: "inspector" } });
+    fireEvent.pointerEnter(screen.getByTestId("host-card-host-1"));
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Details" })).toBeInTheDocument();
+  });
+
+  it("retains row intent while either pointer or focus remains inside", async () => {
+    renderCards();
+    const card = screen.getByTestId("host-card-host-1");
+    const select = screen.getByRole("button", { name: `Select target ${host.name}` });
+    const details = screen.getByRole("button", { name: "Details" });
+    fireEvent.pointerEnter(card);
+    act(() => select.focus());
+    fireEvent.pointerLeave(card);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    act(() => details.focus());
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    fireEvent.pointerEnter(card);
+    act(() => details.blur());
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    fireEvent.pointerLeave(card);
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+  });
+
+  it("does not clear a newer host's intent on a late pointer leave", async () => {
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(900);
+    renderCards({ hosts: [host, { ...host, id: testUuid("host-2"), name: "second" }] });
+    const first = screen.getByTestId("host-card-host-1");
+    const second = screen.getByTestId("host-card-host-2");
+    fireEvent.pointerEnter(first);
+    fireEvent.pointerEnter(second);
+    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-2", { enabled: true }));
+    fireEvent.pointerLeave(first);
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-2", { enabled: true });
+    fireEvent.pointerLeave(second);
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-2", { enabled: false });
+  });
+
+  it("keeps menu intent until the open quick-access menu closes", async () => {
+    renderCards();
+    const card = screen.getByTestId("host-card-host-1");
+    fireEvent.pointerEnter(card);
+    const trigger = await screen.findByTestId("quick-access-host-1");
     fireEvent.pointerEnter(trigger);
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
     fireEvent.pointerLeave(trigger);
+    fireEvent.pointerLeave(card);
+    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    await waitFor(() => expect(trigger).toHaveFocus());
+    act(() => trigger.blur());
     expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
   });
 
@@ -252,7 +316,7 @@ describe("CardsView", () => {
     });
 
     fireEvent.pointerEnter(screen.getByTestId("host-card-host-1"));
-    fireEvent.pointerDown(screen.getByRole("button", { name: "Quick actions" }), { button: 0, ctrlKey: false });
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Quick actions" }), { button: 0, ctrlKey: false });
     const button = await screen.findByRole("menuitem", {
       name: "Playbook · Collect inventory",
     });

@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { matchPath } from "react-router";
-import { PLAYBOOK_TAB_ROUTES, playbookRunGroupHref, playbooksTabFromPath } from "./playbookNavigation";
+import { PLAYBOOK_TAB_ROUTES, playbookRunGroupHref, playbookRunHref, playbooksTabFromPath } from "./playbookNavigation";
 import { JOB_TEMPLATE_EDITOR_EDIT_PATH, jobTemplateEditorEditHref } from "./playbookEditorRoutes";
 import { visibleNavigation } from "@/app/navigation";
 import type { PermissionsValue } from "@/shared/auth/permissionsContext";
 
 describe("automation navigation", () => {
   it("offers assignment settings to an assignment-only reader", () => {
-    const permissions: PermissionsValue = { roles: [], hasRole: () => false, can: (action, resource) => action === "READ" && resource === "PLAYBOOK_ASSIGNMENT", canAny: () => false, isAdmin: false };
+    const permissions: PermissionsValue = { roles: [], userId: null, scopeKey: "test:playbook-assignment", hasRole: () => false, can: (action, resource) => action === "READ" && resource === "PLAYBOOK_ASSIGNMENT", canAny: () => false, isAdmin: false };
     expect(visibleNavigation(permissions).flatMap(section => section.items).some(item => item.path === PLAYBOOK_TAB_ROUTES.assignments)).toBe(true);
     expect(playbooksTabFromPath(PLAYBOOK_TAB_ROUTES.assignments)).toBe("assignments");
   });
@@ -18,5 +18,9 @@ describe("automation navigation", () => {
     expect(playbooksTabFromPath(run.pathname)).toBe("runs");
     expect(run.searchParams.get("group")).toBe("group-1");
     expect(run.searchParams.get("name")).toBe("Deploy");
+    const selected = new URL(playbookRunHref("group-1", "Deploy", "run-9"), "https://example.invalid");
+    expect(selected.searchParams.get("group")).toBe("group-1");
+    expect(selected.searchParams.get("name")).toBe("Deploy");
+    expect(selected.searchParams.get("run")).toBe("run-9");
   });
 });

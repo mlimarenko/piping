@@ -16,10 +16,10 @@ impl NetboxResourceRegistry {
             }
         }
 
-        crate::observability::log_event(
-            crate::observability::LogLevel::Info,
+        piping_inventory_domain::observability::log_event(
+            piping_inventory_domain::observability::LogLevel::Info,
             "integration.netbox.registry.descriptors_built",
-            crate::observability::EventFields::default()
+            piping_inventory_domain::observability::EventFields::default()
                 .with_operation("netbox.registry.build")
                 .with_resource("integration_call", "netbox.registry")
                 .with_status("ok")
@@ -81,10 +81,10 @@ impl NetboxResourceRegistry {
         if let Some(existing) = self.schema_base_name_to_resource_key.get(&base)
             && existing != resource_key
         {
-            crate::observability::log_event(
-                crate::observability::LogLevel::Debug,
+            piping_inventory_domain::observability::log_event(
+                piping_inventory_domain::observability::LogLevel::Debug,
                 "integration.netbox.registry.schema_collision",
-                crate::observability::EventFields::default()
+                piping_inventory_domain::observability::EventFields::default()
                     .with_operation("netbox.registry.build")
                     .with_resource("integration_call", "netbox.registry")
                     .with_context("provider", "netbox")
@@ -138,8 +138,10 @@ impl NetboxResourceRegistry {
         let list_path_item = paths_dict
             .get(&selection.list_path_key)
             .and_then(Value::as_object);
-        let detail_path_item = paths_dict
-            .get(&selection.detail_path_key)
+        let detail_path_item = selection
+            .has_detail_candidates
+            .then(|| paths_dict.get(&selection.detail_path_key))
+            .flatten()
             .and_then(Value::as_object);
         let operations = self.collect_operation_summary(list_path_item, detail_path_item);
         let response_schema_name = self
@@ -276,11 +278,10 @@ impl NetboxResourceRegistry {
             operations_supported.insert(op_name.to_string());
         }
 
-        let has_bulk_update = ["patch", "put"]
-            .into_iter()
-            .filter_map(|method| list_item.get(method))
-            .filter_map(Value::as_object)
-            .any(|op| self.operation_declares_array_request(op));
+        let has_bulk_update = list_item
+            .get("patch")
+            .and_then(Value::as_object)
+            .is_some_and(|op| self.operation_declares_array_request(op));
         if has_bulk_update {
             operations_supported.insert("bulk_update".to_string());
         }
@@ -297,7 +298,11 @@ impl NetboxResourceRegistry {
         if detail_item.contains_key("get") {
             operations_supported.insert("get".to_string());
         }
-        if detail_item.contains_key("put") || detail_item.contains_key("patch") {
+        if detail_item
+            .get("patch")
+            .and_then(Value::as_object)
+            .is_some()
+        {
             operations_supported.insert("update".to_string());
         }
         if detail_item.contains_key("delete") {

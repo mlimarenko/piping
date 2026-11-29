@@ -1,36 +1,32 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, Utc};
 use futures_util::{StreamExt, stream};
-use saffron::Cron;
 use serde_json::Value;
 use sqlx::Row;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::contexts::access_control::infrastructure::persistence::UserRepository;
 use crate::contexts::connections::infrastructure::connection_session_snapshot;
-use crate::contexts::secrets::application::SecretStore;
-use crate::contexts::secrets::infrastructure::SecretRepository;
+use crate::contexts::event_rules::{capture_native_deliveries, dispatch_native_deliveries};
 use crate::contexts::sync::infrastructure::{
     ProviderRequestJournalRepository, WebhookEventRepository, outbox_queue_snapshot,
 };
 use crate::{
-    contexts::access_control::domain::Principal,
-    contexts::audit::domain::{
-        AuditContext, AuditDecision, AuditEmitter, AuditEmitterKind, AuditEvent, AuditOutcome,
-        safe_projection::project_metadata,
+    contexts::connections::application::connection_service::ServicePrincipalLaunchAuthority,
+    contexts::connections::application::{
+        ResolveSshExecutionLaunchInput, StoredCredentialDelegation,
     },
-    contexts::connections::application::ResolveSshExecutionLaunchInput,
     contexts::playbooks::application::{
         LeaseDueSchedulesInput, LeaseQueuedRunsInput, ReleaseScheduleOccurrenceInput,
-        ScheduleOccurrenceAdvance, playbook_service::LAUNCH_TRACEPARENT_KEY, principal_subject,
+        ScheduleOccurrenceAdvance,
+        playbook_service::{LAUNCH_TRACEPARENT_KEY, compute_next_run_at},
+        principal_subject,
     },
     contexts::playbooks::domain::{
         InventorySelection, LaunchSpec, PlaybookRun, PlaybookRunGroup, PlaybookRunStatus,
-        PlaybookScheduleMisfirePolicy, automation_lifecycle_event,
+        automation_lifecycle_event,
     },
     contexts::playbooks::infrastructure::persistence::{
         CompleteRunBatchItemRecord, CompleteRunGroupBatchRecord, PlaybookRepository,
@@ -39,15 +35,24 @@ use crate::{
         AnsibleDispatchOutcome, AnsibleJobRequest, AnsibleRunnerClient, RUNNER_CONTRACT_VERSION,
         build_managed_inventory_line, sanitize_host_alias, snapshot_for_launch,
     },
+};
+use piping_contracts::playbook_runner::{
+    ProjectSnapshot, ResolvedInventory, ResolvedLaunch, ResolvedTarget as WireResolvedTarget,
+    SupervisorCallbacks,
+};
+use piping_inventory_domain::{
+    access_control::domain::Principal,
+    audit::domain::{
+        AuditContext, AuditDecision, AuditEmitter, AuditEmitterKind, AuditEvent, AuditOutcome,
+        safe_projection::project_metadata,
+    },
+};
+use piping_inventory_domain::{
     errors::AppError,
     observability::{
         EventFields, LogLevel, NoiseBudgetProfile, attach_parent_context_from_traceparent,
         instrument_span, log_error_event, log_event, metrics,
     },
-};
-use piping_contracts::playbook_runner::{
-    ProjectSnapshot, ResolvedInventory, ResolvedLaunch, ResolvedTarget as WireResolvedTarget,
-    SupervisorCallbacks,
 };
 
 use super::AppState;
@@ -60,6 +65,42 @@ const SESSION_RECONCILIATION_TIMEOUT_SECS: u64 = 3;
 /// Queue and pool gauges describe slow-moving state; sampling them on every
 /// poll tick would add a full-table aggregate per hundred milliseconds.
 const OUTBOX_QUEUE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(super) async fn run_native_event_dispatch_worker(
+    state: AppState,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = WorkerBackoff::starting_immediately(1_000, WorkerRetryConfig::POLLER);
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff.next_sleep_ms())) => {}
+        }
+        let work = async {
+            // A capture refusal must not stall deliveries already queued by another tick.
+            let capture = capture_native_deliveries(&state).await;
+            let dispatch = dispatch_native_deliveries(&state).await;
+            capture.and(dispatch)
+        };
+        let result = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() { return; }
+                continue;
+            }
+            result = work => result,
+        };
+        if result.is_ok() {
+            backoff.on_success();
+        } else {
+            if !backoff.was_failing() {
+                tracing::warn!("Native event dispatch tick failed");
+            }
+            backoff.on_failure();
+        }
+    }
+}
 
 /// Rotate through bounded UUID-ordered batches; only authoritative generation-
 /// pinned end evidence may change lifecycle. Missing or idle metrics do not.
@@ -263,7 +304,14 @@ pub(super) async fn run_outbox_worker(state: AppState, mut shutdown_rx: watch::R
             _ = tokio::time::sleep(std::time::Duration::from_millis(backoff.next_sleep_ms())) => {
                 metrics::record_worker_heartbeat(metrics::Worker::Outbox);
                 let mut tick = metrics::start_worker_tick(metrics::Worker::Outbox);
-                match outbound_service.process_batch(batch_size).await {
+                let result = async {
+                    outbound_service
+                        .dispatch_capture_batch(batch_size)
+                        .await?;
+                    outbound_service.process_batch(batch_size).await
+                }
+                .await;
+                match result {
                     Ok(_) => {
                         tick.record(true);
                         metrics::record_outbox_batch(true);
@@ -347,7 +395,7 @@ pub(super) async fn run_observability_poller_worker(
             _ = tokio::time::sleep(std::time::Duration::from_millis(backoff.next_sleep_ms())) => {
                 metrics::record_worker_heartbeat(metrics::Worker::ObservabilityPoller);
                 let mut tick = metrics::start_worker_tick(metrics::Worker::ObservabilityPoller);
-                match crate::contexts::monitoring::application::poll_observability_list_metrics(
+                match piping_monitoring::application::poll_observability_list_metrics(
                     &state.db_pool,
                     &state.redis,
                     &state.repositories.discovery,
@@ -397,6 +445,90 @@ pub(super) async fn run_observability_poller_worker(
                             "observability_list_poll_error",
                             error.to_string(),
                             "observability_list_poll",
+                            Some(WorkerRetryContext::new(&backoff, retry_in_ms)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Background Zabbix 7+ provisioning reconciler.
+///
+/// It claims bounded due work, resolves the desired host from policies and
+/// inventory, applies the delta with the separate writer credential, verifies
+/// the result and records the applied revision. Inventory and policy triggers
+/// create the work in the originating transaction; the periodic drift sweep is
+/// the same reconciler, not a second write path.
+pub(super) async fn run_monitoring_provisioning_worker(
+    state: AppState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    const TICK_MS: u64 = 30_000;
+    metrics::record_worker_heartbeat(metrics::Worker::ProvisioningWorker);
+    let mut backoff = WorkerBackoff::starting_immediately(TICK_MS, WorkerRetryConfig::POLLER);
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff.next_sleep_ms())) => {
+                metrics::record_worker_heartbeat(metrics::Worker::ProvisioningWorker);
+                let mut tick = metrics::start_worker_tick(metrics::Worker::ProvisioningWorker);
+                match piping_monitoring::application::provisioning::reconcile_tick(
+                    &state.db_pool,
+                    state.services.secret_store.as_ref(),
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        tick.record(true);
+                        log_worker_recovery(
+                            &backoff,
+                            "monitoring.provisioning.recovered",
+                            "monitoring_provisioning",
+                        );
+                        backoff.on_success();
+                        log_event(
+                            LogLevel::Info,
+                            "monitoring.provisioning.tick.completed",
+                            EventFields::default()
+                                .with_operation("monitoring_provisioning")
+                                .with_status("ok")
+                                .with_context("claimed", summary.claimed.to_string())
+                                .with_context("applied", summary.applied.to_string())
+                                .with_context("adopted", summary.adopted.to_string())
+                                .with_context("retired", summary.retired.to_string())
+                                .with_context("skipped", summary.skipped.to_string())
+                                .with_context("conflicts", summary.conflicts.to_string())
+                                .with_context("uncertain", summary.uncertain.to_string())
+                                .with_context("failed", summary.failed.to_string())
+                                .with_context(
+                                    "bindings_created",
+                                    summary.bindings_created.to_string(),
+                                )
+                                .with_context(
+                                    "bindings_renamed",
+                                    summary.bindings_renamed.to_string(),
+                                )
+                                .with_context(
+                                    "drift_enqueued",
+                                    summary.drift_enqueued.to_string(),
+                                ),
+                        );
+                    }
+                    Err(error) => {
+                        tick.record(false);
+                        let retry_in_ms = backoff.on_failure();
+                        log_worker_failure(
+                            "monitoring.provisioning.tick.failed",
+                            "monitoring_provisioning_error",
+                            error.to_string(),
+                            "monitoring_provisioning",
                             Some(WorkerRetryContext::new(&backoff, retry_in_ms)),
                         );
                     }
@@ -806,44 +938,9 @@ fn dispatch_failure_action(dispatch_attempt: i32) -> DispatchFailureAction {
 /// `sha256:<64 hex>` content digest; the stored launch is the sole image source
 /// at dispatch, so mutable execution-environment configuration is never reloaded.
 fn pinned_image(image: &str, image_digest: &str) -> Result<(String, String), AppError> {
-    let image = image.trim();
-    let digest = image_digest.trim();
-    if image.is_empty() || !digest.starts_with("sha256:") || digest.len() != 71 {
-        return Err(AppError::Validation(
-            "Stored launch image must be a repository plus a sha256:<64 hex> digest".to_string(),
-        ));
-    }
-    Ok((image.to_string(), digest.to_string()))
-}
-
-/// Resolve the run group's live initiator.
-///
-/// Manual and scheduled runs both re-check their requesting user.
-pub(crate) async fn live_launch_principal(
-    state: &AppState,
-    group: &PlaybookRunGroup,
-) -> Result<Principal, AppError> {
-    match group.requested_by_user_id {
-        Some(user_id) => {
-            let user = state.repositories.users.get_by_id(user_id).await?;
-            manual_launch_principal(user_id, user.as_ref())
-        }
-        None => Err(AppError::Forbidden(
-            "playbook run group has no live initiator to re-check".to_string(),
-        )),
-    }
-}
-
-fn manual_launch_principal(
-    user_id: Uuid,
-    user: Option<&crate::contexts::access_control::domain::User>,
-) -> Result<Principal, AppError> {
-    if !user.is_some_and(|user| user.id == user_id && user.is_active()) {
-        return Err(AppError::Forbidden(
-            "playbook run initiator no longer exists or is not active".to_string(),
-        ));
-    }
-    Ok(Principal::user(user_id))
+    piping_contracts::execution_image::validate_resolved_image(image, image_digest)
+        .map_err(|error| AppError::Validation(error.into()))?;
+    Ok((image.to_string(), image_digest.to_string()))
 }
 
 fn launch_target_for_run<'a>(
@@ -883,7 +980,10 @@ async fn prepare_group_launch(
         .map_err(|error| format!("Failed to load the pinned project revision: {error}"))?
         .ok_or_else(|| "Pinned project revision was not found".to_string())?;
     let snapshot = snapshot_for_launch(launch, revision).map_err(|error| error.to_string())?;
-    let principal = live_launch_principal(state, group)
+    let principal = state
+        .services
+        .playbooks
+        .resolve_run_principal(group)
         .await
         .map_err(|error| error.to_string())?;
     let fresh_authorization = super::playbook_secret_gate::authorize_prepared_launch(
@@ -928,6 +1028,8 @@ async fn prepare_group_launch(
                             &state.services.access_control,
                             &principal,
                             &contexts,
+                            &state.db_pool,
+                            &state.repositories.secrets,
                         ),
                     )
                     .await
@@ -943,9 +1045,30 @@ async fn prepare_group_launch(
         &launch.options.secret_refs,
     )
     .map_err(|error| error.to_string())?;
-    let secret_env = resolve_group_secret_env(state, group, &principal, &authorized)
-        .await
+    let declared = declared_secret_env(&launch.options.secret_refs, &authorized)
         .map_err(|error| error.to_string())?;
+    let secret_env = super::playbook_secret_gate::resolve_runtime_secret_env(
+        &state.db_pool,
+        &state.services.access_control,
+        &state.repositories.secrets,
+        &principal,
+        launch,
+        &declared,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if !secret_env.is_empty() {
+        log_event(
+            LogLevel::Info,
+            "playbooks.run.secrets_used",
+            EventFields::default()
+                .with_operation("playbook_runtime_secret_resolution")
+                .with_status("ok")
+                .with_resource("playbook_run_group", group.id.to_string())
+                .with_context("secret_count", secret_env.len().to_string())
+                .with_context("subject", principal_subject(&principal)),
+        );
+    }
     Ok(PreparedGroupLaunch {
         snapshot,
         secret_env,
@@ -1106,6 +1229,17 @@ async fn build_group_job(
     let mut targets = Vec::new();
     let inventory = match &launch.inventory {
         InventorySelection::Managed { .. } => {
+            let principal = state
+                .services
+                .playbooks
+                .resolve_run_principal(&started.run_group)
+                .await
+                .map_err(|error| error.to_string())?;
+            let secret_gate = super::playbook_secret_gate::ManagedSshSecretGate {
+                pool: &state.db_pool,
+                access: &state.services.access_control,
+                secrets: &state.repositories.secrets,
+            };
             let mut content = String::new();
             for execution in &started.executions {
                 let run = &execution.run;
@@ -1115,28 +1249,42 @@ async fn build_group_job(
                 let target_id = target
                     .target_id
                     .ok_or_else(|| format!("Managed run {} has no connection target", run.id))?;
-                let connection = state
-                    .services
-                    .connection
-                    .resolve_ssh_execution_launch(
-                        ResolveSshExecutionLaunchInput {
-                            execution_id: run.id,
-                            target_id,
-                            // A service principal is never replaced by the
-                            // schedule's delegating creator: only a live user
-                            // subject may select personal credentials.
-                            credential_user_id: group.requested_by_user_id,
-                            session_metadata: None,
-                            protocol_params: None,
-                            requested_proxy_node_id: None,
-                        },
-                        Some(state.services.access_control.as_ref()),
-                        None,
-                    )
-                    .await
-                    .map_err(|error| {
-                        format!("Failed to resolve SSH launch for target {target_id}: {error}")
-                    })?;
+                let resolver = &state.services.connection;
+                let connection = match &principal {
+                    Principal::User { id } => {
+                        resolver
+                            .resolve_ssh_execution_launch(
+                                ResolveSshExecutionLaunchInput {
+                                    execution_id: run.id,
+                                    target_id,
+                                    credential_user_id: Some(*id),
+                                    authority_actor_id: Some(*id),
+                                    session_metadata: None,
+                                    protocol_params: None,
+                                    requested_proxy_node_id: None,
+                                },
+                                Some(state.services.access_control.as_ref()),
+                                None,
+                                Some(StoredCredentialDelegation::AutomationLaunch),
+                            )
+                            .await
+                    }
+                    Principal::ServicePrincipal(id) => {
+                        resolver
+                            .resolve_service_principal_ssh_execution_launch(
+                                run.id,
+                                target_id,
+                                ServicePrincipalLaunchAuthority {
+                                    principal: *id,
+                                    secret_gate: &secret_gate,
+                                },
+                            )
+                            .await
+                    }
+                }
+                .map_err(|error| {
+                    format!("Failed to resolve SSH launch for target {target_id}: {error}")
+                })?;
                 let alias = allocate_run_inventory_alias(run, &mut allocated_aliases);
                 let line = build_managed_inventory_line(
                     &alias,
@@ -1644,13 +1792,11 @@ fn verify_authorization_snapshot(
     Ok(())
 }
 
-/// Map the stored spec's `env -> secret_id` references onto the authorized
-/// `env -> (secret_id, key)` snapshot. Any drift fails closed.
-fn declared_secret_env(
-    secret_refs: &BTreeMap<String, Uuid>,
-    authorized: &BTreeMap<String, (Uuid, String)>,
-) -> Result<BTreeMap<String, String>, AppError> {
-    let mut declared = BTreeMap::new();
+fn declared_secret_env<'a>(
+    secret_refs: &'a BTreeMap<String, Uuid>,
+    authorized: &'a BTreeMap<String, (Uuid, String)>,
+) -> Result<Vec<(&'a str, Uuid, &'a str)>, AppError> {
+    let mut declared = Vec::with_capacity(secret_refs.len());
     for (env_name, secret_id) in secret_refs {
         let (authorized_id, key) = authorized.get(env_name).ok_or_else(|| {
             AppError::Forbidden(format!(
@@ -1662,222 +1808,9 @@ fn declared_secret_env(
                 "secret authorization snapshot mismatch: env `{env_name}` now references a different secret than was authorized"
             )));
         }
-        declared.insert(env_name.clone(), key.clone());
+        declared.push((env_name.as_str(), *secret_id, key.as_str()));
     }
     Ok(declared)
-}
-
-/// The stored identity a dispatched run group re-checks its C3 secret grants
-/// against, derived from the run group's fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretRecheckSubject {
-    User(Uuid),
-    ServicePrincipal(Uuid),
-}
-
-async fn resolve_group_secret_env(
-    state: &AppState,
-    group: &PlaybookRunGroup,
-    principal: &Principal,
-    authorized: &BTreeMap<String, (Uuid, String)>,
-) -> Result<BTreeMap<String, String>, AppError> {
-    if group.launch_spec.options.secret_refs.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let declared = declared_secret_env(&group.launch_spec.options.secret_refs, authorized)?;
-    let target_ids = group
-        .launch_spec
-        .targets
-        .iter()
-        .filter_map(|target| target.target_id)
-        .collect::<Vec<_>>();
-    if target_ids.is_empty() {
-        return resolve_secret_env_without_target(state, principal, &declared, authorized).await;
-    }
-
-    let mut group_env: Option<BTreeMap<String, String>> = None;
-    for target_id in target_ids {
-        let env = resolve_secret_env_for_principal(
-            state, group.id, target_id, &declared, authorized, principal,
-        )
-        .await?;
-        match &group_env {
-            Some(existing) if existing != &env => {
-                return Err(AppError::Forbidden(
-                    "Run group resolves different runtime secret environment values across targets; grouped execution requires identical runtime secrets"
-                        .to_string(),
-                ));
-            }
-            None => group_env = Some(env),
-            _ => {}
-        }
-    }
-    Ok(group_env.unwrap_or_default())
-}
-
-/// Resolve the runtime secret env exported to the runner, enforced at execution
-/// time against the C3 authorization snapshot (fail-closed).
-///
-/// `declared` is what the stored launch asks for (`ENV -> key`); `authorized` is
-/// the launch-time snapshot (`ENV -> (secret_id, key)`). A secret is exported
-/// only when the subject still holds the `Execute x SecretVariable` grant, the
-/// secret is not protected, and it is applicable to the target's DCIM scope.
-pub async fn resolve_runtime_secret_env(
-    state: &AppState,
-    run_id: Uuid,
-    target_id: Uuid,
-    declared: &BTreeMap<String, String>,
-    authorized: &BTreeMap<String, (Uuid, String)>,
-    subject: Option<SecretRecheckSubject>,
-) -> Result<BTreeMap<String, String>, AppError> {
-    if declared.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let principal = match subject {
-        Some(SecretRecheckSubject::User(id)) => Principal::user(id),
-        Some(SecretRecheckSubject::ServicePrincipal(id)) => {
-            state
-                .services
-                .playbooks
-                .load_validated_service_principal(id)
-                .await?
-        }
-        None => {
-            return Err(AppError::Forbidden(
-                "playbook declares runtime secrets but the run has no re-checkable initiator"
-                    .to_string(),
-            ));
-        }
-    };
-    resolve_secret_env_for_principal(state, run_id, target_id, declared, authorized, &principal)
-        .await
-}
-
-async fn resolve_secret_env_for_principal(
-    state: &AppState,
-    run_id: Uuid,
-    target_id: Uuid,
-    declared: &BTreeMap<String, String>,
-    authorized: &BTreeMap<String, (Uuid, String)>,
-    principal: &Principal,
-) -> Result<BTreeMap<String, String>, AppError> {
-    let scoped = state
-        .repositories
-        .secrets
-        .list_scope_secrets("connection_target", target_id)
-        .await?;
-    let mut visible_protected = BTreeMap::new();
-    for variable in scoped.variables {
-        visible_protected.insert(variable.id, variable.is_protected);
-    }
-
-    let mut env = BTreeMap::new();
-    for (env_name, key) in declared {
-        let (secret_id, authorized_key) = authorized.get(env_name).ok_or_else(|| {
-            AppError::Forbidden(format!(
-                "secret authorization snapshot mismatch: env `{env_name}` was not authorized for this run"
-            ))
-        })?;
-        if authorized_key != key {
-            return Err(AppError::Forbidden(format!(
-                "secret authorization snapshot mismatch: env `{env_name}` now resolves a different secret than was authorized"
-            )));
-        }
-        if !super::playbook_secret_gate::principal_secret_use_grant(
-            &state.services.access_control,
-            principal,
-            *secret_id,
-            authorized_key,
-        )
-        .await?
-        {
-            return Err(AppError::Forbidden(format!(
-                "secret access revoked for the run initiator on `{authorized_key}` (env {env_name})"
-            )));
-        }
-        match visible_protected.get(secret_id) {
-            Some(true) => {
-                return Err(AppError::Forbidden(format!(
-                    "runtime secret `{authorized_key}` (env {env_name}) is protected and cannot be exported"
-                )));
-            }
-            Some(false) => {}
-            None => {
-                return Err(AppError::Validation(format!(
-                    "runtime secret `{authorized_key}` (env {env_name}) is not applicable to the run target"
-                )));
-            }
-        }
-        let value = state.services.secret_store.get_secret(*secret_id).await?;
-        env.insert(env_name.clone(), value);
-    }
-
-    log_event(
-        LogLevel::Info,
-        "playbooks.run.secrets_used",
-        EventFields::default()
-            .with_operation("playbook_runtime_secret_resolution")
-            .with_status("ok")
-            .with_resource("playbook_run", run_id.to_string())
-            .with_context("secret_count", env.len().to_string())
-            .with_context("subject", principal_subject(principal)),
-    );
-    Ok(env)
-}
-
-/// Resolve a zero-host Native launch's runtime secrets.
-///
-/// There is no connection-target scope to fence against, so protected secrets
-/// stay refused and the principal's live C3 grant is still required.
-async fn resolve_secret_env_without_target(
-    state: &AppState,
-    principal: &Principal,
-    declared: &BTreeMap<String, String>,
-    authorized: &BTreeMap<String, (Uuid, String)>,
-) -> Result<BTreeMap<String, String>, AppError> {
-    let mut env = BTreeMap::new();
-    for (env_name, key) in declared {
-        let (secret_id, authorized_key) = authorized.get(env_name).ok_or_else(|| {
-            AppError::Forbidden(format!(
-                "secret authorization snapshot mismatch: env `{env_name}` was not authorized for this run"
-            ))
-        })?;
-        if authorized_key != key {
-            return Err(AppError::Forbidden(format!(
-                "secret authorization snapshot mismatch: env `{env_name}` now resolves a different secret than was authorized"
-            )));
-        }
-        if !super::playbook_secret_gate::principal_secret_use_grant(
-            &state.services.access_control,
-            principal,
-            *secret_id,
-            authorized_key,
-        )
-        .await?
-        {
-            return Err(AppError::Forbidden(format!(
-                "secret access revoked for the run initiator on `{authorized_key}` (env {env_name})"
-            )));
-        }
-        let variable = state
-            .repositories
-            .secrets
-            .get_variable_by_id(*secret_id)
-            .await?
-            .ok_or_else(|| {
-                AppError::Validation(format!(
-                    "runtime secret `{authorized_key}` (env {env_name}) does not exist"
-                ))
-            })?;
-        if variable.is_protected {
-            return Err(AppError::Forbidden(format!(
-                "runtime secret `{authorized_key}` (env {env_name}) is protected and cannot be exported"
-            )));
-        }
-        let value = state.services.secret_store.get_secret(*secret_id).await?;
-        env.insert(env_name.clone(), value);
-    }
-    Ok(env)
 }
 
 /// Background worker that fires due playbook schedules: leases each due schedule,
@@ -2158,83 +2091,6 @@ async fn fire_due_schedule(
     }
 }
 
-/// Compute the next run instant for a cron expression in the schedule's IANA
-/// timezone, after `after` (UTC). Returns `None` if the cron has no future
-/// occurrence.
-///
-/// `saffron` operates on the naive wall-clock fields of a `DateTime<Utc>`, so we
-/// bridge the timezone by (1) projecting `after` into the schedule tz, (2) asking
-/// saffron for the next wall-clock occurrence, then (3) reinterpreting that
-/// wall-clock back in the schedule tz to a real UTC instant.
-fn compute_next_run_at(
-    cron_expression: &str,
-    timezone: &str,
-    after: DateTime<Utc>,
-    misfire_policy: PlaybookScheduleMisfirePolicy,
-) -> Result<Option<DateTime<Utc>>, AppError> {
-    let cron = Cron::from_str(cron_expression).map_err(|error| {
-        AppError::Validation(format!("Invalid schedule cron expression: {error}"))
-    })?;
-    let tz = chrono_tz::Tz::from_str(timezone)
-        .map_err(|error| AppError::Validation(format!("Invalid schedule timezone: {error}")))?;
-
-    // Project `after` into the schedule's wall clock, then treat those naive
-    // fields as a UTC instant saffron can advance.
-    let local_after = after.with_timezone(&tz).naive_local();
-    let saffron_input = Utc.from_utc_datetime(&local_after);
-
-    let Some(next_naive_wall) = cron.next_after(saffron_input).map(|dt| dt.naive_utc()) else {
-        return Ok(None);
-    };
-
-    // Reinterpret the wall-clock occurrence in the schedule tz back to UTC,
-    // resolving DST gaps/overlaps deterministically to the earliest instant.
-    // A spring-forward gap (e.g. 02:00-03:00 in America/New_York) makes
-    // `from_local_datetime` return `None` for every wall-clock instant inside
-    // the lost hour, so a single retry can still land in the gap (e.g. a
-    // `*/30` schedule yields 02:00 then 02:30, both lost). Keep advancing the
-    // cron until we resolve a real instant. The cap (a spring-forward gap is at
-    // most one hour = 60 per-minute ticks) bounds the loop with comfortable
-    // margin and guarantees termination even on pathological expressions.
-    const MAX_GAP_ADVANCES: u32 = 1500;
-    let mut candidate_naive = next_naive_wall;
-    let mut next_utc = None;
-    for _ in 0..MAX_GAP_ADVANCES {
-        match tz.from_local_datetime(&candidate_naive) {
-            chrono::LocalResult::Single(dt) => {
-                next_utc = Some(dt.with_timezone(&Utc));
-                break;
-            }
-            chrono::LocalResult::Ambiguous(earliest, _latest) => {
-                next_utc = Some(earliest.with_timezone(&Utc));
-                break;
-            }
-            chrono::LocalResult::None => {
-                // Inside a spring-forward gap: advance to the next cron
-                // occurrence and re-resolve. `next_after` returning None means
-                // the cron is genuinely exhausted.
-                let Some(advanced) = cron
-                    .next_after(Utc.from_utc_datetime(&candidate_naive))
-                    .map(|dt| dt.naive_utc())
-                else {
-                    return Ok(None);
-                };
-                candidate_naive = advanced;
-            }
-        }
-    }
-    let Some(next_utc) = next_utc else {
-        return Ok(None);
-    };
-
-    // First release: only FireOnce exists; it advances to the next future
-    // occurrence after `after`. The enum is matched explicitly so adding a real
-    // SkipMissed/CatchUp later is a compile error here until it has behavior.
-    match misfire_policy {
-        PlaybookScheduleMisfirePolicy::FireOnce => Ok(Some(next_utc)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2254,25 +2110,8 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn manual_launch_initiator_must_exist_and_be_active() {
-        let id = Uuid::now_v7();
-        let mut user = crate::contexts::access_control::domain::User {
-            id,
-            username: "operator".into(),
-            email: "operator@example.test".into(),
-            status: "active".into(),
-            auth_source: "local".into(),
-            external_id: None,
-        };
-        assert!(super::manual_launch_principal(id, Some(&user)).is_ok());
-        user.status = "inactive".into();
-        assert!(super::manual_launch_principal(id, Some(&user)).is_err());
-        assert!(super::manual_launch_principal(id, None).is_err());
-    }
-
-    #[test]
     fn schedule_launch_failure_has_no_unproven_identity_or_state() {
-        use crate::contexts::audit::domain::{AuditEmitterKind, AuditOutcome};
+        use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditOutcome};
 
         let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         let schedule_id = Uuid::from_u128(10);
@@ -2295,8 +2134,10 @@ mod tests {
 
     #[test]
     fn schedule_authority_loss_is_permanent_but_storage_errors_retry() {
-        use crate::contexts::audit::domain::{AuditDecision, AuditEmitterKind, AuditOutcome};
-        use crate::errors::AppError;
+        use piping_inventory_domain::audit::domain::{
+            AuditDecision, AuditEmitterKind, AuditOutcome,
+        };
+        use piping_inventory_domain::errors::AppError;
 
         assert!(super::schedule_authority_lost(&AppError::Forbidden(
             "Schedule owner is not active".into()
@@ -2332,6 +2173,7 @@ mod tests {
             id: group_id,
             template_id: Uuid::from_u128(4),
             launch_spec: LaunchSpec {
+                catalog_capability: None,
                 template_id: Uuid::from_u128(4),
                 project_id: Uuid::from_u128(5),
                 revision_id: Uuid::from_u128(6),
@@ -2383,10 +2225,14 @@ mod tests {
             cancel_outcome: None,
             metadata: json!({}),
         };
+        let serialized = serde_json::to_value(&group).unwrap();
+        assert_eq!(serialized["requested_by_user_id"], serde_json::Value::Null);
+        assert_eq!(serialized["service_principal_id"], json!(principal_id));
         let fired = worker_group_audit_event("playbook.schedule.fired", &group, now).unwrap();
         assert_eq!(fired.target_id, Some(schedule_id));
         assert_eq!(fired.target_type.as_deref(), Some("playbook_schedule"));
         assert_eq!(fired.actor_id, Some(principal_id));
+        assert_eq!(fired.actor_kind, "service_principal");
         assert_eq!(fired.metadata["audit_context"]["outcome"], "succeeded");
         assert_eq!(fired.metadata["audit_context"]["state"]["value"], "queued");
         assert_eq!(fired.metadata["audit_context"]["emitter"]["kind"], "worker");
@@ -2403,6 +2249,7 @@ mod tests {
             "running"
         );
         group.status = PlaybookRunStatus::Leased;
+        group.service_principal_id = None;
         group.requested_by_user_id = Some(Uuid::from_u128(8));
         let retry =
             worker_group_audit_event("playbook.run_group.retry_scheduled", &group, now).unwrap();
@@ -2476,12 +2323,9 @@ mod tests {
         let authorized =
             BTreeMap::from([("TOKEN".to_string(), (secret_id, "token-key".to_string()))]);
 
-        let declared = declared_secret_env(
-            &BTreeMap::from([("TOKEN".to_string(), secret_id)]),
-            &authorized,
-        )
-        .expect("matching reference");
-        assert_eq!(declared.get("TOKEN").map(String::as_str), Some("token-key"));
+        let spec = BTreeMap::from([("TOKEN".to_string(), secret_id)]);
+        let declared = declared_secret_env(&spec, &authorized).expect("matching reference");
+        assert_eq!(declared, vec![("TOKEN", secret_id, "token-key")]);
 
         assert!(
             declared_secret_env(

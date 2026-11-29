@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
+import FormGrid from "./FormGrid";
 import SurfaceCard, { SurfaceCardContent, SurfaceCardHeader } from "./SurfaceCard";
 
 export interface FormSectionProps {
@@ -11,11 +12,23 @@ export interface FormSectionProps {
   /** Appends the shared required asterisk to the title. */
   required?: boolean;
   className?: string;
+  /**
+   * Columns and gaps for `fieldGrid` sections; otherwise classes for the plain
+   * content block, as before.
+   */
   contentClassName?: string;
+  /**
+   * Lay the direct children out as one `FormGrid` row grid — use it when they
+   * are ordinary `FormField`s sharing columns. The card content keeps its own
+   * padding; `contentClassName` describes the grid.
+   */
+  fieldGrid?: boolean;
   children: ReactNode;
 }
 
-/** Form groups use the same surface and header as other page sections. */
+/**
+ * Form groups use the same surface and header as other page sections.
+ */
 const FormSection = ({
   title,
   description,
@@ -23,6 +36,7 @@ const FormSection = ({
   required,
   className,
   contentClassName,
+  fieldGrid = false,
   children,
 }: FormSectionProps) => {
   const { t } = useTranslation();
@@ -43,7 +57,9 @@ const FormSection = ({
                 )}
           </> : undefined} />
       )}
-      <SurfaceCardContent data-slot="form-section-content" className={contentClassName}>{children}</SurfaceCardContent>
+      <SurfaceCardContent data-slot="form-section-content" className={fieldGrid ? undefined : contentClassName}>
+        {fieldGrid ? <FormGrid className={contentClassName}>{children}</FormGrid> : children}
+      </SurfaceCardContent>
     </SurfaceCard>
   );
 };

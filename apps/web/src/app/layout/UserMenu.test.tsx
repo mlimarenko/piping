@@ -89,15 +89,16 @@ describe("UserMenu global controls", () => {
       expect(settings.setTheme).toHaveBeenCalledWith({ mode: "light" });
     } finally { view.unmount(); view.client.clear(); matchMedia.mockRestore(); }
   });
-  it("shows the chosen language, persists the next language and loads its dictionary", async () => {
+  it("persists the next language once without applying it separately", async () => {
     const change = vi.spyOn(languages, "changeAppLanguage").mockResolvedValue();
     try {
       renderMenu(); await openMenu();
       const language = screen.getByRole("menuitem", { name: "Language: English → Russian" });
       expect(language).toHaveTextContent("English");
       fireEvent.click(language);
+      expect(settings.setLanguage).toHaveBeenCalledOnce();
       expect(settings.setLanguage).toHaveBeenCalledWith({ lng: "ru" });
-      expect(change).toHaveBeenCalledWith("ru");
+      expect(change).not.toHaveBeenCalled();
     } finally { change.mockRestore(); }
   });
   it("localizes preference labels and switches from Russian back to English", async () => {
@@ -108,7 +109,7 @@ describe("UserMenu global controls", () => {
       const label = `${i18n.t("userSettings.language")}: ${i18n.t("language.russian")} → ${i18n.t("language.english")}`;
       fireEvent.click(screen.getByRole("menuitem", { name: label }));
       expect(settings.setLanguage).toHaveBeenCalledWith({ lng: "en" });
-      expect(change).toHaveBeenCalledWith("en");
+      expect(change).not.toHaveBeenCalled();
     } finally { change.mockRestore(); }
   });
   it("reports a language preference the server rejected", async () => {

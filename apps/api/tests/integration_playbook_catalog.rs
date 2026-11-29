@@ -16,7 +16,7 @@ use sqlx::{PgPool, migrate::Migrator};
 use uuid::Uuid;
 
 use child_database::ChildDatabase;
-use piping_backend::contexts::playbooks::application::catalog_loader::load_system_catalog;
+use piping_backend::contexts::playbooks::application::catalog_loader::load_system_catalog as load_catalog_with_owner;
 use piping_backend::contexts::playbooks::application::{
     CreateJobTemplateInput, CreateProjectInput, PlaybookService, UpdateJobTemplateInput,
     UpdateProjectInput,
@@ -31,6 +31,21 @@ use piping_backend::contexts::playbooks::infrastructure::persistence::{
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+async fn load_system_catalog(
+    root: &Path,
+    environment: Option<Uuid>,
+    repository: &dyn PlaybookRepository,
+) -> Result<
+    piping_backend::contexts::playbooks::domain::LoadedSystemCatalog,
+    piping_inventory_domain::errors::AppError,
+> {
+    load_catalog_with_owner(root, environment, repository, Some(fixture_admin())).await
+}
+
+fn fixture_admin() -> Uuid {
+    Uuid::from_u128(0x557)
+}
 
 /// Execution environment seeded by `0001_init.sql`; an operator still has to name
 /// it in `playbook_runtime.default_execution_environment_id`.
@@ -107,6 +122,15 @@ async fn fixture() -> TestResult<Fixture> {
     .await?
     .run(&pool)
     .await?;
+    sqlx::query("INSERT INTO identity_user (id,username,email,status,auth_source) VALUES ($1,'catalog-admin','catalog-admin@example.invalid','active','local')")
+        .bind(fixture_admin()).execute(&pool).await?;
+    let admin_role = piping_inventory_domain::access_control::application::bootstrap::ensure_default_rbac_baseline(&pool).await?;
+    piping_inventory_domain::access_control::application::bootstrap::assign_role_to_user(
+        &pool,
+        fixture_admin(),
+        admin_role,
+    )
+    .await?;
     Ok(Fixture { child, pool })
 }
 
@@ -119,6 +143,111 @@ async fn teardown(fixture: Fixture) -> TestResult {
     fixture.pool.close().await;
     fixture.child.cleanup().await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the guarded playbook_catalog_ child database fixture and PostgreSQL"]
+async fn inventory_waits_for_owner_then_seeds_managed_job() -> TestResult {
+    use piping_backend::contexts::playbooks::domain::catalog::{
+        inventory_schedule_id, inventory_target_set_id,
+    };
+    let fixture = fixture().await?;
+    let outcome = async {
+        let repository = fixture.repository();
+        let first = load_catalog_with_owner(
+            &shipped_catalog(),
+            Some(seeded_execution_environment()),
+            &repository,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            first
+                .template(INVENTORY_SLUG)
+                .and_then(|entry| entry.template_id),
+            None
+        );
+        assert!(
+            repository
+                .get_job_template(job_id(INVENTORY_SLUG))
+                .await?
+                .is_none()
+        );
+        assert!(
+            repository
+                .get_schedule(inventory_schedule_id())
+                .await?
+                .is_none()
+        );
+        let lookup = PlaybookService::new(Arc::new(repository.clone()))
+            .with_builtin_catalog(
+                BuiltinCatalog::Loaded(first),
+                Some(seeded_execution_environment()),
+            )
+            .resolve_builtin_job(INVENTORY_SLUG)
+            .await?;
+        assert!(!lookup.available);
+        assert_eq!(
+            lookup.unavailable_reason,
+            Some(BuiltinUnavailableReason::TemplateNotSeeded)
+        );
+        let second = load_catalog_with_owner(
+            &shipped_catalog(),
+            Some(seeded_execution_environment()),
+            &repository,
+            Some(fixture_admin()),
+        )
+        .await?;
+        assert_eq!(
+            second
+                .template(INVENTORY_SLUG)
+                .and_then(|entry| entry.template_id),
+            Some(job_id(INVENTORY_SLUG))
+        );
+        let job = repository
+            .get_job_template(job_id(INVENTORY_SLUG))
+            .await?
+            .expect("job");
+        assert!(!job.enabled);
+        assert_eq!(
+            job.inventory,
+            InventorySelection::Managed {
+                target_set_id: inventory_target_set_id()
+            }
+        );
+        let authors: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT created_by_user_id,updated_by_user_id FROM playbook_job_template WHERE id=$1",
+        )
+        .bind(job.id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(authors, (Some(fixture_admin()), Some(fixture_admin())));
+        let schedule = repository
+            .get_schedule(inventory_schedule_id())
+            .await?
+            .expect("schedule");
+        assert!(!schedule.enabled);
+        assert_eq!(schedule.owner_user_id, Some(fixture_admin()));
+        assert_eq!(schedule.service_principal_id, None);
+        load_catalog_with_owner(
+            &shipped_catalog(),
+            Some(seeded_execution_environment()),
+            &repository,
+            Some(fixture_admin()),
+        )
+        .await?;
+        let authors_after: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+            "SELECT created_by_user_id,updated_by_user_id FROM playbook_job_template WHERE id=$1",
+        )
+        .bind(job.id)
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(authors_after, authors);
+        Ok(())
+    }
+    .await;
+    teardown(fixture).await?;
+    outcome
 }
 
 /// Copy the shipped catalog so a test can change its content. Symlinks are
@@ -152,6 +281,20 @@ async fn catalog_seed_is_idempotent_and_seeds_both_builtin_jobs() -> TestResult 
         assert_eq!(first.project_id, project_id());
         assert_eq!(first.templates.len(), 2);
         assert_eq!(fixture.catalog_counts().await?, (1, 1, 2));
+        assert!(
+            !repository
+                .get_job_template(job_id(INVENTORY_SLUG))
+                .await?
+                .expect("inventory job")
+                .enabled
+        );
+        assert!(
+            repository
+                .get_job_template(job_id(EXPORTER_SLUG))
+                .await?
+                .expect("exporter job")
+                .enabled
+        );
 
         let second = load_system_catalog(
             &shipped_catalog(),
@@ -188,21 +331,22 @@ async fn catalog_seed_is_idempotent_and_seeds_both_builtin_jobs() -> TestResult 
 async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settings() -> TestResult {
     let fixture = fixture().await?;
     let outcome = async {
-        let scratch = std::env::temp_dir().join(format!("piping-catalog-{}", Uuid::now_v7().simple()));
+        let scratch =
+            std::env::temp_dir().join(format!("piping-catalog-{}", Uuid::now_v7().simple()));
         copy_catalog(&shipped_catalog(), &scratch)?;
         let repository = fixture.repository();
         let first =
-            load_system_catalog(&scratch, Some(seeded_execution_environment()), &repository).await?;
+            load_system_catalog(&scratch, Some(seeded_execution_environment()), &repository)
+                .await?;
         let template_id = first
             .template(INVENTORY_SLUG)
             .and_then(|template| template.template_id)
             .expect("seeded inventory template");
 
-        let service = PlaybookService::new(Arc::new(repository.clone()))
-            .with_builtin_catalog(
-                BuiltinCatalog::Loaded(first.clone()),
-                Some(seeded_execution_environment()),
-            );
+        let service = PlaybookService::new(Arc::new(repository.clone())).with_builtin_catalog(
+            BuiltinCatalog::Loaded(first.clone()),
+            Some(seeded_execution_environment()),
+        );
         // An instance setting: the operator pins real targets on the builtin job.
         let instance_inventory = InventorySelection::Native {
             sources: vec!["inventory/instance.yml".to_string()],
@@ -221,6 +365,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
                     vars_schema: None,
                     options: None,
                     execution_environment_id: None,
+                    enabled: None,
                 },
                 None,
             )
@@ -230,6 +375,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             .update_job_template(
                 template_id,
                 UpdateJobTemplateInput {
+                    enabled: Some(true),
                     revision: Some(RevisionSelection::Fixed {
                         revision_id: first.revision_id,
                     }),
@@ -266,6 +412,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
                     vars_schema: None,
                     options: None,
                     execution_environment_id: None,
+                    enabled: None,
                 },
                 None,
             )
@@ -291,7 +438,8 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
         )?;
 
         let second =
-            load_system_catalog(&scratch, Some(seeded_execution_environment()), &repository).await?;
+            load_system_catalog(&scratch, Some(seeded_execution_environment()), &repository)
+                .await?;
         assert_ne!(second.revision_id, first.revision_id);
         assert_ne!(second.tree_sha256, first.tree_sha256);
         assert_eq!(fixture.catalog_counts().await?, (1, 2, 2));
@@ -300,6 +448,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             .get_job_template(template_id)
             .await?
             .expect("template");
+        assert!(fixed.enabled);
         assert_eq!(
             fixed.revision,
             RevisionSelection::Fixed {
@@ -355,14 +504,18 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             fixed_schema.revision
         );
         // The launched revision keeps its exact bytes and hash.
-        let preserved: String =
-            sqlx::query_scalar("SELECT tree_sha256 FROM playbook_project_revision WHERE revision_id = $1")
-                .bind(first.revision_id)
-                .fetch_one(&fixture.pool)
-                .await?;
+        let preserved: String = sqlx::query_scalar(
+            "SELECT tree_sha256 FROM playbook_project_revision WHERE revision_id = $1",
+        )
+        .bind(first.revision_id)
+        .fetch_one(&fixture.pool)
+        .await?;
         assert_eq!(preserved, first.tree_sha256);
         // The template identity and the operator's targets survive the re-seed.
-        assert_eq!(second.template(INVENTORY_SLUG), first.template(INVENTORY_SLUG));
+        assert_eq!(
+            second.template(INVENTORY_SLUG),
+            first.template(INVENTORY_SLUG)
+        );
         assert_eq!(
             fixture.template_inventory(template_id).await?,
             instance_inventory
@@ -458,7 +611,8 @@ async fn catalog_seed_fails_closed_on_an_identity_collision() -> TestResult {
 async fn invalid_catalog_writes_nothing() -> TestResult {
     let fixture = fixture().await?;
     let outcome = async {
-        let scratch = std::env::temp_dir().join(format!("piping-catalog-{}", Uuid::now_v7().simple()));
+        let scratch =
+            std::env::temp_dir().join(format!("piping-catalog-{}", Uuid::now_v7().simple()));
         std::fs::create_dir_all(&scratch)?;
         // A stale launch declaration fails the whole document before any write.
         std::fs::write(
@@ -561,6 +715,7 @@ async fn builtin_project_and_jobs_reject_public_mutation() -> TestResult {
                 .create_job_template(
                     CreateJobTemplateInput {
                         template: JobTemplate {
+                            enabled: true,
                             id: Uuid::now_v7(),
                             name: "user job".to_string(),
                             project_id: catalog_project,
@@ -633,17 +788,13 @@ async fn builtin_lookup_reports_truthful_availability() -> TestResult {
             &repository,
         )
         .await?;
-        let service = PlaybookService::new(Arc::new(repository.clone()))
-            .with_builtin_catalog(
-                BuiltinCatalog::Loaded(seeded.clone()),
-                Some(seeded_execution_environment()),
-            );
-        let lookup = service.resolve_builtin_job(INVENTORY_SLUG).await?;
-        assert!(!lookup.available);
-        assert_eq!(
-            lookup.unavailable_reason,
-            Some(BuiltinUnavailableReason::TargetsNotConfigured)
+        let service = PlaybookService::new(Arc::new(repository.clone())).with_builtin_catalog(
+            BuiltinCatalog::Loaded(seeded.clone()),
+            Some(seeded_execution_environment()),
         );
+        let lookup = service.resolve_builtin_job(INVENTORY_SLUG).await?;
+        assert!(lookup.available);
+        assert_eq!(lookup.unavailable_reason, None);
         assert_eq!(lookup.template_id, Some(job_id(INVENTORY_SLUG)));
 
         // With configured targets the same row becomes available.
@@ -663,6 +814,7 @@ async fn builtin_lookup_reports_truthful_availability() -> TestResult {
                     vars_schema: None,
                     options: None,
                     execution_environment_id: None,
+                    enabled: None,
                 },
                 None,
             )
@@ -672,7 +824,9 @@ async fn builtin_lookup_reports_truthful_availability() -> TestResult {
         assert_eq!(lookup.unavailable_reason, None);
         // The exporter entry is seeded by the same loader from the same manifest.
         assert_eq!(
-            seeded.template(EXPORTER_SLUG).and_then(|template| template.template_id),
+            seeded
+                .template(EXPORTER_SLUG)
+                .and_then(|template| template.template_id),
             Some(job_id(EXPORTER_SLUG))
         );
         Ok(())
@@ -749,6 +903,7 @@ fn instance_update() -> UpdateJobTemplateInput {
         vars_schema: None,
         options: None,
         execution_environment_id: None,
+        enabled: None,
     }
 }
 
@@ -807,7 +962,10 @@ async fn operator_execution_environment_survives_reseed() -> TestResult {
         .bind(template_id)
         .fetch_one(&fixture.pool)
         .await?;
-        assert_eq!(persisted, second, "operator environment must survive a re-seed");
+        assert_eq!(
+            persisted, second,
+            "operator environment must survive a re-seed"
+        );
         assert_eq!(fixture.catalog_counts().await?, (1, 1, 2));
         Ok(())
     }
@@ -1010,18 +1168,21 @@ fn scratch_catalog(name: &str) -> PathBuf {
 #[test]
 fn oversized_catalog_file_is_rejected_before_reading() {
     let directory = scratch_catalog("size");
-    std::fs::write(directory.join("piping-playbooks.yaml"), MINIMAL_CATALOG_MANIFEST)
-        .expect("manifest");
+    std::fs::write(
+        directory.join("piping-playbooks.yaml"),
+        MINIMAL_CATALOG_MANIFEST,
+    )
+    .expect("manifest");
     std::fs::write(directory.join("playbook.yml"), "---\n").expect("playbook");
     let oversized = usize::try_from(
-        piping_backend::config::constants::PLAYBOOK_CATALOG_MAX_FILE_BYTES,
+        piping_inventory_domain::config::constants::PLAYBOOK_CATALOG_MAX_FILE_BYTES,
     )
-    .expect("limit fits") + 1;
+    .expect("limit fits")
+        + 1;
     std::fs::write(directory.join("big.log"), vec![b'x'; oversized]).expect("oversized file");
-    let error = piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(
-        &directory,
-    )
-    .expect_err("oversized file must fail");
+    let error =
+        piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(&directory)
+            .expect_err("oversized file must fail");
     assert!(error.to_string().contains("exceeds"), "{error}");
     std::fs::remove_dir_all(&directory).expect("cleanup");
 }
@@ -1029,15 +1190,17 @@ fn oversized_catalog_file_is_rejected_before_reading() {
 #[test]
 fn symlinked_catalog_file_is_rejected() {
     let directory = scratch_catalog("symlink");
-    std::fs::write(directory.join("piping-playbooks.yaml"), MINIMAL_CATALOG_MANIFEST)
-        .expect("manifest");
+    std::fs::write(
+        directory.join("piping-playbooks.yaml"),
+        MINIMAL_CATALOG_MANIFEST,
+    )
+    .expect("manifest");
     let real = directory.join("real.yml");
     std::fs::write(&real, "---\n").expect("real file");
     std::os::unix::fs::symlink(&real, directory.join("link.yml")).expect("symlink");
-    let error = piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(
-        &directory,
-    )
-    .expect_err("symlink must fail");
+    let error =
+        piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(&directory)
+            .expect_err("symlink must fail");
     assert!(error.to_string().contains("symlink"), "{error}");
     std::fs::remove_dir_all(&directory).expect("cleanup");
 }
@@ -1045,15 +1208,17 @@ fn symlinked_catalog_file_is_rejected() {
 #[test]
 fn unresolvable_parameter_schema_fails_the_catalog() {
     let directory = scratch_catalog("schema");
-    std::fs::write(directory.join("piping-playbooks.yaml"), MINIMAL_CATALOG_MANIFEST)
-        .expect("manifest");
+    std::fs::write(
+        directory.join("piping-playbooks.yaml"),
+        MINIMAL_CATALOG_MANIFEST,
+    )
+    .expect("manifest");
     std::fs::write(directory.join("playbook.yml"), "---\n").expect("playbook");
     // Valid JSON that the canonical E1 parameter validator rejects.
     std::fs::write(directory.join("vars.json"), r#"{"type":"string"}"#).expect("schema");
-    let error = piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(
-        &directory,
-    )
-    .expect_err("invalid parameter schema must fail");
+    let error =
+        piping_backend::contexts::playbooks::application::catalog_loader::read_catalog(&directory)
+            .expect_err("invalid parameter schema must fail");
     assert!(error.to_string().contains("vars_schema"), "{error}");
     std::fs::remove_dir_all(&directory).expect("cleanup");
 }
@@ -1111,6 +1276,7 @@ async fn user_job_cannot_move_into_the_catalog_project() -> TestResult {
             .create_job_template(
                 CreateJobTemplateInput {
                     template: JobTemplate {
+                        enabled: true,
                         id: Uuid::now_v7(),
                         name: "own job".to_string(),
                         project_id: user_project.id,
@@ -1231,18 +1397,18 @@ async fn existing_job_stays_visible_when_the_default_environment_is_removed() ->
             .with_builtin_catalog(BuiltinCatalog::Loaded(without_default), None);
         let lookup = service.resolve_builtin_job(INVENTORY_SLUG).await?;
         assert_eq!(lookup.template_id, Some(template_id));
-        assert!(!lookup.available);
-        assert_eq!(
-            lookup.unavailable_reason,
-            Some(BuiltinUnavailableReason::TargetsNotConfigured)
-        );
+        assert!(lookup.available);
+        assert_eq!(lookup.unavailable_reason, None);
         let persisted: Uuid = sqlx::query_scalar(
             "SELECT execution_environment_id FROM playbook_job_template WHERE id = $1",
         )
         .bind(template_id)
         .fetch_one(&fixture.pool)
         .await?;
-        assert_eq!(persisted, second, "removing the default must not reset the operator environment");
+        assert_eq!(
+            persisted, second,
+            "removing the default must not reset the operator environment"
+        );
         // Disabling that persisted environment is reported truthfully.
         sqlx::query("UPDATE playbook_execution_environment SET enabled = false WHERE id = $1")
             .bind(second)

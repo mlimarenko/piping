@@ -2,7 +2,8 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { buildPermissions, PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import type { Capability, CurrentUser } from "@/features/auth/api";
 import { BRANDING_QUERY_KEY } from "@/shared/api/branding-api";
 import { derivePalette, hexToHsl } from "@/shared/theme/palette";
 import AppearancePage from "./AppearancePage";
@@ -24,12 +25,28 @@ const saved = {
   app_name: "Saved console", logo_data_url: null, favicon_data_url: null,
   theme: { mode: "custom", base: { h: 211, s: 90, l: 54 } },
 };
-function renderPage(branding = saved, update = true) {
+
+const readBranding: Capability = { action: "READ", resourceType: "BRANDING" };
+const updateBrandingCapability: Capability = { action: "UPDATE", resourceType: "BRANDING" };
+
+/** Authoritative server decisions: `capabilities` are object grants, `uiCapabilities` are entry. */
+function permissions(capabilities: Capability[], entry: Capability[]): PermissionsValue {
+  const user: CurrentUser = {
+    id: "branding-viewer", username: "branding-viewer", email: "viewer@example.test",
+    roles: [], capabilities, uiCapabilities: entry,
+  };
+  return buildPermissions(user);
+}
+
+function renderWith(branding: typeof saved, perms: PermissionsValue) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(BRANDING_QUERY_KEY, branding);
-  return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{
-    roles: [], isAdmin: false, can: action => action === "READ" || update, canAny: () => false, hasRole: () => false,
-  }}><AppearancePage /></PermissionsContext.Provider></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={perms}><AppearancePage /></PermissionsContext.Provider></QueryClientProvider>);
+}
+
+function renderPage(branding = saved, update = true) {
+  const grants = update ? [readBranding, updateBrandingCapability] : [readBranding];
+  return renderWith(branding, permissions(grants, grants));
 }
 
 describe("AppearancePage local previews", () => {
@@ -204,5 +221,25 @@ describe("AppearancePage local previews", () => {
     expect(screen.queryByRole("button", { name: "save" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "appearance.resetToDefault" })).not.toBeInTheDocument();
     expect(api.updateBranding).not.toHaveBeenCalled();
+  });
+
+  it("does not treat any-object UPDATE as the instance entry decision", () => {
+    renderWith(saved, permissions([readBranding, updateBrandingCapability], [readBranding]));
+    expect(screen.getByRole("textbox", { name: "appearance.appName" })).toBeDisabled();
+    expect(screen.getByLabelText("appearance.customColor")).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "save" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "appearance.resetToDefault" })).not.toBeInTheDocument();
+    expect(api.updateBranding).not.toHaveBeenCalled();
+  });
+
+  it("saves when the server grants the exact entry UPDATE decision", async () => {
+    renderWith(saved, permissions([readBranding], [readBranding, updateBrandingCapability]));
+    const name = screen.getByRole("textbox", { name: "appearance.appName" });
+    expect(name).toBeEnabled();
+    fireEvent.change(name, { target: { value: "Entry console" } });
+    fireEvent.click(screen.getByRole("button", { name: "save" }));
+    await waitFor(() => expect(api.updateBranding).toHaveBeenCalledWith(expect.objectContaining({
+      app_name: "Entry console",
+    }), expect.anything()));
   });
 });

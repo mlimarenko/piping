@@ -1,26 +1,31 @@
 import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
-import type { SyncJobStatus, SyncProvider } from "@/shared/api/types";
+import { surfaceAccess } from "@/app/access";
+import { ACCESS_CONTROL_ROUTE } from "@/features/access-control/accessDirectorySections";
+import type { SyncProvider } from "@/shared/api/types";
 import type { Column, DataTableFilterOption, DataTableSortState } from "@/shared/ui-shared/DataTable";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import DataTable from "@/shared/ui-shared/DataTable";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import EmptyState from "@/shared/ui-shared/EmptyState";
+import InspectorPane from "@/shared/ui-shared/InspectorPane";
+import PageState from "@/shared/ui-shared/PageState";
 import {
   createProvider as apiCreateProvider,
   createSyncJob as apiCreateSyncJob,
   deleteProvider as apiDeleteProvider,
-  getLatestSyncJob as apiGetLatestSyncJob,
+  getProvider as apiGetProvider,
+  getSourcePrincipal,
+  isCanonicalNotFound,
   listProviders as apiListProviders,
   updateProvider as apiUpdateProvider,
-  validateProvider as apiValidateProvider,
+  updateSourcePrincipal,
 } from "@/features/inventory/sync-api";
-import type { ApiError } from "@/shared/api/client";
-import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
+import { ApiError } from "@/shared/api/client";
 import FormSection from "@/shared/ui-shared/FormSection";
 import DefinitionGrid from "@/shared/ui-shared/DefinitionGrid";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
@@ -29,16 +34,19 @@ import { Input } from "@/shared/ui-primitives/input";
 import { Switch } from "@/shared/ui-primitives/switch";
 import { cn } from "@/shared/lib/utils";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
+import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { useIsMobile } from "@/shared/hooks/use-mobile";
+import { SEARCH_SEED_PARAM } from "@/shared/hooks/useSearchSeed";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import {
   mapDataTableSortKey,
   sanitizeDataTableColumnFilters,
   sanitizeDataTableSortState,
-  updateDataTableColumnFilters,
 } from "@/shared/ui-shared/tableState";
 import {
   Trash2, RefreshCw, Play, Plus, Loader2, Save,
-  Link2, Eye, EyeOff, Globe, Plug,
-   ChevronRight, Database,
+  Eye, EyeOff, Globe, Plug, X,
+  ChevronRight, Database,
 } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
 import {
@@ -46,26 +54,21 @@ import {
   SYNC_PROVIDERS_TABLE_CONFIG,
 } from "@/features/inventory/syncProvidersTableConfig";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
-import { SYNC_PROVIDER_PARAM, syncProviderNavigation, syncSectionLinks } from "./syncSections";
+import {
+  isSyncId, SYNC_PROVIDER_PARAM, syncProviderNavigation, syncProviderQueryKey,
+  syncSectionLinks, syncSourceDetailHref, syncSourceRunHref,
+} from "./syncSections";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import type { SearchableSelectOption } from "@/shared/ui-shared/SearchableSelect";
-import type { LatestSyncJob } from "@/features/inventory/sync-api";
 import { listMappingConfigurations, isRunnableMappingConfiguration } from "@/features/inventory/sync-mapping-api";
+import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
+import StatusChip from "@/shared/ui-shared/StatusChip";
+import type { SourceServicePrincipal } from "./sync-api";
+import SyncConnectionCheck from "./SyncConnectionCheck";
+import { latestSyncJobQuery, syncRunHistoryKey, SyncRunStatus } from "./SyncSourceRuns";
 
 /* ── Provider registry ── */
-const JOB_STATUS_LABEL: Record<SyncJobStatus, string> = {
-  queued: "inventory.sync.jobStatusQueued",
-  running: "inventory.sync.jobStatusRunning",
-  completed: "inventory.sync.jobStatusCompleted",
-  failed: "inventory.sync.jobStatusFailed",
-};
-
-/** Canonical job counters rendered only when the job actually reported them. */
-const RUN_STAT_KEYS = [
-  "entities_extracted",
-  "entities_committed",
-  "tag_memberships_committed",
-] as const;
+const PROVIDER_FILTER_PARAMS = { providerType: "sourceType", enabled: "sourceEnabled" } as const;
 
 interface ProviderDef {
   id: string;
@@ -121,36 +124,50 @@ const SyncPage = () => {
   const navigate = useNavigate();
   const providerDefs = useProviders();
   const qc = useQueryClient();
+  const mobile = useIsMobile();
+  const [paneWidth, setPaneWidth] = useState(384);
+  const filterInput = useRef<HTMLInputElement>(null);
+  const rowTrigger = useRef<HTMLTableRowElement>(null);
+  const [searchParams] = useSearchParams();
 
   // View-but-not-edit: hide/lock mutation affordances the caller can't use.
   // Backend guards (ResourceType::Inventory): create_provider→Create,
   // update_provider→Update, delete_provider→Delete, validate_provider &
   // create_sync_job→Execute.
-  const { can } = usePermissions();
+  const { can, scopeKey } = usePermissions();
   const canCreate = can("CREATE", "INVENTORY");
   const canUpdate = can("UPDATE", "INVENTORY");
   const canDelete = can("DELETE", "INVENTORY");
   const canExecute = can("EXECUTE", "INVENTORY");
-  const [sortState, setSortState] = useState<DataTableSortState | null>(null);
-  const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>({});
-  const [page, setPage] = useState(0);
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
+  const search = searchParams.get(SEARCH_SEED_PARAM) ?? "";
+  const debouncedSearch = useDebouncedValue(search);
+  const pageParam = searchParams.get("sourcePage");
+  const page = pageParam && /^\d{1,6}$/.test(pageParam) ? Number(pageParam) : 0;
+  const [sortKey, sortDir] = (searchParams.get("sourceSort") ?? "").split(":");
   const sanitizedSortState = sanitizeDataTableSortState(
-    sortState,
+    sortKey && (sortDir === "asc" || sortDir === "desc") ? { key: sortKey, dir: sortDir } : null,
     SYNC_PROVIDERS_TABLE_CONFIG.sortKeys,
   );
   const sanitizedColumnFilters = sanitizeDataTableColumnFilters(
-    columnFilters,
-    SYNC_PROVIDERS_TABLE_CONFIG.filterColumns.map((column) => column.colKey),
+    {
+      providerType: (searchParams.get(PROVIDER_FILTER_PARAMS.providerType) ?? "").split(",")
+        .filter((value) => providerDefs.some((def) => def.id === value)),
+      enabled: (searchParams.get(PROVIDER_FILTER_PARAMS.enabled) ?? "").split(",")
+        .filter((value) => value === "true" || value === "false"),
+    },
+    Object.keys(PROVIDER_FILTER_PARAMS),
   );
   const filterParams = buildSyncProvidersFilterParams(sanitizedColumnFilters);
   const providersQuery = useQuery({
     queryKey: [
       "sync",
       "providers",
+      scopeKey,
       {
         page,
         pageSize,
+        search: debouncedSearch,
         sort: sanitizedSortState,
         filters: sanitizedColumnFilters,
       },
@@ -159,6 +176,7 @@ const SyncPage = () => {
       apiListProviders({
         limit: pageSize,
         offset: page * pageSize,
+        search: debouncedSearch.trim() || undefined,
         sort: mapDataTableSortKey(
           sanitizedSortState,
           SYNC_PROVIDERS_TABLE_CONFIG.sortKeyByColumn,
@@ -167,26 +185,65 @@ const SyncPage = () => {
         ...filterParams,
       }),
   });
-  const providers: SyncProvider[] = useMemo(
-    () => providersQuery.data?.items ?? [],
-    [providersQuery.data],
-  );
-  const [searchParams] = useSearchParams();
+  const providerList = providersQuery.isSuccess ? providersQuery.data : undefined;
+  const providers = useMemo(() => providerList?.items ?? [], [providerList]);
   const [showAddDialog, setShowAddDialog] = useState(false);
 
   // The URL is the canonical source of provider selection (`?provider=<id>`), so
   // reload/back/forward keep the inspector identity, detail and actions. An
   // explicit param is authoritative and fails closed: when X is not on the
-  // current page/filter (or was deleted), the inspector shows an empty/pending
-  // state instead of silently switching to the first row (no X→Y). Only a
-  // missing param falls back to the first provider (root default).
+  // current page/filter, X is read once by its own id; when that read is denied
+  // or the row is gone, the inspector shows unavailable instead of silently
+  // switching to another row (no X→Y). Only a missing param falls back to the
+  // first provider (root default).
   const providerParam = searchParams.get(SYNC_PROVIDER_PARAM);
-  const selectedId = providerParam ?? providers[0]?.id ?? null;
-  const selected = providers.find((p) => p.id === selectedId);
+  // Provider ids are UUIDs; any other value cannot address a provider, so it is
+  // never sent as a path segment.
+  const explicitProviderId = providerParam && isSyncId(providerParam)
+    ? providerParam
+    : null;
+  const listedProvider = explicitProviderId
+    ? providers.find((provider) => provider.id === explicitProviderId)
+    : undefined;
+  // Out-of-page selection: exactly one native read, only after the list page has
+  // settled and only when the row is not in it.
+  const listDenied = providersQuery.error instanceof ApiError && [401, 403].includes(providersQuery.error.status);
+  const providerLookupQuery = useQuery({
+    queryKey: syncProviderQueryKey(explicitProviderId ?? "", scopeKey),
+    queryFn: () => apiGetProvider(explicitProviderId!),
+    enabled: !!explicitProviderId && !listedProvider && providersQuery.isFetched && !listDenied,
+    retry: false,
+    staleTime: 0,
+  });
+  const selected = explicitProviderId && !listDenied
+    ? listedProvider ?? (providerLookupQuery.isSuccess ? providerLookupQuery.data : null)
+    : providerParam === null && !mobile ? providers[0] ?? null : null;
   const selectedDef = selected ? providerDefs.find((d) => d.id === selected.providerId) : null;
-  // Explicit param whose provider is absent from the loaded current results.
-  const providerUnavailable = !!providerParam && !selected && !providersQuery.isFetching;
+  const providerResolving =
+    !!explicitProviderId && !listDenied && !selected && providerLookupQuery.isPending;
+  const providerUnavailable = !!providerParam && !selected && !providerResolving;
 
+  const updateTableUrl = (key: string, value: string, resetPage = true, replace = false) => {
+    const next = new URLSearchParams(location.search);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    if (resetPage) next.delete("sourcePage");
+    if (selected) {
+      if (listedProvider || providerParam === null) qc.setQueryData(syncProviderQueryKey(selected.id, scopeKey), selected);
+      if (providerParam === null) next.set(SYNC_PROVIDER_PARAM, selected.id);
+    }
+    void navigate({ pathname: location.pathname, search: next.toString(), hash: location.hash }, { replace });
+  };
+  const closeInspector = () => {
+    // At the desktop entry URL an unselected list previews the first row.
+    // An explicit clear must not immediately reopen that automatic preview.
+    void navigate(syncProviderNavigation(location, mobile ? null : ""));
+    if (!mobile) restoreInspectorFocus();
+  };
+  const restoreInspectorFocus = () => {
+    if (rowTrigger.current?.isConnected) rowTrigger.current.focus();
+    else filterInput.current?.focus();
+  };
   const invalidate = () => qc.invalidateQueries({ queryKey: ["sync", "providers"] });
 
   const createMutation = useApiMutation({
@@ -204,8 +261,9 @@ const SyncPage = () => {
   const updateMutation = useApiMutation({
     mutationFn: ({ id, body }: { id: string; body: Partial<SyncProvider> }) =>
       apiUpdateProvider(id, body),
-    onSuccess: (_provider, variables) => {
+    onSuccess: (provider, variables) => {
       void invalidate();
+      qc.setQueryData(syncProviderQueryKey(provider.id, scopeKey), provider);
       // Only the connection-settings form persists `config`; the enable/disable
       // toggle is a separate, single-field action that must not claim a
       // "configuration saved" result.
@@ -218,33 +276,22 @@ const SyncPage = () => {
 
   const deleteMutation = useApiMutation({
     mutationFn: (id: string) => apiDeleteProvider(id),
-    onSuccess: () => {
+    onSuccess: (_result, id) => {
       void invalidate();
+      qc.removeQueries({ queryKey: syncProviderQueryKey(id, scopeKey), exact: true });
       notify("success", t("inventory.sync.providerRemoved"));
     },
     onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.deleteFailed")),
   });
 
-  const validateMutation = useApiMutation({
-    mutationFn: (id: string) => apiValidateProvider(id),
-    onSuccess: (result) => {
-      if (result.ok) {
-        notify("success", t("inventory.sync.connectionSuccessful"));
-      } else {
-        notify("error", result.message || t("inventory.sync.connectionFailed"));
-      }
-      void qc.invalidateQueries({ queryKey: ["sync", "providers"] });
-    },
-    onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.validationFailed")),
-  });
-
   const runSyncMutation = useApiMutation({
     mutationFn: ({ providerId, mappingRef }: { providerId: string; mappingRef: string }) =>
       apiCreateSyncJob(providerId, mappingRef),
-    onSuccess: () => {
+    onSuccess: (_job, { providerId }) => {
       notify("success", t("inventory.sync.syncStarted"));
       void invalidate();
       void qc.invalidateQueries({ queryKey: ["sync", "latest-job"] });
+      void qc.invalidateQueries({ queryKey: syncRunHistoryKey(providerId) });
     },
     onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.syncFailed")),
   });
@@ -269,35 +316,26 @@ const SyncPage = () => {
     deleteMutation.mutate(id);
   };
 
-  const testConnection = (id: string) => {
-    validateMutation.mutate(id);
-  };
-
   const providerTypeOptions = useMemo<DataTableFilterOption[]>(
     () =>
       providerDefs.map((providerDef) => ({
         value: providerDef.id,
         label: providerDef.name,
-        count: providersQuery.data?.items.filter(
-          (provider) => provider.providerId === providerDef.id,
-        ).length,
       })),
-    [providerDefs, providersQuery.data?.items],
+    [providerDefs],
   );
   const enabledOptions = useMemo<DataTableFilterOption[]>(
     () => [
       {
         value: "true",
         label: t("enabled"),
-        count: providersQuery.data?.items.filter((provider) => provider.enabled).length,
       },
       {
         value: "false",
         label: t("disabled"),
-        count: providersQuery.data?.items.filter((provider) => !provider.enabled).length,
       },
     ],
-    [providersQuery.data?.items, t],
+    [t],
   );
   const columns = useMemo<Column<SyncProvider>[]>(
     () => [
@@ -352,6 +390,11 @@ const SyncPage = () => {
     ],
     [enabledOptions, providerDefs, providerTypeOptions, t],
   );
+  const lookupStatus = providerLookupQuery.error instanceof ApiError ? providerLookupQuery.error.status : undefined;
+  const lookupDenied = listDenied || lookupStatus === 401 || lookupStatus === 403;
+  const lookupMissing = !explicitProviderId || isCanonicalNotFound(providerLookupQuery.error);
+  const lookupFailed = !lookupDenied && !lookupMissing && providerLookupQuery.isError;
+  const showInspector = selected || providerResolving || providerUnavailable;
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -366,91 +409,115 @@ const SyncPage = () => {
       />
 
       <SectionLinks label={t("inventory.sync.sectionsLabel")} activeValue="providers"
-        items={syncSectionLinks(t, { providers: providersQuery.data?.total ?? 0 }, location, "providers", providerParam ?? undefined)} />
+        items={syncSectionLinks(t, { providers: providerList?.total }, location, "providers", explicitProviderId ?? undefined)} />
 
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_24rem]">
+      <div className="flex min-w-0 flex-col items-start gap-6 md:flex-row">
         <DataTable
           tableId="inventory.syncProviders"
-          className="max-h-[60vh] min-h-0"
+          className="max-h-[60vh] min-h-0 min-w-0 w-full flex-1"
           columns={columns}
           data={providers}
           getRowKey={(provider) => provider.id}
           selectedRow={selected ?? null}
-          onRowClick={(provider) => navigate(syncProviderNavigation(location, provider.id))}
-          loading={providersQuery.isPending}
-          error={providersQuery.isError ? providersQuery.error : undefined}
-          onRetry={() => providersQuery.refetch()}
-          sortState={sanitizedSortState}
-          onSortChange={(next) => {
-            setSortState(next);
-            setPage(0);
+          onRowClick={(provider, row) => {
+            rowTrigger.current = row;
+            qc.setQueryData(syncProviderQueryKey(provider.id, scopeKey), provider);
+            return navigate(syncProviderNavigation(location, provider.id));
           }}
+          loading={providersQuery.isPending}
+          error={providersQuery.isError ? t(listDenied ? "inventory.sync.sourceDetail.readForbidden" : "inventory.sync.loadFailed") : undefined}
+          onRetry={listDenied ? undefined : () => providersQuery.refetch()}
+          sortState={sanitizedSortState}
+          onSortChange={(next: DataTableSortState | null) => updateTableUrl("sourceSort", next ? `${next.key}:${next.dir}` : "")}
           columnFilters={sanitizedColumnFilters}
           onColumnFilterChange={(key, values) => {
-            setColumnFilters((current) => updateDataTableColumnFilters(current, key, values));
-            setPage(0);
+            const param = PROVIDER_FILTER_PARAMS[key as keyof typeof PROVIDER_FILTER_PARAMS];
+            if (param) updateTableUrl(param, values.join(","));
           }}
-          pagination={{
+          pagination={providerList && {
             page,
             pageSize,
-            total: providersQuery.data?.total ?? 0,
-            onPageChange: setPage,
+            total: providerList.total,
+            onPageChange: (next) => updateTableUrl("sourcePage", next ? String(next) : "", false),
             onPageSizeChange: (next) => {
               setPageSize(next);
-              setPage(0);
+              updateTableUrl("sourcePage", "", false, true);
             },
           }}
           emptyState={
             <EmptyState
               icon={Plug}
-              title={t("inventory.sync.noProvidersConfigured")}
-              description={t("inventory.sync.noProvidersConfiguredDescription")}
-              actionLabel={canCreate ? t("inventory.sync.addProvider") : undefined}
-              onAction={canCreate ? () => setShowAddDialog(true) : undefined}
+              title={search || Object.keys(sanitizedColumnFilters).length ? t("noResults") : t("inventory.sync.noProvidersConfigured")}
+              actionLabel={canCreate && !search && !Object.keys(sanitizedColumnFilters).length ? t("inventory.sync.addProvider") : undefined}
+              onAction={() => setShowAddDialog(true)}
             />
           }
           toolbar={
-            <div className="flex min-w-0 items-center gap-2 px-1 text-xs font-medium text-muted-foreground">
-              <Plug className="h-3.5 w-3.5 text-primary" />
-              {t("inventory.sync.providersCount", {
-                count: providersQuery.data?.total ?? 0,
-              })}
-            </div>
+            <SearchInput
+              ref={filterInput}
+              value={search}
+              onValueChange={(value) => updateTableUrl(SEARCH_SEED_PARAM, value, true, true)}
+              placeholder={t("inventory.sync.searchProviders")}
+              containerClassName="mr-auto"
+            />
           }
         />
 
-        {selected && selectedDef ? (
-          <ProviderInspector
-            key={selected.id}
-            provider={selected}
-            def={selectedDef}
-            canUpdate={canUpdate}
-            canDelete={canDelete}
-            canExecute={canExecute}
-            saving={updateMutation.isPending}
-            testing={validateMutation.isPending}
-            running={runSyncMutation.isPending}
-            onSave={(config) => saveProviderConnection(selected.id, config)}
-            onToggleEnabled={(enabled) => updateProviderLocal(selected.id, { enabled })}
-            onDelete={() => deleteProvider(selected.id)}
-            onTest={() => testConnection(selected.id)}
-            onRefresh={() => providersQuery.refetch()}
-            onRunSync={(mappingRef) => runSyncMutation.mutate({
-              providerId: selected.id,
-              mappingRef,
-            })}
-          />
-        ) : (
-          <SurfaceCard className="flex min-h-0 items-center justify-center">
-            <EmptyState
-              icon={Plug}
-              title={providerUnavailable ? t("inventory.sync.providerUnavailable") : t("inventory.sync.selectProvider")}
-              description={providerUnavailable ? t("inventory.sync.providerUnavailableDescription") : t("inventory.sync.selectProviderDescription")}
-              actionLabel={providerUnavailable ? t("inventory.sync.clearProviderSelection") : undefined}
-              onAction={providerUnavailable ? () => navigate(syncProviderNavigation(location, null), { replace: true }) : undefined}
-              className="py-10"
-            />
-          </SurfaceCard>
+        {showInspector && (
+          <InspectorPane
+            title={selected?.name ?? t("inventory.sync.inspectorTitle")}
+            width={paneWidth}
+            onResize={setPaneWidth}
+            overlay={false}
+            mobile={mobile}
+            outsideFilter={!!selected && !!explicitProviderId && !listedProvider && !!providerList}
+            onClose={closeInspector}
+            onCloseAutoFocus={(event) => { event.preventDefault(); restoreInspectorFocus(); }}
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border p-2">
+              {selected && <Button asChild variant="ghost" size="sm">
+                <Link to={syncSourceDetailHref(selected.id, "overview", location)}>{t("inventory.sync.sourceDetail.open")}</Link>
+              </Button>}
+              <Button variant="ghost" size="icon" className="ml-auto" aria-label={t("close")} onClick={closeInspector}>
+                <X className="size-4" aria-hidden />
+              </Button>
+            </div>
+            <div className="flex min-h-0 min-w-0 flex-col overflow-y-auto p-3">
+              {selected && selectedDef ? (
+                <ProviderInspector
+                  key={selected.id}
+                  provider={selected}
+                  def={selectedDef}
+                  canUpdate={canUpdate}
+                  canDelete={canDelete}
+                  canExecute={canExecute}
+                  saving={updateMutation.isPending}
+                  running={runSyncMutation.isPending}
+                  onSave={(config) => saveProviderConnection(selected.id, config)}
+                  onToggleEnabled={(enabled) => updateProviderLocal(selected.id, { enabled })}
+                  onDelete={() => deleteProvider(selected.id)}
+                  onRefresh={() => {
+                    if (listedProvider || !explicitProviderId) void providersQuery.refetch();
+                    else void providerLookupQuery.refetch();
+                  }}
+                  onRunSync={(mappingRef) => runSyncMutation.mutate({
+                    providerId: selected.id,
+                    mappingRef,
+                  })}
+                />
+              ) : providerResolving ? <PageState kind="loading" /> : providerUnavailable && (
+                <PageState
+                  kind="error"
+                  title={t(lookupDenied ? "inventory.sync.sourceDetail.readForbidden"
+                    : lookupFailed ? "inventory.sync.sourceDetail.loadFailed" : "inventory.sync.sourceDetail.notFound")}
+                  action={<Button variant="outline" onClick={() => {
+                    if (lookupFailed) void providerLookupQuery.refetch();
+                    else void navigate(syncProviderNavigation(location, null), { replace: true });
+                  }}>{t(lookupFailed ? "retry" : "inventory.sync.clearProviderSelection")}</Button>}
+                />
+              )}
+            </div>
+          </InspectorPane>
         )}
       </div>
 
@@ -460,22 +527,21 @@ const SyncPage = () => {
 };
 
 /* ── Provider Inspector ── */
-const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, saving, testing, running, onSave, onToggleEnabled, onDelete, onTest, onRefresh, onRunSync }: {
+const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, saving, running, onSave, onToggleEnabled, onDelete, onRefresh, onRunSync }: {
   provider: SyncProvider; def: ProviderDef;
   canUpdate: boolean;
   canDelete: boolean;
   canExecute: boolean;
   saving: boolean;
-  testing: boolean;
   running: boolean;
   onSave: (config: Record<string, string>) => Promise<unknown>;
   onToggleEnabled: (enabled: boolean) => void;
   onDelete: () => void;
-  onTest: () => void;
   onRefresh: () => void;
   onRunSync: (mappingRef: string) => void;
 }) => {
   const { t } = useTranslation();
+  const { scopeKey } = usePermissions();
   // Pending edits, seeded once per selected provider (the parent remounts this
   // inspector with `key={provider.id}`). Non-secret fields prefill from the wire
   // config; secret fields always start blank because the wire never returns the
@@ -497,33 +563,25 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
   // `<logical_id>:<version>` reference — never a free-form or implicit version.
   const [mappingRef, setMappingRef] = useState("");
   const mappingConfigsQuery = useQuery({
-    queryKey: ["sync", "mapping-configurations", provider.id],
+    queryKey: ["sync", "mapping-configurations", provider.id, scopeKey],
     queryFn: () => listMappingConfigurations({ provider_id: provider.id, limit: 200, offset: 0 }),
   });
   const mappingConfigs = mappingConfigsQuery.data?.items ?? [];
   // Only the supported job shape is runnable: an active config that pulls into
-  // the local inventory with NetBox-wins resolution. The predicate is explicit
+  // the local inventory with source-wins resolution. The predicate is explicit
   // about the target, so a provider-target config is never offered as runnable.
   const mappingItems = mappingConfigs.map((config) => ({
-    id: `${config.logical_id}:${config.version}`,
+    // The wire `id` is the canonical MappingRef `<logical_id>:<version>`.
+    id: config.id,
     label: `${config.name} · v${config.version}`,
     searchText: config.logical_id,
     disabled: !isRunnableMappingConfiguration(config),
   }));
   const selectedMapping =
-    mappingConfigs.find((config) => `${config.logical_id}:${config.version}` === mappingRef) ?? null;
+    mappingConfigs.find((config) => config.id === mappingRef) ?? null;
   const selectedMappingRunnable =
     selectedMapping != null && isRunnableMappingConfiguration(selectedMapping);
   const hasRunnableMapping = mappingConfigs.some(isRunnableMappingConfiguration);
-
-  const latestJobQuery = useQuery({
-    queryKey: ["sync", "latest-job", provider.id],
-    queryFn: () => apiGetLatestSyncJob(provider.id),
-  });
-  const latestJob = latestJobQuery.data ?? null;
-  const latestJobStats = latestJob
-    ? RUN_STAT_KEYS.filter((key) => typeof latestJob.stats[key] === "number")
-    : [];
 
   const secretHasValue = (key: string) =>
     provider.secretFields.find((secret) => secret.fieldKey === key)?.hasValue ?? false;
@@ -583,7 +641,7 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
   const hiddenEntityCount = Math.max(0, def.remoteEntities.length - visibleEntities.length);
 
   return (
-    <aside className="flex min-w-0 flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <ProviderHeaderCard
         provider={provider}
         def={def}
@@ -591,6 +649,8 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
         saving={saving}
         onToggleEnabled={onToggleEnabled}
       />
+
+      <SourcePrincipalPanel key={scopeKey} providerId={provider.id} />
 
       <FormSection title={t("inventory.sync.connectionSettings")} description={t("inventory.sync.connectionSettingsDescription")}>
         <div className="flex flex-col gap-3">
@@ -630,12 +690,7 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
               {t("save")}
             </Button>
           )}
-          {canExecute && (
-            <Button size="sm" variant="outline" className="h-9 gap-1.5 text-sm" onClick={onTest} disabled={testing}>
-              {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
-              {t("inventory.sync.testConnection")}
-            </Button>
-          )}
+          {canExecute && <SyncConnectionCheck key={scopeKey} providerId={provider.id} canExecute={canExecute} />}
           <Button size="icon" variant="outline" className="size-9" onClick={onRefresh} aria-label={t("refresh")}>
             <RefreshCw className="h-3.5 w-3.5" />
           </Button>
@@ -657,10 +712,6 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
         hasRunnableMapping={hasRunnableMapping}
         running={running}
         onRunSync={onRunSync}
-        latestJobPending={latestJobQuery.isPending}
-        latestJobError={latestJobQuery.isError}
-        latestJob={latestJob}
-        latestJobStats={latestJobStats}
       />
 
       <FormSection title={t("inventory.sync.sourceEntities")} description={t("inventory.sync.sourceEntitiesDescription")}>
@@ -685,9 +736,85 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
           </Button>
         </FormSection>
       )}
-    </aside>
+    </div>
   );
 };
+
+function SourcePrincipalPanel({ providerId }: { providerId: string }) {
+  const { t } = useTranslation();
+  const permissions = usePermissions();
+  const { can, userId, scopeKey } = permissions;
+  const qc = useQueryClient();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const revokeButton = useRef<HTMLButtonElement>(null);
+  const queryKey = ["sync", "source-principal", scopeKey, providerId] as const;
+  const enabled = !!userId && can("READ", "INVENTORY") && can("READ", "SERVICE_PRINCIPAL");
+  const query = useQuery({
+    queryKey,
+    queryFn: () => getSourcePrincipal(providerId),
+    enabled,
+    retry: false,
+  });
+  const mutation = useMutation({
+    mutationFn: (status: SourceServicePrincipal["status"]) => updateSourcePrincipal(providerId, { status }),
+    onMutate: () => qc.cancelQueries({ queryKey, exact: true }),
+    onSuccess: (data) => { qc.setQueryData(queryKey, data); },
+    onError: (error) => {
+      if (error instanceof ApiError && [403, 404, 409].includes(error.status)) {
+        void qc.invalidateQueries({ queryKey, exact: true });
+      }
+    },
+  });
+  if (!enabled) return null;
+  const principal = query.isError ? undefined : query.data;
+  const denied = query.error instanceof ApiError && query.error.status === 403;
+  const status = principal?.status;
+  return (
+    <FormSection
+      title={t("inventory.sync.principalTitle")}
+      description={t("inventory.sync.principalDescription")}
+      action={status && (
+        <span aria-live="polite">
+          <StatusChip
+            status={status === "active" ? "positive" : status === "disabled" ? "warning" : "negative"}
+            label={t(`inventory.sync.principalStatus.${status}`)}
+          />
+        </span>
+      )}
+    >
+      {query.isPending ? <p role="status">{t("inventory.sync.principalLoading")}</p> : query.isError ? (
+        <p role="alert">{t(denied ? "inventory.sync.principalDenied" : "inventory.sync.principalLoadFailed")}</p>
+      ) : principal && (
+        <>
+          <DefinitionGrid singleColumn fields={[
+            { label: t("inventory.sync.principalId"), value: principal.service_principal_id },
+            { label: t("inventory.sync.principalDomain"), value: principal.domain_id },
+          ]} />
+          {surfaceAccess.accessRules(permissions) && <Link className="text-sm text-primary underline" to={ACCESS_CONTROL_ROUTE}>{t("inventory.sync.principalPolicies")}</Link>}
+          {principal.can_update && status !== "revoked" && (
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" size="lg" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate(status === "active" ? "disabled" : "active")}>
+                {t(status === "active" ? "inventory.sync.principalPause" : "inventory.sync.principalResume")}
+              </Button>
+              <Button ref={revokeButton} type="button" size="lg" variant="destructive" disabled={mutation.isPending} onClick={() => setConfirmOpen(true)}>{t("inventory.sync.principalRevoke")}</Button>
+            </div>
+          )}
+          {mutation.isError && <p role="alert">{t("inventory.sync.principalUpdateFailed")}</p>}
+          <ConfirmDeleteDialog open={confirmOpen} onOpenChange={setConfirmOpen}
+            title={t("inventory.sync.principalRevokeTitle")} description={t("inventory.sync.principalRevokeDescription")}
+            cancelLabel={t("cancel")} confirmLabel={t("inventory.sync.principalRevoke")}
+            onCloseAutoFocus={(event) => {
+              if (revokeButton.current && !revokeButton.current.disabled) {
+                event.preventDefault();
+                revokeButton.current.focus();
+              }
+            }}
+            confirmProps={{ onClick: () => mutation.mutate("revoked"), disabled: mutation.isPending }} />
+        </>
+      )}
+    </FormSection>
+  );
+}
 
 /* ── Provider Header ── */
 const ProviderHeaderCard = ({
@@ -814,14 +941,11 @@ const ProviderConfigField = ({
 }: ProviderConfigFieldProps) => {
   const { t } = useTranslation();
   return (
-    <div className="min-w-0">
-      <FieldLabel
-        htmlFor={inputId}
-        className="mb-1 flex items-center gap-1 text-sm font-medium"
-        required={field.required}
-      >
-        {field.label}
-      </FieldLabel>
+    <FormField
+      label={field.label}
+      htmlFor={inputId}
+      required={field.required}
+    >
       {field.secret ? (
         <ProviderSecretInput
           inputId={inputId} errorId={errorId} field={field} error={error}
@@ -845,14 +969,14 @@ const ProviderConfigField = ({
         />
       )}
       {field.secret && (
-        <p className="mt-1 text-xs leading-4 text-muted-foreground">
+        <p className="text-xs leading-4 text-muted-foreground">
           {hasStoredSecret ? t("inventory.sync.secretHasValue") : t("inventory.sync.secretMissing")}
         </p>
       )}
       {error && (
-        <p id={errorId} className="mt-1 text-xs text-destructive">{error}</p>
+        <p id={errorId} className="text-xs text-destructive">{error}</p>
       )}
-    </div>
+    </FormField>
   );
 };
 
@@ -880,55 +1004,24 @@ const MappingRefHint = ({
   return null;
 };
 
-const LatestJobSummary = ({
-  job,
-  stats,
-}: {
-  job: LatestSyncJob;
-  stats: readonly (typeof RUN_STAT_KEYS)[number][];
-}) => {
+const LatestJobPanel = ({ providerId }: { providerId: string }) => {
   const { t } = useTranslation();
+  const location = useLocation();
+  const { scopeKey } = usePermissions();
+  const query = useQuery(latestSyncJobQuery(providerId, scopeKey));
+  const status = query.error instanceof ApiError ? query.error.status : undefined;
+  const denied = status === 401 || status === 403;
   return (
-    <>
-      <span>
-        {t(JOB_STATUS_LABEL[job.status])}
-        {job.finishedAt ? ` · ${job.finishedAt}` : ""}
-      </span>
-      {stats.length > 0 ? (
-        <span className="font-mono">
-          {stats.map((key) => `${key}=${String(job.stats[key])}`).join(" · ")}
-        </span>
-      ) : null}
-    </>
-  );
-};
-
-const LatestJobPanel = ({
-  pending,
-  error,
-  job,
-  stats,
-}: {
-  pending: boolean;
-  error: boolean;
-  job: LatestSyncJob | null;
-  stats: readonly (typeof RUN_STAT_KEYS)[number][];
-}) => {
-  const { t } = useTranslation();
-  let body: React.ReactNode;
-  if (pending) {
-    body = <span>{t("inventory.sync.latestJobLoading")}</span>;
-  } else if (error) {
-    body = <span className="text-destructive">{t("inventory.sync.latestJobLoadFailed")}</span>;
-  } else if (job) {
-    body = <LatestJobSummary job={job} stats={stats} />;
-  } else {
-    body = <span>{t("inventory.sync.latestJobNone")}</span>;
-  }
-  return (
-    <div className="flex flex-col gap-0.5 border-t border-border pt-2 text-xs text-muted-foreground">
+    <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-xs text-muted-foreground">
       <span className="font-medium text-foreground">{t("inventory.sync.latestJob")}</span>
-      {body}
+      {query.isPending ? t("inventory.sync.latestJobLoading")
+        : denied ? t("inventory.sync.sourceDetail.readForbidden")
+        : query.isError ? t("inventory.sync.latestJobLoadFailed")
+        : query.data ? (
+          <Button variant="link" asChild className="h-auto p-0">
+            <Link to={syncSourceRunHref(providerId, query.data.id, location)}><SyncRunStatus status={query.data.status} /></Link>
+          </Button>
+        ) : t("inventory.sync.latestJobNone")}
     </div>
   );
 };
@@ -948,10 +1041,6 @@ const RunSyncCard = ({
   hasRunnableMapping,
   running,
   onRunSync,
-  latestJobPending,
-  latestJobError,
-  latestJob,
-  latestJobStats,
 }: {
   providerId: string;
   canExecute: boolean;
@@ -967,12 +1056,9 @@ const RunSyncCard = ({
   hasRunnableMapping: boolean;
   running: boolean;
   onRunSync: (mappingRef: string) => void;
-  latestJobPending: boolean;
-  latestJobError: boolean;
-  latestJob: LatestSyncJob | null;
-  latestJobStats: readonly (typeof RUN_STAT_KEYS)[number][];
 }) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   let content: React.ReactNode;
   if (!canExecute) {
     content = null;
@@ -997,12 +1083,12 @@ const RunSyncCard = ({
     content = (
       <div className="flex flex-col gap-2">
         <p className="text-xs text-muted-foreground">{t("inventory.sync.noMappingConfigurations")}</p>
-        <Button asChild size="sm" variant="outline" className="h-9 w-fit gap-1.5 text-sm">
+        {can("CREATE", "INVENTORY") && <Button asChild size="sm" variant="outline" className="h-9 w-fit gap-1.5 text-sm">
           <Link to={`/inventory/sync/${providerId}/mappings/new`}>
             <Plus className="h-3.5 w-3.5" />
             {t("inventory.sync.createMappingConfiguration")}
           </Link>
-        </Button>
+        </Button>}
       </div>
     );
   } else {
@@ -1037,12 +1123,6 @@ const RunSyncCard = ({
           hasSelectedMapping={hasSelectedMapping}
           mappingRef={mappingRef}
         />
-        <LatestJobPanel
-          pending={latestJobPending}
-          error={latestJobError}
-          job={latestJob}
-          stats={latestJobStats}
-        />
       </div>
     );
   }
@@ -1050,6 +1130,7 @@ const RunSyncCard = ({
   return (
     <FormSection title={t("inventory.sync.runSync")} description={t("inventory.sync.runSyncDescription")}>
       {content}
+      <LatestJobPanel providerId={providerId} />
     </FormSection>
   );
 };
@@ -1114,17 +1195,13 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
           </div>
         ) : def ? (
           <div className="space-y-3">
-            <div>
-              <FieldLabel htmlFor="sync-provider-new-name" className="text-sm font-medium mb-1 block" required>{t("inventory.sync.displayName")}</FieldLabel>
+            <FormField label={t("inventory.sync.displayName")} htmlFor="sync-provider-new-name" required>
               <Input id="sync-provider-new-name" className="h-9 text-sm border-border" value={name} onChange={e => setName(e.target.value)} autoComplete="off" />
-            </div>
+            </FormField>
             {def.fields.map(f => {
               const inputId = `sync-provider-new-${f.key}`;
               return (
-                <div key={f.key}>
-                  <FieldLabel htmlFor={inputId} className="text-sm font-medium mb-1 flex items-center gap-1" required={f.required}>
-                    {f.label}
-                  </FieldLabel>
+                <FormField key={f.key} label={f.label} htmlFor={inputId} required={f.required}>
                   {f.secret ? (
                     <div className="flex gap-1">
                       <Input id={inputId} type={showSecrets[f.key] ? "text" : "password"} className="h-9 text-sm flex-1 border-border"
@@ -1144,7 +1221,7 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
                     <Input id={inputId} type={f.inputType ?? "text"} className="h-9 text-sm border-border" value={config[f.key] ?? ""}
                       onChange={e => setConfig(p => ({ ...p, [f.key]: e.target.value }))} placeholder={f.placeholder} autoComplete="off" />
                   )}
-                </div>
+                </FormField>
               );
             })}
           </div>

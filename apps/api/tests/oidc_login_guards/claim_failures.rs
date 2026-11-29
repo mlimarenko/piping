@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use piping_backend::contexts::access_control::application::AuthService;
-use piping_backend::contexts::access_control::domain::User;
-use piping_backend::contexts::access_control::infrastructure::persistence::{
+use piping_inventory_domain::access_control::application::{AuthService, FederatedAuthentication};
+use piping_inventory_domain::access_control::infrastructure::persistence::{
     AuthSessionRepository, SqlxAuthSessionRepository, SqlxUserCredentialRepository,
     SqlxUserRepository, UserCredentialRepository, UserRepository,
 };
@@ -102,8 +101,8 @@ async fn assert_failed_claim_fetch_preserves_authorization(userinfo: UserinfoPla
 async fn login_with_claims(
     idp: &super::FakeIdp,
     pool: &sqlx::PgPool,
-    claims: piping_backend::integrations::oidc::OidcClaims,
-) -> Result<User, BoxError> {
+    claims: piping_inventory_domain::oidc::OidcClaims,
+) -> Result<FederatedAuthentication, BoxError> {
     let users: Arc<dyn UserRepository> = Arc::new(SqlxUserRepository::new(pool.clone()));
     let credentials: Arc<dyn UserCredentialRepository> =
         Arc::new(SqlxUserCredentialRepository::new(pool.clone()));
@@ -116,7 +115,7 @@ async fn login_with_claims(
         claims.preferred_username.as_deref(),
         claims.email.as_deref(),
         &claims.groups,
-        piping_backend::contexts::access_control::domain::OidcProvisioningMode::Manual,
+        piping_inventory_domain::access_control::domain::OidcProvisioningMode::Manual,
     )
     .await
     .map_err(BoxError::from)

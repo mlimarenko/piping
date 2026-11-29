@@ -130,7 +130,6 @@ const DetachedSession = () => {
       hostName: readyHandoff.hostName,
       protocol: readyHandoff.protocol,
       websocketUrl: readyHandoff.websocketUrl,
-      token: readyHandoff.token,
       status,
       ...(readyHandoff.username ? { username: readyHandoff.username } : {}),
     };
@@ -196,7 +195,6 @@ const DetachedSession = () => {
         hostName: targetId,
         protocol: "cctv",
         websocketUrl: "",
-        token: "",
       };
       window.queueMicrotask(() => {
         if (cancelled) return;
@@ -224,7 +222,6 @@ const DetachedSession = () => {
           hostName: storedHandoff?.hostName ?? resumed.session.hostName ?? resumed.session.hostId,
           protocol: resumed.session.protocol,
           websocketUrl: resumed.proxy.websocketUrl,
-          token: resumed.proxy.token,
           ...(storedHandoff?.username ? { username: storedHandoff.username } : {}),
         };
         writeDetachedHandoff(connectionId, nextHandoff);
@@ -309,7 +306,6 @@ const DetachedSession = () => {
                 resumed.session.hostId,
               protocol: resumed.session.protocol,
               websocketUrl: resumed.proxy.websocketUrl,
-              token: resumed.proxy.token,
               ...(activeRestoreState.handoff.username
                 ? { username: activeRestoreState.handoff.username }
                 : {}),
@@ -419,7 +415,7 @@ const DetachedSession = () => {
       const next: DetachedHandoff = {
         sessionId: response.session.id, hostId: response.session.hostId,
         hostName: activeSession.hostName, protocol: response.session.protocol,
-        websocketUrl: response.proxy.websocketUrl, token: response.proxy.token,
+        websocketUrl: response.proxy.websocketUrl,
         ...(username ? { username } : {}),
       };
       writeDetachedHandoff(next.sessionId, next);
@@ -652,7 +648,6 @@ const DetachedSession = () => {
                 sessionId={activeHandoff.sessionId}
                 protocol={activeHandoff.protocol}
                 websocketUrl={activeHandoff.websocketUrl}
-                token={activeHandoff.token}
                 hostId={activeHandoff.hostId}
                 targetId={activeHandoff.hostId}
                 isActive

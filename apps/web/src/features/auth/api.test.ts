@@ -17,6 +17,19 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("remember-device API contract", () => {
+  it("maps server entry decisions independently of any-object capability hints", async () => {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(Response.json({
+      user_id: "reader", username: "reader", email: "reader@example.test", roles: ["custom"],
+      capabilities: [{ action: "READ", resource_type: "USER" }, { action: "READ", resource_type: "KEYCLOAK" }],
+      ui_capabilities: [{ action: "READ", resource_type: "KEYCLOAK" }],
+    }))));
+    expect(await api.me()).toMatchObject({
+      roles: ["custom"],
+      capabilities: [{ action: "READ", resourceType: "USER" }, { action: "READ", resourceType: "KEYCLOAK" }],
+      uiCapabilities: [{ action: "READ", resourceType: "KEYCLOAK" }],
+    });
+  });
+
   it.each([undefined, false, true])("sends opt-in %s as an explicit boolean", async (rememberDevice) => {
     const requests: Request[] = [];
     vi.stubGlobal("fetch", vi.fn((request: Request) => {

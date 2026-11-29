@@ -270,7 +270,7 @@ describe("termination graph shared forms", () => {
     const definition: CustomFieldDefinition = { id: tagId, name: "approval", label: "Approval reference", field_type: "text", description: "", group_name: "", required: true,
       enforce_unique: false, is_secret: false, default_value: null, weight: 100, validation_minimum: null, validation_maximum: null, validation_regex: "", validation_schema: null,
       choice_set_id: null, related_object_type_id: null, related_object_filter: null, ui_visible: "if-set", ui_editable: "yes", is_cloneable: true, search_weight: 0, filter_logic: "loose",
-      object_types: [contentTypeId], created_at: dates.created, updated_at: dates.last_updated };
+      object_types: [contentTypeId], applicability: {}, created_at: dates.created, updated_at: dates.last_updated };
     customFields.types.mockResolvedValue([contentType]);
     customFields.definitions.mockResolvedValue({ items: [definition], total: 1, limit: 100, offset: 0 });
     fetchMock.mockResolvedValue(json(wire));

@@ -11,13 +11,13 @@ use super::{
     find_binding,
 };
 use crate::contexts::sync::domain::{
-    AppliedUnitState, CableEnd, MappingRef, NativeUnit, RelinquishReason, SourceEntity,
-    SourceIdentity, UnitDigest, UnitMint, UnitOwnership,
+    AppliedUnitState, CableEnd, MappingRef, NativeUnit, NativeUnitKind, RelinquishReason,
+    SourceEntity, SourceIdentity, UnitDigest, UnitMint, UnitOwnership,
 };
 use crate::contexts::sync::infrastructure::persistence::repositories::{
     MintOutcome, OwnershipRepository, SqlxOwnershipRepository,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub(super) struct State {
     pub(super) digest: UnitDigest,
@@ -34,6 +34,170 @@ pub(super) struct Observation {
     unit: NativeUnit,
     identity: SourceIdentity,
     before: Before,
+}
+
+pub(super) struct SelectorCreation {
+    pub(super) unit: NativeUnit,
+    pub(super) source_entity: String,
+    pub(super) external_id: String,
+}
+
+pub(super) struct DerivedClusterObservation {
+    claim: UnitOwnership,
+    payload: serde_json::Value,
+}
+
+async fn cluster_payload(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<serde_json::Value>, AppError> {
+    Ok(sqlx::query_scalar("SELECT to_jsonb(c)-ARRAY['_location_id','_site_id','_region_id','_site_group_id']::text[] FROM virtualization_cluster c WHERE id=$1")
+        .bind(id).fetch_optional(&mut **tx).await?)
+}
+
+/// A derived repair may refresh an absent cluster only from an intact prewrite
+/// proof. It cannot bless a native edit or a change to any non-cache column.
+pub(super) async fn observe_derived_clusters(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: Uuid,
+    planned: &[PlannedRow],
+) -> Result<Vec<DerivedClusterObservation>, AppError> {
+    let selected: BTreeSet<_> = planned
+        .iter()
+        .filter(|row| row.entity == InventoryEntity::Cluster)
+        .map(|row| row.local_id)
+        .collect();
+    let mut observations = Vec::new();
+    for claim in SqlxOwnershipRepository
+        .lock_active_for_provider(tx, provider)
+        .await?
+    {
+        if claim.unit.kind() != NativeUnitKind::Record
+            || claim.unit.table() != "virtualization_cluster"
+            || selected.contains(&claim.unit.id())
+        {
+            continue;
+        }
+        let Some(current) = record_state(tx, InventoryEntity::Cluster, &claim.unit).await? else {
+            continue;
+        };
+        if current.digest != claim.applied.digest
+            || current.generation != claim.applied.lifecycle_generation
+        {
+            continue;
+        }
+        if let Some(payload) = cluster_payload(tx, claim.unit.id()).await? {
+            observations.push(DerivedClusterObservation { claim, payload });
+        }
+    }
+    Ok(observations)
+}
+
+pub(super) async fn attest_derived_clusters(
+    tx: &mut Transaction<'_, Postgres>,
+    job_id: Uuid,
+    mapping: &MappingRef,
+    observations: Vec<DerivedClusterObservation>,
+) -> Result<(), AppError> {
+    for observation in observations {
+        let mut claim = observation.claim;
+        let Some(payload) = cluster_payload(tx, claim.unit.id()).await? else {
+            continue;
+        };
+        if payload != observation.payload {
+            return Err(AppError::Conflict(
+                "inventory_ownership:unexpected_cluster_mutation".into(),
+            ));
+        }
+        let Some(current) = record_state(tx, InventoryEntity::Cluster, &claim.unit).await? else {
+            return Err(AppError::Conflict(
+                "inventory_ownership:uncovered_cluster_repair".into(),
+            ));
+        };
+        if current.digest == claim.applied.digest
+            && current.generation == claim.applied.lifecycle_generation
+        {
+            continue;
+        }
+        claim.refresh(AppliedUnitState {
+            job_id,
+            mapping: mapping.clone(),
+            digest: current.digest,
+            lifecycle_generation: current.generation,
+            applied_at: Utc::now(),
+        })?;
+        SqlxOwnershipRepository.refresh(tx, &claim).await?;
+    }
+    Ok(())
+}
+
+pub(super) fn created_selectors(
+    provider_id: Uuid,
+    creations: Vec<SelectorCreation>,
+) -> Result<Vec<Observation>, AppError> {
+    creations
+        .into_iter()
+        .map(|created| {
+            Ok(Observation {
+                unit: created.unit,
+                identity: SourceIdentity::new(
+                    provider_id,
+                    SourceEntity::new(&created.source_entity)?,
+                    &created.external_id,
+                )?,
+                before: Before::CreatedCandidate,
+            })
+        })
+        .collect()
+}
+
+/// Matching pre-existing rows are never adopted; only intact prior proofs refresh.
+pub(super) async fn observe_selectors(
+    tx: &mut Transaction<'_, Postgres>,
+    provider_id: Uuid,
+    planned: &[PlannedRow],
+) -> Result<Vec<Observation>, AppError> {
+    let repository = SqlxOwnershipRepository;
+    let mut observations = Vec::new();
+    for row in planned {
+        for field in &row.selectors {
+            for stored in super::dataflow_selectors::native_rows(tx, row.local_id, field).await? {
+                if !field.contains(&stored) {
+                    continue;
+                }
+                let unit =
+                    NativeUnit::selector_row(row.entity, field.field_name(row.entity)?, stored.id)?;
+                let Some(mut owner) = repository.active_owner(tx, &unit).await? else {
+                    continue;
+                };
+                if owner.provider_id != provider_id
+                    || owner.source_entity != row.source_entity
+                    || owner.external_id != row.external_id
+                {
+                    continue;
+                }
+                let current = selector_state(tx, &unit).await?;
+                if current.as_ref().is_some_and(|state| {
+                    state.generation == owner.applied.lifecycle_generation
+                        && state.digest == owner.applied.digest
+                }) {
+                    observations.push(Observation {
+                        unit,
+                        identity: SourceIdentity::new(
+                            provider_id,
+                            SourceEntity::new(&row.source_entity)?,
+                            &row.external_id,
+                        )?,
+                        before: Before::Intact(owner),
+                    });
+                } else {
+                    owner.relinquish(RelinquishReason::LifecycleInvalidated, Utc::now())?;
+                    repository.retire(tx, &owner).await?;
+                }
+            }
+        }
+    }
+    Ok(observations)
 }
 
 pub(super) struct JunctionObservation {
@@ -88,7 +252,7 @@ pub(super) async fn observe_cables(
     provider_id: Uuid,
     planned: &[PlannedRow],
 ) -> Result<Vec<CableObservation>, AppError> {
-    use crate::contexts::inventory::domain::dcim::interface::InterfaceCableEnd;
+    use piping_inventory_domain::inventory::domain::dcim::interface::InterfaceCableEnd;
     let repository = SqlxOwnershipRepository;
     let mut observations = Vec::new();
     for row in planned
@@ -126,12 +290,16 @@ pub(super) async fn observe_cables(
         )?;
         let current = cable_state(tx, row.local_id).await?;
         let covered = cable_holder_covered(tx).await?;
+        // Detachments are reconciled after two observations, not by the upsert.
+        if wanted.is_none() {
+            continue;
+        }
         if let Some((cable, end, digest)) = &current
             && wanted != Some((*cable, *end))
         {
             let old = NativeUnit::cable_attachment(row.entity, row.local_id, *cable, *end)?;
             let generation = repository.lifecycle_generation(tx, &old).await?;
-            let mut owner = repository.active_owner(tx, &old).await?.ok_or_else(|| {
+            let owner = repository.active_owner(tx, &old).await?.ok_or_else(|| {
                 AppError::Conflict("inventory_ownership:unproven_cable_replacement".into())
             })?;
             if !covered
@@ -145,8 +313,11 @@ pub(super) async fn observe_cables(
                     "inventory_ownership:unproven_cable_replacement".into(),
                 ));
             }
-            owner.mark_deleted(Utc::now())?;
-            repository.retire(tx, &owner).await?;
+            // A replacement also removes the old edge and must not bypass the
+            // absence policy and removal planner.
+            return Err(AppError::Conflict(
+                "inventory_ownership:cable_replacement_requires_reconciliation".into(),
+            ));
         }
         let Some((cable, end)) = wanted else {
             continue;
@@ -614,6 +785,10 @@ pub(super) async fn lock_proofs(
             tables.insert(table);
         }
     }
+    // Empty source collections can still reconcile selectors from earlier pulls.
+    // Fence their storage independently of the incoming row set.
+    tables.insert("inventory_dataflow_selector".to_string());
+    tables.insert("inventory_dataflow_selector_ip".to_string());
     for table in tables {
         let mut query = QueryBuilder::<Postgres>::new("LOCK TABLE public.");
         query
@@ -662,6 +837,17 @@ pub(super) async fn retain_memberships(
     planned: &mut [PlannedRow],
 ) -> Result<(), AppError> {
     for row in planned {
+        if row.entity == InventoryEntity::Interface
+            && matches!(super::interface_graph::attachment(row), Some((None, None)))
+            && cable_state(tx, row.local_id).await?.is_some()
+        {
+            row.columns.retain(|column| {
+                !matches!(
+                    column.column,
+                    "cable_id" | "cable_end" | "cable_connector" | "cable_positions"
+                )
+            });
+        }
         for junction in &mut row.junctions {
             let mut query = QueryBuilder::<Postgres>::new("SELECT ");
             query
@@ -705,6 +891,50 @@ pub(super) async fn retain_memberships(
         }
     }
     Ok(())
+}
+
+async fn selector_storage_covered(tx: &mut Transaction<'_, Postgres>) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar(
+        "SELECT (SELECT count(*) = 4 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND t.tgenabled IN ('O','A') AND ((c.relname='inventory_dataflow_selector' AND t.tgname='sync_unit_lifecycle' AND t.tgfoid='public.sync_native_unit_track_row()'::regprocedure) OR (c.relname='inventory_dataflow_selector_ip' AND t.tgname='sync_unit_lifecycle' AND t.tgfoid='public.sync_native_unit_track_junction()'::regprocedure) OR (c.relname='inventory_dataflow_selector' AND t.tgname='sync_selector_owner_lifecycle' AND t.tgfoid='public.sync_native_selector_track_owner()'::regprocedure) OR (c.relname='inventory_dataflow_selector_ip' AND t.tgname='sync_selector_ip_owner_lifecycle' AND t.tgfoid='public.sync_native_selector_ip_track_owner()'::regprocedure))) AND EXISTS (SELECT 1 FROM sync_native_row_tables() WHERE table_name='inventory_dataflow_selector') AND EXISTS (SELECT 1 FROM sync_native_junction_tables() WHERE table_name='inventory_dataflow_selector_ip' AND first_column IN ('ipaddress_id','selector_id') AND second_column IN ('ipaddress_id','selector_id') AND first_column <> second_column)",
+    ).fetch_one(&mut **tx).await?)
+}
+
+/// Complete selector payload and lifecycle, including removed/re-added IP pairs.
+pub(super) async fn selector_state(
+    tx: &mut Transaction<'_, Postgres>,
+    unit: &NativeUnit,
+) -> Result<Option<State>, AppError> {
+    if unit.table() != "inventory_dataflow_selector" || !selector_storage_covered(tx).await? {
+        return Ok(None);
+    }
+    let Some(generation) = SqlxOwnershipRepository
+        .lifecycle_generation(tx, unit)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT to_jsonb(s)::text FROM inventory_dataflow_selector s WHERE id=$1",
+    )
+    .bind(unit.id())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let (covered, members): (bool, String) = sqlx::query_as(
+        "SELECT COALESCE(bool_and(l.generation IS NOT NULL),true), COALESCE(jsonb_agg(jsonb_build_array(to_jsonb(ip),l.generation) ORDER BY ip.ipaddress_id),'[]'::jsonb)::text FROM inventory_dataflow_selector_ip ip CROSS JOIN sync_native_junction_tables() j LEFT JOIN sync_native_unit_lifecycle l ON l.native_table=j.table_name AND l.native_unit_key=CASE WHEN j.first_column='selector_id' THEN ip.selector_id::text || '/' || ip.ipaddress_id::text ELSE ip.ipaddress_id::text || '/' || ip.selector_id::text END WHERE j.table_name='inventory_dataflow_selector_ip' AND ip.selector_id=$1",
+    ).bind(unit.id()).fetch_one(&mut **tx).await?;
+    if !covered {
+        return Ok(None);
+    }
+    let history: String = sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_agg(jsonb_build_array(l.native_unit_key,l.generation) ORDER BY l.native_unit_key),'[]'::jsonb)::text FROM sync_native_unit_lifecycle l CROSS JOIN sync_native_junction_tables() j WHERE j.table_name='inventory_dataflow_selector_ip' AND l.native_table=j.table_name AND split_part(l.native_unit_key,'/',CASE WHEN j.first_column='selector_id' THEN 1 ELSE 2 END)=$1",
+    ).bind(unit.id().to_string()).fetch_one(&mut **tx).await?;
+    Ok(Some(State {
+        digest: UnitDigest::of_v2(&[row.as_bytes(), members.as_bytes(), history.as_bytes()]),
+        generation,
+    }))
 }
 
 /// Hash the persisted row and lifecycle-catalogued native junctions.
@@ -792,9 +1022,60 @@ pub(super) async fn record_state(
         parts.push(members.into_bytes());
         parts.push(history.into_bytes());
     }
+    let selector_fields: Vec<_> = entity
+        .field_iter()
+        .filter(|field| matches!(field.kind(), FieldKind::SelectorRows { .. }))
+        .collect();
+    if !selector_fields.is_empty() {
+        if !selector_storage_covered(tx).await? {
+            return Ok(None);
+        }
+        let mut visited = BTreeSet::new();
+        for field in &selector_fields {
+            let FieldKind::SelectorRows {
+                table,
+                owner_column,
+                ..
+            } = field.kind()
+            else {
+                unreachable!()
+            };
+            if !visited.insert((table, owner_column)) {
+                continue;
+            }
+            let mut query = QueryBuilder::<Postgres>::new("SELECT id FROM ");
+            query
+                .push(table)
+                .push(" WHERE ")
+                .push(owner_column)
+                .push("=")
+                .push_bind(unit.id())
+                .push(" ORDER BY side,position,id");
+            let ids: Vec<Uuid> = query.build_query_scalar().fetch_all(&mut **tx).await?;
+            for id in ids {
+                let selector = NativeUnit::selector_row(entity, field.name(), id)?;
+                let Some(state) = selector_state(tx, &selector).await? else {
+                    return Ok(None);
+                };
+                parts.push(
+                    serde_json::to_vec(&(
+                        id,
+                        state.digest.version(),
+                        state.digest.as_str(),
+                        state.generation,
+                    ))
+                    .map_err(|error| AppError::Internal(error.to_string()))?,
+                );
+            }
+        }
+    }
     let framed: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
     Ok(Some(State {
-        digest: UnitDigest::of_v1(&framed),
+        digest: if selector_fields.is_empty() {
+            UnitDigest::of_v1(&framed)
+        } else {
+            UnitDigest::of_v2(&framed)
+        },
         generation,
     }))
 }
@@ -816,7 +1097,7 @@ pub(super) async fn observe(
         let binding = find_binding(
             tx,
             &InventoryIdentity {
-                provider_id,
+                domain_id: provider_id,
                 entity: row.entity,
                 external_id: row.external_id.clone(),
             },
@@ -849,7 +1130,15 @@ pub(super) async fn observe(
             }) {
                 Before::Intact(owner)
             } else {
-                owner.relinquish(RelinquishReason::LocallyModified, Utc::now())?;
+                let reason = if current
+                    .as_ref()
+                    .is_some_and(|state| state.digest.version() != owner.applied.digest.version())
+                {
+                    RelinquishReason::LifecycleInvalidated
+                } else {
+                    RelinquishReason::LocallyModified
+                };
+                owner.relinquish(reason, Utc::now())?;
                 repository.retire(tx, &owner).await?;
                 Before::Unproven
             }
@@ -883,7 +1172,12 @@ pub(super) async fn attest(
         }
         let entity = InventoryEntity::from_source_key(observation.identity.entity.as_str())
             .ok_or_else(|| AppError::Internal("inventory_ownership:unknown_entity".into()))?;
-        let Some(state) = record_state(tx, entity, &observation.unit).await? else {
+        let state = if observation.unit.kind() == NativeUnitKind::SelectorRow {
+            selector_state(tx, &observation.unit).await?
+        } else {
+            record_state(tx, entity, &observation.unit).await?
+        };
+        let Some(state) = state else {
             continue;
         };
         let now = Utc::now();

@@ -10,6 +10,7 @@ vi.mock("./UserMenu", () => ({ default: () => null }));
 vi.mock("@/app/BrandingContext", () => ({ useBranding: () => ({ appName: "Test instance" }) }));
 vi.mock("@/features/assistant", () => ({ AssistantProvider: ({ children }: { children: ReactNode }) => children, AssistantWindow: () => null, AssistantLauncher: () => null }));
 vi.mock("@/shared/hooks/useUiScalePreference", () => ({ useUiScalePreference: () => ({ value: 1 }), useApplyUiScale: vi.fn() }));
+vi.mock("@/shared/i18n/useLanguagePreference", () => ({ useLanguagePreference: vi.fn() }));
 vi.mock("@/shared/hooks/theme-context", () => ({ useTheme: () => ({ resolvedTheme: "light", setTheme: vi.fn() }) }));
 vi.mock("@/features/connections/ConnectionsWorkspace", () => ({ default: () => null }));
 
@@ -19,7 +20,12 @@ it.each([
   ["/playbooks/projects/project-1/files", "Automation"],
   ["/playbooks/settings/target-sets/new", "Automation"],
   ["/playbooks/runs", "Automation"],
-  ["/api-docs", "Administration"],
+  ["/observability/profiles/profile-1/edit", "Monitoring"],
+  ["/administration/webhooks", "Integrations"],
+  ["/inventory/sync/mappings/mapping-1/edit", "Integrations"],
+  ["/audit-logs", "Access & Audit"],
+  ["/access-control?tab=sso", "Administration"],
+  ["/api-docs", "Integrations"],
   ["/user/settings/credentials/credential-1/edit", "Account"],
 ])("uses canonical ownership for shell title and sidebar on %s", async (path, section) => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });

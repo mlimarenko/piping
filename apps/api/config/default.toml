@@ -45,6 +45,12 @@ browser_telemetry_enabled = true
 # telemetry opt-in outside the Compose preset; a saved browser refusal always
 # wins. The preset sets both settings from one deployment variable.
 browser_telemetry_default_enabled = false
+# Browser builds still accepted as their own `release` label after a deployment.
+# The running backend release is always accepted; this list only adds bundles
+# an operator deliberately keeps, so an old tab is not attributed to the
+# backend release. Every entry is a canonical X.Y.Z or X.Y.Z-rc.N version, at
+# most eight, and a report outside the set is recorded as `unknown`.
+# browser_telemetry_retained_releases = ["1.0.128"]
 
 [monitoring]
 # Both endpoints fail closed: an empty token denies every scrape. /metrics and
@@ -90,6 +96,7 @@ outbox_retry_backoff_ms = 2000
 dedup_retention_hours = 24
 
 [playbook_runtime]
+approved_inventory_runtime_digests = []
 # Bundled catalog jobs run only through this explicitly enabled execution
 # environment. Unset means builtin jobs are seeded but unavailable.
 # default_execution_environment_id = "<uuid>"

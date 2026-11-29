@@ -1,7 +1,8 @@
 import { fireEvent, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
-import { render } from "@/test/pageChrome";
+import { useState, type ReactNode } from "react";
+import { render as renderPage } from "@/test/pageChrome";
+import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 import { describe, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
@@ -29,11 +30,40 @@ vi.mock("@/features/connections/api", async (importOriginal) => {
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
+function render(node: ReactNode) {
+  return renderPage(node, { wrapper: ({ children }) => <TooltipProvider>{children}</TooltipProvider> });
+}
+
 function withQuery(node: ReactNode) {
   return <QueryClientProvider client={queryClient}>{node}</QueryClientProvider>;
 }
 
 describe("automation authoring", () => {
+  it("requires an explicit image and preserves entered and stored references", () => {
+    function Editor({ image = "" }: { image?: string }) {
+      const [form, setForm] = useState({ ...emptyExecutionEnvironmentForm(), name: "Runner", image });
+      return <ExecutionEnvironmentEditor form={form} onFormChange={setForm} onBack={vi.fn()} onSubmit={vi.fn()} submitting={false} />;
+    }
+    const { unmount } = render(<AllPermissions><Editor /></AllPermissions>);
+    const image = screen.getByRole("textbox", { name: /^image/i });
+    expect(image).toHaveValue("");
+    expect(image).toBeRequired();
+    expect(screen.getByRole("button", { name: /^create$/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /explicit tag or digest/i })).toBeInTheDocument();
+    const tag = `registry.example.com/team/runner:${"release-".repeat(8)}2026`;
+    fireEvent.change(image, { target: { value: tag } });
+    expect(image).toHaveValue(tag);
+    expect(screen.getByRole("button", { name: /^create$/i })).toBeEnabled();
+    const digest = `registry.example.com/team/runner@sha256:${"a".repeat(64)}`;
+    fireEvent.change(image, { target: { value: digest } });
+    expect(image).toHaveValue(digest);
+    unmount();
+
+    const stored = `registry.example.com/runner@sha256:${"a".repeat(64)}`;
+    render(<AllPermissions><Editor image={stored} /></AllPermissions>);
+    expect(screen.getByRole("textbox", { name: /^image/i })).toHaveValue(stored);
+  });
+
   it("offers a job save action supplied by its owner", () => {
     render(<AllPermissions><JobTemplateEditor form={{ ...emptyJobTemplateForm(), name: "Job", projectId: "project" }} projects={[]} targetSets={[]} executionEnvironments={[]} onFormChange={vi.fn()} onBack={vi.fn()} onSave={vi.fn()} submitting={false} /></AllPermissions>);
     expect(screen.getByRole("button", { name: /^save$/i })).toBeInTheDocument();

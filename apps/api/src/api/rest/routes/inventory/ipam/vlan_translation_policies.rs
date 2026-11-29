@@ -6,19 +6,22 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
-use crate::api::permission_helpers::{ensure_access_with_resource, ensure_inventory_collection_access};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ipam::vlan_translation_policy::{CONTENT_TYPE, VlanTranslationPolicy};
-use crate::contexts::inventory::infrastructure::persistence::OwnerRepository;
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::{VLAN_TRANSLATION_POLICY_COLUMNS, VlanTranslationPolicyChanges, VlanTranslationPolicyFilter};
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, search_pattern};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::domain::ipam::vlan_translation_policy::{CONTENT_TYPE, VlanTranslationPolicy};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::vlan_translation_repository::{VLAN_TRANSLATION_POLICY_COLUMNS, VlanTranslationPolicyChanges, VlanTranslationPolicyFilter};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, search_pattern};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 use super::super::{InventoryListEnvelope, masked_custom_fields, masked_custom_fields_page, parse_uuid, validate_and_split_custom_fields};
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
@@ -33,7 +36,7 @@ pub struct VlanTranslationPolicyCreatePayload {
     pub comments: String,
     pub owner_id: Option<Uuid>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
     #[schema(nullable = false)]
@@ -54,11 +57,11 @@ pub struct VlanTranslationPolicyPatchPayload {
     pub comments: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with = crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
     #[schema(nullable = false)]
@@ -78,54 +81,33 @@ pub struct VlanTranslationPolicyListQuery {
     pub order: Option<String>,
 }
 
-async fn authorize_owner(
-    state: &AppState,
-    context: &RequestContext,
-    id: Option<Uuid>,
-) -> Result<(), AppError> {
-    if let Some(id) = id {
-        ensure_access_with_resource(
-            state,
-            context,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-        if state.repositories.owners.get_by_id(id).await?.is_none() {
-            return Err(AppError::Validation("owner_id does not exist".into()));
-        }
-    }
-    Ok(())
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `ipam.vlantranslationpolicy`
+/// derives a coarse public policy row and declares no attribute keys today;
+/// deriving keeps a future typed key from being silently dropped.
+fn declared_policy_facets() -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(CONTENT_TYPE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
 }
 
-/// One persisted-policy reference check for rules and both interface classes.
-pub(crate) async fn authorize_vlan_translation_policy(
+/// The typed `Read × Inventory` row predicate of one policy request. No
+/// applicable read grant is refused like the native collections; a hidden row
+/// reads as missing. The predicate is passed to the page, its total, the empty
+/// page and the detail read alike.
+async fn policy_read_visibility(
     state: &AppState,
     context: &RequestContext,
-    id: Option<Uuid>,
-) -> Result<(), AppError> {
-    let Some(id) = id else { return Ok(()) };
-    let policy = state
-        .repositories
-        .vlan_translation_policies
-        .get_by_id(id)
-        .await?
-        .ok_or_else(|| AppError::Validation("VLAN translation policy does not exist".into()))?;
-    let mut attributes: std::collections::HashMap<String, serde_json::Value> =
-        serde_json::from_value(serde_json::to_value(policy)?)?;
-    attributes.insert("object_type".into(), serde_json::json!(CONTENT_TYPE));
-    state
-        .services
-        .policy_evaluation
-        .ensure_access_with_attributes(
-            context,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-            Some(attributes),
-        )
-        .await
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    match policy_context.compile(CONTENT_TYPE, &declared_policy_facets())? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
 }
 
 async fn mask(
@@ -147,7 +129,7 @@ pub async fn list_vlan_translation_policies(
 ) -> impl IntoResponse {
     let context = build_request_context(&rid, auth, &headers);
     let result = async {
-        ensure_inventory_collection_access(&state, &context, Action::Read).await?;
+        let visibility = policy_read_visibility(&state, &context).await?;
         let filter = VlanTranslationPolicyFilter {
             search: search_pattern(query.search.as_deref()),
             name: parse_csv_strings(query.name.as_deref()),
@@ -160,7 +142,7 @@ pub async fn list_vlan_translation_policies(
         let (mut items, total) = state
             .repositories
             .vlan_translation_policies
-            .list_paginated(query.limit, query.offset, filter)
+            .list_paginated(query.limit, query.offset, filter, visibility.as_ref())
             .await?;
         let fields = masked_custom_fields_page(
             &state,
@@ -199,18 +181,11 @@ pub async fn get_vlan_translation_policy(
     let context = build_request_context(&rid, auth, &headers);
     let result = async {
         let id = parse_uuid(&id, "vlan_translation_policy_id")?;
-        ensure_access_with_resource(
-            &state,
-            &context,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
+        let visibility = policy_read_visibility(&state, &context).await?;
         let item = state
             .repositories
             .vlan_translation_policies
-            .get_by_id(id)
+            .get_by_id(id, visibility.as_ref())
             .await?
             .ok_or_else(|| AppError::NotFound("VLAN translation policy not found".into()))?;
         mask(&state, item).await
@@ -232,8 +207,8 @@ pub async fn create_vlan_translation_policy(
 ) -> impl IntoResponse {
     let context = build_request_context(&rid, Some(auth), &headers);
     let result = async {
-        ensure_inventory_collection_access(&state, &context, Action::Create).await?;
-        authorize_owner(&state, &context, payload.owner_id).await?;
+        // The canonical writer decides Create on the candidate row and on the
+        // owner reference inside its transaction; no route preflight stands in.
         let mut item = VlanTranslationPolicy {
             id: Uuid::now_v7(),
             name: payload.name,
@@ -262,10 +237,11 @@ pub async fn create_vlan_translation_policy(
             .services
             .custom_field_values
             .prepare_secret_intents(item.id, intents)?;
+        let mut access = MutationAccess::new(&state, &context);
         let item = state
             .repositories
             .vlan_translation_policies
-            .create_with_secret_intents(&item, inputs)
+            .create_with_secret_intents(&item, inputs, &mut access)
             .await?;
         mask(&state, item).await
     }
@@ -288,15 +264,8 @@ pub async fn patch_vlan_translation_policy(
     let context = build_request_context(&rid, Some(auth), &headers);
     let result = async {
         let id = parse_uuid(&id, "vlan_translation_policy_id")?;
-        ensure_access_with_resource(
-            &state,
-            &context,
-            Action::Update,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-        authorize_owner(&state, &context, payload.owner_id.flatten()).await?;
+        // The canonical writer decides Update on the locked stored row and on a
+        // changed owner reference inside its transaction.
         let mut changes = VlanTranslationPolicyChanges {
             name: payload.name,
             description: payload.description,
@@ -323,10 +292,11 @@ pub async fn patch_vlan_translation_policy(
             .services
             .custom_field_values
             .prepare_secret_intents(id, intents)?;
+        let mut access = MutationAccess::new(&state, &context);
         let item = state
             .repositories
             .vlan_translation_policies
-            .update_with_secret_intents(id, &changes, inputs)
+            .update_with_secret_intents(id, &changes, inputs, &mut access)
             .await?
             .ok_or_else(|| AppError::NotFound("VLAN translation policy not found".into()))?;
         mask(&state, item).await
@@ -349,18 +319,11 @@ pub async fn delete_vlan_translation_policy(
     let context = build_request_context(&rid, Some(auth), &headers);
     let result = async {
         let id = parse_uuid(&id, "vlan_translation_policy_id")?;
-        ensure_access_with_resource(
-            &state,
-            &context,
-            Action::Delete,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
+        let mut access = MutationAccess::new(&state, &context);
         state
             .repositories
             .vlan_translation_policies
-            .delete(id)
+            .delete(id, &mut access)
             .await
     }
     .await;

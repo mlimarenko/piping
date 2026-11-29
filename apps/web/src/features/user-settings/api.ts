@@ -1,4 +1,6 @@
 import { apiClient, unwrap } from "@/shared/api/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { CONNECTION_LAUNCH_OPTIONS_QUERY_KEY } from "@/features/connections/hooks";
 import { collectAllPages } from "@/shared/api/pagination";
 import type { components } from "@/shared/api/schema.gen";
 import type { ApiToken, CredentialProtocol, Paginated, PersonalCredential } from "@/shared/api/types";
@@ -12,6 +14,13 @@ export interface TokenScopeCatalogItem {
 
 const USER_CREDENTIAL_SET_CONSUMER_TYPE = "user_connection_credential_set";
 const USER_CREDENTIAL_OWNER_SCOPE_TYPE = "user";
+
+export function invalidateMyCredentialQueries(client: QueryClient) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: ["user", "credentials"] }),
+    client.invalidateQueries({ queryKey: CONNECTION_LAUNCH_OPTIONS_QUERY_KEY }),
+  ]);
+}
 
 // ── Personal credentials ─────────────────────────────────
 

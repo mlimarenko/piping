@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::config::{self, ConfigValidationError};
+use piping_inventory_domain::config::{self, ConfigValidationError};
 
 fn validatable_settings() -> Result<config::Settings, Box<dyn std::error::Error + Send + Sync>> {
     let mut settings = config::load_settings().map_err(|e| format!("load settings: {e}"))?;

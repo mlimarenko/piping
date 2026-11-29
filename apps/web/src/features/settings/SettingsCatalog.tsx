@@ -23,29 +23,46 @@ import { notify } from "@/shared/lib/notifications";
 import FormSection from "@/shared/ui-shared/FormSection";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
+import { Textarea } from "@/shared/ui-primitives/textarea";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import PageState from "@/shared/ui-shared/PageState";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import { Switch } from "@/shared/ui-primitives/switch";
-import { Textarea } from "@/shared/ui-primitives/textarea";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import {
   CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS,
   SERVER_SETTING_DEFINITIONS,
   SETTING_DEFINITIONS,
   normalizeConnectionsOpenInNewTabSetting,
+  normalizeConnectionWindowDevice,
+  DEFAULT_CONNECTION_WINDOW_DEVICE,
   type ConnectionsOpenInNewTabSettingValue,
   type SettingCategory,
   type SettingDefinition,
+  ASSISTANT_API_KEY_DEFINITION,
 } from "@/shared/settings/registry";
 import {
   readBrowserLocalSetting,
+  readConnectionWindowDevice,
   readSessionSetting,
+  hasBrowserLocalSetting,
+  hasConnectionWindowDevice,
+  hasSessionSetting,
   removeBrowserLocalSetting,
   removeSessionSetting,
   writeBrowserLocalSetting,
   writeSessionSetting,
 } from "@/shared/settings/local-cache";
+import {
+  SETTINGS_CATEGORY_ORDER,
+  SETTINGS_CATEGORY_PARAM,
+  SETTINGS_FOCUS_PARAM,
+  adminSettingsCategoryHref,
+  parseSettingsCategory,
+  settingsCategoryLabelKey,
+} from "@/shared/settings/navigation";
 import {
   useAdminSettingDefaults,
   useSetting,
@@ -56,28 +73,26 @@ import {
   setSecretField,
   type SecretFieldStateDto,
   type SettingOverrideDto,
+  type EffectiveSettingDto,
 } from "@/shared/settings/api";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { getTauriInvoke, isPipingDesktopShell } from "@/app/desktop/runtime";
+import { useConnectionWindowDevice } from "@/shared/settings/useConnectionWindowDevice";
+import { INVENTORY_ORDERING_SETTING } from "@/shared/settings/inventoryOrdering";
+import { InventoryOrderingSetting } from "./InventoryOrderingSetting";
+import { ConnectionTreeEditor } from "@/shared/ui-shared/ConnectionTreeEditor";
+import { SettingsDraft } from "./SettingsDraft";
+import { settingValuesEqual, useSectionDraft } from "./SettingsDraftContext";
+import { fetchEffectiveSetting, fetchAdminSettingDefaults } from "@/shared/settings/api";
 
 interface SettingsCatalogProps {
   mode: "user" | "admin";
   className?: string;
   keys?: readonly string[];
+  category?: SettingCategory;
   showHeader?: boolean;
   showSectionNav?: boolean;
 }
-
-type JsonParseResult =
-  | { ok: true; value: unknown }
-  | { ok: false; message: string };
-
-const CATEGORY_ORDER: SettingCategory[] = [
-  "appearance",
-  "connections",
-  "workspace",
-  "assistant",
-  "data",
-];
 
 const CATEGORY_ICON: Record<SettingCategory, LucideIcon> = {
   appearance: Palette,
@@ -94,19 +109,6 @@ const ASSISTANT_INSTANCE_SECRET_TARGET = {
   ownerScopeId: "00000000-0000-7000-8000-000000000001",
   fieldKey: "api_key",
 } as const;
-
-const ASSISTANT_API_KEY_DEFINITION: SettingDefinition<string> = {
-  key: "assistant.instance.api_key",
-  titleKey: "settingsRegistry.assistantApiKey.title",
-  descriptionKey: "settingsRegistry.assistantApiKey.description",
-  category: "assistant",
-  persistence: "server",
-  cachePolicy: "none",
-  defaultValue: "",
-  normalize: (value) => (typeof value === "string" ? value : ""),
-  control: "text",
-  visibility: "admin",
-};
 
 function serializeOptionValue(value: unknown): string {
   if (typeof value === "string") return value;
@@ -139,148 +141,11 @@ function settingValueFromSelect(definition: SettingDefinition, value: string): u
   return definition.normalize(option ? option.value : value);
 }
 
-function formatJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    if (value === undefined || value === null) return "";
-    if (typeof value === "string") return value;
-    if (typeof value === "number" || typeof value === "boolean") return String(value);
-    return "[unserializable value]";
-  }
-}
-
-function parseJsonDraft(draft: string): JsonParseResult {
-  try {
-    return { ok: true, value: JSON.parse(draft) as unknown };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : "Invalid JSON",
-    };
-  }
-}
-
 function groupDefinitions(definitions: readonly SettingDefinition[]) {
-  return CATEGORY_ORDER.map((category) => ({
+  return SETTINGS_CATEGORY_ORDER.map((category) => ({
     category,
     items: definitions.filter((definition) => definition.category === category),
   })).filter((group) => group.items.length > 0);
-}
-
-function stringDraft(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (value === undefined || value === null) return "";
-  return formatJson(value);
-}
-
-/**
- * Keeps a local draft aligned with the effective value unless the user has an
- * unsaved edit. `revision` increments only after a confirmed write, so a failed
- * save keeps the rejected draft available for retry while the value and source
- * revert to the last effective setting. Admin rows pass no revision and keep
- * their existing key-based remount behavior.
- */
-function useSettingDraft(formatted: string, revision?: number) {
-  const [draft, setDraft] = useState(formatted);
-  const syncedFormatted = useRef(formatted);
-  const latestFormatted = useRef(formatted);
-
-  useEffect(() => {
-    latestFormatted.current = formatted;
-  }, [formatted]);
-
-  useEffect(() => {
-    if (revision === undefined) return;
-    const next = latestFormatted.current;
-    syncedFormatted.current = next;
-    setDraft(next);
-  }, [revision]);
-
-  useEffect(() => {
-    if (revision === undefined) return;
-    if (draft === formatted) {
-      syncedFormatted.current = formatted;
-      return;
-    }
-    if (draft !== syncedFormatted.current) return;
-    syncedFormatted.current = formatted;
-    setDraft(formatted);
-  }, [draft, formatted, revision]);
-
-  return [draft, setDraft] as const;
-}
-
-function sourceLabelKey(source: string): string {
-  if (source === "user") return "settingsCatalog.sourceUser";
-  if (source === "instance") return "settingsCatalog.sourceInstance";
-  if (source === "browser") return "settingsCatalog.sourceBrowser";
-  if (source === "session") return "settingsCatalog.sourceSession";
-  return "settingsCatalog.sourceDefault";
-}
-
-function JsonSettingEditor({
-  label,
-  value,
-  onSave,
-  disabled,
-  readOnly,
-  revision,
-}: {
-  label: string;
-  value: unknown;
-  onSave: (value: unknown) => void;
-  disabled?: boolean;
-  readOnly?: boolean;
-  revision?: number;
-}) {
-  const { t } = useTranslation();
-  const formatted = useMemo(() => formatJson(value), [value]);
-  const [draft, setDraft] = useSettingDraft(formatted, revision);
-  const [error, setError] = useState<string | null>(null);
-
-  const dirty = draft !== formatted;
-
-  return (
-    <div className="space-y-2">
-      <Textarea
-        aria-label={label}
-        value={draft}
-        onChange={(event) => {
-          setDraft(event.target.value);
-          setError(null);
-        }}
-        className="min-h-24 resize-y font-mono text-sm"
-        spellCheck={false}
-        disabled={disabled || readOnly}
-      />
-      {!readOnly && (
-        <div className="flex items-center justify-between gap-2">
-          <p className={cn("min-h-4 text-xs", error ? "text-destructive" : "text-muted-foreground")}>
-            {error ?? t("settingsCatalog.jsonHint")}
-          </p>
-          <Button
-            type="button"
-            size="sm"
-            className="shrink-0 gap-1"
-            disabled={disabled || !dirty}
-            onClick={() => {
-              const parsed = parseJsonDraft(draft);
-              if (!parsed.ok) {
-                setError(parsed.message);
-                return;
-              }
-              onSave(parsed.value);
-            }}
-          >
-            <Save className="h-3 w-3" />
-            {t("save")}
-          </Button>
-        </div>
-      )}
-    </div>
-  );
 }
 
 function SelectSettingControl({
@@ -300,6 +165,7 @@ function SelectSettingControl({
   return (
     <FormSelect
       value={currentValue}
+      placeholder={definition.placeholderKey ? t(definition.placeholderKey) : undefined}
       aria-label={t(definition.titleKey)}
       disabled={disabled}
       onValueChange={(next) => onChange(settingValueFromSelect(definition, next))}
@@ -344,13 +210,15 @@ function ConnectionsOpenInNewTabControl({
 }) {
   const { t } = useTranslation();
   const normalized = normalizeConnectionsOpenInNewTabSetting(value);
-  const update = (next: Partial<ConnectionsOpenInNewTabSettingValue>) => {
-    onChange(normalizeConnectionsOpenInNewTabSetting({ ...normalized, ...next }));
-  };
+  const effective = Object.fromEntries(CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS.map((protocol) =>
+    [protocol, normalized.enabled || normalized.protocols[protocol]],
+  )) as ConnectionsOpenInNewTabSettingValue["protocols"];
+  const enabledCount = CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS.filter((protocol) => effective[protocol]).length;
   const updateProtocol = (protocol: (typeof CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS)[number], enabled: boolean) => {
-    update({
+    onChange({
+      enabled: false,
       protocols: {
-        ...normalized.protocols,
+        ...effective,
         [protocol]: enabled,
       },
     });
@@ -364,11 +232,14 @@ function ConnectionsOpenInNewTabControl({
             {t("settingsRegistry.connectionsOpenInNewTab.global")}
           </div>
         </div>
-        <Switch
+        <Checkbox
           aria-label={t("settingsRegistry.connectionsOpenInNewTab.global")}
-          checked={normalized.enabled}
+          checked={enabledCount === 0 ? false : enabledCount === CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS.length ? true : "indeterminate"}
           disabled={disabled}
-          onCheckedChange={(next) => update({ enabled: next })}
+          onCheckedChange={(next) => onChange({
+            enabled: false,
+            protocols: { ssh: next === true, rdp: next === true, vnc: next === true },
+          })}
         />
       </div>
       <div className="grid gap-2 sm:grid-cols-3">
@@ -379,250 +250,121 @@ function ConnectionsOpenInNewTabControl({
           >
             <span className="font-medium uppercase text-foreground">{protocol}</span>
             <Switch
-              checked={normalized.protocols[protocol]}
-              disabled={disabled || normalized.enabled}
+              aria-label={protocol.toUpperCase()}
+              checked={effective[protocol]}
+              disabled={disabled}
               onCheckedChange={(next) => updateProtocol(protocol, next)}
             />
           </label>
         ))}
       </div>
       <p className="text-xs leading-4 text-muted-foreground">
-        {normalized.enabled
-          ? t("settingsRegistry.connectionsOpenInNewTab.protocolsCovered")
-          : t("settingsRegistry.connectionsOpenInNewTab.protocolsHint")}
+        {t(`settingsRegistry.connectionsOpenInNewTab.${enabledCount === 0 ? "none" : enabledCount === CONNECTION_OPEN_IN_NEW_TAB_PROTOCOLS.length ? "all" : "some"}`)}
       </p>
     </div>
   );
 }
 
-function TextSettingControl({
-  label,
-  value,
-  onSave,
-  disabled,
-  readOnly,
-  revision,
-}: {
-  label: string;
-  value: unknown;
-  onSave: (value: unknown) => void;
-  disabled?: boolean;
-  readOnly?: boolean;
-  revision?: number;
+function JsonSettingControl({ definition, value, onSave, disabled }: {
+  definition: SettingDefinition; value: unknown; onSave: (value: unknown) => void; disabled: boolean;
 }) {
   const { t } = useTranslation();
-  const formatted = useMemo(() => stringDraft(value), [value]);
-  const [draft, setDraft] = useSettingDraft(formatted, revision);
-  const dirty = draft !== formatted;
-
-  return (
-    <div className="flex gap-2">
-      <Input
-        aria-label={label}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        className="min-w-0"
-        disabled={disabled || readOnly}
-      />
-      {!readOnly && (
-        <Button
-          type="button"
-          size="sm"
-          className="shrink-0 gap-1"
-          disabled={disabled || !dirty}
-          onClick={() => onSave(draft)}
-        >
-          <Save className="h-3 w-3" />
-          {t("save")}
-        </Button>
-      )}
-    </div>
-  );
+  const serialized = JSON.stringify(value ?? null, null, 2);
+  const [draft, setDraft] = useState(serialized);
+  let parsed: unknown;
+  let valid = true;
+  try { parsed = JSON.parse(draft); } catch { valid = false; }
+  return <div className="flex flex-col gap-2">
+    <Textarea aria-label={t(definition.titleKey)} aria-invalid={!valid} className="min-h-24 font-mono" value={draft} disabled={disabled} onChange={(event) => setDraft(event.target.value)} />
+    <Button type="button" variant="outline" size="sm" className="self-start" disabled={disabled || !valid || draft === serialized} onClick={() => onSave(definition.normalize(parsed))}>{t("settingsCatalog.applyJson")}</Button>
+  </div>;
 }
 
-function NumberSettingControl({
-  definition,
-  value,
-  onSave,
-  disabled,
-  readOnly,
-  revision,
-}: {
-  definition: SettingDefinition;
-  value: unknown;
-  onSave: (value: unknown) => void;
-  disabled?: boolean;
-  readOnly?: boolean;
-  revision?: number;
-}) {
-  const { t } = useTranslation();
-  const formatted = useMemo(() => stringDraft(value), [value]);
-  const [draft, setDraft] = useSettingDraft(formatted, revision);
-  const dirty = draft !== formatted;
-
-  return (
-    <div className="flex gap-2">
-      <Input
-        aria-label={t(definition.titleKey)}
-        type="number"
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        className="min-w-0"
-        disabled={disabled || readOnly}
-      />
-      {!readOnly && (
-        <Button
-          type="button"
-          size="sm"
-          className="shrink-0 gap-1"
-          disabled={disabled || !dirty}
-          onClick={() => onSave(definition.normalize(draft))}
-        >
-          <Save className="h-3 w-3" />
-          {t("save")}
-        </Button>
-      )}
-    </div>
-  );
-}
-
-function SettingValueEditor({
-  definition,
-  value,
-  onSave,
-  disabled,
-  readOnly,
-  revision,
-}: {
-  definition: SettingDefinition;
-  value: unknown;
-  onSave: (value: unknown) => void;
-  disabled?: boolean;
-  /** Viewer lacks the mutation capability: show the current value but render
-   *  no Save affordance and keep every control inert. */
-  readOnly?: boolean;
-  revision?: number;
+function SettingValueEditor({ definition, value, onSave, disabled, readOnly }: {
+  definition: SettingDefinition; value: unknown; onSave: (value: unknown) => void;
+  disabled?: boolean; readOnly?: boolean;
 }) {
   const { t } = useTranslation();
   const inert = disabled || readOnly;
-  if (definition.key === "connections.open_in_new_tab") {
-    return (
-      <ConnectionsOpenInNewTabControl
-        value={value}
-        onChange={onSave}
-        disabled={inert}
-      />
-    );
-  }
-  if (definition.control === "select") {
-    return (
-      <SelectSettingControl
-        definition={definition}
-        value={value}
-        onChange={onSave}
-        disabled={inert}
-      />
-    );
-  }
-  if (definition.control === "boolean") {
-    return (
-      <BooleanSettingControl
-        label={t(definition.titleKey)}
-        value={value}
-        onChange={onSave}
-        disabled={inert}
-      />
-    );
-  }
-  if (definition.control === "text") {
-    return (
-      <TextSettingControl
-        label={t(definition.titleKey)}
-        key={revision === undefined ? `${definition.key}:${stringDraft(value)}` : undefined}
-        value={value}
-        onSave={onSave}
-        disabled={disabled}
-        readOnly={readOnly}
-        revision={revision}
-      />
-    );
-  }
-  if (definition.control === "number") {
-    return (
-      <NumberSettingControl
-        key={revision === undefined ? `${definition.key}:${stringDraft(value)}` : undefined}
-        definition={definition}
-        value={value}
-        onSave={onSave}
-        disabled={disabled}
-        readOnly={readOnly}
-        revision={revision}
-      />
-    );
-  }
-  return (
-    <JsonSettingEditor
-      label={t(definition.titleKey)}
-      key={revision === undefined ? `${definition.key}:${formatJson(value)}` : undefined}
-      value={value}
-      onSave={onSave}
-      disabled={disabled}
-      readOnly={readOnly}
-      revision={revision}
-    />
-  );
+  if (definition.key === INVENTORY_ORDERING_SETTING) return <InventoryOrderingSetting value={value} onChange={onSave} disabled={inert} />;
+  if (definition.key === "connections.tree.config") return <ConnectionTreeEditor value={value} onChange={onSave} disabled={inert} />;
+  if (definition.key === "connections.open_in_new_tab") return <ConnectionsOpenInNewTabControl value={value} onChange={onSave} disabled={inert} />;
+  if (definition.control === "json") return <JsonSettingControl key={JSON.stringify(value ?? null)} definition={definition} value={value} onSave={onSave} disabled={Boolean(inert)} />;
+  if (definition.control === "select") return <SelectSettingControl definition={definition} value={value} onChange={onSave} disabled={inert} />;
+  if (definition.control === "boolean") return <BooleanSettingControl label={t(definition.titleKey)} value={value} onChange={onSave} disabled={inert} />;
+  return <Input aria-label={t(definition.titleKey)} type={definition.control === "number" ? "number" : "text"}
+    value={typeof value === "string" || typeof value === "number" ? value : ""} disabled={inert}
+    onChange={(event) => onSave(definition.control === "number" ? Number(event.target.value) : event.target.value)} />;
 }
 
 function SettingRowShell({
   definition,
-  source,
   children,
   onReset,
   resetDisabled,
   busy,
+  inherited,
+  resetLabel,
 }: {
   definition: SettingDefinition;
-  source: string;
   children: React.ReactNode;
   onReset?: () => void;
   resetDisabled?: boolean;
   busy?: boolean;
+  inherited?: boolean;
+  resetLabel?: "user" | "admin" | "device";
 }) {
   const { t } = useTranslation();
+  const [params] = useSearchParams();
+  const focusKey = params.get(SETTINGS_FOCUS_PARAM);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef(false);
   const wideControl =
     definition.control === "json" || definition.key === "connections.open_in_new_tab";
 
+  // A search destination names the row with `?setting=`; reveal it without
+  // changing router state. The control may still be disabled while its value
+  // loads, so this runs after each render until the focus sticks. Unknown keys
+  // match no row. `revealed` stops the effect from stealing focus again.
+  useEffect(() => {
+    if (focusKey !== definition.key) {
+      revealed.current = false;
+      return;
+    }
+    if (revealed.current) return;
+    const row = rowRef.current;
+    if (!row) return;
+    row.scrollIntoView?.({ block: "center" });
+    const control = row.querySelector<HTMLElement>("input, select, textarea, button, [tabindex]");
+    control?.focus();
+    revealed.current = document.activeElement === control;
+  });
+
   return (
-    <div className="min-w-0 border-b border-border/40 py-3 first:pt-0 last:border-b-0 last:pb-0">
-      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+    <div ref={rowRef} className="min-w-0 border-b border-border/40 py-3 first:pt-0 last:border-b-0 last:pb-0">
+      <div className="flex max-w-3xl flex-col gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
             <p className="text-sm font-semibold text-foreground">
-              {t(definition.titleKey)}
+                {t(definition.titleKey, definition.key === INVENTORY_ORDERING_SETTING ? { defaultValue: "Inventory display order" } : undefined)}
             </p>
             {busy && <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />}
           </div>
           <p className="max-w-4xl text-xs leading-5 text-muted-foreground">
-            {t(definition.descriptionKey)}
+            {t(definition.descriptionKey, definition.key === INVENTORY_ORDERING_SETTING ? { defaultValue: "Choose the order of connection targets." } : undefined)}
           </p>
-          <details className="min-w-0 text-xs text-muted-foreground">
-            <summary className="w-fit cursor-pointer">{t("settingsCatalog.technicalDetails")}<span className="sr-only">: {t(definition.titleKey)}</span></summary>
-            <div className="flex min-w-0 flex-col gap-1 pt-1">
-              <span>{t(sourceLabelKey(source))} · {t(`settingsCatalog.persistence.${definition.persistence}`)}</span>
-              <code className="break-all">{definition.key}</code>
-            </div>
-          </details>
+          {inherited && <p className="text-xs text-muted-foreground">{t("settingsCatalog.inherited")}</p>}
         </div>
 
         <div
           className={cn(
             "flex min-w-0 flex-col gap-2",
-            wideControl ? "w-full md:max-w-[520px]" : "w-full md:w-[300px] md:shrink-0",
+            wideControl ? "w-full" : "w-full max-w-sm",
           )}
         >
           {children}
           {onReset && (
-            <div className="flex justify-end">
+            <div className="flex justify-start">
               <Button
                 type="button"
                 variant="outline"
@@ -632,7 +374,7 @@ function SettingRowShell({
                 onClick={onReset}
               >
                 <RotateCcw className="h-3 w-3" />
-                {t("settingsCatalog.reset")}
+                {t(`settingsCatalog.reset${resetLabel === "user" ? "User" : resetLabel === "device" ? "Device" : "Admin"}`)}
               </Button>
             </div>
           )}
@@ -643,50 +385,27 @@ function SettingRowShell({
 }
 
 function ServerUserSettingRow({ definition }: { definition: SettingDefinition }) {
-  const { t } = useTranslation();
-  const setting = useSetting<unknown>(definition.key, definition.defaultValue, {
-    normalize: definition.normalize,
+  const qc = useQueryClient();
+  const setting = useSetting<unknown>(definition.key, definition.defaultValue, { normalize: definition.normalize });
+  const key = ["settings", "effective", definition.key];
+  // The optimistic user write has a client timestamp, not the server's updated_at.
+  // Compare the actual effective and override state instead of that synthetic timestamp.
+  const state = (item: EffectiveSettingDto | undefined) => item && ({
+    key: item.key, source: item.source, value: item.value,
+    user_value: item.user_value, instance_value: item.instance_value,
   });
-  const writeSequence = useRef(0);
-  const [writeRevision, setWriteRevision] = useState(0);
-
-  const reportWrite = (write: Promise<boolean>, successMessage: string) => {
-    writeSequence.current += 1;
-    const sequence = writeSequence.current;
-    void write.then((saved) => {
-      if (sequence !== writeSequence.current) return;
-      if (!saved) {
-        notify("error", t("settingsCatalog.updateFailed"));
-        return;
-      }
-      setWriteRevision((revision) => revision + 1);
-      notify("success", successMessage);
-    });
-  };
-
-  const saveValue = (value: unknown) => {
-    reportWrite(setting.setValue(definition.normalize(value)), t("settingsCatalog.saved"));
-  };
-
-  return (
-    <SettingRowShell
-      definition={definition}
-      source={setting.source}
-      busy={setting.isFetching}
-      onReset={() => {
-        reportWrite(setting.resetValue(), t("settingsCatalog.resetDone"));
-      }}
-      resetDisabled={!setting.hasUserOverride}
-    >
-      <SettingValueEditor
-        definition={definition}
-        value={setting.value}
-        onSave={saveValue}
-        disabled={setting.isLoading}
-        revision={writeRevision}
-      />
-    </SettingRowShell>
-  );
+  const draft = useSectionDraft(definition.key, {
+    snapshot: () => state(qc.getQueryData<EffectiveSettingDto>(key)),
+    fresh: async () => state(await fetchEffectiveSetting(definition.key)),
+    save: (value) => setting.setValue(definition.normalize(value)),
+    reset: () => setting.resetValue(),
+  }, setting.value);
+  const raw = qc.getQueryData<{ instance_value?: unknown }>(key);
+  return <SettingRowShell definition={definition} busy={setting.isFetching} inherited={setting.source === "instance"}
+    onReset={setting.hasUserOverride ? () => draft.reset(definition.normalize(raw?.instance_value ?? definition.defaultValue)) : undefined}
+    resetLabel="user" resetDisabled={draft.pending}>
+    <SettingValueEditor definition={definition} value={draft.value} onSave={draft.change} disabled={setting.isLoading || draft.pending} />
+  </SettingRowShell>;
 }
 
 function readLocalValue(definition: SettingDefinition): unknown {
@@ -713,91 +432,108 @@ function removeLocalValue(definition: SettingDefinition): void {
 }
 
 function LocalUserSettingRow({ definition }: { definition: SettingDefinition }) {
-  const { t } = useTranslation();
   const [value, setValue] = useState(() => readLocalValue(definition));
+  const draft = useSectionDraft(definition.key, {
+    snapshot: () => readLocalValue(definition), fresh: () => Promise.resolve(readLocalValue(definition)),
+    save: (next) => { writeLocalValue(definition, next); const saved = readLocalValue(definition); setValue(saved); return Promise.resolve(settingValuesEqual(saved, definition.normalize(next))); },
+    reset: () => { removeLocalValue(definition); const saved = readLocalValue(definition); setValue(saved); return Promise.resolve(settingValuesEqual(saved, definition.defaultValue)); },
+  }, value);
+  const hasOverride = definition.persistence === "browser" ? hasBrowserLocalSetting(definition.key) : hasSessionSetting(definition.key);
+  return <SettingRowShell definition={definition} onReset={hasOverride ? () => draft.reset(definition.defaultValue) : undefined} resetLabel="device" busy={draft.pending}>
+    <SettingValueEditor definition={definition} value={draft.value} onSave={draft.change} disabled={draft.pending} />
+  </SettingRowShell>;
+}
 
-  const saveValue = (next: unknown) => {
-    const normalized = definition.normalize(next);
-    writeLocalValue(definition, normalized);
-    setValue(normalized);
-    notify("success", t("settingsCatalog.saved"));
-  };
-
-  return (
-    <SettingRowShell
-      definition={definition}
-      source={definition.persistence}
-      onReset={() => {
-        removeLocalValue(definition);
-        setValue(definition.defaultValue);
-        notify("success", t("settingsCatalog.resetDone"));
-      }}
-    >
-      <SettingValueEditor definition={definition} value={value} onSave={saveValue} />
-    </SettingRowShell>
-  );
+function ConnectionWindowDeviceRow({ definition }: { definition: SettingDefinition }) {
+  const { t } = useTranslation();
+  const { value: stored, save, reset, userId } = useConnectionWindowDevice();
+  const read = () => userId ? readConnectionWindowDevice(userId, DEFAULT_CONNECTION_WINDOW_DEVICE, normalizeConnectionWindowDevice) : DEFAULT_CONNECTION_WINDOW_DEVICE;
+  const draft = useSectionDraft(definition.key, {
+    snapshot: read, fresh: () => Promise.resolve(read()),
+    save: (next) => { if (!userId) return Promise.resolve(false); const normalized = normalizeConnectionWindowDevice(next); save(normalized); return Promise.resolve(settingValuesEqual(read(), normalized)); },
+    reset: () => { if (!userId) return Promise.resolve(false); reset(); return Promise.resolve(settingValuesEqual(read(), DEFAULT_CONNECTION_WINDOW_DEVICE)); },
+  }, stored);
+  const value = normalizeConnectionWindowDevice(draft.value);
+  const desktop = isPipingDesktopShell();
+  const monitors = useQuery({
+    queryKey: ["connection-window", "monitors"], enabled: desktop,
+    queryFn: async () => {
+      const invoke = getTauriInvoke();
+      if (!invoke) throw new Error("Desktop monitor inventory unavailable");
+      const result = await invoke("connection_monitors");
+      if (!Array.isArray(result)) throw new Error("Invalid monitor inventory");
+      return result.flatMap((item: unknown) => {
+        if (typeof item !== "object" || item === null || !("id" in item) || !("name" in item)) return [];
+        const { id, name } = item;
+        return typeof id === "string" && id.length <= 256 && typeof name === "string" ? [{ id, name }] : [];
+      });
+    }, retry: false,
+  });
+  const selectedMonitor = monitors.data?.some((item) => item.id === value.monitorId) ? value.monitorId : null;
+  return <SettingRowShell definition={definition} onReset={userId && hasConnectionWindowDevice(userId) ? () => draft.reset(DEFAULT_CONNECTION_WINDOW_DEVICE) : undefined} resetLabel="device" resetDisabled={draft.pending}>
+    <div className="flex flex-col gap-3">
+      <p className="text-xs text-muted-foreground">{t(desktop ? "settingsRegistry.connectionWindowDevice.desktop" : "settingsRegistry.connectionWindowDevice.browser")}</p>
+      <FormSelect label={t("settingsRegistry.connectionWindowDevice.layout")} value={`${value.layout.columns}x${value.layout.rows}`} disabled={!desktop || !userId || draft.pending}
+        options={[{ value: "1x1", label: "1 × 1" }, { value: "3x2", label: "3 × 2" }, { value: "2x3", label: "2 × 3" }]}
+        onValueChange={(next) => { const layout = next === "3x2" ? { columns: 3, rows: 2 } : next === "2x3" ? { columns: 2, rows: 3 } : { columns: 1, rows: 1 }; draft.change({ ...value, layout }); }} />
+      {desktop && <>
+        <FormSelect label={t("settingsRegistry.connectionWindowDevice.monitor")} value={selectedMonitor ?? "current"} disabled={!userId || monitors.isLoading || draft.pending}
+          options={[{ value: "current", label: t("settingsRegistry.connectionWindowDevice.current") }, ...(monitors.data ?? []).map((item) => ({ value: item.id, label: item.name }))]}
+          onValueChange={(next) => draft.change({ ...value, monitorId: next === "current" ? null : next })} />
+        {monitors.isError && <p role="alert" className="text-xs text-destructive">{t("settingsRegistry.connectionWindowDevice.monitorError")}</p>}
+        {value.monitorId && !selectedMonitor && !monitors.isLoading && <p className="text-xs text-muted-foreground">{t("settingsRegistry.connectionWindowDevice.monitorMissing")}</p>}
+        <div className="flex gap-2">{(["x", "y"] as const).map((axis) => <label key={axis} className="min-w-0 flex-1 text-xs">{axis.toUpperCase()}
+          <Input type="number" value={value[axis] ?? ""} disabled={!userId || draft.pending || value.layout.rows * value.layout.columns > 1}
+            onChange={(event) => draft.change({ ...value, [axis]: event.target.value === "" ? null : Number(event.target.value) })} />
+        </label>)}</div>
+      </>}
+    </div>
+  </SettingRowShell>;
 }
 
 function UserSettingRow({ definition }: { definition: SettingDefinition }) {
+  if (definition.key === "connections.window.device") return <ConnectionWindowDeviceRow definition={definition} />;
   if (definition.persistence === "server") return <ServerUserSettingRow definition={definition} />;
   return <LocalUserSettingRow definition={definition} />;
 }
 
-function AdminSettingRow({
-  definition,
-  override,
-  onSave,
-  onReset,
-  busy,
-}: {
+function AdminSettingRow({ definition, override, mutations }: {
   definition: SettingDefinition;
   override: SettingOverrideDto | undefined;
-  onSave: (key: string, value: unknown) => void;
-  onReset: (key: string) => void;
-  busy: boolean;
+  mutations: Pick<ReturnType<typeof useAdminSettingDefaults>, "upsertDefaultAsync" | "deleteDefaultAsync">;
 }) {
   const { can } = usePermissions();
-  // Mirrors the backend gate on admin settings mutations (Update × Settings in
-  // `ensure_admin_settings_access`): a READ-only viewer sees current values but
-  // no Save/Reset affordances that would only 403.
-  const canUpdate = can("UPDATE", "SETTINGS");
+  const canUpdate = can("UPDATE", "SETTINGS", "entry");
   const value = override ? definition.normalize(override.value) : definition.defaultValue;
-  const saveValue = (next: unknown) => {
-    onSave(definition.key, definition.normalize(next));
-  };
-
-  return (
-    <SettingRowShell
-      definition={definition}
-      source={override ? "instance" : "unset"}
-      busy={busy}
-      onReset={
-        canUpdate
-          ? () => {
-              onReset(definition.key);
-            }
-          : undefined
-      }
-      resetDisabled={!override}
-    >
-      <SettingValueEditor
-        definition={definition}
-        value={value}
-        onSave={saveValue}
-        disabled={busy}
-        readOnly={!canUpdate}
-      />
-    </SettingRowShell>
-  );
+  const snapshot = () => override ?? null;
+  const draft = useSectionDraft(definition.key, {
+    snapshot,
+    fresh: async () => (await fetchAdminSettingDefaults()).find((item) => item.key === definition.key) ?? null,
+    save: async (next) => {
+      // Re-check at submit: the dialog/draft can outlive an entry revocation.
+      if (!canUpdate) return false;
+      await mutations.upsertDefaultAsync({ key: definition.key, value: definition.normalize(next) });
+      return true;
+    },
+    reset: async () => {
+      if (!canUpdate) return false;
+      await mutations.deleteDefaultAsync(definition.key);
+      return true;
+    },
+  }, value);
+  return <SettingRowShell definition={definition}
+    onReset={canUpdate && override ? () => draft.reset(definition.defaultValue) : undefined} resetLabel="admin" resetDisabled={draft.pending} busy={draft.pending}>
+    <SettingValueEditor definition={definition} value={draft.value} onSave={draft.change} disabled={draft.pending} readOnly={!canUpdate} />
+  </SettingRowShell>;
 }
 
 function AdminAssistantApiKeyRow() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { can } = usePermissions();
-  // Same Update × Settings gate as AdminSettingRow: without it the secret
-  // Set/Clear affordances are hidden and only the configured/missing state shows.
-  const canUpdate = can("UPDATE", "SETTINGS");
+  // Same entry Update × Settings decision as AdminSettingRow: without it the
+  // secret Set/Clear affordances are hidden and only the configured/missing state shows.
+  const canUpdate = can("UPDATE", "SETTINGS", "entry");
   const [draft, setDraft] = useState("");
   const queryKey = [
     "secret-fields",
@@ -847,7 +583,6 @@ function AdminAssistantApiKeyRow() {
   return (
     <SettingRowShell
       definition={ASSISTANT_API_KEY_DEFINITION}
-      source={hasValue ? "instance" : "unset"}
       busy={busy || isSaving}
     >
       <div className="space-y-2">
@@ -871,7 +606,10 @@ function AdminAssistantApiKeyRow() {
               size="sm"
               className="shrink-0 gap-1"
               disabled={isSaving || trimmedDraft.length === 0}
-              onClick={() => saveSecret.mutate(trimmedDraft)}
+              onClick={() => {
+                if (!canUpdate) return;
+                saveSecret.mutate(trimmedDraft);
+              }}
             >
               {saveSecret.isPending ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -886,7 +624,10 @@ function AdminAssistantApiKeyRow() {
               size="sm"
               className="shrink-0 gap-1 text-destructive hover:text-destructive"
               disabled={isSaving || !hasValue}
-              onClick={() => clearSecret.mutate()}
+              onClick={() => {
+                if (!canUpdate) return;
+                clearSecret.mutate();
+              }}
             >
               {clearSecret.isPending ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -923,15 +664,12 @@ function SettingsSectionNav({
 }) {
   const { t } = useTranslation();
   const items = groups.map((group) => {
-    const categoryLabel = t(`settingsCatalog.category.${group.category}`);
-    const params = new URLSearchParams(location.search);
-    if (group.category === groups[0]?.category) params.delete("category");
-    else params.set("category", group.category);
+    const categoryLabel = t(settingsCategoryLabelKey(group.category));
     return {
       value: group.category,
       icon: CATEGORY_ICON[group.category],
       label: `${categoryLabel} (${group.items.length})`,
-      to: { pathname: location.pathname, search: params.toString() ? `?${params}` : "", hash: location.hash },
+      to: adminSettingsCategoryHref(group.category, location),
     };
   });
 
@@ -952,8 +690,7 @@ function SettingsGroup({
 
   return (
     <FormSection
-        title={<span className="flex items-center gap-2"><CategoryIcon className="size-4 text-primary" />{t(`settingsCatalog.category.${group.category}`)}</span>}
-        description={t(`settingsCatalog.categoryDescription.${group.category}`)}
+        title={<span className="flex items-center gap-2"><CategoryIcon className="size-4 text-primary" />{t(settingsCategoryLabelKey(group.category))}</span>}
       contentClassName="flex flex-col"
     >
       {children}
@@ -965,30 +702,41 @@ export default function SettingsCatalog({
   mode,
   className,
   keys,
+  category,
   showHeader = mode === "user",
   showSectionNav = true,
 }: SettingsCatalogProps) {
   const { t } = useTranslation();
   const [params] = useSearchParams();
+  const [search, setSearch] = useState("");
+  const [dirty, setDirty] = useState(false);
   const location = useLocation();
   const keyFilter = useMemo(() => (keys ? new Set(keys) : null), [keys]);
   const definitions =
     mode === "admin"
-      ? SERVER_SETTING_DEFINITIONS.filter((definition) => !keyFilter || keyFilter.has(definition.key))
+      ? SERVER_SETTING_DEFINITIONS.filter((definition) => !definition.internal && (!category || definition.category === category) && (!keyFilter || keyFilter.has(definition.key)))
       : SETTING_DEFINITIONS.filter(
           (definition) =>
-            definition.visibility !== "admin" &&
+            definition.visibility !== "admin" && !definition.internal && (!category || definition.category === category) &&
             (!keyFilter || keyFilter.has(definition.key)),
         );
-  const groups = useMemo(() => groupDefinitions(definitions), [definitions]);
+  const searchTerm = search.trim().toLocaleLowerCase();
+  const groups = groupDefinitions(definitions.filter((definition) =>
+    !searchTerm || [t(definition.titleKey), t(definition.descriptionKey)]
+      .some((text) => text.toLocaleLowerCase().includes(searchTerm)),
+  ));
+  const showSecret = mode === "admin" && (!category || category === "assistant") &&
+    (!keyFilter || keyFilter.has(ASSISTANT_API_KEY_DEFINITION.key)) &&
+    (!searchTerm || [t(ASSISTANT_API_KEY_DEFINITION.titleKey), t(ASSISTANT_API_KEY_DEFINITION.descriptionKey)]
+      .some((text) => text.toLocaleLowerCase().includes(searchTerm)));
+  if (showSecret && !groups.some((group) => group.category === "assistant")) {
+    groups.push({ category: "assistant", items: [] });
+    groups.sort((a, b) => SETTINGS_CATEGORY_ORDER.indexOf(a.category) - SETTINGS_CATEGORY_ORDER.indexOf(b.category));
+  }
   // URL-driven category: deep-linkable and refresh-stable like ObservabilityPage's
   // `?tab=` and account settings' `?section=`. Invalid/absent params fall back to
   // the first rendered group.
-  const categoryParam = params.get("category");
-  const selectedCategory =
-    categoryParam && (CATEGORY_ORDER as readonly string[]).includes(categoryParam)
-      ? (categoryParam as SettingCategory)
-      : null;
+  const selectedCategory = parseSettingsCategory(params.get(SETTINGS_CATEGORY_PARAM));
   const activeGroup =
     groups.find((group) => group.category === selectedCategory) ?? groups[0] ?? null;
   const adminSettings = useAdminSettingDefaults({ enabled: mode === "admin" });
@@ -998,9 +746,6 @@ export default function SettingsCatalog({
     return map;
   }, [adminSettings.data]);
 
-  const serverCount = definitions.filter((definition) => definition.persistence === "server").length;
-  const localCount = definitions.filter((definition) => definition.persistence !== "server").length;
-
   return (
     <div className={cn("flex min-w-0 flex-col gap-4", className)}>
       {showHeader && (
@@ -1009,20 +754,12 @@ export default function SettingsCatalog({
             <h2 className="flex items-center gap-2 text-base font-semibold"><Settings2 className="size-4 text-primary" />{t(mode === "admin" ? "settingsCatalog.adminTitle" : "settingsCatalog.userTitle")}</h2>
             <p className="text-sm text-muted-foreground">{t(mode === "admin" ? "settingsCatalog.adminDescription" : "settingsCatalog.userDescription")}</p>
           </div>
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="bg-muted rounded px-2 py-1">
-              {t("settingsCatalog.serverCount", { count: serverCount })}
-            </span>
-            {mode === "user" && (
-              <span className="bg-muted rounded px-2 py-1">
-                {t("settingsCatalog.localCount", { count: localCount })}
-              </span>
-            )}
-          </div>
         </header>
       )}
 
       <div className="flex min-w-0 flex-col gap-4">
+        <SearchInput value={search} onValueChange={setSearch} onClear={dirty ? undefined : () => setSearch("")} disabled={dirty}
+          placeholder={t("settingsCatalog.search")} clearLabel={t("clear")} />
         {mode === "admin" && adminSettings.isError && (
           <div role="alert">
             <EmptyState
@@ -1046,8 +783,8 @@ export default function SettingsCatalog({
                 location={location}
               />
             )}
-            <SettingsGroup group={activeGroup}>
-              {mode === "admin" && activeGroup.category === "assistant" && (
+            <SettingsDraft key={activeGroup.category} onDirtyChange={setDirty}><SettingsGroup group={activeGroup}>
+              {showSecret && activeGroup.category === "assistant" && (
                 <AdminAssistantApiKeyRow />
               )}
               {activeGroup.items.map((definition) =>
@@ -1056,15 +793,13 @@ export default function SettingsCatalog({
                     key={definition.key}
                     definition={definition}
                     override={defaultsByKey.get(definition.key)}
-                    onSave={(key, value) => adminSettings.upsertDefault({ key, value }, { onSuccess: () => notify("success", t("settingsCatalog.saved")), onError: () => notify("error", t("error")) })}
-                    onReset={(key) => adminSettings.deleteDefault(key, { onSuccess: () => notify("success", t("settingsCatalog.resetDone")), onError: () => notify("error", t("error")) })}
-                    busy={adminSettings.isSaving}
+                    mutations={adminSettings}
                   />
                 ) : (
                   <UserSettingRow key={definition.key} definition={definition} />
                 ),
               )}
-            </SettingsGroup>
+            </SettingsGroup></SettingsDraft>
           </>
         ) : (
           <EmptyState icon={Settings2} title={t("settingsCatalog.empty")} />

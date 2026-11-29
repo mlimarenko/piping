@@ -6,9 +6,11 @@ import { Pencil, Search, Trash2, UserPlus } from "lucide-react";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import RowActions from "@/shared/ui-shared/RowActions";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
 import { Input } from "@/shared/ui-primitives/input";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/shared/ui-primitives/dialog";
 import { getDeviceAuthorities, type DeviceNewUser, type DeviceUsers } from "@/features/device-dashboard/api";
@@ -168,7 +170,7 @@ const DeviceUserSection = ({
             className="h-9 pl-9"
           />
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge variant="status-neutral">
             {t("deviceDashboard.userCount", "{{count}} users", { count: users.length })}
           </Badge>
@@ -316,17 +318,17 @@ const UserRow = ({
         <div className="flex flex-wrap items-center gap-1">
           {user.authorities.slice(0, 3).map((authority) => (
             <Badge key={authority} variant="secondary" className="max-w-40 truncate text-xs font-normal">
-              {authority}
+              <TooltipText>{authority}</TooltipText>
             </Badge>
           ))}
           {user.authorities.length > 3 && (
-            <Badge
+            <Hint passive content={user.authorities.join(", ")}><Badge
+              tabIndex={0}
               variant="status-neutral"
-              title={user.authorities.join(", ")}
               className="shrink-0 text-xs"
             >
               +{user.authorities.length - 3}
-            </Badge>
+            </Badge></Hint>
           )}
           {user.authorities.length === 0 && <span className="text-muted-foreground">—</span>}
         </div>
@@ -407,11 +409,8 @@ const AddUserForm = ({
           {t("deviceDashboard.addUser", "Add user")}
         </h3>
       </div>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="space-y-1">
-          <FieldLabel required htmlFor="device-user-name">
-            {t("deviceDashboard.userName", "Name")}
-          </FieldLabel>
+      <FormGrid className="grid-cols-1 gap-3 sm:grid-cols-2">
+        <FormField label={t("deviceDashboard.userName", "Name")} htmlFor="device-user-name" required>
           <Input
             id="device-user-name"
             className="h-8 text-sm"
@@ -420,11 +419,8 @@ const AddUserForm = ({
             aria-invalid={error ? true : undefined}
             onChange={(event) => onNameChange(event.target.value)}
           />
-        </div>
-        <div className="space-y-1">
-          <FieldLabel htmlFor="device-user-password">
-            {t("deviceDashboard.userPassword", "Password")}
-          </FieldLabel>
+        </FormField>
+        <FormField label={t("deviceDashboard.userPassword", "Password")} htmlFor="device-user-password">
           <Input
             id="device-user-password"
             type="password"
@@ -434,11 +430,8 @@ const AddUserForm = ({
             disabled={disabled}
             onChange={(event) => onPasswordChange(event.target.value)}
           />
-        </div>
-        <div className="space-y-1">
-          <FieldLabel htmlFor="device-user-group">
-            {t("deviceDashboard.userGroup", "Group")}
-          </FieldLabel>
+        </FormField>
+        <FormField label={t("deviceDashboard.userGroup", "Group")} htmlFor="device-user-group">
           <Input
             id="device-user-group"
             className="h-8 text-sm"
@@ -446,11 +439,8 @@ const AddUserForm = ({
             disabled={disabled}
             onChange={(event) => onGroupChange(event.target.value)}
           />
-        </div>
-        <div className="space-y-1 sm:col-span-2">
-          <FieldLabel>
-            {t("deviceDashboard.userAuthorities", "Authorities")}
-          </FieldLabel>
+        </FormField>
+        <FormField group label={t("deviceDashboard.userAuthorities", "Authorities")} className="sm:col-span-2">
           <MultiSelect
             items={authorityItems}
             value={authorities}
@@ -480,8 +470,8 @@ const AddUserForm = ({
               {t("add", "Add")}
             </Button>
           </div>
-        </div>
-      </div>
+        </FormField>
+      </FormGrid>
       {error ? (
         <p role="alert" className="text-xs text-destructive">{error}</p>
       ) : (

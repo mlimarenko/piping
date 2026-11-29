@@ -72,7 +72,6 @@ const SessionViewMenu = ({ session, onReconnectSession, className }: SessionView
           size="icon-sm"
           className={cn("shrink-0 max-md:size-11 pointer-coarse:size-11", className)}
           aria-label={t("connections.viewMenu.open")}
-          title={t("connections.viewMenu.open")}
         >
           <MonitorCog className="size-4" aria-hidden="true" />
         </Button>

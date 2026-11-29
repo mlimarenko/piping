@@ -20,32 +20,39 @@ use uuid::Uuid;
 
 use super::discovery::{
     DiscoveredTarget, DiscoveryPage, DiscoveryRequestOptions, build_discovered_targets,
-    build_target_groups,
+    build_target_groups, ip_address_target,
 };
-use super::helpers::{normalize_metrics_path, normalize_string};
+use super::helpers::{bare_ip_address, normalize_metrics_path, normalize_string};
 use super::*;
 
-use crate::api::connection_target_visibility::resolve_connection_target_visibility;
+use crate::api::connection_target_visibility::resolve_discovery_visibility;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::Action;
 use crate::contexts::config::domain::MonitoringSdLabelGroups;
-use crate::contexts::inventory::domain::DiscoveryHostFilters;
-use crate::contexts::monitoring::application::fetch_discovery_hosts;
-use crate::contexts::monitoring::application::read_model::{
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::{
+    DiscoveryHostFilters, DiscoveryIpAddress, IP_ADDRESS_DISCOVERY_KIND,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    IpAddressRecord, IpAddressRepository,
+};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_monitoring::application::coverage::DiscoveryTargetBlock;
+use piping_monitoring::application::fetch_discovery_hosts;
+use piping_monitoring::application::read_model::{
     collect_scope_ids, effective_profile_assignments_for_host,
 };
-use crate::contexts::monitoring::domain::{
-    DiscoveryHost, HostMonitoringConfig, MonitoringScrapeConfig,
+use piping_monitoring::domain::{
+    DiscoveryHost, HostMonitoringConfig, MONITORING_TARGET_RULE_SOURCE_MAX, MonitoringScrapeConfig,
 };
-use crate::contexts::monitoring::infrastructure::persistence::{
+use piping_monitoring::infrastructure::persistence::{
     self as monitoring_persistence, HostScopeIds, ProfileAssignment, labels_from_value,
 };
-use crate::errors::AppError;
 
 const MONITORING_PROFILE_DEFAULT_LIMIT: i64 = 50;
 const MONITORING_PROFILE_MAX_LIMIT: i64 = 200;
@@ -156,6 +163,8 @@ pub struct ProfileAssignmentEntry {
     pub scope_type: String,
     pub scope_id: Option<Uuid>,
     pub weight: i32,
+    pub mode: String,
+    pub priority: i32,
     pub enabled: bool,
     pub target: Option<String>,
     pub created_at: String,
@@ -192,6 +201,10 @@ pub struct ProfileAssignmentRequest {
     #[serde(default)]
     pub weight: Option<i32>,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub target: Option<String>,
@@ -204,6 +217,10 @@ pub struct ProfileApplyRequest {
     pub scope_id: Option<Uuid>,
     #[serde(default)]
     pub weight: Option<i32>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -235,6 +252,8 @@ pub struct ProfilePreviewHost {
     pub host_id: Uuid,
     pub host_name: String,
     pub host_address: String,
+    /// Inventory kind of the previewed candidate (`device`, `virtual_machine`,
+    /// `service` or `ip_address`).
     pub kind: String,
     pub targets: Vec<String>,
 }
@@ -537,6 +556,7 @@ fn detect_conflicts(
 
 async fn validate_assignment(
     state: &AppState,
+    request_context: &RequestContext,
     payload: ProfileAssignmentRequest,
 ) -> Result<
     (
@@ -546,6 +566,11 @@ async fn validate_assignment(
     AppError,
 > {
     let scope_type = validate_monitoring_scope(&payload.scope_type, payload.scope_id)?;
+    // A scope that names an address record is authorized on that record before
+    // anything else is loaded. The assignment only references the address, so
+    // the bar is canonical read authority; the mutation stays gated by the
+    // monitoring write verdict the route already checked.
+    validate_monitoring_scope_target(state, request_context, &scope_type, payload.scope_id).await?;
     let profile = repository::fetch_profile_by_id(&state.db_pool, payload.profile_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Monitoring profile not found".to_string()))?;
@@ -557,19 +582,205 @@ async fn validate_assignment(
     }
 
     let target = normalize_assignment_target(payload.target.as_deref());
+    validate_explicit_assignment_target_scope(&scope_type, target.as_deref())?;
     let items = repository::list_profile_items(&state.db_pool, &[profile.id]).await?;
     validate_stored_profile_items(&items)?;
+    validate_ip_assignment_target(
+        state,
+        &scope_type,
+        payload.scope_id,
+        &profile,
+        &items,
+        target.as_deref(),
+    )
+    .await?;
+
+    let mode = match payload.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => "include".to_string(),
+        Some(value @ ("include" | "exclude" | "override")) => value.to_string(),
+        Some(other) => {
+            return Err(AppError::Validation(format!(
+                "invalid assignment mode `{other}`: expected include, exclude, or override"
+            )));
+        }
+    };
 
     let input = repository::ProfileAssignmentInput {
         profile_id: payload.profile_id,
         scope_type: scope_type.clone(),
         scope_id: payload.scope_id,
         weight: payload.weight.unwrap_or(0),
+        mode,
+        priority: payload.priority.unwrap_or(0),
         enabled: payload.enabled.unwrap_or(true),
         target: target.clone(),
     };
 
     Ok((input, profile))
+}
+
+/// Reject an explicit `target` on multi-host inventory scopes (`global`, `role`,
+/// `site`, `tenant`). Binding one external endpoint to a multi-host scope would
+/// multiply that endpoint across every matching inventory host; external
+/// endpoints belong in a static target group instead (`PIP-263`).
+pub(super) fn validate_explicit_assignment_target_scope(
+    scope_type: &str,
+    target: Option<&str>,
+) -> Result<(), AppError> {
+    if target.is_some() && matches!(scope_type, "global" | "role" | "site" | "tenant") {
+        return Err(AppError::Validation(format!(
+            "explicit target is not allowed on multi-host scope `{scope_type}`: create a static target group via /api/v1/monitoring/static-target-groups instead"
+        )));
+    }
+    Ok(())
+}
+
+/// The render sources that can restate an address record's own endpoint.
+///
+/// A record publishes its bare address, its own DNS name or its own id
+/// depending on the request's target source, so an explicit assignment target is
+/// foreign only when none of them restates it.
+const IP_ASSIGNMENT_TARGET_SOURCES: [TargetSource; 3] =
+    [TargetSource::Address, TargetSource::Name, TargetSource::Id];
+
+/// Whether an explicit assignment target names a different endpoint than the
+/// selected address record.
+///
+/// The render owner [`ip_address_target`] decides per source; this helper only
+/// aggregates its answer and never derives an endpoint itself. An override is
+/// accepted as soon as one canonical source restates it (bare address, own DNS
+/// name or own id, and the same value with the declared port). It is refused
+/// only when a source actually compared the override and rejected it, so a
+/// record whose declared port, DNS name or address precondition is missing keeps
+/// the render/coverage outcome instead of turning an incomplete profile item
+/// into a write error.
+pub(super) fn ip_assignment_target_is_foreign(
+    host: &DiscoveryHost,
+    scrape: &MonitoringScrapeConfig,
+) -> bool {
+    let mut compared = false;
+    for source in IP_ASSIGNMENT_TARGET_SOURCES {
+        match ip_address_target(host, scrape, source) {
+            Ok(_) => return false,
+            Err(DiscoveryTargetBlock::TargetOverrideConflict) => compared = true,
+            Err(_) => {}
+        }
+    }
+    compared
+}
+
+/// The one answer for an address assignment whose typed read found no record.
+///
+/// The canonical target guard already read-authorized this id; a later read
+/// that finds nothing is the same unknown target, so the write answers the
+/// generic `Monitoring scope target not found` body instead of binding an
+/// endpoint to a record that is not there. A real read failure keeps its own
+/// variant, because the call site passes it through before this helper.
+pub(super) fn require_ip_assignment_record(
+    record: Option<IpAddressRecord>,
+) -> Result<IpAddressRecord, AppError> {
+    record.ok_or_else(|| AppError::NotFound(MONITORING_SCOPE_TARGET_NOT_FOUND.to_string()))
+}
+
+/// Refuse a profile assignment whose explicit target would replace the selected
+/// address with a foreign endpoint.
+///
+/// Runs only for an `ip_address` scope with an explicit target, reads the typed
+/// `ipam_ipaddress` record by its primary key (never the host view or the
+/// inventory page) and evaluates every enabled profile item through the render
+/// owner. Nothing is written here; the caller performs the mutation only after
+/// this returns. The canonical target guard already resolved this id, so a read
+/// that no longer finds the record answers the same generic scope `NotFound`
+/// instead of accepting a binding to no record. The read is not locked against
+/// a concurrent delete, so this closes the observed missing-record answer, not
+/// every cross-transaction race.
+async fn validate_ip_assignment_target(
+    state: &AppState,
+    scope_type: &str,
+    scope_id: Option<Uuid>,
+    profile: &repository::ProfileRecord,
+    items: &[repository::ProfileItemRecord],
+    target: Option<&str>,
+) -> Result<(), AppError> {
+    if monitoring_scope_object_type(scope_type) != Some("ipam.ipaddress") {
+        return Ok(());
+    }
+    let (Some(id), Some(target)) = (scope_id, target) else {
+        return Ok(());
+    };
+    let record =
+        require_ip_assignment_record(state.repositories.ip_addresses.get_by_id(id).await?)?;
+    let host = ip_assignment_host(&record);
+    for item in items.iter().filter(|item| item.enabled) {
+        let scrape = item_scrape(profile, item, Some(target));
+        if ip_assignment_target_is_foreign(&host, &scrape) {
+            return Err(AppError::Validation(
+                "target must restate the selected IP address endpoint: its address, its DNS name or its id, optionally with the assignment port".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The single-row discovery projection of a stored address record.
+///
+/// Built only from the record's own address, DNS name and VRF. The assigned
+/// parent is deliberately not projected: the render owner refuses to expand an
+/// address to another record, so a parent fact could only become a second
+/// source for the emitted endpoint.
+pub(super) fn ip_assignment_host(record: &IpAddressRecord) -> DiscoveryHost {
+    let family = bare_ip_address(&record.address).map_or(0, |(_, family)| family);
+    // Written out rather than derived from a `Default`: a discovery row is a
+    // resolved record, and the address fields below are the only ones this
+    // decision reads.
+    DiscoveryHost {
+        host_id: record.id,
+        host_name: record.dns_name.clone(),
+        host_address: record.address.clone(),
+        kind: IP_ADDRESS_DISCOVERY_KIND.to_string(),
+        service: None,
+        ip_address: Some(DiscoveryIpAddress {
+            cidr: record.address.clone(),
+            family,
+            dns_name: record.dns_name.clone(),
+            vrf_id: record.vrf_id,
+            vrf_name: record.vrf_name.clone(),
+            assigned_parent: None,
+        }),
+        site_id: None,
+        site_name: None,
+        site_slug: None,
+        tenant_id: record.tenant_id,
+        tenant_name: None,
+        tenant_slug: None,
+        role_id: None,
+        role_name: None,
+        role_slug: None,
+        status: Some(record.status.clone()),
+        platform_name: None,
+        platform_id: None,
+        model: None,
+        manufacturer: None,
+        serial: None,
+        asset_tag: None,
+        primary_ip4: None,
+        primary_ip6: None,
+        interfaces: None,
+        interface_addresses: Vec::new(),
+        tunnel_addresses: Vec::new(),
+        contacts: None,
+        description: None,
+        comments: None,
+        site_facility: None,
+        site_address: None,
+        site_region: None,
+        site_group: None,
+        tenant_group: None,
+        rack: None,
+        cluster: None,
+        tags: Vec::new(),
+        monitoring: HostMonitoringConfig::default(),
+    }
 }
 
 // ===========================================================================
@@ -630,6 +841,8 @@ fn profile_assignment_entry(record: repository::ProfileAssignmentRecord) -> Prof
         scope_type: record.scope_type,
         scope_id: record.scope_id,
         weight: record.weight,
+        mode: record.mode,
+        priority: record.priority,
         enabled: record.enabled,
         target: record.target,
         created_at: record.created_at.to_rfc3339(),
@@ -648,13 +861,16 @@ async fn profile_detail_for(
     ))
 }
 
-/// Build the canonical scrape config for a stored profile item. Goes through
-/// `ProfileAssignment::to_scrape` so preview and runtime share one conversion.
-fn item_scrape(
+/// Build the canonical profile item assignment for a stored profile item.
+///
+/// Goes through [`ProfileAssignment::to_scrape`] so preview, draft-rule
+/// expansion and runtime share one conversion. The rule-derived source and the
+/// enabled state stay with the caller, which owns that provenance.
+pub(super) fn profile_item_assignment(
     profile: &repository::ProfileRecord,
     item: &repository::ProfileItemRecord,
     target: Option<&str>,
-) -> MonitoringScrapeConfig {
+) -> ProfileAssignment {
     ProfileAssignment {
         id: Uuid::nil(),
         profile_id: profile.id,
@@ -663,9 +879,11 @@ fn item_scrape(
         scope_type: "global".to_string(),
         scope_id: None,
         weight: 0,
+        mode: "include".to_string(),
+        priority: 0,
         enabled: true,
-        profile_enabled: true,
-        exporter_enabled: true,
+        profile_enabled: profile.enabled,
+        exporter_enabled: item.exporter_enabled,
         target: target.map(str::to_string),
         exporter_id: item.exporter_id,
         exporter_name: item.exporter_name.clone(),
@@ -684,8 +902,81 @@ fn item_scrape(
         item_sort_order: item.sort_order,
         exporter_labels: labels_from_value(Some(item.exporter_labels.clone())),
         item_labels: labels_from_value(Some(item.labels.clone())),
+        source: None,
     }
-    .to_scrape()
+}
+
+/// Build the canonical scrape config for a stored profile item.
+fn item_scrape(
+    profile: &repository::ProfileRecord,
+    item: &repository::ProfileItemRecord,
+    target: Option<&str>,
+) -> MonitoringScrapeConfig {
+    profile_item_assignment(profile, item, target).to_scrape()
+}
+
+/// One stored profile with its items, in canonical item order.
+pub(super) struct ProfileWithItems {
+    pub(super) profile: repository::ProfileRecord,
+    pub(super) items: Vec<repository::ProfileItemRecord>,
+}
+
+/// Load exactly the requested profiles and their items.
+///
+/// One canonical batch read returns the stored profiles (same projection and row
+/// reader as `fetch_profile_by_id`), then one bounded read returns their items
+/// under the `MONITORING_TARGET_RULE_SOURCE_MAX` budget. The result keeps the
+/// requested profile order. `None` means an id does not exist; `Err` means the
+/// item set overflows the budget, so the caller refuses the whole request
+/// instead of reporting a truncated expansion. Nothing outside the requested
+/// ids is read.
+///
+/// The caller supplies its snapshot connection so profile documents, items and
+/// inventory candidates can be evaluated at the same revision.
+pub(super) async fn fetch_profiles_with_items(
+    connection: &mut sqlx::PgConnection,
+    profile_ids: &[Uuid],
+) -> Result<Option<Vec<ProfileWithItems>>, AppError> {
+    let profiles = repository::fetch_profiles_by_ids(&mut *connection, profile_ids).await?;
+    // Distinct ids are a request invariant, so any size difference is an
+    // unknown profile. Return without reading the estate or a partial set.
+    if profiles.len() != profile_ids.len() {
+        return Ok(None);
+    }
+    let Some(items) = repository::list_profile_items_bounded(
+        &mut *connection,
+        profile_ids,
+        MONITORING_TARGET_RULE_SOURCE_MAX,
+    )
+    .await?
+    else {
+        return Err(AppError::Validation(
+            "monitoring target rule resolution budget exceeded".to_string(),
+        ));
+    };
+
+    let mut profiles_by_id = profiles
+        .into_iter()
+        .map(|profile| (profile.id, profile))
+        .collect::<HashMap<_, _>>();
+    let mut items_by_profile: HashMap<Uuid, Vec<repository::ProfileItemRecord>> = HashMap::new();
+    for item in items {
+        items_by_profile
+            .entry(item.profile_id)
+            .or_default()
+            .push(item);
+    }
+    let mut ordered = Vec::with_capacity(profile_ids.len());
+    for profile_id in profile_ids {
+        let Some(profile) = profiles_by_id.remove(profile_id) else {
+            return Ok(None);
+        };
+        ordered.push(ProfileWithItems {
+            profile,
+            items: items_by_profile.remove(profile_id).unwrap_or_default(),
+        });
+    }
+    Ok(Some(ordered))
 }
 
 fn preview_options(state: &AppState, filters: &DiscoveryHostFilters) -> DiscoveryRequestOptions {
@@ -720,6 +1011,12 @@ fn scope_host_filters(
 ) -> DiscoveryHostFilters {
     let mut filters = DiscoveryHostFilters {
         fetch_limit,
+        // The preview resolves every targetable object kind, services included:
+        // a site/tenant/role scope reaches the services declared on objects in
+        // that scope, and the `service` arm below pins the service itself. This
+        // is the same canonical set the SD resolver uses, so a profile preview
+        // and `/sd/preview` cannot disagree about which candidates exist.
+        kinds: Some(DiscoveryHostFilters::all_kinds()),
         allowed_statuses: Some(label_settings.device_statuses.clone()),
         allowed_site_statuses: Some(label_settings.site_statuses.clone()),
         ..DiscoveryHostFilters::default()
@@ -729,6 +1026,19 @@ fn scope_host_filters(
         "tenant" => filters.tenant_id = scope_id,
         "role" => filters.role_id = scope_id,
         "connection_target" | "device" | "virtual_machine" | "vm" => filters.host_id = scope_id,
+        "service" => {
+            // The service is its own target: pin the discovery kind so a
+            // mis-addressed id can never preview a device/VM row instead.
+            filters.host_id = scope_id;
+            filters.kinds = Some(vec!["service".to_string()]);
+        }
+        IP_ADDRESS_DISCOVERY_KIND => {
+            // An address scope previews exactly the selected address: the scope
+            // names the address kind and its own id, so a mis-addressed id can
+            // never preview a device/VM row.
+            filters.host_id = scope_id;
+            filters.kinds = Some(vec![IP_ADDRESS_DISCOVERY_KIND.to_string()]);
+        }
         _ => {}
     }
     filters
@@ -1082,10 +1392,12 @@ pub async fn apply_profile(
         scope_type,
         scope_id: payload.scope_id,
         weight: payload.weight,
+        mode: payload.mode,
+        priority: payload.priority,
         enabled: payload.enabled,
         target: payload.target,
     };
-    let (input, profile) = match validate_assignment(&state, request).await {
+    let (input, profile) = match validate_assignment(&state, &request_context, request).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -1136,6 +1448,16 @@ pub async fn preview_profile(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // A preview renders the selected address, so the target is read-authorized
+    // before the profile and its items are loaded: an unreadable or absent
+    // record answers with the same generic not-found outcome instead of an
+    // empty preview.
+    if let Err(error) =
+        validate_monitoring_scope_target(&state, &request_context, &scope_type, query.scope_id)
+            .await
+    {
+        return handle_app_error(error);
+    }
     let profile = match repository::fetch_profile_by_id(&state.db_pool, id).await {
         Ok(Some(profile)) => profile,
         Ok(None) => {
@@ -1170,6 +1492,18 @@ pub async fn preview_profile(
             .as_ref()
             .and_then(|assignment| assignment.target.clone()),
     };
+    if let Err(error) = validate_ip_assignment_target(
+        &state,
+        &scope_type,
+        query.scope_id,
+        &profile,
+        &items,
+        target.as_deref(),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let label_settings = match state.repositories.monitoring_sd_label_settings.get().await {
         Ok(value) => value,
@@ -1178,12 +1512,12 @@ pub async fn preview_profile(
     let max_hosts = state.settings.monitoring.sd_max_limit.max(1);
     let filters = scope_host_filters(&scope_type, query.scope_id, max_hosts, &label_settings);
 
-    let visibility = match resolve_connection_target_visibility(&state, &request_context).await {
-        Ok(value) => value.into_filter(),
+    let visibility = match resolve_discovery_visibility(&state, &request_context).await {
+        Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let hosts =
-        match fetch_discovery_hosts(&state.repositories.discovery, &filters, visibility.as_ref())
+        match fetch_discovery_hosts(&state.repositories.discovery, &filters, Some(&visibility))
             .await
         {
             Ok(value) => value,
@@ -1346,7 +1680,7 @@ pub async fn create_profile_assignment(
         return handle_app_error(error);
     }
 
-    let (input, _profile) = match validate_assignment(&state, payload).await {
+    let (input, _profile) = match validate_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -1397,7 +1731,7 @@ pub async fn update_profile_assignment(
         Err(error) => return handle_app_error(error),
     }
 
-    let (input, _profile) = match validate_assignment(&state, payload).await {
+    let (input, _profile) = match validate_assignment(&state, &request_context, payload).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -1480,7 +1814,7 @@ pub async fn target_profiles(
     let filters = DiscoveryHostFilters {
         host_id: Some(target_id),
         fetch_limit: 1,
-        ..DiscoveryHostFilters::default()
+        ..DiscoveryHostFilters::host_only()
     };
     let mut hosts = match fetch_discovery_hosts(&state.repositories.discovery, &filters, None).await
     {
@@ -1494,8 +1828,12 @@ pub async fn target_profiles(
     };
 
     let (host_ids, site_ids, tenant_ids, role_ids) = collect_scope_ids(std::slice::from_ref(&host));
+    let mut connection = match state.db_pool.acquire().await {
+        Ok(connection) => connection,
+        Err(error) => return handle_app_error(AppError::DatabaseSource(error)),
+    };
     let assignments = match monitoring_persistence::fetch_profile_assignments_for_hosts(
-        &state.db_pool,
+        &mut connection,
         HostScopeIds {
             host_ids: &host_ids,
             site_ids: &site_ids,
@@ -1525,7 +1863,7 @@ pub async fn target_profiles(
         &state,
         &DiscoveryHostFilters {
             host_id: Some(target_id),
-            ..DiscoveryHostFilters::default()
+            ..DiscoveryHostFilters::host_only()
         },
     );
 
@@ -1610,4 +1948,102 @@ fn effective_conflicts(
         }
     }
     conflicts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscoveryHostFilters, MonitoringSdLabelGroups, scope_host_filters};
+    use uuid::Uuid;
+
+    /// A `service` scope preview resolves the service itself, never a device/VM
+    /// row that happens to share the id.
+    #[test]
+    fn service_scope_pins_the_service_kind() {
+        let scope_id = Uuid::from_u128(7);
+        let filters = scope_host_filters(
+            "service",
+            Some(scope_id),
+            10,
+            &MonitoringSdLabelGroups::default(),
+        );
+
+        assert_eq!(filters.host_id, Some(scope_id));
+        assert_eq!(filters.kinds, Some(vec!["service".to_string()]));
+    }
+
+    /// A site/tenant/role scope resolves services declared on objects in that
+    /// scope as well as the objects themselves, under the canonical kind set.
+    #[test]
+    fn placed_scope_selects_services_alongside_hosts() {
+        let scope_id = Uuid::from_u128(9);
+        let filters = scope_host_filters(
+            "site",
+            Some(scope_id),
+            10,
+            &MonitoringSdLabelGroups::default(),
+        );
+
+        assert_eq!(filters.site_id, Some(scope_id));
+        assert_eq!(filters.host_id, None);
+        assert_eq!(filters.kinds, Some(DiscoveryHostFilters::all_kinds()));
+    }
+
+    /// The object-scope arms keep their own narrowing and never turn into a
+    /// site-wide read.
+    #[test]
+    fn object_scope_keeps_the_host_id_and_the_kind_set() {
+        let scope_id = Uuid::from_u128(11);
+        let filters = scope_host_filters(
+            "device",
+            Some(scope_id),
+            10,
+            &MonitoringSdLabelGroups::default(),
+        );
+
+        assert_eq!(filters.host_id, Some(scope_id));
+        assert_eq!(filters.kinds, Some(DiscoveryHostFilters::all_kinds()));
+    }
+
+    /// An address scope names the address kind and pins the address's own id,
+    /// so the preview can never widen to another row.
+    #[test]
+    fn ip_address_scope_pins_the_address_kind() {
+        let scope_id = Uuid::from_u128(13);
+        let filters = scope_host_filters(
+            "ip_address",
+            Some(scope_id),
+            10,
+            &MonitoringSdLabelGroups::default(),
+        );
+
+        assert_eq!(filters.host_id, Some(scope_id));
+        assert_eq!(filters.kinds, Some(vec!["ip_address".to_string()]));
+    }
+
+    #[test]
+    fn explicit_target_is_rejected_on_multi_host_scopes_and_allowed_on_single_host_scopes() {
+        for scope in ["global", "role", "site", "tenant"] {
+            let err =
+                super::validate_explicit_assignment_target_scope(scope, Some("10.20.0.10:15020"))
+                    .expect_err("multi-host explicit target must be rejected");
+            assert!(
+                err.to_string().contains("static target group"),
+                "expected static target group guidance for {scope}, got: {err}"
+            );
+            assert!(super::validate_explicit_assignment_target_scope(scope, None).is_ok());
+        }
+        for scope in [
+            "connection_target",
+            "device",
+            "virtual_machine",
+            "ip_address",
+            "service",
+        ] {
+            assert!(
+                super::validate_explicit_assignment_target_scope(scope, Some("10.20.0.10:9100"))
+                    .is_ok(),
+                "single-host scope {scope} should remain allowed"
+            );
+        }
+    }
 }

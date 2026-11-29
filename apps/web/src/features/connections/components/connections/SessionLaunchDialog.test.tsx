@@ -17,7 +17,7 @@ function deferred<T>() {
   const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
   return { promise, resolve, reject };
 }
-const response = (id: string) => ({ session: { id, hostId: id, protocol: "ssh" }, proxy: { websocketUrl: `/ssh/${id}`, token: "fixture" } }) as OpenSessionResponse;
+const response = (id: string) => ({ session: { id, hostId: id, protocol: "ssh" }, proxy: { websocketUrl: `/ssh/${id}`, connectionId: id } }) as unknown as OpenSessionResponse;
 function Harness() {
   const controller = useSessionLaunch<string>({ accept: mocks.accept });
   return <>

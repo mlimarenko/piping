@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   inventoryEntityParams,
+  inventoryResourceDetailHref,
   inventoryResourceEditPath,
   inventoryResourceHref,
   inventoryResourceNewPath,
@@ -26,6 +27,30 @@ describe("resourceLinks", () => {
       "/inventory/resources/Cables/cable-1/edit",
     );
     expect(isInventoryEntityKey("Cables")).toBe(true);
+  });
+
+  it("accepts the ten read-only kinds for detail but never for edit or rail selection", () => {
+    const entities = [
+      "Console Ports",
+      "Console Server Ports",
+      "Device Bays",
+      "Front Ports",
+      "Power Outlets",
+      "Power Ports",
+      "Rear Ports",
+      "Application Roles",
+      "IPAM Roles",
+      "VLAN Groups",
+    ] as const;
+    for (const entity of entities) {
+      expect(isInventoryEntityKey(entity)).toBe(true);
+      expect(inventoryResourceDetailHref(entity, "record-1")).toBe(
+        `/inventory/resources/${encodeURIComponent(entity)}/record-1`,
+      );
+      expect(inventoryResourceHref(entity, "record-1")).toBeNull();
+      expect(isRailEntity(entity)).toBe(false);
+      expect(parseInventoryRailEntity(new URLSearchParams({ entity }))).toBeUndefined();
+    }
   });
 
   it("returns null when the resource id is missing", () => {

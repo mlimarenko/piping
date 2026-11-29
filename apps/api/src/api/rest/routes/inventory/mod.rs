@@ -11,7 +11,10 @@ pub mod circuits;
 pub mod dcim;
 pub mod extras;
 pub mod ipam;
+pub mod list_fields;
+pub(crate) mod mutation_access;
 pub mod native;
+pub mod search;
 pub mod tenancy;
 pub mod virtualization;
 pub mod vpn;
@@ -185,6 +188,9 @@ pub use dcim::site_groups::{
     bulk_create_site_groups, create_site_group, delete_site_group, get_site_group,
     list_site_groups, update_site_group,
 };
+pub use dcim::site_types::{
+    create_site_type, delete_site_type, get_site_type, list_site_types, update_site_type,
+};
 pub use dcim::sites::{
     bulk_create_sites, create_site, delete_site, get_site, list_sites, update_site,
 };
@@ -247,7 +253,17 @@ pub use ipam::vlans::{
     bulk_create_vlans, create_vlan, delete_vlan, get_vlan, list_vlans, update_vlan,
 };
 pub use ipam::vrfs::{bulk_create_vrfs, create_vrf, delete_vrf, get_vrf, list_vrfs, update_vrf};
+pub use native::bookmarks::{
+    delete_inventory_bookmark, list_inventory_bookmarks, upsert_inventory_bookmark,
+};
 pub use native::collected_facts::ingest_collected_facts;
+pub use native::bgp_sessions::{
+    create_bgp_session, delete_bgp_session, get_bgp_session, list_bgp_sessions, update_bgp_session,
+};
+pub use native::custom_links::{
+    create_custom_link, delete_custom_link, list_custom_links, preview_custom_link,
+    update_custom_link,
+};
 pub use native::import_export::{export_full_backup, import_full_backup};
 pub use native::ipam::{
     bulk_create_interfaces, create_interface, create_ip_address, delete_interface,
@@ -259,6 +275,10 @@ pub use native::layouts::{
     upsert_system_layout, upsert_user_layout,
 };
 pub use native::resources_bulk::execute_resource_bulk_operation;
+pub use native::saved_filters::{
+    create_saved_filter, delete_saved_filter, get_saved_filter, list_saved_filters,
+    update_saved_filter, validate_saved_filter,
+};
 pub use native::templates::{
     create_inventory_template, create_inventory_template_run, delete_inventory_template,
     get_inventory_template, get_inventory_template_run, list_inventory_template_run_steps,
@@ -358,16 +378,14 @@ pub use vpn::tunnels::{
 
 use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
-use crate::api::sync_helpers::resolve_inventory_outbound_destination;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::application::RenderedConfigContext;
-use crate::contexts::inventory::domain::{Device, Site, VirtualMachine};
-use crate::contexts::inventory::infrastructure::caching::HostConfigCache;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::contexts::sync::domain::{OutboundEvent, OutboundEventStatus};
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::RenderedConfigContext;
+use piping_inventory_domain::inventory::domain::{Device, Site, VirtualMachine};
+use piping_inventory_domain::inventory::infrastructure::caching::HostConfigCache;
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value.and_then(|value| {
@@ -378,16 +396,6 @@ fn normalize_optional_string(value: Option<String>) -> Option<String> {
             Some(trimmed.to_string())
         }
     })
-}
-
-fn slugify_site_name(name: &str) -> String {
-    name.to_ascii_lowercase().replace(' ', "-")
-}
-
-fn resolve_site_slug(site: &Site) -> String {
-    site.slug
-        .clone()
-        .unwrap_or_else(|| slugify_site_name(&site.name))
 }
 
 fn push_primary_ip_ids(
@@ -419,6 +427,7 @@ fn map_device_response(
     custom_fields: Option<serde_json::Value>,
 ) -> DeviceResponse {
     DeviceResponse {
+        collected_host_fields: None,
         cooling_method: device.cooling_method,
         cooling_intake_count: device.cooling_intake_count,
         cooling_outflow_count: device.cooling_outflow_count,
@@ -452,6 +461,7 @@ fn map_virtual_machine_response(
     custom_fields: Option<serde_json::Value>,
 ) -> VirtualMachineResponse {
     VirtualMachineResponse {
+        collected_host_fields: None,
         id: vm.id,
         name: vm.name,
         site_id: vm.site_id,
@@ -613,9 +623,9 @@ async fn build_custom_field_list_filter(
     state: &AppState,
     content_type_token: &str,
     raw: &std::collections::BTreeMap<String, String>,
-) -> Result<crate::contexts::shared::list_query::CustomFieldListFilter, AppError> {
+) -> Result<piping_inventory_domain::shared::list_query::CustomFieldListFilter, AppError> {
     if raw.is_empty() {
-        return Ok(crate::contexts::shared::list_query::CustomFieldListFilter::default());
+        return Ok(piping_inventory_domain::shared::list_query::CustomFieldListFilter::default());
     }
     let (app_label, model) = content_type_token.split_once('.').ok_or_else(|| {
         AppError::Validation(format!(
@@ -635,7 +645,8 @@ async fn build_custom_field_list_filter(
         .custom_field_definitions
         .list_for_content_type(content_type_id)
         .await?;
-    crate::contexts::shared::list_query::parse_custom_field_filters(raw, &definitions)
+    piping_inventory_domain::shared::list_query::parse_custom_field_filters(raw, &definitions)
+        .map(|filters| filters.for_subject(content_type_token))
 }
 
 /// Validate an incoming `custom_fields` write against the definitions scoped to
@@ -654,13 +665,113 @@ async fn validate_and_split_custom_fields(
     content_type_token: &str,
     incoming: Option<serde_json::Value>,
     require_complete: bool,
-) -> Result<Option<crate::contexts::custom_fields::WriteOutcome>, AppError> {
+) -> Result<Option<piping_inventory_domain::custom_fields::WriteOutcome>, AppError> {
     let incoming = match incoming {
         Some(value) => value,
         None if require_complete => serde_json::Value::Object(serde_json::Map::new()),
         None => return Ok(None),
     };
-    let map = match incoming {
+    validate_subject_custom_fields(
+        state,
+        content_type_token,
+        Some(incoming),
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            require_complete,
+            ..Default::default()
+        },
+    )
+    .await
+    .map(Some)
+}
+
+async fn custom_field_instance_context(
+    state: &AppState,
+    site_id: Option<Uuid>,
+    device_role_id: Option<Uuid>,
+    device_type_id: Option<Uuid>,
+) -> Result<piping_inventory_domain::custom_fields::domain::ApplicabilityContext, AppError> {
+    let site_type_id = if let Some(site_id) = site_id {
+        state
+            .services
+            .inventory_admin
+            .get_site(site_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Site not found".to_owned()))?
+            .site_type_id
+    } else {
+        None
+    };
+    Ok(
+        piping_inventory_domain::custom_fields::domain::ApplicabilityContext {
+            site_type_id,
+            device_role_id,
+            device_type_id,
+        },
+    )
+}
+
+/// The one stored-document custom-field merge capability of a native writer.
+///
+/// The writer calls it inside its own transaction, after the locked preimage and
+/// the `Update` decision, so the merge sees the locked document and an
+/// unauthorized caller can never reach an error that reflects stored state. The
+/// content type is the caller's own class; the merge itself stays the
+/// custom-field owner's.
+pub(super) struct StoredCustomFieldMerge<'a> {
+    pub state: &'a crate::app::AppState,
+    pub content_type: &'static str,
+}
+
+impl piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::L2VpnCustomFieldMerge
+    for StoredCustomFieldMerge<'_>
+{
+    fn merge<'a>(
+        &'a self,
+        id: uuid::Uuid,
+        stored: &'a serde_json::Value,
+        incoming: serde_json::Value,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::MergedL2VpnCustomFields,
+            piping_inventory_domain::errors::AppError,
+        >,
+    > {
+        Box::pin(async move {
+            let outcome = validate_subject_custom_fields(
+                self.state,
+                self.content_type,
+                Some(incoming),
+                piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+                    existing_values: stored.clone(),
+                    entity_id: Some(id),
+                    require_complete: false,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let secret_intents = self
+                .state
+                .services
+                .custom_field_values
+                .prepare_secret_intents(id, outcome.secret_intents)?;
+            Ok(
+                piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::MergedL2VpnCustomFields {
+                    custom_fields: outcome.custom_field_data,
+                    secret_intents,
+                },
+            )
+        })
+    }
+}
+
+async fn validate_subject_custom_fields(
+    state: &AppState,
+    content_type_token: &str,
+    incoming: Option<serde_json::Value>,
+    context: piping_inventory_domain::custom_fields::application::CustomFieldWriteContext,
+) -> Result<piping_inventory_domain::custom_fields::WriteOutcome, AppError> {
+    let map = match incoming.unwrap_or(serde_json::Value::Null) {
         serde_json::Value::Object(map) => map,
         serde_json::Value::Null => serde_json::Map::new(),
         _ => {
@@ -669,20 +780,12 @@ async fn validate_and_split_custom_fields(
             ));
         }
     };
-    // Create enforces required-field completeness; update is a partial merge.
-    if require_complete {
-        state
-            .services
-            .custom_field_values
-            .check_required_present(content_type_token, &map)
-            .await?;
-    }
     let outcome = state
         .services
         .custom_field_values
-        .write_for_entity_token(content_type_token, &map)
+        .write_for_entity_token(content_type_token, &map, context)
         .await?;
-    Ok(Some(outcome))
+    Ok(outcome)
 }
 
 /// Apply the secret intents produced by [`validate_and_split_custom_fields`]
@@ -694,7 +797,7 @@ async fn validate_and_split_custom_fields(
 async fn apply_custom_field_secret_intents(
     state: &AppState,
     entity_id: Uuid,
-    intents: Vec<crate::contexts::custom_fields::SecretWriteIntent>,
+    intents: Vec<piping_inventory_domain::custom_fields::SecretWriteIntent>,
 ) -> Result<(), AppError> {
     state
         .services
@@ -799,44 +902,4 @@ pub(super) async fn bump_host_config_cache_generation(state: &AppState) {
                 .with_message("Failed to bump host config cache generation"),
         );
     }
-}
-
-async fn enqueue_site_outbound_event(
-    state: &AppState,
-    request_id: &RequestId,
-    operation: &str,
-    site: &Site,
-    destination: Option<Uuid>,
-) -> Result<(), AppError> {
-    let Some(provider_id) = destination else {
-        return Ok(());
-    };
-
-    let slug = resolve_site_slug(site);
-    let mut payload = json!({
-        "local_id": site.id.to_string(),
-        "name": site.name,
-        "slug": slug,
-    });
-    if let Some(status) = site.status.as_deref() {
-        payload["status"] = json!(status);
-    }
-
-    let event = OutboundEvent {
-        id: Uuid::now_v7(),
-        source_id: provider_id,
-        resource_type: crate::contexts::sync::domain::InventoryEntity::Site
-            .source_key()
-            .to_string(),
-        operation: operation.to_string(),
-        payload,
-        status: OutboundEventStatus::Pending,
-        attempts: 0,
-        next_attempt_at: None,
-        processed_at: None,
-        correlation_id: Some(format!("local:{}", request_id.0)),
-        last_error: None,
-        created_at: Utc::now(),
-    };
-    state.services.outbound_service.enqueue(&event).await
 }

@@ -4,7 +4,7 @@ import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Switch } from "@/shared/ui-primitives/switch";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
-import FormField from "@/shared/ui-shared/FormField";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import ScopeFields from "./ScopeFields";
 import { type MonitoringScopeType } from "./scope";
@@ -59,6 +59,7 @@ const SimpleAssignmentDialog = ({
   const { t } = useTranslation();
   const targetFieldId = useId();
   const weightFieldId = useId();
+  const enabledFieldId = useId();
   const [draft, setDraft] = useState<AssignmentDraft>(initial);
 
   // `initial` is rebuilt every render by the parent, so we key the render-phase
@@ -105,6 +106,7 @@ const SimpleAssignmentDialog = ({
           <EntitySelect
             id={targetFieldId}
             value={draft.targetId}
+            selectedLabel={targetOptions.find((option) => option.id === draft.targetId)?.name ?? null}
             onValueChange={(v) => set("targetId", v)}
             disabled={isEditing || pending}
             placeholder={t("observability.assign.pickTarget", { defaultValue: "Choose…" })}
@@ -132,12 +134,17 @@ const SimpleAssignmentDialog = ({
               onChange={(e) => set("weight", e.target.value)}
             />
           </FormField>
-          <label className="flex items-center justify-between gap-4 py-2">
-            <span className="text-sm font-medium">
-              {t("observability.assign.enabled", { defaultValue: "Enabled" })}
-            </span>
-            <Switch checked={draft.enabled} onCheckedChange={(v) => set("enabled", v)} />
-          </label>
+          <FormField htmlFor={enabledFieldId} label={t("observability.assign.enabled", { defaultValue: "Enabled" })}>
+            <div className="flex h-9 items-center">
+              <FormFieldControl>
+                <Switch
+                  id={enabledFieldId}
+                  checked={draft.enabled}
+                  onCheckedChange={(v) => set("enabled", v)}
+                />
+              </FormFieldControl>
+            </div>
+          </FormField>
         </div>
       </fieldset>
     </EntityEditorHost>

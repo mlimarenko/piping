@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::contexts::sync::domain::Operator;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::SyncOperatorResponse;
 

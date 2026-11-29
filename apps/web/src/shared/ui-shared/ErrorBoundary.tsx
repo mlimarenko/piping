@@ -1,7 +1,8 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Component, type ReactNode } from "react";
 import { AlertTriangle } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
-import { captureException } from "@/shared/lib/observability";
+import { captureClientError } from "@/shared/lib/telemetry";
+import type { ClientErrorAttribution, ClientBoundary } from "@/shared/lib/telemetry/events";
 
 interface ErrorBoundaryFallbackProps {
   error: Error;
@@ -10,8 +11,19 @@ interface ErrorBoundaryFallbackProps {
 }
 
 interface Props {
-  /** Optional label attached to Sentry events, e.g. a feature or app area name. */
+  /** Optional label for a custom fallback; never reported as telemetry. */
   scope?: string;
+  /**
+   * Shell boundary this instance stands for. A closed report value, separate
+   * from the free-form `scope` label a fallback may render.
+   */
+  boundary?: ClientBoundary;
+  /**
+   * Route that owns the failing surface when it is not the current document.
+   * A retained workspace stays `connections` while another route is visible.
+   * Collapsed through the telemetry route allow-list.
+   */
+  ownerRoute?: string;
   /** Custom fallback. A render callback receives the retry handler. */
   fallback?: ReactNode | ((props: ErrorBoundaryFallbackProps) => ReactNode);
   /**
@@ -36,11 +48,20 @@ export class ErrorBoundary extends Component<Props, State> {
     return { error };
   }
 
-  override componentDidCatch(error: Error, info: ErrorInfo): void {
-    captureException(error, {
-      tags: this.props.scope ? { errorBoundary: this.props.scope } : {},
-      extras: { componentStack: info.componentStack },
-    });
+  /** Only values the report contract names, and none when this instance is untagged. */
+  private readonly attribution = (): ClientErrorAttribution | undefined => {
+    const { boundary, ownerRoute } = this.props;
+    if (boundary === undefined && ownerRoute === undefined) return undefined;
+    return {
+      ...(boundary === undefined ? {} : { boundary }),
+      ...(ownerRoute === undefined ? {} : { route: ownerRoute }),
+    };
+  };
+
+  override componentDidCatch(error: Error): void {
+    // Classification, boundary and owning route only: the thrown message, the
+    // fallback label and the component stack are not part of the report contract.
+    captureClientError("react", error, this.attribution());
   }
 
   /** Navigating away is a recovery: drop the caught error when the key changes. */

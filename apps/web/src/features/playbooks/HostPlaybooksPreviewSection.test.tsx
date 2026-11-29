@@ -50,7 +50,7 @@ describe("HostPlaybooksPreviewSection", () => {
             executable: true,
             enabled: true,
           },
-          job_template: { id: "job-1", name: "Linux service restart", inventory: { kind: "managed", target_set_id: "set-1" } },
+          job_template: { id: "job-1", enabled: true, name: "Linux service restart", inventory: { kind: "managed", target_set_id: "set-1" } },
         },
       ],
     });
@@ -108,7 +108,7 @@ describe("HostPlaybooksPreviewSection", () => {
             executable: false,
             enabled: true,
           },
-          job_template: { id: "job-1", name: "Draft maintenance", inventory: { kind: "managed", target_set_id: "set-1" } },
+          job_template: { id: "job-1", enabled: true, name: "Draft maintenance", inventory: { kind: "managed", target_set_id: "set-1" } },
         },
       ],
     });
@@ -128,6 +128,20 @@ describe("HostPlaybooksPreviewSection", () => {
 
     fireEvent.click(button);
 
+    expect(onLaunch).not.toHaveBeenCalled();
+  });
+  it("does not offer a quick launch for a disabled saved job", async () => {
+    playbookApiMock.getTargetPlaybookAssignments.mockResolvedValue({ items: [{
+      assignment: { id: "assignment", name: "Collect inventory", enabled: true, executable: true },
+      job_template: { id: "job", enabled: false, name: "Inventory", inventory: { kind: "managed", target_set_id: "targets" } },
+    }] });
+    const onLaunch = vi.fn();
+    renderWithClient(<HostPlaybooksPreviewSection host={{ id: "host" }} onLaunch={onLaunch} />);
+    const button = await screen.findByRole("button", { name: "Collect inventory" });
+    expect(button).toBeDisabled();
+    expect(button).not.toHaveAttribute("title");
+    expect(screen.getByText(/job is disabled/i)).toBeVisible();
+    fireEvent.click(button);
     expect(onLaunch).not.toHaveBeenCalled();
   });
 });

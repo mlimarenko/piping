@@ -9,18 +9,21 @@ use serde::{Deserialize, Serialize};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_keycloak_settings_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::domain::{
     Action, OIDC_CLIENT_SECRET_CONSUMER_TYPE, OIDC_CLIENT_SECRET_FIELD_KEY,
     OIDC_CLIENT_SECRET_OWNER_SCOPE_TYPE, OidcClientSecretState, OidcProvisioningMode, OidcSettings,
     ResourceType, oidc_client_secret_consumer_id, oidc_client_secret_owner_scope_id,
 };
-use crate::contexts::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent};
-use crate::contexts::secrets::infrastructure::SecretRepository;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::{
+    ApplySecretFieldIntentInput, SecretFieldIntent,
+};
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct OidcSettingsInput {
@@ -51,6 +54,11 @@ pub struct OidcSettingsResponse {
     pub scopes: Vec<String>,
     pub group_claim: String,
     pub provisioning_mode: String,
+    /// Whether this request may invoke the separate live-probe endpoint
+    /// (`POST .../test-connection`, `Keycloak` × `test-connection`). Reading the
+    /// SSO configuration (`Keycloak` × `settings`) does not imply the probe, so
+    /// the UI must not derive this affordance from the page read.
+    pub can_test_connection: bool,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -76,10 +84,15 @@ pub async fn get_oidc_settings(
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
     if let Err(error) =
-        ensure_access(&state, &request_context, Action::Read, Some("settings")).await
+        ensure_keycloak_settings_access(&state, &request_context, Action::Read).await
     {
         return handle_app_error(error);
     }
+
+    let can_test_connection = match test_connection_allowed(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let service = state.services.oidc_settings.clone();
     let secret_state = match service.get_client_secret_state(&state.settings.auth).await {
@@ -88,7 +101,9 @@ pub async fn get_oidc_settings(
     };
 
     let payload = match service.get_settings().await {
-        Ok(Some(settings)) => OidcSettingsResponse::from_settings(&settings, secret_state),
+        Ok(Some(settings)) => {
+            OidcSettingsResponse::from_settings(&settings, secret_state, can_test_connection)
+        }
         Ok(None) => OidcSettingsResponse {
             enabled: state.settings.auth.oidc_enabled,
             issuer_url: state.settings.auth.oidc_issuer_url.clone(),
@@ -98,6 +113,7 @@ pub async fn get_oidc_settings(
             scopes: state.settings.auth.oidc_scopes.clone(),
             group_claim: state.settings.auth.oidc_group_claim.clone(),
             provisioning_mode: OidcProvisioningMode::Manual.as_str().to_string(),
+            can_test_connection,
         },
         Err(error) => return handle_app_error(error),
     };
@@ -126,10 +142,15 @@ pub async fn update_oidc_settings(
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     if let Err(error) =
-        ensure_access(&state, &request_context, Action::Update, Some("settings")).await
+        ensure_keycloak_settings_access(&state, &request_context, Action::Update).await
     {
         return handle_app_error(error);
     }
+
+    let can_test_connection = match test_connection_allowed(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let provisioning_mode = match OidcProvisioningMode::parse(&payload.provisioning_mode) {
         Ok(value) => value,
@@ -189,7 +210,12 @@ pub async fn update_oidc_settings(
         Err(error) => return handle_app_error(error),
     };
 
-    Json(OidcSettingsResponse::from_settings(&saved, secret_state)).into_response()
+    Json(OidcSettingsResponse::from_settings(
+        &saved,
+        secret_state,
+        can_test_connection,
+    ))
+    .into_response()
 }
 
 /// Test connectivity to the configured OIDC provider.
@@ -209,14 +235,7 @@ pub async fn test_oidc_connection(
     headers: HeaderMap,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        Some("test-connection"),
-    )
-    .await
-    {
+    if let Err(error) = ensure_test_connection_access(&state, &request_context).await {
         return handle_app_error(error);
     }
 
@@ -280,7 +299,11 @@ async fn apply_incoming_client_secret(
 }
 
 impl OidcSettingsResponse {
-    fn from_settings(settings: &OidcSettings, secret_state: OidcClientSecretState) -> Self {
+    fn from_settings(
+        settings: &OidcSettings,
+        secret_state: OidcClientSecretState,
+        can_test_connection: bool,
+    ) -> Self {
         Self {
             enabled: settings.enabled,
             issuer_url: settings.issuer_url.clone(),
@@ -290,6 +313,7 @@ impl OidcSettingsResponse {
             scopes: settings.scopes.clone(),
             group_claim: settings.group_claim.clone(),
             provisioning_mode: settings.provisioning_mode.as_str().to_string(),
+            can_test_connection,
         }
     }
 }
@@ -343,18 +367,32 @@ async fn apply_oidc_client_secret_intent(
     Ok(())
 }
 
-async fn ensure_access(
+/// The exact live-probe guard: `Read × KEYCLOAK` on the `test-connection`
+/// identity. The POST handler and the GET/PUT `can_test_connection` affordance
+/// call this one function so they cannot drift.
+async fn ensure_test_connection_access(
     state: &AppState,
     request_context: &RequestContext,
-    action: Action,
-    resource_id: Option<&str>,
 ) -> Result<(), AppError> {
     crate::api::permission_helpers::ensure_access_with_resource(
         state,
         request_context,
-        action,
+        Action::Read,
         ResourceType::Keycloak,
-        resource_id,
+        Some("test-connection"),
     )
     .await
+}
+
+/// Map the probe guard to presentation metadata. Only a policy/token denial
+/// hides the affordance; a resolution or query failure stays an error.
+async fn test_connection_allowed(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<bool, AppError> {
+    match ensure_test_connection_access(state, request_context).await {
+        Ok(()) => Ok(true),
+        Err(AppError::Forbidden(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
 }

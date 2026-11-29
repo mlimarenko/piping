@@ -17,10 +17,10 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue};
 use futures_util::StreamExt;
-use piping_backend::config::ProxyConfig;
 use piping_backend::integrations::proxy::StaticProxySharedSecretProvider;
 use piping_backend::integrations::proxy::create_proxy_ws_token;
 use piping_backend::proxy::{ProxyState, build_proxy_router, handle_create_connection};
+use piping_inventory_domain::config::ProxyConfig;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -79,14 +79,14 @@ fn parse_instruction(buf: &str) -> Option<Vec<String>> {
 
 #[tokio::test]
 #[ignore]
-async fn e2e_rdp_through_proxy_and_guacd_emits_ready()
+async fn requires_external_runtime_e2e_rdp_through_proxy_and_guacd_emits_ready()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let required = [
         "PIPING_E2E_RDP_HOST",
         "PIPING_E2E_RDP_USER",
         "PIPING_E2E_RDP_PASSWORD",
     ];
-    // Loud, not skipped: the coverage lane excludes `e2e_rdp` by name, so the
+    // Loud, not skipped: CI excludes `requires_external_runtime_` by name, so the
     // only way this runs is that someone asked for it. Asking for a live RDP
     // test without a reachable host is an error. It used to `return Ok(())`
     // and be counted as a PASS in CI on every pipeline.

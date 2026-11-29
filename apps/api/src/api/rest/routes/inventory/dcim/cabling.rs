@@ -1,4 +1,17 @@
 //! Cabling workstation REST routes.
+//!
+//! The read model is served under one typed coarse row predicate per endpoint
+//! kind: a request with no Inventory read grant is refused, and a granted request
+//! sees only the endpoints its kind's predicate admits — a hidden endpoint never
+//! enters the union and a hidden peer is never rendered.
+//!
+//! The names an endpoint row hydrates are a second decision. Device, PowerPanel,
+//! Circuit, Site, Rack, Location and Cable are each compiled through the canonical
+//! association helper, so a reference the caller may not read keeps its structural
+//! id and contributes no name, status or colour. Search and ordering read only
+//! those projections, so they cannot disclose a hidden reference either.
+
+use std::collections::HashMap;
 
 use axum::{
     Extension, Json,
@@ -9,19 +22,30 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::ensure_inventory_collection_access;
 use crate::api::rest::envelope_extractors::Query;
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::Facet;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::cabling_repository::{
+    CABLING_CABLE_CONTENT_TYPE, CABLING_CIRCUIT_CONTENT_TYPE, CABLING_DEVICE_CONTENT_TYPE,
+    CABLING_LOCATION_CONTENT_TYPE, CABLING_POWER_PANEL_CONTENT_TYPE, CABLING_RACK_CONTENT_TYPE,
+    CABLING_SITE_CONTENT_TYPE, CablingReadScope,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     CableEndpointKind, CablingEndpointFilter, CablingEndpointItem, CablingLinkState,
     CablingRepository, CablingTrace, CablingTraceState,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::super::InventoryListEnvelope;
 
@@ -55,6 +79,112 @@ pub struct CablingTraceQuery {
     pub max_hops: Option<u16>,
 }
 
+/// The caller's whole cabling read scope, compiled once for the request.
+///
+/// Every endpoint kind keeps its own typed coarse row predicate: a kind with no
+/// `Read × Inventory` grant at all is a refusal (`compile` reports `NoGrant` only
+/// when the request holds no grant or no Inventory read scope, while a grant that
+/// matches no row compiles to a filtered predicate and an empty page).
+///
+/// The seven referenced classes are then compiled through the canonical
+/// association helper, each on its own class. `dcim.device` additionally carries
+/// the shared connection-target ceiling, so a readable endpoint cannot render a
+/// Device name the caller's connection-target rights do not admit. A class the
+/// caller may not read compiles to `Never`: only its name, status and colour are
+/// withheld, and the endpoint stays readable.
+async fn cabling_read_scope(
+    state: &AppState,
+    context: &piping_inventory_domain::shared::request_context::RequestContext,
+) -> Result<CablingReadScope, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut endpoints = HashMap::with_capacity(CableEndpointKind::ALL.len());
+    for kind in CableEndpointKind::ALL {
+        let token = kind.content_type_token();
+        // Derive facets from the registry; never invent keys.
+        let facets: Vec<Facet> = content_type::inventory_type_attribute_keys(token)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|key| Facet::from_attribute_key(key))
+            .collect();
+        let visibility = match policy_context.compile(token, &facets)? {
+            InventoryReadVisibility::Filtered(predicate) => predicate,
+            InventoryReadVisibility::NoGrant => {
+                return Err(AppError::Forbidden("Access denied".to_string()));
+            }
+        };
+        endpoints.insert(*kind, visibility);
+    }
+    let mut host_visibility = HostVisibility::default();
+    // One shared host visibility: a Device label pays the connection-target
+    // resolution once for the whole request, however many kinds project it.
+    let device = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_DEVICE_CONTENT_TYPE,
+    )
+    .await?;
+    let power_panel = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_POWER_PANEL_CONTENT_TYPE,
+    )
+    .await?;
+    let circuit = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_CIRCUIT_CONTENT_TYPE,
+    )
+    .await?;
+    let site = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_SITE_CONTENT_TYPE,
+    )
+    .await?;
+    let rack = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_RACK_CONTENT_TYPE,
+    )
+    .await?;
+    let location = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_LOCATION_CONTENT_TYPE,
+    )
+    .await?;
+    let cable = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        CABLING_CABLE_CONTENT_TYPE,
+    )
+    .await?;
+    Ok(CablingReadScope {
+        endpoints,
+        device,
+        power_panel,
+        circuit,
+        site,
+        rack,
+        location,
+        cable,
+    })
+}
+
 /// Search physical cabling endpoints.
 #[utoipa::path(
     get,
@@ -75,11 +205,10 @@ pub async fn list_cabling_endpoints(
     Query(query): Query<CablingEndpointsQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let scope = match cabling_read_scope(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let filter = match parse_endpoint_filter(&query) {
         Ok(filter) => filter,
@@ -90,7 +219,7 @@ pub async fn list_cabling_endpoints(
     match state
         .repositories
         .cabling
-        .search_endpoints(filter, Some(limit))
+        .search_endpoints(filter, Some(limit), &scope)
         .await
     {
         Ok(items) => {
@@ -131,11 +260,10 @@ pub async fn trace_cabling_endpoint(
     Query(query): Query<CablingTraceQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
+    let scope = match cabling_read_scope(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let kind = match CableEndpointKind::parse(&query.endpoint_kind) {
         Some(kind) => kind,
@@ -157,7 +285,7 @@ pub async fn trace_cabling_endpoint(
     match state
         .repositories
         .cabling
-        .trace_endpoint(kind, id, max_hops)
+        .trace_endpoint(kind, id, max_hops, &scope)
         .await
     {
         Ok(Some(trace)) => (StatusCode::OK, Json(trace)).into_response(),

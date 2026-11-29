@@ -123,6 +123,8 @@ function permissions(): PermissionsValue {
     can: () => true,
     canAny: () => true,
     hasRole: () => false,
+    userId: "test-device-user",
+    scopeKey: "test:device-user:viewer",
   };
 }
 

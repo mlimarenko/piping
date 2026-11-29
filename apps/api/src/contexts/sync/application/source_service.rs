@@ -5,11 +5,6 @@ use chrono::Utc;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::config::NetboxConfig;
-use crate::contexts::secrets::domain::ResolvedCredential;
-use crate::contexts::secrets::infrastructure::SecretRepository;
-use crate::contexts::shared::list_query::SortSpec;
-use crate::contexts::shared::ssrf::check_ssrf_and_pin;
 use crate::contexts::sync::domain::{
     InventoryEntity, MappingConfigurationStatus, MappingDirection, MappingTarget, Provider,
     ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET,
@@ -21,10 +16,15 @@ use crate::contexts::sync::infrastructure::{
     MappingConfigurationRepository, OutboundEventRepository, ProviderListFilter,
     ProviderRepository, SourceRuntimeRepository,
 };
-use crate::errors::AppError;
 use crate::integrations::netbox::{
     NetboxClient, NetboxObjectType, NetboxRepository, NetboxResourceRegistry, NetboxSchemaProvider,
 };
+use piping_inventory_domain::config::NetboxConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::domain::ResolvedCredential;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::shared::ssrf::check_ssrf_and_pin;
 
 /// Runtime wiring for [`SourceService`]: callback base URL and outbox batch size.
 pub struct SourceRuntimeConfig {
@@ -135,24 +135,18 @@ where
     }
 
     pub async fn delete_source(&self, source_id: Uuid) -> Result<(), AppError> {
-        if let Some(source) = self.providers.get_by_id(source_id).await?
-            && let Some(runtime) = self.runtime.get_by_source_id(source_id).await?
-            && let Some(webhook_id) = runtime.external_webhook_id
-            && source.allows_remote_writes()
-            && let Ok(config) = self.resolve_netbox_config_for_provider(&source).await
-            && let Ok(client) = NetboxClient::from_config(&config)
-        {
-            let _ = client.delete_webhook(webhook_id).await;
-            let event_rule_name = format!("piping-source-{}-events", source.id);
-            if let Ok(event_rules) = client.list_event_rules_by_name(&event_rule_name).await {
-                for event_rule in event_rules {
-                    if let Some(event_rule_id) = extract_webhook_id(&event_rule) {
-                        let _ = client.delete_event_rule(event_rule_id).await;
-                    }
-                }
-            }
+        let had_remote_webhook = self
+            .runtime
+            .get_by_source_id(source_id)
+            .await?
+            .is_some_and(|runtime| runtime.external_webhook_id.is_some());
+        self.providers.delete(source_id).await?;
+        if had_remote_webhook {
+            // A stored id does not bind the endpoint or protect the remote
+            // object from replacement between a read and an unconditional delete.
+            tracing::warn!(%source_id, "NetBox webhook and event rule require operator cleanup");
         }
-        self.providers.delete(source_id).await
+        Ok(())
     }
 
     pub async fn bootstrap_source(&self, source_id: Uuid) -> Result<SourceRuntime, AppError> {
@@ -269,6 +263,7 @@ where
                 let ssl_verify = cfg.ssl_verify.unwrap_or(true);
                 let client = reqwest::Client::builder()
                     .danger_accept_invalid_certs(!ssl_verify)
+                    .no_proxy()
                     // No redirect following — a 3xx is treated as "reachable" (status 200..400).
                     // Redirect-following without per-hop SSRF checks would bypass the guard above.
                     .redirect(reqwest::redirect::Policy::none())
@@ -320,9 +315,7 @@ where
 
     /// Resolve one provider credential through its owning secret engine.
     ///
-    /// The plaintext and the revision come from the same locked read of the
-    /// stored row; there is no second read that could pair the value with the
-    /// revision of a rotation that landed in between.
+    /// The plaintext and revision come from the same stored ciphertext.
     pub async fn resolve_provider_credential(
         &self,
         provider_id: Uuid,
@@ -559,7 +552,16 @@ where
         provider_id: Uuid,
         entity: InventoryEntity,
         external_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<SourceRecord>, AppError>> {
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<
+            Option<(
+                SourceRecord,
+                crate::integrations::netbox::registry::NetboxResourceDescriptor,
+            )>,
+            AppError,
+        >,
+    > {
         Box::pin(async move {
             let provider = self
                 .providers
@@ -573,16 +575,27 @@ where
             let schema_provider = NetboxSchemaProvider::new(config.clone());
             let schema = schema_provider.get_schema().await?;
             let registry = Arc::new(NetboxResourceRegistry::from_schema(schema)?);
+            let descriptor = registry
+                .get_descriptor(entity.source_key())
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::NotFound(format!(
+                        "NetBox resource {} is unavailable",
+                        entity.source_key()
+                    ))
+                })?;
             let client = NetboxClient::from_config(&config)?;
             let repository = NetboxRepository::new(client, registry);
             let value = repository
                 .get(entity.source_key(), external_id, None)
-                .await?;
+                .await?
+                .into_body();
             if value.is_null() {
                 return Ok(None);
             }
             let source_entity = SourceEntity::new(entity.source_key())?;
-            record_from_value(provider_id, &source_entity, value).map(Some)
+            record_from_value(provider.domain_id, &source_entity, value)
+                .map(|record| Some((record, descriptor)))
         })
     }
 }

@@ -10,8 +10,10 @@ use axum::{
 use piping_backend::api::rest::routes::inventory::{
     native::ipam::InterfaceUpdatePayload, virtualization::vm_interfaces::VmInterfaceUpdatePayload,
 };
-use piping_backend::contexts::inventory::domain::{InterfaceNetworking, InterfaceNetworkingPatch};
-use piping_backend::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::domain::{InterfaceNetworking, InterfaceNetworkingPatch};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     InterfaceRepository, UpdateInterface, UpdateVmInterface, VmInterfaceRepository,
 };
 use serde_json::{Value, json};
@@ -20,6 +22,24 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// The two direct repository callers at the end of the native case drive the
+/// canonical writer without a router, so this authorizer admits. The assertion
+/// there is the missing-reference rollback, not a policy decision; every router
+/// and token case in this file runs the real policies.
+struct PermitAuthorizer;
+
+impl InventoryMutationAuthorizer for PermitAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut PgConnection,
+        _action: piping_inventory_domain::access_control::domain::Action,
+        _id: Uuid,
+        _attributes: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 #[test]
 fn consumer_updates_preserve_omission_and_accept_explicit_clear() {
@@ -229,24 +249,49 @@ async fn native_consumers_assign_project_preserve_clear_and_enforce_reference_pa
         let (status, _) = writer.await??;
         assert_eq!(status, StatusCode::OK);
 
-        // A token may update consumers but cannot read any policy. Supplying a
-        // reference must fail; omitting it or clearing it needs no target read.
+        // A token may update consumers but cannot read any policy. Re-sending the
+        // stored policy is an unchanged reference and needs no target read, as do
+        // omission and an explicit clear. Only a DIFFERENT newly attached policy
+        // needs its own Read and is refused here.
+        let other_policy = request_json(
+            &app,
+            &admin,
+            "POST",
+            "/api/v1/inventory/vlan-translation-policies",
+            Some(json!({"name":format!("consumer-other-policy-{}", Uuid::now_v7())})),
+            StatusCode::CREATED,
+        )
+        .await?;
+        let other_policy = other_policy["id"].as_str().expect("other policy id");
         let token = request_json(&app, &admin, "POST", "/api/v1/user/settings/api-tokens", Some(json!({
             "name":format!("consumer-update-{}",Uuid::now_v7()),
             "scopes":[{"action":"update","resource_type":"inventory","resource_pattern":"inventory:*"}]
         })), StatusCode::CREATED).await?;
         let bearer = token["token_value"].as_str().expect("token value");
-        for (stage, payload, expected) in [
+        for (stage, payload, expected, reference) in [
             (
-                "supplied",
-                json!({"vlan_translation_policy_id":policy,"description":"denied"}),
-                StatusCode::FORBIDDEN,
+                "same-reference",
+                json!({"vlan_translation_policy_id":policy,"description":"same-reference"}),
+                StatusCode::OK,
+                "same",
             ),
-            ("omitted", json!({"description":"retained"}), StatusCode::OK),
+            (
+                "omitted",
+                json!({"description":"retained"}),
+                StatusCode::OK,
+                "preserve",
+            ),
+            (
+                "new-reference",
+                json!({"vlan_translation_policy_id":other_policy,"description":"denied"}),
+                StatusCode::FORBIDDEN,
+                "denied",
+            ),
             (
                 "clear",
                 json!({"vlan_translation_policy_id":null}),
                 StatusCode::OK,
+                "clear",
             ),
         ] {
             let response = app
@@ -263,13 +308,26 @@ async fn native_consumers_assign_project_preserve_clear_and_enforce_reference_pa
             assert_eq!(response.status(), expected, "{collection}: {stage}");
             let saved = request_json(&app, &admin, "GET", &path, None, StatusCode::OK).await?;
             assert_eq!(saved["mtu"], 1500);
-            if expected == StatusCode::FORBIDDEN {
-                assert_ne!(saved["description"], "denied");
-                assert_eq!(saved["vlan_translation_policy_id"], policy);
-            } else if payload.get("vlan_translation_policy_id").is_some() {
-                assert!(saved["vlan_translation_policy_id"].is_null());
-            } else {
-                assert_eq!(saved["vlan_translation_policy_id"], policy);
+            match reference {
+                "same" => {
+                    assert_eq!(
+                        saved["vlan_translation_policy_id"], policy,
+                        "{collection}: {stage} keeps the unchanged reference"
+                    );
+                    assert_eq!(saved["description"], "same-reference");
+                }
+                "preserve" => {
+                    assert_eq!(saved["vlan_translation_policy_id"], policy);
+                    assert_eq!(saved["description"], "retained");
+                }
+                "denied" => {
+                    assert_ne!(saved["description"], "denied");
+                    assert_eq!(
+                        saved["vlan_translation_policy_id"], policy,
+                        "{collection}: {stage} stores nothing"
+                    );
+                }
+                _ => assert!(saved["vlan_translation_policy_id"].is_null()),
             }
         }
         // A UUID identifying the VM is not a policy; no partial metadata write.
@@ -287,9 +345,11 @@ async fn native_consumers_assign_project_preserve_clear_and_enforce_reference_pa
         assert_eq!(saved["description"], "retained");
 
         // Bypassing HTTP validation still cannot persist a bad policy FK or
-        // unrelated metadata from the same transaction.
+        // unrelated metadata from the same transaction. The authorizer admits:
+        // the assertion is the reference decision and the rollback, not policy.
         let missing = Uuid::now_v7();
         let consumer_id = Uuid::parse_str(id)?;
+        let mut authorizer = PermitAuthorizer;
         let result = if collection.ends_with("/vm-interfaces") {
             vm_interfaces
                 .update(
@@ -302,6 +362,7 @@ async fn native_consumers_assign_project_preserve_clear_and_enforce_reference_pa
                         mtu: None,
                         mode: None,
                     },
+                    &mut authorizer,
                 )
                 .await
                 .map(|_| ())
@@ -323,6 +384,7 @@ async fn native_consumers_assign_project_preserve_clear_and_enforce_reference_pa
                         wireless_link_id: None,
                         wireless_lans: None,
                     },
+                    &mut authorizer,
                 )
                 .await
                 .map(|_| ())

@@ -3,8 +3,10 @@ import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import { TreeRowGuides } from "@/shared/ui-shared/TreeRowGuides";
-import { TREE_ROW_CONTENT_STYLE, treeRowPaths, treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
+import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
+import { TREE_ROW_ACTION_SLOT_CLASS, TREE_ROW_CONTENT_STYLE, treeRowPaths, treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/shared/ui-primitives/tooltip";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { cn } from "@/shared/lib/utils";
@@ -12,18 +14,20 @@ import { connectionTargetFallbackIcon, treeGroupIconFor } from "@/shared/entity-
 import { EntityIcon } from "@/shared/entity-icons";
 import type { ConnectionTarget } from "@/shared/api/types";
 import type { TreeNode } from "./TreeNodeInspector";
-import { type TreeConfig } from "./treeConfig";
+import { type TreeConfig } from "@/shared/settings/treeConfig";
 import { buildGroups, treeGroupOrder, type GroupNode } from "./treeGroups";
 import { TargetBindingWarning } from "./TargetBindingWarning";
 import { hostSubtitle, hostValue } from "./hostPresentation";
 import { useSetting } from "@/shared/settings";
 import { useAppliedUiScale } from "@/shared/hooks/useAppliedUiScale";
 import QuickAccessButtons from "./QuickAccessButtons";
-import { useQuickAccessIntent } from "./useQuickAccessIntent";
+import type { AdHocCredentialsContext } from "./AdHocCredentialsDialog";
+import { ConnectionSearchHitDetails } from "./ConnectionSearchHitDetails";
+import { HostListStatus } from "./HostStatus";
+import { useQuickAccessIntent, type QuickAccessIntent } from "./useQuickAccessIntent";
 import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
-import { HostAvailabilityIndicator } from "@/features/observability/HostAvailabilityIndicator";
-import { HostObservabilityCluster } from "@/features/observability/HostObservabilityHoverCard";
-import type { HostLabelEntry } from "@/features/observability/api";
+import { HostMonitoringCluster } from "@/features/observability/HostMonitoringCluster";
+import type { HostLabelEntry, HostMetricSelection } from "@/features/observability/api";
 import type { OpenableProtocol } from "./launchPresentation";
 import { useHostReveal } from "../../hooks/useHostReveal";
 import {
@@ -39,6 +43,8 @@ import {
 const TREE_ROWS_VIRTUALIZE_THRESHOLD = 160;
 const TREE_ROW_BASE_HEIGHT = 40;
 const TREE_ROWS_OVERSCAN = 8;
+/** Search rows are always open: the request owns the expansion, not the saved preference. */
+const SEARCH_TREE_EXPANDED = new Set<string>();
 
 function HostRow({
   host,
@@ -48,16 +54,20 @@ function HostRow({
   selectedNode,
   onSelect,
   onConnect,
+  onOpenAdHoc,
   onPlaybookQuickAction,
   config,
   bulkSelectionMode,
   bulkSelected,
   onToggleBulkSelected,
   hostLabels,
+  hostSelections,
   activeRails,
   activeBranch,
-  intentStartedAt,
-  onIntent,
+  intent,
+  intentExplicit,
+  rowIntentHandlers,
+  query,
 }: {
   host: ConnectionTarget;
   depth: number;
@@ -66,17 +76,22 @@ function HostRow({
   selectedNode?: TreeNode | null;
   onSelect: (host: ConnectionTarget) => void;
   onConnect: (host: ConnectionTarget, protocol: OpenableProtocol, entryId?: string, username?: string) => void;
+  onOpenAdHoc?: (context: AdHocCredentialsContext) => void;
   onPlaybookQuickAction?: (host: ConnectionTarget, item: PlaybookTargetAssignment) => void;
   config: TreeConfig;
   bulkSelectionMode: boolean;
   bulkSelected: boolean;
   onToggleBulkSelected?: (hostId: string) => void;
   hostLabels?: Map<string, HostLabelEntry>;
+  hostSelections?: Map<string, HostMetricSelection>;
   activeRails: { level: number; top: boolean; bottom: boolean }[];
   activeBranch: boolean;
-  /** Timestamp of row hover/focus intent, already scoped to this host. */
-  intentStartedAt: number | null;
-  onIntent: () => void;
+  /** Active hover/focus intent, already scoped to this host. */
+  intent: QuickAccessIntent | null;
+  /** True when that intent came from keyboard focus. */
+  intentExplicit: boolean;
+  rowIntentHandlers: React.DOMAttributes<HTMLElement>;
+  query: string;
 }) {
   const { t } = useTranslation();
 
@@ -86,8 +101,7 @@ function HostRow({
           role="button"
           tabIndex={0}
           onClick={() => onSelect(host)}
-          onPointerEnter={onIntent}
-          onFocusCapture={onIntent}
+          {...rowIntentHandlers}
           onKeyDown={(event) => {
             if (event.target instanceof Element && event.target.closest("button, input, [role=checkbox], a")) return;
             if (event.key !== "Enter" && event.key !== " ") return;
@@ -95,7 +109,7 @@ function HostRow({
             onSelect(host);
           }}
           className={cn(
-            "connection-tree-row group relative flex items-center w-full min-h-10 py-1 pr-2 text-sm rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "connection-tree-row group relative flex items-start w-full min-h-10 py-1 pr-2 text-sm rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
             (selectedNode ? selectedNode.type === "host" && selectedNode.id === host.id : selectedHost?.id === host.id)
               ? "bg-primary/8 text-primary shadow-sm"
               : "text-foreground hover:bg-accent",
@@ -104,31 +118,42 @@ function HostRow({
         >
           <TreeRowGuides path={path} expanded={false} activeRails={activeRails} activeBranch={activeBranch} />
           <span aria-hidden="true" className="h-6 w-6 shrink-0" />
-          <EntityIcon
-            fallback={connectionTargetFallbackIcon(host)}
-            iconName={host.roleIconName}
-            customDataUrl={host.roleIconDataUrl}
-            className="h-3 w-3 text-muted-foreground"
-            iconClassName="h-3 w-3"
-          />
-          <TooltipTrigger asChild>
-            <span tabIndex={0} className="min-w-0 flex-1 truncate rounded-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring" title={host.name}>{host.name}</span>
-          </TooltipTrigger>
-           <HostAvailabilityIndicator entry={hostLabels?.get(host.id)} className="border-transparent bg-transparent px-0 [&>span:last-child]:hidden @[400px]:[&>span:last-child]:inline" />
-          <TargetBindingWarning host={host} />
-          <HostObservabilityCluster
-            entry={hostLabels?.get(host.id)}
-            className="hidden @[400px]:inline-flex"
-          />
-          <QuickAccessButtons
-            host={host}
-            config={config.quickAccess}
-            variant="tree"
-            intentStartedAt={intentStartedAt}
-            onIntent={onIntent}
-            onConnect={onConnect}
-            onPlaybookQuickAction={onPlaybookQuickAction}
-          />
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <div className={cn(
+              "flex min-w-0 items-center gap-1",
+              config.quickAccess.enabled && TREE_ROW_ACTION_SLOT_CLASS,
+            )}>
+              <EntityIcon
+                fallback={connectionTargetFallbackIcon(host)}
+                iconName={host.roleIconName}
+                customDataUrl={host.roleIconDataUrl}
+                className="h-3 w-3 text-muted-foreground"
+                iconClassName="h-3 w-3"
+              />
+              <HostListStatus status={host.status} selection={hostSelections?.get(host.id)} entry={hostLabels?.get(host.id)} />
+              <TooltipTrigger asChild>
+                <span tabIndex={0} className="min-w-0 flex-1 truncate rounded-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"><MatchHighlight text={host.name} query={query} /></span>
+              </TooltipTrigger>
+              <TargetBindingWarning host={host} />
+              <QuickAccessButtons
+                host={host}
+                config={config.quickAccess}
+                variant="tree"
+                intent={intent}
+                intentExplicit={intentExplicit}
+                onConnect={onConnect}
+                onOpenAdHoc={onOpenAdHoc}
+                onPlaybookQuickAction={onPlaybookQuickAction}
+              />
+            </div>
+            {host.searchHit && <ConnectionSearchHitDetails host={host} query={query} maxReasons={1} />}
+            <HostMonitoringCluster
+              selection={hostSelections?.get(host.id)}
+              entry={hostLabels?.get(host.id)}
+              variant="tree"
+              className="w-full"
+            />
+          </div>
           {bulkSelectionMode && (
             <span
               className="-my-1 flex h-6 w-6 shrink-0 items-center justify-center"
@@ -165,6 +190,7 @@ interface Props {
   revealNavigationKey?: string;
   revealReady?: boolean;
   onConnect: (host: ConnectionTarget, protocol: OpenableProtocol, entryId?: string, username?: string) => void;
+  onOpenAdHoc?: (context: AdHocCredentialsContext) => void;
   onPlaybookQuickAction?: (host: ConnectionTarget, item: PlaybookTargetAssignment) => void;
   selectedNode?: TreeNode | null;
   onSelectNode?: (node: TreeNode) => void;
@@ -173,7 +199,10 @@ interface Props {
   bulkSelectedHostIds?: Set<string>;
   onBulkSelectionChange?: (keys: Set<string>) => void;
   searchActive?: boolean;
+  /** Active query, used for text highlighting in matching rows. */
+  query?: string;
   hostLabels?: Map<string, HostLabelEntry>;
+  hostSelections?: Map<string, HostMetricSelection>;
 }
 
 type VisibleTreeRow =
@@ -233,6 +262,7 @@ const TreeView = ({
   revealNavigationKey,
   revealReady = true,
   onConnect,
+  onOpenAdHoc,
   onPlaybookQuickAction,
   selectedNode,
   onSelectNode,
@@ -241,13 +271,15 @@ const TreeView = ({
   bulkSelectedHostIds = new Set(),
   onBulkSelectionChange,
   searchActive = false,
+  query = "",
   hostLabels,
+  hostSelections,
   onRenderedHostIdsChange,
 }: Props) => {
   const { t } = useTranslation();
   const scrollRef = useRef<HTMLDivElement>(null);
   const uiScale = useAppliedUiScale();
-  const { intentStartedAt: quickAccessIntentStartedAt, markIntent: markQuickAccessIntent } = useQuickAccessIntent();
+  const { intentFor: quickAccessIntentFor, intentExplicit: quickAccessIntentExplicit, rowIntentHandlers } = useQuickAccessIntent();
   const rowHeight = Math.ceil(TREE_ROW_BASE_HEIGHT * uiScale);
   const order = useMemo(() => treeGroupOrder(hosts, config), [config, hosts]);
 
@@ -255,6 +287,17 @@ const TreeView = ({
     () => buildGroups(hosts, order, config.includeUnknown),
     [hosts, order, config.includeUnknown],
   );
+  // Search keeps the browse grouping so every match stays reachable through its
+  // own ancestors, but forces the unknown bucket: a hit without a grouping value
+  // is still a hit, and dropping it would break the server total the footer and
+  // the summary count report. Buckets are created while walking the ranked page,
+  // so a group is ordered by its best descendant rank and the hosts inside keep
+  // the server order — no alphabetical pass over ranked results.
+  const searchTree = useMemo(
+    () => (searchActive && order.length > 0 ? buildGroups(hosts, order, true) : []),
+    [hosts, order, searchActive],
+  );
+  const activeTree = searchActive ? searchTree : tree;
   const validGroupKeys = useMemo(() => collectGroupKeys(tree), [tree]);
   const collapseScope = useMemo(
     () => treeCollapseScope(order, config.includeUnknown),
@@ -284,14 +327,8 @@ const TreeView = ({
     [collapseScope, retiredCollapsedGroups, persistedCollapsedGroups, validGroupKeys],
   );
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
-  const [searchCollapsedGroups, setSearchCollapsedGroups] = useState<Set<string>>(() => new Set());
   const collapseScopeRef = useRef(collapseScope);
   const collapsedGroupsTouchedRef = useRef(false);
-
-  useEffect(() => {
-    if (!searchActive) return;
-    setSearchCollapsedGroups(new Set());
-  }, [searchActive]);
 
   // Hydrate collapsed branches after preferences and the current tree structure are known.
   useEffect(() => {
@@ -316,18 +353,21 @@ const TreeView = ({
     );
   };
 
-  const effectiveCollapsedGroups = searchActive ? searchCollapsedGroups : collapsedGroups;
   const visibleRows = useMemo<VisibleTreeRow[]>(() => {
+    if (searchActive) {
+      if (order.length === 0) return hosts.map((host) => ({ kind: "host" as const, host, depth: 0 }));
+      return flattenVisibleRows(searchTree, SEARCH_TREE_EXPANDED);
+    }
     if (order.length === 0) {
       return hosts.map((host) => ({ kind: "host" as const, host, depth: 0 }));
     }
-    return flattenVisibleRows(tree, effectiveCollapsedGroups);
-  }, [effectiveCollapsedGroups, hosts, order.length, tree]);
+    return flattenVisibleRows(tree, collapsedGroups);
+  }, [collapsedGroups, hosts, order.length, searchActive, searchTree, tree]);
   const rowPaths = useMemo(() => treeRowPaths(visibleRows.map((row) => row.depth)), [visibleRows]);
   const selectionPath = useMemo(() => {
     const groupSelection = selectedNode && selectedNode.type !== "host" ? selectedNode : null;
     const hostId = groupSelection ? undefined : selectedNode?.type === "host" ? selectedNode.id : selectedHost?.id;
-    const groups = selectedGroupPath(tree, groupSelection, hostId) ?? [];
+    const groups = selectedGroupPath(activeTree, groupSelection, hostId) ?? [];
     const groupKeys = new Set(groups.map((group) => group.key));
     const indices: number[] = [];
     visibleRows.forEach((row, index) => {
@@ -341,7 +381,7 @@ const TreeView = ({
       for (let row = start; row <= end; row++) rails[row]!.push({ level, top: row !== start, bottom: row !== end });
     }
     return { groupKeys, indices: new Set(indices), rails };
-  }, [selectedHost?.id, selectedNode, tree, visibleRows]);
+  }, [activeTree, selectedHost?.id, selectedNode, visibleRows]);
   const shouldVirtualize = visibleRows.length > TREE_ROWS_VIRTUALIZE_THRESHOLD;
   const getRowKey = useCallback(
     (index: number) => {
@@ -379,16 +419,13 @@ const TreeView = ({
     if (!revealReady || !revealHostId || !scrollRef.current) return false;
     if (!searchActive && (collapsedGroupsLoading ||
       (!collapsedGroupsTouchedRef.current && !areSetsEqual(collapsedGroups, persistedCollapsedGroupSet)))) return false;
-    const groups = selectedGroupPath(tree, null, revealHostId);
-    if (order.length > 0 && !groups) return false;
+    const groups = searchActive ? [] : selectedGroupPath(tree, null, revealHostId);
+    if (!searchActive && order.length > 0 && !groups) return false;
     const ancestors = new Set(groups?.map((group) => group.key));
-    if ([...ancestors].some((key) => effectiveCollapsedGroups.has(key))) {
-      const expanded = new Set([...effectiveCollapsedGroups].filter((key) => !ancestors.has(key)));
-      if (searchActive) setSearchCollapsedGroups(expanded);
-      else {
-        collapsedGroupsTouchedRef.current = true;
-        setCollapsedGroups(expanded);
-      }
+    if ([...ancestors].some((key) => collapsedGroups.has(key))) {
+      const expanded = new Set([...collapsedGroups].filter((key) => !ancestors.has(key)));
+      collapsedGroupsTouchedRef.current = true;
+      setCollapsedGroups(expanded);
       return false;
     }
     const index = visibleRows.findIndex((row) => row.kind === "host" && row.host.id === revealHostId);
@@ -400,20 +437,11 @@ const TreeView = ({
       row.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     return true;
-  }, [collapsedGroups, collapsedGroupsLoading, effectiveCollapsedGroups, order.length, persistedCollapsedGroupSet,
+  }, [collapsedGroups, collapsedGroupsLoading, order.length, persistedCollapsedGroupSet,
     revealHostId, revealReady, searchActive, shouldVirtualize, tree, virtualizer, visibleRows]);
   useHostReveal(revealHostId, revealHost, { navigationKey: revealNavigationKey });
 
   const toggle = (k: string) => {
-    if (searchActive) {
-      setSearchCollapsedGroups((s) => {
-        const n = new Set(s);
-        if (n.has(k)) n.delete(k);
-        else n.add(k);
-        return n;
-      });
-      return;
-    }
     setCollapsedGroups((s) => {
       const n = new Set(s);
       if (n.has(k)) n.delete(k);
@@ -482,14 +510,18 @@ const TreeView = ({
           selectedNode={selectedNode}
           onSelect={selectHost}
           onConnect={onConnect}
+          onOpenAdHoc={onOpenAdHoc}
           onPlaybookQuickAction={onPlaybookQuickAction}
           config={config}
           bulkSelectionMode={bulkSelectionMode}
           bulkSelected={bulkSelectedHostIds.has(row.host.id)}
           onToggleBulkSelected={toggleBulkHost}
           hostLabels={hostLabels}
-          intentStartedAt={quickAccessIntentStartedAt(row.host.id)}
-          onIntent={() => markQuickAccessIntent(row.host.id)}
+          hostSelections={hostSelections}
+          intent={quickAccessIntentFor(row.host.id)}
+          intentExplicit={quickAccessIntentExplicit(row.host.id)}
+          rowIntentHandlers={rowIntentHandlers(row.host.id)}
+          query={query}
         />
       );
     }
@@ -507,8 +539,7 @@ const TreeView = ({
         ? false
         : selectedInGroup === node.hosts.length
           ? true
-          : "indeterminate";
-    return (
+          : "indeterminate";    return (
       <div
         className={cn(
           "connection-tree-row relative flex items-center w-full min-h-10 py-1 pr-2 text-sm rounded-md transition-colors",
@@ -520,28 +551,36 @@ const TreeView = ({
         style={treeRowStyle(depth)}
       >
         <TreeRowGuides path={rowPaths[index] ?? []} expanded={isOpen && (node.children.length > 0 || node.hosts.length > 0)} activeRails={selectionPath.rails[index]} activeBranch={selectionPath.indices.has(index)} />
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            toggle(node.key);
-          }}
-          className="relative -my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
-          aria-label={`${isOpen ? t("connections.collapse") : t("connections.expand")} ${node.label}`}
-          aria-expanded={isOpen}
-        >
-          {isOpen ? (
+        {searchActive ? (
+          // Every ancestor path is open while the request is active, so the
+          // toggle would only contradict the state the search itself owns.
+          <span aria-hidden="true" className="relative -my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center">
             <ChevronDown className="h-3 w-3 text-muted-foreground" />
-          ) : (
-            <ChevronRight className="h-3 w-3 text-muted-foreground" />
-          )}
-        </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggle(node.key);
+            }}
+            className="relative -my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+            aria-label={`${isOpen ? t("connections.collapse") : t("connections.expand")} ${node.label}`}
+            aria-expanded={isOpen}
+          >
+            {isOpen ? (
+              <ChevronDown className="h-3 w-3 text-muted-foreground" />
+            ) : (
+              <ChevronRight className="h-3 w-3 text-muted-foreground" />
+            )}
+          </button>
+        )}
         <button
           type="button"
           className="flex items-center flex-1 min-w-0 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           style={TREE_ROW_CONTENT_STYLE}
-          onClick={() => toggleAndSelectGroup(node)}
-          aria-expanded={isOpen}
+          onClick={() => (searchActive ? selectGroup(node) : toggleAndSelectGroup(node))}
+          aria-expanded={searchActive ? undefined : isOpen}
         >
           <EntityIcon
             fallback={treeGroupIconFor(node.groupKey)}
@@ -550,9 +589,9 @@ const TreeView = ({
             className="h-3 w-3 text-primary"
             iconClassName="h-3 w-3"
           />
-          <span className="truncate" title={node.label}>
+          <TooltipText>
             {node.label}
-          </span>
+          </TooltipText>
            <span className="hidden text-xs text-muted-foreground/70 ml-1 @[480px]:inline">
             {t(`connections.treeSettings.groups.${node.groupKey}`, node.groupKey)}
           </span>

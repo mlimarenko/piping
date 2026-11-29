@@ -1,17 +1,24 @@
 //! Playbook persistence repository.
 
-use crate::contexts::audit::application::AuditPostCommit;
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::shared::pagination::PageResult;
-use crate::errors::AppError;
+use piping_inventory_domain::audit::application::AuditPostCommit;
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::pagination::PageResult;
 use sqlx::PgPool;
 use std::sync::{Arc, OnceLock};
 
 mod callback_tx;
+pub(crate) use callback_tx::append_collected_facts_receipt_tx;
+pub(crate) use callback_tx::lock_job_token_run_tx;
+mod collected_facts_ingest;
+#[cfg(test)]
+mod collected_facts_tests;
+pub use collected_facts_ingest::{PlaybookChildScanAuthority, ingest_collected_facts_with_receipt};
 mod cancel_tx;
 mod catalog_seed;
 mod console;
 mod event_rows;
+mod identity_search;
 mod list_columns;
 mod preview;
 mod records;
@@ -29,9 +36,9 @@ mod workspace_revision;
 
 pub use list_columns::{
     PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS, PLAYBOOK_RUN_GROUP_COLUMNS,
-    PLAYBOOK_SCHEDULE_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS,
-    PlaybookAssignmentListFilter, PlaybookRunListFilter, PlaybookScheduleListFilter,
-    PlaybookTargetSetListFilter,
+    PLAYBOOK_SCHEDULE_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter,
+    PlaybookIdentitySearch, PlaybookIdentitySearchItem, PlaybookRunListFilter,
+    PlaybookScheduleListFilter, PlaybookTargetSetListFilter,
 };
 pub use records::{
     AppendRunGroupEventBatchOutcome, CallbackTokenAuth, CompleteRunBatchItemRecord,
@@ -39,16 +46,14 @@ pub use records::{
     CompletedRunRecord, CreateArtifactRecord, CreateAssignmentRecord,
     CreateExecutionEnvironmentRecord, CreateJobTemplateRecord, CreateJobTokenRecord,
     CreateProjectRecord, CreateRunEventRecord, CreateRunGroupCallbackTokenRecord,
-    CreateRunGroupEventRecord, CreateRunGroupRecord, CreateScheduleRecord,
-    CreateTargetSetRecord, CreatedRunGroupRecord, DueScheduleRecord,
-    FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord,
-    LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
-    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
+    CreateRunGroupEventRecord, CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord,
+    CreatedRunGroupRecord, DueScheduleRecord, FinalizeRunGroupCancelRecord,
+    FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
+    LeasedScheduleOccurrenceRecord, ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
     ScheduleOccurrenceAdvanceRecord, SeedSystemCatalogRecord, SeedSystemTemplateRecord,
-    SeededSystemCatalog, SetActiveRunTimeoutsRecord, StartLeasedRunsRecord,
-    StartedRunRecord, StaticTargetMemberRecord, TargetAssignmentRecord, TargetAssignmentsRecord,
-    TimedOutRunsRecord, TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord,
-    UpdateTargetSetRecord,
+    SeededSystemCatalog, SetActiveRunTimeoutsRecord, StartLeasedRunsRecord, StartedRunRecord,
+    StaticTargetMemberRecord, TargetAssignmentRecord, TargetAssignmentsRecord, TimedOutRunsRecord,
+    TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
 };
 pub use repository::PlaybookRepository;
 
@@ -120,7 +125,7 @@ mod tests {
         selector_name_list, selector_runtime_capabilities, selector_sort, selector_source_kinds,
         selector_string_list, selector_text, selector_uuid_list,
     };
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
     use serde_json::json;
     use sqlx::{Postgres, QueryBuilder};
     use uuid::Uuid;

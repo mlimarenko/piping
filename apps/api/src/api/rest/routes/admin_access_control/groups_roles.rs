@@ -123,11 +123,27 @@ pub async fn create_group(
     EnvelopeJson(payload): EnvelopeJson<GroupInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
+    // A group is a grant surface, not a directory entry: OIDC login maps the
+    // provider's group claims onto `identity_group.external_id` and then
+    // synchronizes membership, so a caller who can create groups controls which
+    // provider claim lands inside a group that already carries role
+    // assignments. Creating one therefore also needs collection-wide role
+    // administration.
+    if let Err(error) = ensure_collection_access(
         &state,
         &request_context,
         Action::Create,
         ResourceType::Group,
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+    if let Err(error) = ensure_collection_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
     )
     .await
     {
@@ -168,21 +184,38 @@ pub async fn update_group(
     EnvelopeJson(payload): EnvelopeJson<GroupInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
+
+    let group_id = match parse_uuid(&group_id, "group_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Editing a group can rewrite its `external_id`, which redirects a
+    // privileged provider group's binding onto members the caller controls — the
+    // membership sync would then hand them that group's role assignments. Group
+    // membership is role administration, so the edit needs it over the
+    // collection, and the profile fields stay object-scoped.
+    if let Err(error) = ensure_object_access(
         &state,
         &request_context,
         Action::Update,
         ResourceType::Group,
+        access_control_object_id(&ResourceType::Group, group_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+    if let Err(error) = ensure_collection_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
     )
     .await
     {
         return handle_app_error(error);
     }
 
-    let group_id = match parse_uuid(&group_id, "group_id") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
     let group = DomainGroup {
         id: group_id,
         name: payload.name,
@@ -214,21 +247,25 @@ pub async fn delete_group(
     Path(group_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Group,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let group_id = match parse_uuid(&group_id, "group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // Deleting a group only removes grants, so the object-scoped group grant is
+    // the authority; re-creating a binding over the same provider claim is what
+    // needs role administration, and that is gated on the create/update paths.
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::Delete,
+        ResourceType::Group,
+        access_control_object_id(&ResourceType::Group, group_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let service = state.services.access_control_admin.clone();
     match service.delete_group(group_id).await {
@@ -362,8 +399,16 @@ pub async fn create_role(
     EnvelopeJson(payload): EnvelopeJson<RoleInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Create, ResourceType::Role).await
+    // A role is a container for grants, so creating one is role
+    // administration. The id is server-generated: the collection is the target,
+    // and `CREATE` on ROLE alone (role lifecycle) does not reach it.
+    if let Err(error) = ensure_collection_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+    )
+    .await
     {
         return handle_app_error(error);
     }
@@ -412,16 +457,22 @@ pub async fn update_role(
     EnvelopeJson(payload): EnvelopeJson<RoleInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Update, ResourceType::Role).await
-    {
-        return handle_app_error(error);
-    }
 
     let role_id = match parse_uuid(&role_id, "role_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+        access_control_object_id(&ResourceType::Role, role_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
     let role = DomainRole {
         id: role_id,
         name: payload.name,
@@ -453,16 +504,25 @@ pub async fn delete_role(
     Path(role_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Delete, ResourceType::Role).await
-    {
-        return handle_app_error(error);
-    }
 
     let role_id = match parse_uuid(&role_id, "role_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // Deleting a role deletes the assignment surface every policy bound to it
+    // hangs from, so it needs role administration over that role — not
+    // `DELETE` on ROLE.
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+        access_control_object_id(&ResourceType::Role, role_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let service = state.services.access_control_admin.clone();
     match service.delete_role(role_id).await {

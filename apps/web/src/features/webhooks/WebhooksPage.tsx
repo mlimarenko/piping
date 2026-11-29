@@ -1,5 +1,6 @@
 import { useState, useMemo, useRef } from "react";
 import { useTranslation, Trans } from "react-i18next";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Webhook, Plus, Trash2, Pencil, Zap, Loader2, KeyRound } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
@@ -35,13 +36,14 @@ import {
 } from "@/features/webhooks/tableConfig";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
 import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import { Input } from "@/shared/ui-primitives/input";
 import { Label } from "@/shared/ui-primitives/label";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 
 import {
@@ -106,14 +108,19 @@ const WebhooksPage = () => {
   const [search, setSearch] = useState("");
 
   // View-but-not-edit: hide mutation affordances the caller can't use. Editor,
-  // e.g., holds CREATE/UPDATE on WEBHOOK but not DELETE, so it sees edit/test/
-  // clear-secret but no delete button.
+  // e.g., holds CREATE/UPDATE on the whole WEBHOOK collection, so it sees edit/
+  // test/clear-secret but no delete button. Entry decisions, not object grants.
   const { can } = usePermissions();
-  const canCreate = can("CREATE", "WEBHOOK");
-  const canUpdate = can("UPDATE", "WEBHOOK");
-  const canDelete = can("DELETE", "WEBHOOK");
+  const canCreate = can("CREATE", "WEBHOOK", "entry");
+  const canUpdate = can("UPDATE", "WEBHOOK", "entry");
+  const canDelete = can("DELETE", "WEBHOOK", "entry");
   const [page, setPage] = useState(0);
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
+
+  useSearchSeed((term) => {
+    setSearch(term);
+    setPage(0);
+  });
 
   // Backend-driven sort for every visible data column + multi-value column filters.
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
@@ -184,7 +191,7 @@ const WebhooksPage = () => {
   const total = data?.total ?? 0;
 
   // Event catalog drives both the picker and the event-type table filter.
-  const { data: catalog = [], isPending: catalogPending } = useQuery({
+  const { data: catalog = [], isPending: catalogPending, isError: catalogError } = useQuery({
     queryKey: ["webhook-event-catalog"],
     queryFn: getWebhookEventCatalog,
     staleTime: 5 * 60_000,
@@ -299,6 +306,7 @@ const WebhooksPage = () => {
   };
 
   const handleTestFire = async (id: string) => {
+    if (!canUpdate) return;
     setFiringId(id);
     try {
       const result = await testFireWebhook(id);
@@ -344,12 +352,9 @@ const WebhooksPage = () => {
       label: t("webhooks.fields.targetUrl"),
       sortable: true,
       render: (w: WebhookSubscription) => (
-        <span
-          className="block max-w-[32ch] truncate text-muted-foreground font-mono text-xs"
-          title={w.target_url}
-        >
+        <TooltipText className="block max-w-[32ch] text-muted-foreground font-mono text-xs">
           {w.target_url}
-        </span>
+        </TooltipText>
       ),
     },
     {
@@ -432,11 +437,10 @@ const WebhooksPage = () => {
       render: (w: WebhookSubscription) => (
         <div className="flex items-center justify-end gap-1">
           {canUpdate && (
-            <Button
+            <Hint content={t("webhooks.actions.testFire")}><span className="inline-flex" tabIndex={firingId !== null ? 0 : -1}><Button
               variant="ghost"
               size="icon"
               className="h-8 w-8"
-              title={t("webhooks.actions.testFire")}
               aria-label={t("webhooks.actions.testFire")}
               disabled={firingId !== null}
               onClick={() => void handleTestFire(w.id)}
@@ -446,11 +450,11 @@ const WebhooksPage = () => {
               ) : (
                 <Zap className="h-3.5 w-3.5" />
               )}
-            </Button>
+            </Button></span></Hint>
           )}
           {(canUpdate || canDelete) && <RowActions label={`${t("actions")}: ${w.name}`} ref={node => { if (node) actionTriggers.current.set(w.id, node); else actionTriggers.current.delete(w.id); }}>
             {canUpdate && <DropdownMenuItem onSelect={() => openEdit(w)}><Pencil />{t("webhooks.actions.edit")}</DropdownMenuItem>}
-            {canUpdate && w.secret_set && <DropdownMenuItem variant="destructive" disabled={clearSecretMutation.isPending} onSelect={() => clearSecretMutation.mutate(w.id)}><KeyRound />{t("webhooks.actions.clearSecret")}</DropdownMenuItem>}
+            {canUpdate && w.secret_set && <DropdownMenuItem variant="destructive" disabled={clearSecretMutation.isPending} onSelect={() => { if (canUpdate) clearSecretMutation.mutate(w.id); }}><KeyRound />{t("webhooks.actions.clearSecret")}</DropdownMenuItem>}
             {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => { deleteInvoker.current = actionTriggers.current.get(w.id) ?? null; setDeleteTarget(w); }}><Trash2 />{t("webhooks.actions.delete")}</DropdownMenuItem>}
           </RowActions>}
         </div>
@@ -529,31 +533,28 @@ const WebhooksPage = () => {
             {(createMutation.error || updateMutation.error) && <p role="alert" className="text-sm text-status-negative">{t("error")}</p>}
             <fieldset disabled={isMutating} className="min-w-0">
             <FormSection contentClassName="flex flex-col gap-4">
-            <div className="grid gap-1.5">
-              <FieldLabel htmlFor="wh-name" required>{t("webhooks.fields.name")}</FieldLabel>
+            <FormField label={t("webhooks.fields.name")} htmlFor="wh-name" required>
               <Input
                 id="wh-name"
                 value={form.name}
                 onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                 placeholder={t("webhooks.fields.namePlaceholder")}
               />
-            </div>
+            </FormField>
 
-            <div className="grid gap-1.5">
-              <FieldLabel htmlFor="wh-url" required>{t("webhooks.fields.targetUrl")}</FieldLabel>
+            <FormField label={t("webhooks.fields.targetUrl")} htmlFor="wh-url" required>
               <Input
                 id="wh-url"
                 value={form.target_url}
                 onChange={(e) => setForm((f) => ({ ...f, target_url: e.target.value }))}
                 placeholder={t("webhooks.fields.targetUrlPlaceholder")}
               />
-            </div>
+            </FormField>
 
-            <div className="grid gap-1.5">
-              <Label htmlFor="wh-secret">
-                {t("webhooks.fields.secret")}
-                <span className="ml-1 text-xs text-muted-foreground">{t("webhooks.fields.secretOptional")}</span>
-              </Label>
+            <FormField
+              label={<>{t("webhooks.fields.secret")}<span className="ml-1 text-xs font-normal text-muted-foreground">{t("webhooks.fields.secretOptional")}</span></>}
+              htmlFor="wh-secret"
+            >
               <Input
                 id="wh-secret"
                 type="password"
@@ -561,19 +562,24 @@ const WebhooksPage = () => {
                 onChange={(e) => setForm((f) => ({ ...f, secret: e.target.value }))}
                 placeholder={editingId ? t("webhooks.fields.secretKeepExisting") : t("webhooks.fields.secretMinChars")}
               />
-            </div>
+            </FormField>
 
             </FormSection>
             <FormSection className="mt-6" contentClassName="flex flex-col gap-4">
-            <div className="grid gap-2">
-              <FieldLabel required>{t("webhooks.fields.eventTypes")}</FieldLabel>
-              <WebhookEventPicker
-                catalog={catalog}
-                loading={catalogPending}
-                value={form.event_types}
-                onChange={(next) => setForm((f) => ({ ...f, event_types: next }))}
-              />
-            </div>
+            <FormField group label={t("webhooks.fields.eventTypes")} required>
+              {catalogError ? (
+                <p role="alert" className="text-sm text-status-negative">
+                  {t("webhooks.events.catalogLoadFailed")}
+                </p>
+              ) : (
+                <WebhookEventPicker
+                  catalog={catalog}
+                  loading={catalogPending}
+                  value={form.event_types}
+                  onChange={(next) => setForm((f) => ({ ...f, event_types: next }))}
+                />
+              )}
+            </FormField>
 
             <WebhookConditionsEditor
               logic={form.conditionLogic}

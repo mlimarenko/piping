@@ -23,13 +23,13 @@ function deferred<T>() {
 
 const api = vi.hoisted(() => ({ listAllProfileAssignments: vi.fn(), listAllProfiles: vi.fn(), previewProfile: vi.fn(), getSdLabelSettings: vi.fn(), updateSdLabelSettings: vi.fn(), getServiceDiscoveryPreview: vi.fn(), updateProfileAssignment: vi.fn(), createProfileAssignment: vi.fn(), deleteProfileAssignment: vi.fn() }));
 vi.mock("./api", async original => ({ ...await original<typeof Api>(), ...api }));
-vi.mock("./useScopeEntities", () => ({ useScopeEntities: () => ({ optionsByScope: { role: [], connection_target: [], site: [], tenant: [] }, resolveName: (scope: string, id: string) => scope === "global" ? "All matching targets" : `Synthetic ${id}`, isPending: false }) }));
+vi.mock("./useScopeEntities", () => ({ useScopeEntities: () => ({ optionsByScope: { role: [], connection_target: [], site: [], tenant: [], ip_address: [] }, resolveName: (scope: string, id: string) => scope === "global" ? "All matching targets" : `Synthetic ${id}`, isPending: false }) }));
 vi.mock("./InspectorMetricsScreen", () => ({ default: () => <div>Inspector workbench</div> }));
 vi.mock("./QuickStartWizard", () => ({ default: () => null }));
 vi.mock("@/shared/hooks/useTablePageSize", () => ({ useTablePageSize: () => ({ value: 2, setValue: vi.fn() }) }));
 vi.mock("@/shared/ui-shared/useTableColumnVisibility", () => ({ useTableColumnVisibility: () => ({ hiddenColumns: new Set(), setHidden: vi.fn(), reset: vi.fn(), source: "default" }) }));
 const groups: Api.SdLabelGroups = { contacts: false, description: false, hardware: false, identifiers: false, location: false, network: false, role: false, status: false, tenant: false, device_statuses: ["active"], site_statuses: ["active"] };
-const assignment = (id: string, name = id): Api.ProfileAssignment => ({ id, profile_name: name, profile_slug: "custom-profile", profile_id: "profile-1", scope_type: "global", scope_id: null, enabled: true, weight: 0, target: "old.test", created_at: "2026-10-16T00:00:00Z", updated_at: "2026-10-16T00:00:00Z" });
+const assignment = (id: string, name = id): Api.ProfileAssignment => ({ id, profile_name: name, profile_slug: "custom-profile", profile_id: "profile-1", scope_type: "global", scope_id: null, enabled: true, weight: 0, mode: "include", priority: 0, target: "old.test", created_at: "2026-10-16T00:00:00Z", updated_at: "2026-10-16T00:00:00Z" });
 function Location() { const location = useLocation(); return <output data-testid="location">{location.pathname}{location.search}</output>; }
 function mount(path = "/observability", readonly = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
@@ -40,7 +40,7 @@ function mount(path = "/observability", readonly = false) {
     <Route path="/observability/profile-assignments/:id" element={<ProfileAssignmentDetail />} />
     <Route path="/settings" element={<SdLabelSettings />} />
   </Routes><Location /></MemoryRouter>;
-  render(<QueryClientProvider client={client}>{readonly ? <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => true, hasRole: () => false }}>{view}</PermissionsContext.Provider> : <AllPermissions>{view}</AllPermissions>}</QueryClientProvider>);
+  render(<QueryClientProvider client={client}>{readonly ? <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => true, hasRole: () => false, userId: null, scopeKey: `test:observability-workflow:${readonly}` }}>{view}</PermissionsContext.Provider> : <AllPermissions>{view}</AllPermissions>}</QueryClientProvider>);
   return client;
 }
 beforeEach(async () => {
@@ -51,7 +51,26 @@ beforeEach(async () => {
   api.previewProfile.mockResolvedValue({ hosts: [], groups: [], conflicts: [], targets_count: 0 });
   api.getSdLabelSettings.mockResolvedValue({ groups });
   api.updateSdLabelSettings.mockImplementation(next => Promise.resolve({ groups: next }));
-  api.getServiceDiscoveryPreview.mockResolvedValue({ hosts: [], groups: [], targets_count: 0, groups_count: 0 });
+  api.getServiceDiscoveryPreview.mockResolvedValue({
+    hosts: [],
+    groups: [],
+    targets_count: 0,
+    groups_count: 0,
+    total: 0,
+    limit: 2,
+    offset: 0,
+    scan_limit: 100_000,
+    complete: true,
+    matched_hosts: 0,
+    reason_totals: {
+      no_assignment: 0,
+      disabled_assignment: 0,
+      status_filtered: 0,
+      site_status_filtered: 0,
+      no_target: 0,
+      no_metrics_port: 0,
+    },
+  });
 });
 
 it("filters before pagination and preserves URL list context", async () => {
@@ -101,7 +120,7 @@ it("mounts preview only in collector and loads explicitly, including error/retry
   expect(screen.queryByText("private error")).not.toBeInTheDocument();
   fireEvent.click(screen.getAllByRole("button", { name: "Retry" }).at(-1)!);
   await screen.findByText("No targets");
-  expect(api.getServiceDiscoveryPreview).toHaveBeenCalledWith({ limit: 200 });
+  expect(api.getServiceDiscoveryPreview).toHaveBeenCalledWith({ limit: 2, offset: 0 });
 });
 
 it("preserves profile and nullable target when editing and returns to detail", async () => {
@@ -164,15 +183,32 @@ it("shows initial catalogue failure and permits retry", async () => {
 it("prevents mutation if write permission is removed from a dirty editor", async () => {
   function PermissionsFixture() {
     const [allowed, setAllowed] = useState(true);
-    return <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ" || allowed, canAny: () => allowed, hasRole: () => false }}><button onClick={() => setAllowed(false)}>Revoke permission</button><ProfileAssignmentEditor /></PermissionsContext.Provider>;
+    return <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ" || allowed, canAny: () => allowed, hasRole: () => false, userId: null, scopeKey: `test:profile-assignment:${allowed}` }}><button onClick={() => setAllowed(false)}>Revoke permission</button><ProfileAssignmentEditor /></PermissionsContext.Provider>;
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/observability/profile-assignments/c/edit"]}><Routes><Route path="/observability/profile-assignments/:id/edit" element={<PermissionsFixture />} /></Routes></MemoryRouter></QueryClientProvider>);
   fireEvent.change(await screen.findByRole("textbox", { name: /^target override$/i }), { target: { value: "dirty.example" } });
   fireEvent.click(await screen.findByRole("checkbox"));
   fireEvent.click(screen.getByRole("button", { name: "Revoke permission" }));
-  expect(screen.getByRole("button", { name: /^save$/i })).toBeDisabled();
+  // The editor's own `RequireCapability` (UPDATE monitoring, entry scope) owns
+  // this boundary: with the write capability gone the form unmounts and the
+  // denial state replaces it, so there is no Save to press and no request can be
+  // issued. Asserting a disabled Save would contradict that gate.
+  expect(screen.queryByRole("button", { name: /^save$/i })).not.toBeInTheDocument();
   expect(api.updateProfileAssignment).not.toHaveBeenCalled();
+});
+
+it("reveals the control named by the setting parameter after the dialog drops focus", async () => {
+  mount("/observability?tab=discovery-settings&setting=sd-site_statuses");
+  const control = await screen.findByLabelText("Site statuses");
+
+  // A click-navigation unmounts the palette after this panel mounts and its
+  // focus scope can leave focus on `body`; the bounded reveal must converge back
+  // to the named control without a re-render.
+  (document.activeElement as HTMLElement | null)?.blur();
+  control.blur();
+  expect(document.activeElement).toBe(document.body);
+  await vi.waitFor(() => expect(document.activeElement).toBe(control));
 });
 
 it.each(["before", "during"] as const)("orders a delayed settings GET started %s PUT so it cannot overwrite acknowledged fields", async timing => {

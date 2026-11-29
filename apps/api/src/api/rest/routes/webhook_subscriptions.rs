@@ -18,15 +18,15 @@ use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 use crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::{
     CreateWebhookSubscription, UpdateWebhookSubscription, WEBHOOK_SUBSCRIPTION_COLUMNS,
     WebhookSubscriptionListFilter,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use crate::api::rest::routes::validation::parse_uuid;
 
 // ---------------------------------------------------------------------------

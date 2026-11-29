@@ -1,6 +1,8 @@
 //! PWA-95 route behaviour on an isolated child database. The caller supplies
 //! disposable PostgreSQL/Redis services; the parent database is never modified.
 mod common;
+#[path = "common/project_workspace.rs"]
+mod project_workspace;
 
 use std::sync::Arc;
 
@@ -52,11 +54,26 @@ async fn api(
 ) -> TestResult<Value> {
     let payload = payload.map(|value| value.to_string());
     let (status, body) = common::request(app, method, path, payload.as_deref(), cookie).await?;
-    assert_eq!(status, expected, "{method} {path}: unexpected status");
+    assert_eq!(
+        status,
+        expected,
+        "{method} {path}: unexpected status (error code {})",
+        error_code(&body)
+    );
     if body.is_empty() {
         return Ok(Value::Null);
     }
     Ok(serde_json::from_slice(&body)?)
+}
+
+/// The machine-readable error code of a failed response, for stage receipts.
+/// Never returns the message or the body: only the `code` field, which carries
+/// no secret material, so a failure can be attributed without printing values.
+fn error_code(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| value.get("code").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "none".to_owned())
 }
 
 async fn exercise(url: &str) -> TestResult {
@@ -69,7 +86,7 @@ async fn exercise(url: &str) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     // Reserve a logical DB for this binary; each child PostgreSQL DB also needs
     // a fresh policy epoch so a previous child's deny grant cannot leak in.
@@ -108,15 +125,26 @@ async fn legacy_compute_metadata_contract(
     cookie: &str,
     pool: &PgPool,
 ) -> TestResult {
-    let created = api(
-        app,
-        "POST",
-        VMS,
-        Some(json!({"name":"Legacy VM"})),
-        Some(cookie),
+    // This is the FIRST `POST /inventory/virtual_machines` of the binary, run by
+    // the freshly seeded admin. The collection read below is the same-session
+    // control: if it fails too, the denial is in the admin session/policy epoch,
+    // not in the create route; if it passes, the create route's own gate decides.
+    let control = api(app, "GET", TYPES, None, Some(cookie), StatusCode::OK).await;
+    assert!(
+        control.is_ok(),
+        "PIP368_STAGE stage=admin-session-control status=failed"
+    );
+    let payload = json!({"name":"Legacy VM"}).to_string();
+    let (status, body) =
+        common::request(app, "POST", VMS, Some(payload.as_str()), Some(cookie)).await?;
+    assert_eq!(
+        status,
         StatusCode::CREATED,
-    )
-    .await?;
+        "PIP368_STAGE stage=first-bare-vm-create actor=seeded-admin status={} code={}",
+        status.as_u16(),
+        error_code(&body)
+    );
+    let created: Value = serde_json::from_slice(&body)?;
     let id = created["id"].as_str().ok_or("missing legacy id")?;
     sqlx::query("UPDATE virtualization_virtualmachine SET vcpus=0 WHERE id=$1")
         .bind(Uuid::parse_str(id)?)
@@ -170,20 +198,30 @@ async fn job_token_contract(
     pool: &PgPool,
 ) -> TestResult {
     use piping_backend::contexts::playbooks::application::CreateJobTokenInput;
-    use piping_backend::contexts::playbooks::domain::JobTokenAudience;
+    use piping_backend::contexts::playbooks::domain::{InventorySelection, JobTokenAudience};
 
-    let playbook = Uuid::now_v7();
-    let version = Uuid::now_v7();
+    // The job scope is bound through the canonical playbook model: a persisted
+    // job template from the production workspace fixture plus its launch spec.
+    let workspace = project_workspace::seed_workspace(
+        pool,
+        InventorySelection::Native {
+            sources: vec!["inventory.yml".to_owned()],
+            ssh_record_id: None,
+        },
+    )
+    .await
+    .map_err(|error| format!("seed project workspace: {error}"))?;
     let group = Uuid::now_v7();
     let run = Uuid::now_v7();
-    sqlx::query("INSERT INTO playbook(id,slug,name,status,runtime,risk,category) VALUES ($1,$2,'VM type job scope','active','ansible','low','general')")
-        .bind(playbook).bind(format!("vm-type-job-{playbook}")).execute(pool).await?;
-    sqlx::query("INSERT INTO playbook_version(id,playbook_id,version,language,runtime,content,content_sha256) VALUES ($1,$2,1,'yaml','ansible','---', $3)")
-        .bind(version).bind(playbook).bind("0".repeat(64)).execute(pool).await?;
-    sqlx::query("INSERT INTO playbook_run_group(id,playbook_id,playbook_version_id,trigger_kind,status,total_runs,requested_by_user_id) SELECT $1,$2,$3,'manual','running',1,id FROM identity_user WHERE username = $4")
-        .bind(group).bind(playbook).bind(version).bind(common::TEST_ADMIN_USERNAME).execute(pool).await?;
-    sqlx::query("INSERT INTO playbook_run(id,run_group_id,playbook_id,playbook_version_id,target_kind,target_id,source_kind,source_id,status,started_at) VALUES ($1,$2,$3,$4,'connection_target',$5,'device',$6,'running',now())")
-        .bind(run).bind(group).bind(playbook).bind(version).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(pool).await?;
+    sqlx::query("INSERT INTO playbook_run_group(id,template_id,launch_spec,trigger_kind,status,total_runs,requested_by_user_id) SELECT $1,$2,$3,'manual','running',1,id FROM identity_user WHERE username = $4")
+        .bind(group)
+        .bind(workspace.template.id)
+        .bind(serde_json::to_value(workspace.launch_spec(Vec::new()))?)
+        .bind(common::TEST_ADMIN_USERNAME)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO playbook_run(id,run_group_id,hostname,target_kind,target_id,source_kind,source_id,status,started_at) VALUES ($1,$2,'vm-type-job','connection_target',$3,'device',$4,'running',now())")
+        .bind(run).bind(group).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(pool).await?;
     for scope in ["inventory:read", "inventory:create", "inventory:update"] {
         let created = state
             .services
@@ -290,17 +328,27 @@ async fn run_scenarios(
     pool: PgPool,
     redis: redis::aio::ConnectionManager,
 ) -> TestResult {
+    eprintln!("PIP368_STAGE scenario=create-type");
     let type_id = create_type(app.clone(), cookie.clone()).await?;
     let type_path = format!("{TYPES}/{type_id}");
+    eprintln!("PIP368_STAGE scenario=patch-contract");
     patch_contract(app.clone(), cookie.clone(), type_path.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=configure-fields");
     let secret_value =
         configure_custom_fields(app.clone(), cookie.clone(), type_path.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=secret-write-rollback");
     secret_write_rollback(&app, &cookie, &pool, &type_path).await?;
+    eprintln!("PIP368_STAGE scenario=secret-pat-ceiling");
     secret_pat_ceiling(&app, &cookie, &type_path).await?;
+    eprintln!("PIP368_STAGE scenario=vm-defaults");
     let vm_path = create_vm_defaults(app.clone(), cookie.clone(), type_id.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=vm-empty-page");
     vm_empty_page_totals(&app, &cookie, &pool, &type_id, &vm_path).await?;
+    eprintln!("PIP368_STAGE scenario=vm-overrides");
     vm_overrides(app.clone(), cookie.clone(), type_id.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=hydration-delete");
     hydration_and_referenced_delete(app.clone(), cookie.clone(), type_path.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=preserve-fields");
     preserve_fields(
         app.clone(),
         cookie.clone(),
@@ -310,8 +358,11 @@ async fn run_scenarios(
         secret_value,
     )
     .await?;
+    eprintln!("PIP368_STAGE scenario=vm-compute-readback");
     vm_compute_readback(&app, &cookie).await?;
+    eprintln!("PIP368_STAGE scenario=scoped-permissions");
     scoped_permissions(&app, &cookie, &pool, &type_path, redis.clone()).await?;
+    eprintln!("PIP368_STAGE scenario=deny-mutations");
     deny_mutations(app, cookie, pool, type_path, redis).await
 }
 
@@ -494,8 +545,8 @@ async fn vm_empty_page_totals(
 }
 
 async fn vm_empty_page_visibility(pool: &PgPool, type_id: &str, vm_id: &str) -> TestResult {
-    use piping_backend::contexts::access_control::domain::VisibilityPredicate;
-    use piping_backend::contexts::inventory::infrastructure::persistence::{
+    use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+    use piping_inventory_domain::inventory::infrastructure::persistence::{
         SqlxVirtualMachineRepository, VirtualMachineFilter, VirtualMachineRepository,
     };
 
@@ -699,7 +750,7 @@ async fn scoped_permissions(
         owner_id,
     };
     scoped_object_contract(fixture, &mut redis).await?;
-    scoped_reference_contract(fixture).await?;
+    scoped_reference_contract(fixture, &mut redis).await?;
     scoped_secret_contract(fixture, &mut redis).await?;
     scoped_secret_fk_contract(fixture, &mut redis).await?;
     scoped_collection_contract(fixture, &mut redis).await
@@ -803,7 +854,10 @@ async fn scoped_object_contract(
     Ok(())
 }
 
-async fn scoped_reference_contract(fixture: ScopedTypes<'_>) -> TestResult {
+async fn scoped_reference_contract(
+    fixture: ScopedTypes<'_>,
+    redis: &mut redis::aio::ConnectionManager,
+) -> TestResult {
     let ScopedTypes {
         app,
         cookie,
@@ -812,6 +866,7 @@ async fn scoped_reference_contract(fixture: ScopedTypes<'_>) -> TestResult {
         denied_type,
         platform_id,
         owner_id,
+        pool,
         ..
     } = fixture;
     for payload in [
@@ -828,6 +883,25 @@ async fn scoped_reference_contract(fixture: ScopedTypes<'_>) -> TestResult {
         )
         .await?;
     }
+    // Reading the selected VM type is not permission to create or update a VM.
+    // This stored fixture names the VM action separately; typed mutation
+    // authoring remains disabled while the registry still marks it ReadOnly.
+    let user_id: Uuid = sqlx::query_scalar("SELECT id FROM identity_user WHERE username=$1")
+        .bind(common::TEST_ADMIN_USERNAME)
+        .fetch_one(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO rbac_policy (id,name,effect,actions,resource_types,constraints,subjects,resources,enabled) \
+         VALUES ($1,$2,'allow','[\"CREATE\"]'::jsonb,'[\"INVENTORY\"]'::jsonb,$3,$4,$5,true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("vm-reference-create-{}", Uuid::now_v7()))
+    .bind(json!({"attributes":{"object_type":"virtualization.virtualmachine"}}))
+    .bind(json!([format!("user:{user_id}")]))
+    .bind(json!(["inventory:*"]))
+    .execute(pool)
+    .await?;
+    invalidate_policies(redis).await?;
     api(
         app,
         "POST",
@@ -850,6 +924,17 @@ async fn scoped_reference_contract(fixture: ScopedTypes<'_>) -> TestResult {
         "{VMS}/{}",
         allowed_vm["id"].as_str().ok_or("missing VM id")?
     );
+    sqlx::query(
+        "INSERT INTO rbac_policy (id,name,effect,actions,resource_types,constraints,subjects,resources,enabled) \
+         VALUES ($1,$2,'allow','[\"UPDATE\"]'::jsonb,'[\"INVENTORY\"]'::jsonb,NULL,$3,$4,true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("vm-reference-update-{}", Uuid::now_v7()))
+    .bind(json!([format!("user:{user_id}")]))
+    .bind(json!([format!("inventory:{}", allowed_vm["id"].as_str().ok_or("missing VM id")?)]))
+    .execute(pool)
+    .await?;
+    invalidate_policies(redis).await?;
     api(
         app,
         "PUT",
@@ -899,7 +984,9 @@ async fn scoped_secret_contract(
         &format!("{other_path}/custom-fields/reveal"),
         None,
         Some(cookie),
-        StatusCode::FORBIDDEN,
+        // The typed read scope hides the other type, so the reveal cannot
+        // distinguish it from a missing one.
+        StatusCode::NOT_FOUND,
     )
     .await?;
     let revealed = api(

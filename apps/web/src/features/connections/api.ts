@@ -1,4 +1,5 @@
 import { apiClient, unwrap } from "@/shared/api/client";
+import { serializeOrdering, type OrderingKey } from "@/shared/api/ordering";
 import { trackProductEvent } from "@/shared/lib/telemetry";
 import type { Uuid } from "@/shared/lib/ids";
 import type { components } from "@/shared/api/schema.gen";
@@ -15,7 +16,8 @@ import type {
   ConnectionLaunchProtocol,
   ResourceStatus,
 } from "@/shared/api/types";
-import { extractPersistedIcon } from "@/shared/entity-icon-utils";
+import { parseEntityIcon } from "@/shared/entity-icon-utils";
+import { isInventorySearchHit } from "@/shared/api/searchHit";
 import {
   loadSessionViewSettings,
   sessionViewLaunchOptions,
@@ -32,12 +34,13 @@ export type ConnectionSessionHealth = components["schemas"]["LiveConnectionHealt
 export type ConnectionSessionHealthLeg = components["schemas"]["LiveConnectionLegHealthResponse"];
 
 function toConnectionTarget(raw: BackendConnectionTarget): ConnectionTarget {
-  const roleIcon = extractPersistedIcon(raw.role_custom_fields);
+  const roleIcon = parseEntityIcon(raw.role_icon);
   // The id / *_id fields are id columns from the typed backend contract; mint
   // them as `Uuid` for the UI FK boundary. This is a read boundary, so use
   // `as Uuid` rather than a runtime assert — a per-row throw would white-screen
   // the whole target list on one malformed row and adds no compile-time value.
   return {
+    ...(isInventorySearchHit(raw.search_hit) ? { searchHit: raw.search_hit } : {}),
     id: raw.id as Uuid,
     name: raw.name,
     targetKind: raw.target_kind,
@@ -83,36 +86,30 @@ function toResourceStatus(raw: string | null | undefined): ResourceStatus | unde
   return undefined;
 }
 
-// ── Sort + multi-value filter query helper ────────────────
-//
-// Mirrors the inventory table-fetch contract (`buildInventoryTableParams`): the
-// backend list routes accept an allowlisted `sort` key + `order` (default asc)
-// and comma-separated multi-value `IN` filters. Kept local to the connections
-// feature so the feature stays decoupled from inventory.
-
-/** Backend param name -> selected values (joined with `,`). */
 export interface ConnectionTableQuery {
   limit: number;
   offset: number;
   search?: string;
-  sort?: string;
-  order?: "asc" | "desc";
+  ordering?: readonly OrderingKey[];
+  groupOrder?: readonly string[];
+  facets?: Readonly<Record<string, readonly string[]>>;
   filters?: Record<string, string[]>;
+}
+
+export interface ConnectionTargetsPage extends Paginated<ConnectionTarget> {
+  ordering?: OrderingKey[];
 }
 
 type LooseListQuery = Record<string, string | number | boolean | undefined>;
 
-/** Build the flat query object sent to a sort/filter-aware connections list
- *  endpoint. Drops empty filter value lists and only attaches `order` when a
- *  `sort` key is present. */
+/** Serialize pre-pagination ordering and filters for connection targets. */
 export function buildConnectionTableParams(query: ConnectionTableQuery): LooseListQuery {
   const params: LooseListQuery = { limit: query.limit, offset: query.offset };
   const search = query.search?.trim();
   if (search) params.search = search;
-  if (query.sort) {
-    params.sort = query.sort;
-    params.order = query.order ?? "asc";
-  }
+  if (query.ordering !== undefined) params.ordering = serializeOrdering(query.ordering);
+  if (query.groupOrder !== undefined) params.group_order = query.groupOrder.join(",");
+  if (query.facets && Object.keys(query.facets).length > 0) params.facets = JSON.stringify(query.facets);
   for (const [param, values] of Object.entries(query.filters ?? {})) {
     if (values.length > 0) params[param] = values.join(",");
   }
@@ -172,10 +169,12 @@ const CONNECTION_TARGETS_PAGE_SIZE = 50_000;
  */
 export async function listConnectionTargetPage(
   query: ConnectionTableQuery,
-): Promise<Paginated<ConnectionTarget>> {
+  signal?: AbortSignal,
+): Promise<ConnectionTargetsPage> {
   const raw = unwrap(
     await apiClient.GET("/api/v1/connections/targets", {
       params: { query: buildConnectionTableParams(query) },
+      ...(signal ? { signal } : {}),
     }),
   );
   return {
@@ -183,18 +182,20 @@ export async function listConnectionTargetPage(
     total: raw.total,
     limit: raw.limit,
     offset: raw.offset,
+    ...(raw.ordering !== undefined ? { ordering: raw.ordering } : {}),
   };
 }
 
 export async function listConnectionTargets(
-  q?: ListQuery & Pick<ConnectionTableQuery, "search" | "sort" | "order" | "filters">,
-): Promise<Paginated<ConnectionTarget>> {
+  q?: Omit<ListQuery, "sort"> & Pick<ConnectionTableQuery, "search" | "ordering" | "groupOrder" | "filters" | "facets">,
+  signal?: AbortSignal,
+): Promise<ConnectionTargetsPage> {
   // One request fetches the whole list (page size covers realistic inventories),
   // so the backend computes the expensive UNION read-model once and skips COUNT.
   // The parallel fan-out below only runs as a safety net when an inventory
   // exceeds the single-page size — at which point the precomputed read-model is
   // the real fix, not more concurrent recomputes.
-  const first = await listConnectionTargetPage({ ...q, limit: CONNECTION_TARGETS_PAGE_SIZE, offset: 0 });
+  const first = await listConnectionTargetPage({ ...q, limit: CONNECTION_TARGETS_PAGE_SIZE, offset: 0 }, signal);
   const total = first.total;
   const items: ConnectionTarget[] = [...first.items];
 
@@ -205,13 +206,19 @@ export async function listConnectionTargets(
     }
     const pages = await Promise.all(
       offsets.map((offset) =>
-        listConnectionTargetPage({ ...q, limit: CONNECTION_TARGETS_PAGE_SIZE, offset }),
+        listConnectionTargetPage({ ...q, limit: CONNECTION_TARGETS_PAGE_SIZE, offset }, signal),
       ),
     );
     for (const page of pages) items.push(...page.items);
   }
 
-  return { items, total, limit: items.length, offset: 0 };
+  return {
+    items,
+    total,
+    limit: items.length,
+    offset: 0,
+    ...(first.ordering !== undefined ? { ordering: first.ordering } : {}),
+  };
 }
 
 /**
@@ -294,16 +301,18 @@ function toActiveSession(raw: BackendActiveSession): ActiveSession {
 
 /** GET /api/v1/connections/sessions — server-paged session catalogue. */
 export async function listActiveSessions(
-  q?: Pick<ConnectionTableQuery, "limit" | "offset" | "sort" | "order" | "filters" | "search"> & { view?: "active" | "history" },
+  q?: Pick<ConnectionTableQuery, "limit" | "offset" | "filters" | "search"> & { sort?: string; order?: "asc" | "desc"; view?: "active" | "history" },
 ): Promise<Paginated<ActiveSession>> {
   const params = buildConnectionTableParams({
     limit: q?.limit ?? 0,
     offset: q?.offset ?? 0,
     search: q?.search,
-    sort: q?.sort,
-    order: q?.order,
     filters: q?.filters,
   });
+  if (q?.sort) {
+    params.sort = q.sort;
+    params.order = q.order ?? "asc";
+  }
   params.view = q?.view ?? "active";
   const raw = unwrap(
     await (apiClient.GET as unknown as (
@@ -367,14 +376,12 @@ export async function openSession(body: OpenSessionRequest): Promise<OpenSession
       },
     }),
   );
-  trackProductEvent("connection_session_started");
+  trackProductEvent("connection_session_created");
   return {
     session: toActiveSession(raw.session),
     proxy: {
       connectionId: raw.proxy.connection_id,
       websocketUrl: raw.proxy.websocket_url,
-      token: raw.proxy.token,
-      tokenTtlSeconds: raw.proxy.token_ttl_seconds,
     },
   };
 }
@@ -391,8 +398,6 @@ export async function resumeSession(id: string): Promise<OpenSessionResponse> {
     proxy: {
       connectionId: raw.proxy.connection_id,
       websocketUrl: raw.proxy.websocket_url,
-      token: raw.proxy.token,
-      tokenTtlSeconds: raw.proxy.token_ttl_seconds,
     },
   };
 }
@@ -431,6 +436,9 @@ type BackendLaunchAccount = components["schemas"]["ConnectionLaunchAccountRespon
 type BackendLaunchProtocol = components["schemas"]["ConnectionLaunchProtocolResponse"];
 
 function toLaunchAccount(raw: BackendLaunchAccount): ConnectionLaunchOptions["protocols"][number]["accounts"][number] {
+  if (typeof raw.requires_input !== "boolean" || typeof raw.username_only !== "boolean" || (raw.username_only && (!raw.requires_input || !["shared", "personal"].includes(raw.kind)))) {
+    throw new Error("Invalid connection launch readiness");
+  }
   return {
     entryId: raw.entry_id,
     kind: raw.kind === "personal" ? "personal" : "shared",
@@ -447,6 +455,7 @@ function toLaunchAccount(raw: BackendLaunchAccount): ConnectionLaunchOptions["pr
     },
     isDefault: raw.is_default,
     requiresInput: raw.requires_input,
+    usernameOnly: raw.username_only,
   };
 }
 
@@ -465,6 +474,9 @@ function isKnownLaunchProtocol(value: string): value is FrontendLaunchProtocol {
  */
 function toLaunchProtocol(raw: BackendLaunchProtocol): ConnectionLaunchProtocol | null {
   if (!isKnownLaunchProtocol(raw.protocol)) return null;
+  if (raw.protocol !== "ssh" && raw.accounts.some(account => account.username_only)) {
+    throw new Error("Invalid connection launch readiness");
+  }
   const render = (raw.render === "buttons" || raw.render === "split")
     ? raw.render
     : "auto" as const;

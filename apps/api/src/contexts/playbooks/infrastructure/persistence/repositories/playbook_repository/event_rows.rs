@@ -3,7 +3,7 @@ use crate::contexts::playbooks::domain::{
     JobTokenAudience, PlaybookArtifact, PlaybookJobToken, PlaybookRunEvent, parse_job_token_status,
     parse_run_event_kind,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
 
@@ -13,9 +13,7 @@ pub(super) fn job_token_from_row(row: &PgRow) -> Result<PlaybookJobToken, AppErr
     let audience = metadata
         .get("audience")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AppError::Database("Playbook job token has no audience binding".to_string())
-        })
+        .ok_or_else(|| AppError::Database("Playbook job token has no audience binding".to_string()))
         .and_then(JobTokenAudience::parse)?;
     let owner_user_id = match metadata.get("owner_user_id") {
         None | Some(serde_json::Value::Null) => None,
@@ -77,6 +75,7 @@ pub(super) fn run_event_from_row(row: &PgRow) -> Result<PlaybookRunEvent, AppErr
         event_type: read(row, "event_type")?,
         message: read(row, "message")?,
         payload: read(row, "payload")?,
+        server_verified_ingest: read(row, "server_verified_ingest")?,
         created_at: read(row, "created_at")?,
     })
 }

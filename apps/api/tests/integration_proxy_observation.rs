@@ -7,7 +7,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
-use piping_backend::config::ProxyConfig;
 use piping_backend::integrations::proxy::{
     StaticProxySharedSecretProvider, create_proxy_observer_ws_token, create_proxy_ws_token,
 };
@@ -15,6 +14,7 @@ use piping_backend::proxy::{ProxyState, build_proxy_router};
 use piping_backend::proxy::{
     handle_create_connection, handle_delete_connection, handle_get_metrics,
 };
+use piping_inventory_domain::config::ProxyConfig;
 use serde_json::{Value, json};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Error;

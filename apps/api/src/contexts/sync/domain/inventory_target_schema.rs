@@ -49,6 +49,10 @@ pub(crate) enum SourceCacheKind {
     AbsoluteFlow,
     AbsoluteDiameter,
     CablePath,
+    ProviderAccounts,
+    VlanCount,
+    VlanUtilization,
+    VlanRangeCount,
 }
 
 impl SourceFieldDisposition {
@@ -71,6 +75,7 @@ impl SourceFieldDisposition {
 pub enum PgType {
     Text,
     TextArray,
+    IntRangeArray,
     SmallIntArray,
     IntArray,
     UuidArray,
@@ -121,6 +126,7 @@ impl PgType {
         matches!(
             self,
             Self::TextArray
+                | Self::IntRangeArray
                 | Self::SmallIntArray
                 | Self::IntArray
                 | Self::UuidArray
@@ -219,6 +225,10 @@ pub enum InventoryEntity {
     /// `data-flows.objectalias`: optional plugin namespace. The native
     /// `inventory_address_group` is the reusable named address set.
     AddressGroup,
+    Provider,
+    ProviderAccount,
+    ProviderNetwork,
+    VlanGroup,
     /// `extras.tagged-objects`: a tag membership, not an entity row. It is
     /// represented natively on the owning entities' `tags text[]` columns and
     /// never materialises a row of its own.
@@ -389,6 +399,31 @@ impl InventoryField {
     #[must_use]
     pub fn absent(self) -> Absent {
         self.0.absent
+    }
+
+    fn needs_insert_value(self) -> bool {
+        !self.nullable() && self.0.default.is_none()
+    }
+
+    /// The insert planner supplies empty text when this optional column is omitted.
+    pub(crate) fn supplies_empty_text_on_insert(self) -> bool {
+        matches!(self.kind(), FieldKind::Scalar)
+            && self.needs_insert_value()
+            && self.absent() == Absent::EmptyText
+    }
+
+    /// Whether a new object needs this field mapped, independent of any record.
+    pub(crate) fn requires_create_mapping(self) -> bool {
+        match self.kind() {
+            FieldKind::Scalar
+            | FieldKind::ForeignKey { .. }
+            | FieldKind::GenericReference { .. }
+            | FieldKind::Tags => self.needs_insert_value() && !self.supplies_empty_text_on_insert(),
+            // No owner column to populate; only an explicitly required relation counts.
+            FieldKind::Junction { .. }
+            | FieldKind::ContentTypeJunction { .. }
+            | FieldKind::SelectorRows { .. } => self.absent() == Absent::Reject,
+        }
     }
 }
 
@@ -947,6 +982,38 @@ pub const ENTITIES: &[EntityMeta] = &[
         (true, true),
         catalog_fields::ADDRESS_GROUP_FIELDS,
     ),
+    meta(
+        InventoryEntity::Provider,
+        "circuits.providers",
+        "circuits_provider",
+        ("circuits", "provider"),
+        (true, true),
+        catalog_fields::PROVIDER_FIELDS,
+    ),
+    meta(
+        InventoryEntity::ProviderAccount,
+        "circuits.provider-accounts",
+        "circuits_provideraccount",
+        ("circuits", "provideraccount"),
+        (true, true),
+        catalog_fields::PROVIDER_ACCOUNT_FIELDS,
+    ),
+    meta(
+        InventoryEntity::ProviderNetwork,
+        "circuits.provider-networks",
+        "circuits_providernetwork",
+        ("circuits", "providernetwork"),
+        (true, true),
+        catalog_fields::PROVIDER_NETWORK_FIELDS,
+    ),
+    meta(
+        InventoryEntity::VlanGroup,
+        "ipam.vlan-groups",
+        "ipam_vlangroup",
+        ("ipam", "vlangroup"),
+        (true, true),
+        catalog_fields::VLAN_GROUP_FIELDS,
+    ),
 ];
 
 /// Business ownership is an inventory relation. Authentication memberships are
@@ -1219,6 +1286,47 @@ impl InventoryEntity {
     /// Typed treatment of source fields without a directly mapped target field.
     #[must_use]
     pub fn field_dispositions(self) -> &'static [(&'static str, SourceFieldDisposition)] {
+        if matches!(
+            self,
+            Self::Provider | Self::ProviderAccount | Self::ProviderNetwork
+        ) {
+            return &[
+                (
+                    "id",
+                    SourceFieldDisposition::HandledElsewhere("provider external id (binding)"),
+                ),
+                (
+                    "created",
+                    SourceFieldDisposition::HandledElsewhere(
+                        "source timestamp retained in provider binding",
+                    ),
+                ),
+                (
+                    "last_updated",
+                    SourceFieldDisposition::HandledElsewhere(
+                        "source timestamp retained in provider binding",
+                    ),
+                ),
+                (
+                    "custom_fields",
+                    SourceFieldDisposition::HandledElsewhere(
+                        "entity custom-field values (jsonb cf writer)",
+                    ),
+                ),
+                (
+                    "display",
+                    SourceFieldDisposition::Derived("read-only derived label"),
+                ),
+                (
+                    "display_url",
+                    SourceFieldDisposition::Derived("read-only derived url"),
+                ),
+                (
+                    "url",
+                    SourceFieldDisposition::Derived("read-only derived url"),
+                ),
+            ];
+        }
         if self.is_optional_source() {
             // The optional plugin projection emits exactly the approved fields
             // plus these three, which the binding and the custom-field writer
@@ -1248,6 +1356,7 @@ impl InventoryEntity {
         if matches!(
             self,
             Self::Vlan
+                | Self::VlanGroup
                 | Self::Contact
                 | Self::ContactGroup
                 | Self::ContactRole
@@ -1321,6 +1430,20 @@ impl InventoryEntity {
                     SourceFieldDisposition::HandledElsewhere(
                         "only the canonical dcim.interface endpoint projection is supported",
                     ),
+                ),
+                (
+                    "termination_id",
+                    SourceFieldDisposition::HandledElsewhere(
+                        "typed termination relation identity; only the termination relation is projected",
+                    ),
+                ),
+                (
+                    "display",
+                    SourceFieldDisposition::Derived("read-only derived label"),
+                ),
+                (
+                    "url",
+                    SourceFieldDisposition::Derived("read-only derived url"),
                 ),
                 (
                     "connector",
@@ -1491,6 +1614,54 @@ impl InventoryEntity {
     /// `None` means approved or unknown; unknown populated fields also block.
     #[must_use]
     pub fn source_field_disposition(self, name: &str) -> Option<SourceFieldDisposition> {
+        if self == Self::VlanGroup && matches!(name, "scope_type" | "scope_id") {
+            return Some(SourceFieldDisposition::HandledElsewhere(
+                "generic reference companion",
+            ));
+        }
+        if self == Self::Provider {
+            match name {
+                "circuit_count" => {
+                    return Some(SourceFieldDisposition::Derived("reverse circuit aggregate"));
+                }
+                "asns" => {
+                    return Some(SourceFieldDisposition::UnsupportedWhenPopulated(
+                        "ASN relationships are not imported",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if self == Self::Vlan {
+            match name {
+                "prefix_count" => {
+                    return Some(SourceFieldDisposition::Derived(
+                        "reverse Prefix.vlan aggregate",
+                    ));
+                }
+                "l2vpn_termination" => {
+                    return Some(SourceFieldDisposition::UnsupportedWhenPopulated(
+                        "L2VPN termination has no local column",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if self == Self::Vrf {
+            match name {
+                "import_targets" => {
+                    return Some(SourceFieldDisposition::UnsupportedWhenPopulated(
+                        "import route-target junction has no local import mapping",
+                    ));
+                }
+                "export_targets" => {
+                    return Some(SourceFieldDisposition::UnsupportedWhenPopulated(
+                        "export route-target junction has no local import mapping",
+                    ));
+                }
+                _ => {}
+            }
+        }
         if self.source_cache_kind(name).is_some() {
             return Some(SourceFieldDisposition::HandledElsewhere(
                 "validated against the preserved canonical owner graph or quantity and unit",
@@ -1515,6 +1686,10 @@ impl InventoryEntity {
     pub(crate) fn source_cache_kind(self, name: &str) -> Option<SourceCacheKind> {
         use SourceCacheKind as C;
         match (self, name) {
+            (Self::Provider, "accounts") => Some(C::ProviderAccounts),
+            (Self::VlanGroup, "vlan_count") => Some(C::VlanCount),
+            (Self::VlanGroup, "utilization") => Some(C::VlanUtilization),
+            (Self::VlanGroup, "total_vlan_ids" | "_total_vlan_ids") => Some(C::VlanRangeCount),
             (Self::Cable, "_abs_length") => Some(C::AbsoluteLength),
             (Self::DeviceType | Self::ModuleType | Self::Rack, "_abs_weight") => {
                 Some(C::AbsoluteWeight)
@@ -1595,6 +1770,9 @@ impl InventoryEntity {
     /// `argument`). The SQL target must synthesise these on insert.
     #[must_use]
     pub fn internal_columns(self) -> &'static [(&'static str, &'static str, &'static str)] {
+        if self == Self::VlanGroup {
+            return &[("custom_field_data", "literal", "'{}'::jsonb")];
+        }
         if self == Self::VlanTranslationPolicy {
             return &[("custom_field_data", "literal", "'{}'::jsonb")];
         }
@@ -1633,6 +1811,9 @@ mod tests {
     /// The supported source resources, including the hardware graph and its
     /// imported dependency owners.
     const CENSUS_SOURCE_KEYS: &[&str] = &[
+        "circuits.providers",
+        "circuits.provider-accounts",
+        "circuits.provider-networks",
         "dcim.device-roles",
         "dcim.device-types",
         "dcim.devices",
@@ -1670,6 +1851,7 @@ mod tests {
         "ipam.services",
         "ipam.vrfs",
         "ipam.vlans",
+        "ipam.vlan-groups",
         "tenancy.contacts",
         "tenancy.contact-groups",
         "tenancy.contact-roles",
@@ -1699,7 +1881,7 @@ mod tests {
 
     #[test]
     fn contact_assignment_targets_match_supported_native_contactable_types() {
-        use crate::contexts::inventory::domain::content_type::CONTACT_ASSIGNMENT_OBJECT_TYPES;
+        use piping_inventory_domain::inventory::domain::content_type::CONTACT_ASSIGNMENT_OBJECT_TYPES;
 
         let field = InventoryEntity::ContactAssignment.field("object").unwrap();
         let FieldKind::GenericReference { allowed, .. } = field.kind() else {
@@ -1734,6 +1916,47 @@ mod tests {
             InventoryEntity::core().count() + 2
         );
         assert_eq!(InventoryEntity::all().count(), ENTITIES.len());
+    }
+
+    #[test]
+    fn circuit_provider_chain_has_native_typed_dependencies_and_tags() {
+        for (entity, key, table) in [
+            (
+                InventoryEntity::Provider,
+                "circuits.providers",
+                "circuits_provider",
+            ),
+            (
+                InventoryEntity::ProviderAccount,
+                "circuits.provider-accounts",
+                "circuits_provideraccount",
+            ),
+            (
+                InventoryEntity::ProviderNetwork,
+                "circuits.provider-networks",
+                "circuits_providernetwork",
+            ),
+        ] {
+            assert_eq!(InventoryEntity::from_source_key(key), Some(entity));
+            assert_eq!(entity.table(), Some(table));
+            assert!(entity.has_tags());
+            assert!(entity.has_custom_field_data());
+        }
+        for entity in [
+            InventoryEntity::ProviderAccount,
+            InventoryEntity::ProviderNetwork,
+        ] {
+            assert!(matches!(
+                entity.field("provider").unwrap().kind(),
+                FieldKind::ForeignKey {
+                    target: Some(InventoryEntity::Provider)
+                }
+            ));
+        }
+        assert!(matches!(
+            InventoryEntity::Provider.source_field_disposition("asns"),
+            Some(SourceFieldDisposition::UnsupportedWhenPopulated(_))
+        ));
     }
 
     /// The optional plugin namespace, imported only while the provider schema
@@ -1796,11 +2019,63 @@ mod tests {
             (InventoryEntity::InterfaceTemplate, "parent"),
             (InventoryEntity::InterfaceTemplate, "channels"),
             (InventoryEntity::InterfaceTemplate, "channel_id"),
+            (InventoryEntity::Vrf, "import_targets"),
+            (InventoryEntity::Vrf, "export_targets"),
         ] {
             assert!(matches!(
                 entity.source_field_disposition(field),
                 Some(SourceFieldDisposition::UnsupportedWhenPopulated(_))
             ));
+        }
+    }
+
+    #[test]
+    fn vlan_serializer_aggregates_are_classified() {
+        assert!(matches!(
+            InventoryEntity::Vlan.source_field_disposition("prefix_count"),
+            Some(SourceFieldDisposition::Derived(_))
+        ));
+        assert!(matches!(
+            InventoryEntity::Vlan.source_field_disposition("l2vpn_termination"),
+            Some(SourceFieldDisposition::UnsupportedWhenPopulated(_))
+        ));
+        for entity in [
+            InventoryEntity::Contact,
+            InventoryEntity::ContactGroup,
+            InventoryEntity::ContactRole,
+            InventoryEntity::ContactAssignment,
+        ] {
+            for name in ["prefix_count", "l2vpn_termination"] {
+                assert!(entity.source_field_disposition(name).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cable_termination_serializer_fields_are_all_classified() {
+        // The live NetBox serializer emits these keys for a cable termination.
+        // Every one must have a disposition: a new unclassified key would block
+        // the complete pull instead of being imported or reported per field.
+        for field in [
+            "id",
+            "cable",
+            "cable_end",
+            "termination",
+            "termination_id",
+            "termination_type",
+            "connector",
+            "positions",
+            "created",
+            "last_updated",
+            "display",
+            "url",
+        ] {
+            assert!(
+                InventoryEntity::CableTermination
+                    .source_field_disposition(field)
+                    .is_some(),
+                "{field} has no disposition"
+            );
         }
     }
 

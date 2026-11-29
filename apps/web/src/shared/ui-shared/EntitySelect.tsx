@@ -26,6 +26,7 @@ export interface EntitySelectProps<TId extends string = string> extends Searchab
   items: EntityOption<TId>[];
   /** Currently selected id (NOT a label); `""` for the no-selection state. */
   value: TId | "";
+  selectedLabel?: string | null;
   /** Receives the selected id. */
   onValueChange: (id: TId) => void;
   placeholder?: string;

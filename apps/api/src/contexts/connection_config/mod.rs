@@ -24,13 +24,16 @@ pub mod domain;
 pub mod infrastructure;
 
 pub use application::{
-    LaunchAccount, ResolveInput, ResolvedRecordParams, ResolverError, resolve_effective_config,
+    ConnConfRecordCredentialService, LaunchAccount, RecordCredentialMigration, ResolveInput,
+    ResolvedRecordParams, ResolverError, credential_references, resolve_effective_config,
     resolve_launch_accounts, resolve_record_params,
 };
 pub use domain::{
-    ConnConfAssignment, ConnConfProtocol, ConnConfRecord, ConnConfScope, ConnConfSource,
-    EffectiveConnConfig, NewConnConfAssignment, NewConnConfRecord, UpdateConnConfAssignment,
-    UpdateConnConfRecord,
+    CREDENTIAL_SECRET_FIELDS, ConnConfAssignment, ConnConfProtocol, ConnConfRecord, ConnConfScope,
+    ConnConfSource, CredentialLeaf, CredentialParamWrite, EffectiveConnConfig,
+    NewConnConfAssignment, NewConnConfRecord, UpdateConnConfAssignment, UpdateConnConfRecord,
+    carry_over_stored_credentials, ensure_no_plaintext_credentials, finalize_credential_params,
+    is_bound_reference, plan_credential_params, redact_unbound_credentials,
 };
 pub use infrastructure::{
     CONNCONF_ASSIGNMENT_COLUMNS, CONNCONF_RECORD_COLUMNS, ConnConfAssignmentFilter,

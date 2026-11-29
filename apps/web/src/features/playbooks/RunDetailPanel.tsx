@@ -8,6 +8,7 @@ import {
   cancelPlaybookRun,
   cancelPlaybookRunGroup,
   getPlaybookRunGroup,
+  getProjectRevision,
   type PlaybookRun,
 } from "@/features/playbooks/api";
 import {
@@ -24,6 +25,8 @@ import { RunRow } from "./components/run-detail/RunRow";
 import { RunStatusBar } from "./components/run-detail/RunStatusBar";
 import { RunTargetChip } from "./components/run-detail/RunTargetChip";
 import { NativeRunConsole } from "./NativeRunConsole";
+import { GitSourceFacts } from "./GitSourceSummary";
+import { projectRevisionQueryKey } from "./projectFilesModel";
 import { IS_DEMO } from "@/demo/env";
 import { SYNTHETIC_RUN_GROUP_ID } from "@/demo/native-run-fixture";
 
@@ -40,6 +43,8 @@ export type RunDetailTarget =
 
 export interface RunDetailPanelProps {
   target: RunDetailTarget | null;
+  /** Run id from the canonical `?run=` row-selection parameter. */
+  selectedRunId?: string | null;
   playbookName?: string | null;
   visible?: boolean;
   compact?: boolean;
@@ -98,6 +103,7 @@ function useElapsedFrom(startIso: string | null | undefined, active: boolean) {
  */
 export const RunDetailPanel = ({
   target,
+  selectedRunId = null,
   playbookName,
   visible = true,
   compact = false,
@@ -128,6 +134,39 @@ export const RunDetailPanel = ({
       return status && isTerminalStatus(status) ? false : 3000;
     },
   });
+
+  // The run's immutable source. The launch spec froze one revision, so the
+  // detail reads that revision only; the mutable project is never consulted as
+  // a stand-in, nothing is fetched without the existing permission, and an
+  // unknown source never claims a Git origin the run may not have.
+  const runSource = groupQuery.data?.run_group.launch_spec
+    ? { projectId: groupQuery.data.run_group.launch_spec.project_id, revisionId: groupQuery.data.run_group.launch_spec.revision_id }
+    : null;
+  const canReadRunSource = can("READ", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_PROJECT_REVISION");
+  const runSourceQuery = useQuery({
+    queryKey: projectRevisionQueryKey(runSource?.projectId ?? "", runSource?.revisionId ?? ""),
+    queryFn: () => getProjectRevision(runSource!.projectId, runSource!.revisionId),
+    enabled: panelActive && runSource !== null && canReadRunSource,
+    staleTime: Infinity,
+    retry: false,
+  });
+  const runRevision = runSourceQuery.data && runSource && runSourceQuery.data.project_id === runSource.projectId && runSourceQuery.data.revision_id === runSource.revisionId ? runSourceQuery.data : undefined;
+  const runCommit = runRevision?.source_commit_oid ?? null;
+  // `restricted` wins over any retained cache: revoking project/revision READ
+  // must mask cached commit/sync detail on the same component, and the existing
+  // permission owner already prevents the fetch. `git` is a healthy readable
+  // Git revision; `unreadable` is a failed read of the revision the spec names.
+  // A manual revision (no commit, no error) renders nothing.
+  const runSourceView: "git" | "restricted" | "unreadable" | null =
+    runSource === null
+      ? null
+      : !canReadRunSource
+      ? "restricted"
+      : runCommit !== null
+      ? "git"
+      : runSourceQuery.isError
+      ? "unreadable"
+      : null;
 
   // Runs list: live group data once available; seed payload during initial load.
   const seedRuns: PlaybookRun[] = target?.kind === "seed" ? target.runs : EMPTY_RUNS;
@@ -409,6 +448,7 @@ export const RunDetailPanel = ({
                     <RunRow
                       key={run.id}
                       run={run}
+                      selected={run.id === selectedRunId}
                       panelActive={panelActive}
                       pollPerRun={pollPerRun}
                       groupId={groupId}
@@ -431,6 +471,30 @@ export const RunDetailPanel = ({
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+              {runSource && runSourceView !== null ? (
+                <section aria-label={t(runSourceView === "git" ? "playbooks.gitSource.title" : "playbooks.runDetail.sourceTitle")} className="flex min-w-0 flex-col gap-2 rounded-md border border-border/60 p-3 text-sm">
+                  <p className="text-xs font-medium text-muted-foreground">{t(runSourceView === "git" ? "playbooks.gitSource.title" : "playbooks.runDetail.sourceTitle")}</p>
+                  {runSourceView === "git" ? <>
+                    <GitSourceFacts
+                      mode="fixed"
+                      commit={runCommit}
+                      revisionId={runSource.revisionId}
+                      treeSha256={groupQuery.data?.run_group.launch_spec?.tree_sha256}
+                      imageDigest={groupQuery.data?.run_group.launch_spec?.image_digest}
+                      syncedAt={runRevision?.created_at ?? null}
+                    />
+                    <p className="text-muted-foreground">{t("playbooks.gitSource.pinHint")}</p>
+                  </> : <>
+                    <dl className="grid min-w-0 gap-2 sm:grid-cols-2">
+                      <div className="min-w-0 sm:col-span-2"><dt className="text-muted-foreground">{t("playbooks.launchDraft.revision")}</dt><dd className="break-all font-mono">{runSource.revisionId}</dd></div>
+                    </dl>
+                    {runSourceView === "restricted" ? <p className="text-muted-foreground">{t("playbooks.runDetail.sourceRestricted")}</p> : <div className="flex flex-wrap items-center gap-2">
+                      <p role="alert" className="text-status-warning">{t("playbooks.runDetail.sourceUnavailable")}</p>
+                      <button type="button" onClick={() => void runSourceQuery.refetch()} className="min-h-9 rounded-md px-2 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("retry")}</button>
+                    </div>}
+                  </>}
+                </section>
+              ) : null}
               {groupId && canReadGroup ? (
                 IS_DEMO && groupId === SYNTHETIC_RUN_GROUP_ID ? (
                   <div>

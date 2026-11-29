@@ -10,31 +10,51 @@
 //! Device management is not user-credential scoped: launch material is resolved
 //! with `credential_user_id: None`, so the shared connection-config account
 //! applies and no personal credential-set overlay is merged.
+//!
+//! It is, however, authority scoped: the adapter carries the authenticated
+//! operator's request context, and the connection service exports stored
+//! credentials only after re-evaluating that operator's live
+//! `Connect` + `DeviceUsers` grant on the concrete target.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use super::ConnectionServiceType;
-use crate::config::constants::DEFAULT_PLAYBOOK_RUNTIME_EXEC_MAX_BYTES_PER_STREAM;
-use crate::contexts::connections::application::ResolveSshExecutionLaunchInput;
+use super::{AccessControlServiceType, ConnectionServiceType};
+use crate::contexts::connections::application::{
+    ResolveSshExecutionLaunchInput, StoredCredentialDelegation,
+};
 use crate::contexts::device_management::application::ssh_exec::{
     SshExecOutput, SshExecPort, SshExecRequest,
 };
 use crate::contexts::device_management::domain::DriverError;
-use crate::errors::AppError;
 use crate::proxy::{AgentSshExecRequest, AgentSshExecResult};
+use piping_inventory_domain::config::constants::DEFAULT_PLAYBOOK_RUNTIME_EXEC_MAX_BYTES_PER_STREAM;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// Runs one-shot SSH execs on behalf of the device-management Linux driver.
 pub(crate) struct ProxyDeviceSshExec {
     connection: Arc<ConnectionServiceType>,
+    access_control: Arc<AccessControlServiceType>,
+    /// The authenticated operator on whose behalf this service was built.
+    request_context: Option<RequestContext>,
 }
 
 impl ProxyDeviceSshExec {
-    /// Construct the adapter over the shared connection service.
-    pub(crate) fn new(connection: Arc<ConnectionServiceType>) -> Self {
-        Self { connection }
+    /// Construct the adapter over the shared connection service and the
+    /// requesting operator's authority.
+    pub(crate) fn new(
+        connection: Arc<ConnectionServiceType>,
+        access_control: Arc<AccessControlServiceType>,
+        request_context: Option<RequestContext>,
+    ) -> Self {
+        Self {
+            connection,
+            access_control,
+            request_context,
+        }
     }
 }
 
@@ -50,12 +70,20 @@ impl SshExecPort for ProxyDeviceSshExec {
                     execution_id: Uuid::now_v7(),
                     target_id: request.target_id,
                     credential_user_id: None,
+                    // The operator whose request built this service. Without a
+                    // live actor the connection service refuses stored
+                    // credentials instead of exporting them anonymously.
+                    authority_actor_id: self
+                        .request_context
+                        .as_ref()
+                        .and_then(|context| context.user_id),
                     session_metadata: None,
                     protocol_params: None,
                     requested_proxy_node_id: None,
                 },
-                None,
-                None,
+                Some(self.access_control.as_ref()),
+                self.request_context.as_ref(),
+                Some(StoredCredentialDelegation::DeviceManagement),
             )
             .await
             .map_err(driver_error_from_app_error)?;

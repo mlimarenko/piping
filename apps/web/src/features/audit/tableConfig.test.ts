@@ -21,6 +21,7 @@ describe("audit table config", () => {
         param: column.param,
       })),
     ).toEqual([
+      { colKey: "actor", param: "actor_id" },
       { colKey: "action", param: "event_type" },
       { colKey: "target", param: "target_type" },
       { colKey: "outcome", param: "outcome" },
@@ -30,11 +31,13 @@ describe("audit table config", () => {
     expect(auditSortParamForColumn("summary")).toBeUndefined();
     expect(
       buildAuditFilterParams({
+        actor: ["123e4567-e89b-12d3-a456-426614174000"],
         action: ["connection.session.created"],
         target: ["device", "site"],
         outcome: ["denied"],
       }),
     ).toEqual({
+      actorIds: ["123e4567-e89b-12d3-a456-426614174000"],
       eventTypes: ["connection.session.created"],
       targetTypes: ["device", "site"],
       outcomes: ["denied"],

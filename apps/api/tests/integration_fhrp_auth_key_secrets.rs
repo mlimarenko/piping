@@ -9,10 +9,10 @@ use tower::ServiceExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::ipam::fhrp_auth_key_conversion::convert_fhrp_auth_keys_offline;
-use piping_backend::contexts::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService, SecretStore};
-use piping_backend::contexts::secrets::application::consumer_type::{FHRP_AUTH_KEY_FIELD, INVENTORY_FHRP_GROUP_CONSUMER_TYPE};
-use piping_backend::contexts::secrets::infrastructure::{DbSecretStore, SecretRepository, SqlxSecretRepository};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::fhrp_auth_key_conversion::convert_fhrp_auth_keys_offline;
+use piping_inventory_domain::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService, SecretStore};
+use piping_inventory_domain::secrets::application::consumer_type::{FHRP_AUTH_KEY_FIELD, INVENTORY_FHRP_GROUP_CONSUMER_TYPE};
+use piping_inventory_domain::secrets::infrastructure::{DbSecretStore, SecretRepository, SqlxSecretRepository};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -127,8 +127,11 @@ async fn stored_protocol_deny_blocks_group_and_generic_native_key_mutations() ->
         StatusCode::OK,
     )
     .await?;
-    // This mixed-resource policy is accepted by the real policy write boundary:
-    // ConnectionTarget contributes `protocol` to the union of attribute keys.
+    // An Inventory attribute constraint is typed: it names the object class whose
+    // enforcement site supplies the key. `protocol` belongs to the FHRP group
+    // (`ipam.fhrpgroup`), not to a second resource type folded into the same
+    // policy — a ConnectionTarget leg would only widen the write-time key union
+    // while its `resources` pattern never matches a connection target.
     policy_json(
         &app,
         &admin,
@@ -136,8 +139,9 @@ async fn stored_protocol_deny_blocks_group_and_generic_native_key_mutations() ->
         policies,
         json!({
             "name": format!("{username}-deny-vrrp3"), "effect": "deny", "actions": ["UPDATE"],
-            "resource_types": ["INVENTORY", "CONNECTION_TARGET"], "subjects": [subject],
-            "resources": ["inventory:*"], "constraints": {"attributes": {"protocol": "vrrp3"}},
+            "resource_types": ["INVENTORY"], "subjects": [subject],
+            "resources": ["inventory:*"],
+            "constraints": {"attributes": {"object_type": "ipam.fhrpgroup", "protocol": "vrrp3"}},
             "enabled": true
         }),
         StatusCode::OK,

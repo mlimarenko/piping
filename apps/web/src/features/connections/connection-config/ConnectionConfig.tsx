@@ -16,6 +16,7 @@ import DataTable, {
 import { boolFilterOptions } from "@/shared/ui-shared/dataTableLocal";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import StatusChip from "@/shared/ui-shared/StatusChip";
+import EntityRef from "@/shared/ui-shared/EntityRef";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import {
   mapDataTableSortKey,
@@ -199,7 +200,7 @@ const ConnectionConfig = () => {
         filterOptions: filterOptionsByKey.baseRecord,
         render: (record) =>
           record.base_record_id
-            ? allRecords.find((candidate) => candidate.id === record.base_record_id)?.name ?? record.base_record_id
+            ? <EntityRef id={record.base_record_id} name={allRecords.find((candidate) => candidate.id === record.base_record_id)?.name} />
             : t("connectionConfig.fields.baseRecordNone"),
       },
       {
@@ -225,7 +226,7 @@ const ConnectionConfig = () => {
         filterOptions: filterOptionsByKey.owner,
         render: (record) =>
           record.owner_user_id
-            ? users.find((user) => user.id === record.owner_user_id)?.username ?? record.owner_user_id
+            ? <EntityRef id={record.owner_user_id} name={users.find((user) => user.id === record.owner_user_id)?.username} />
             : "—",
       },
       {
@@ -278,7 +279,7 @@ const ConnectionConfig = () => {
             setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
           }}
           loading={recordsQuery.isPending || allRecordsQuery.isPending || usersQuery.isPending}
-          error={recordsQuery.error ?? allRecordsQuery.error ?? usersQuery.error}
+          error={recordsQuery.isError || allRecordsQuery.isError || usersQuery.isError ? t("connectionConfig.loadFailed") : undefined}
           onRetry={() => {
             void recordsQuery.refetch();
             void allRecordsQuery.refetch();
@@ -291,12 +292,14 @@ const ConnectionConfig = () => {
                 onValueChange={setSearchQuery}
                 placeholder={t("connectionConfig.searchRecords")}
               />
-              <span className="shrink-0 surface-chip rounded-full px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
-                {t("connectionConfig.records.count", {
-                  count: listCount,
-                  defaultValue: "{{count}} records",
-                })}
-              </span>
+              {recordsQuery.isSuccess && (
+                <span className="shrink-0 surface-chip rounded-full px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
+                  {t("connectionConfig.records.count", {
+                    count: listCount,
+                    defaultValue: "{{count}} records",
+                  })}
+                </span>
+              )}
             </div>
           }
           emptyState={

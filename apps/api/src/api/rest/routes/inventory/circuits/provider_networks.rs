@@ -1,7 +1,18 @@
 //! Provider Networks REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `ProviderNetworkRepository` on `AppState`.
+//! `ProviderNetworkRepository` on `AppState`. Reads are scoped by the caller's
+//! typed Inventory row predicate, the hydrated `provider_name` label is scoped by
+//! the referenced provider's own predicate, and every mutation is decided by the
+//! canonical authorizer inside the repository's write transaction — no coarse
+//! Inventory preflight stands in for a per-object decision.
+//!
+//! The payload owns `name`, `provider_id`, `service_id`, `description` and
+//! `comments` only. `owner_id`, `tags`, the custom-field document and the import
+//! watermark (`external_id`, `piping_synced_at`) are not in the request body and
+//! are never rewritten; the response is the stored row read back inside the write
+//! transaction. The DTO carries no owner, tags, custom fields or derived counts,
+//! and `service_id` stays free text.
 
 use axum::{
     Extension, Json,
@@ -12,24 +23,33 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkProviderNetworkResult, NewProviderNetwork, PROVIDER_NETWORK_COLUMNS,
-    ProviderNetworkListItem, ProviderNetworkRecord, ProviderNetworkRepository, SortSpec,
-    UpdateProviderNetwork, parse_csv_uuids,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    NewProviderNetwork, PROVIDER_NETWORK_COLUMNS, PROVIDER_NETWORK_CONTENT_TYPE,
+    PROVIDER_NETWORK_PROVIDER_CONTENT_TYPE, ProviderNetworkListItem, ProviderNetworkListParams,
+    ProviderNetworkRecord, ProviderNetworkRepository, SortSpec, UpdateProviderNetwork,
+    parse_csv_uuids,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for provider network listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -128,7 +148,7 @@ fn map_provider_network(record: ProviderNetworkRecord) -> ProviderNetworkRespons
 }
 
 fn map_bulk_provider_network_result(
-    result: BulkProviderNetworkResult,
+    result: piping_inventory_domain::inventory::infrastructure::persistence::repositories::bulk_insert::BulkCreateResult<ProviderNetworkRecord>,
 ) -> BulkProviderNetworkResponse {
     BulkProviderNetworkResponse {
         created: result
@@ -138,6 +158,64 @@ fn map_bulk_provider_network_result(
             .collect(),
         errors: result.errors,
     }
+}
+
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `circuits.providernetwork`
+/// derives a coarse public policy row and declares no attribute keys today;
+/// deriving keeps a future typed key from being silently dropped from the read
+/// predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one provider-network read. No applicable
+/// read grant is refused like the native collections; a hidden row reads as
+/// missing.
+async fn provider_network_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(PROVIDER_NETWORK_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(
+        state,
+        context,
+        PROVIDER_NETWORK_CONTENT_TYPE,
+        &facets,
+    )
+    .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The provider label scope of one provider-network collection read. The label
+/// is decided on the referenced provider's own typed predicate, derived from the
+/// canonical association helper; no scope is inherited from the network rows and
+/// a missing grant for the provider stays the constant `Never` (label withheld).
+async fn provider_label_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let policy_context: InventoryReadPolicyContext =
+        resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        PROVIDER_NETWORK_PROVIDER_CONTENT_TYPE,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
 }
 
 /// List provider networks.
@@ -160,18 +238,16 @@ pub async fn list_provider_networks(
     Query(query): Query<ProviderNetworkListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match provider_network_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let provider_visibility = match provider_label_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
-    let provider_id = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
+    let provider_ids = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -188,13 +264,17 @@ pub async fn list_provider_networks(
     match state
         .repositories
         .provider_networks
-        .list_hydrated(
-            provider_id,
-            crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        .list_hydrated(ProviderNetworkListParams {
+            limit: query.limit,
+            offset: query.offset,
+            provider_ids,
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
-            query.limit,
-            query.offset,
-        )
+            visibility: visibility.as_ref(),
+            provider_visibility: provider_visibility.as_ref(),
+        })
         .await
     {
         Ok((records, total)) => {
@@ -240,21 +320,20 @@ pub async fn get_provider_network(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match provider_network_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.provider_networks.get_by_id(id).await {
+    match state
+        .repositories
+        .provider_networks
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_provider_network(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Provider Network not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -281,16 +360,6 @@ pub async fn create_provider_network(
     EnvelopeJson(payload): EnvelopeJson<ProviderNetworkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -310,10 +379,11 @@ pub async fn create_provider_network(
         comments: payload.comments,
     };
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .provider_networks
-        .create(&new_provider_network)
+        .create(&new_provider_network, &mut access)
         .await
     {
         Ok(record) => (StatusCode::CREATED, Json(map_provider_network(record))).into_response(),
@@ -346,16 +416,6 @@ pub async fn update_provider_network(
     EnvelopeJson(payload): EnvelopeJson<ProviderNetworkUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -373,10 +433,11 @@ pub async fn update_provider_network(
         comments: payload.comments,
     };
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .provider_networks
-        .update(id, &changes)
+        .update(id, &changes, &mut access)
         .await
     {
         Ok(Some(record)) => (StatusCode::OK, Json(map_provider_network(record))).into_response(),
@@ -407,27 +468,31 @@ pub async fn delete_provider_network(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.provider_networks.delete(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .provider_networks
+        .delete(id, &mut access)
+        .await
+    {
+        // The existing contract is kept: an authorized delete is 204 whether the
+        // guard removed the row or it was already absent.
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
 /// Bulk-create provider networks.
+///
+/// Every candidate and its attached provider is decided before the first insert,
+/// so an authority refusal rolls the whole batch back; a row conflict stays a
+/// per-item error that reports its own outcome while its siblings persist.
 #[utoipa::path(
     post,
     path = "/api/v1/inventory/provider-networks/bulk",
@@ -447,16 +512,6 @@ pub async fn bulk_create_provider_networks(
     EnvelopeJson(payload): EnvelopeJson<ProviderNetworkBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -482,10 +537,11 @@ pub async fn bulk_create_provider_networks(
         });
     }
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .provider_networks
-        .bulk_create(&items)
+        .bulk_create(&items, &mut access)
         .await
     {
         Ok(result) => (

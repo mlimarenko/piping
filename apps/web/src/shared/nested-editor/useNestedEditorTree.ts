@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CollectedPresence } from "@/shared/api/types";
 
 /**
  * Headless core for the unified nested-CRUD editor.
@@ -40,6 +41,7 @@ export type NodeStatus =
  *  the last-persisted snapshot used to diff dirty state. A draft is an opaque
  *  string-map (the descriptor's row form owns its shape). */
 export interface NestedNode {
+  collectedPresence?: CollectedPresence | null;
   localId: LocalId;
   /** Server id once persisted; absent for unsaved `new` rows. */
   realId?: string;
@@ -66,7 +68,7 @@ export interface NestedNode {
 /** Minimal CRUD + form contract the core depends on. The concrete descriptor is
  *  compiled from inventory specs by `descriptorFromSpec.ts`; the core never sees
  *  feature types. */
-export interface RelationDescriptor<TChild extends { id: string } = { id: string }> {
+export interface RelationDescriptor<TChild extends { id: string; collectedPresence?: CollectedPresence | null } = { id: string; collectedPresence?: CollectedPresence | null }> {
   /** Stable relation key (also the node `specKey`). */
   key: string;
   /** i18n key for the section title. */
@@ -110,7 +112,7 @@ export interface RelationDescriptor<TChild extends { id: string } = { id: string
  * alias erases it at the seam, letting a concrete `RelationDescriptor<Resource>`
  * be stored/passed without tripping function-parameter contravariance.
  */
-export type AnyRelationDescriptor = RelationDescriptor<{ id: string }>;
+export type AnyRelationDescriptor = RelationDescriptor<{ id: string; collectedPresence?: CollectedPresence | null }>;
 
 /** Per-node outcome surfaced from {@link useNestedEditorTree.save}. */
 export interface SaveResult {
@@ -236,7 +238,7 @@ export function useNestedEditorTree(
     (
       relKey: string,
       parentLocalId: LocalId | undefined,
-      page: { rows: { id: string }[]; total: number; loaded: number },
+      page: { rows: { id: string; collectedPresence?: CollectedPresence | null }[]; total: number; loaded: number },
     ) => {
       const desc = indexRef.current.byKey[relKey];
       if (!desc) return;
@@ -254,6 +256,7 @@ export function useNestedEditorTree(
           next[localId] = {
             localId,
             realId: row.id,
+            collectedPresence: row.collectedPresence,
             specKey: relKey,
             parentLocalId,
             draft,

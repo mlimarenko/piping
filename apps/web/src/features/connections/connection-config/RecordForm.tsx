@@ -7,6 +7,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import { Switch } from "@/shared/ui-primitives/switch";
 import FieldLabel from "@/shared/ui-shared/FieldLabel";
 import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSection from "@/shared/ui-shared/FormSection";
 import SecretField from "@/shared/ui-shared/SecretField";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
@@ -21,6 +22,7 @@ import {
 } from "@/shared/ui-primitives/dropdown-menu";
 import ColorField from "@/shared/forms/ColorField";
 import JumpChainField from "./JumpChainField";
+import SshOptionsField from "./SshOptionsField";
 import {
   CONNCONF_PROTOCOLS,
   revealRecordCredentials,
@@ -132,7 +134,7 @@ function VariableField({
     <div className="relative">
       <Input
         id={id}
-        className="h-9 w-full text-sm pr-8"
+        className="w-full pr-8 text-sm"
         aria-label={label}
         value={text}
         placeholder={placeholder}
@@ -201,6 +203,8 @@ function Field({
   render,
   type = "text",
   required = false,
+  min,
+  max,
 }: {
   label: string;
   value: string;
@@ -209,6 +213,8 @@ function Field({
   render?: (field: { id: string; label: string; onChange: (value: string) => void; value: string }) => ReactNode;
   type?: "text" | "number";
   required?: boolean;
+  min?: number;
+  max?: number;
 }) {
   const inputId = useId();
   if (render) {
@@ -224,7 +230,9 @@ function Field({
         id={inputId}
         aria-required={required || undefined}
         type={type}
-        className="h-9 text-sm"
+        min={min}
+        max={max}
+        className="text-sm"
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
@@ -383,7 +391,7 @@ const RecordForm = ({
   return (
     <div className="flex flex-col gap-4">
       <FormSection title={t("connectionConfig.section.identity")} contentClassName="flex flex-col gap-4">
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <FormGrid className="grid-cols-1 gap-4 md:grid-cols-2">
           <Field
             label={t("name")}
             value={draft.name}
@@ -393,7 +401,7 @@ const RecordForm = ({
           />
           <FormSelect label={t("connectionConfig.fields.protocol")} value={protocol} onValueChange={setProtocol}
             options={CONNCONF_PROTOCOLS.map(value => ({ value, label: value.toUpperCase() }))} />
-        </div>
+        </FormGrid>
         <Field
           label={t("connectionConfig.fields.description")}
           value={draft.description}
@@ -403,34 +411,31 @@ const RecordForm = ({
         <div className="flex items-center gap-3"><Switch id={enabledId} checked={draft.enabled} onCheckedChange={enabled => onChange({ ...draft, enabled })} /><FieldLabel htmlFor={enabledId}>{t("connectionConfig.available")}</FieldLabel></div>
         <details open={Boolean(draft.baseRecordId)} className="border-t border-border pt-4">
           <summary className="text-sm font-medium">{t("connectionConfig.inheritance")}</summary>
-          <div className="mt-3">
-            <FieldLabel htmlFor={baseId}>
-              {t("connectionConfig.fields.baseRecord")}
-          </FieldLabel>
-          <EntitySelect
-            id={baseId}
-            aria-label={t("connectionConfig.fields.baseRecord")}
-            value={draft.baseRecordId || "__none__"}
-            onValueChange={(value) =>
-              onChange({ ...draft, baseRecordId: value === "__none__" ? "" : value })
-            }
-            triggerClassName="h-9 text-sm"
-            placeholder={t("connectionConfig.fields.baseRecordNone")}
-            items={[
-              { id: "__none__", label: t("connectionConfig.fields.baseRecordNone") },
-              ...baseRecords.map((record) => ({ id: record.id, label: record.name })),
-            ]}
-          />
-          <p className="text-xs text-muted-foreground mt-1">
-            {t("connectionConfig.fields.baseRecordHint")}
-          </p>
-          </div>
+          <FormField
+            label={t("connectionConfig.fields.baseRecord")}
+            htmlFor={baseId}
+            help={t("connectionConfig.fields.baseRecordHint")}
+            className="mt-3"
+          >
+            <EntitySelect
+              id={baseId}
+              aria-label={t("connectionConfig.fields.baseRecord")}
+              value={draft.baseRecordId || "__none__"}
+              onValueChange={(value) =>
+                onChange({ ...draft, baseRecordId: value === "__none__" ? "" : value })
+              }
+              triggerClassName="h-9 text-sm"
+              placeholder={t("connectionConfig.fields.baseRecordNone")}
+              items={[
+                { id: "__none__", label: t("connectionConfig.fields.baseRecordNone") },
+                ...baseRecords.map((record) => ({ id: record.id, label: record.name })),
+              ]}
+            />
+          </FormField>
         </details>
       </FormSection>
 
       <FormSection title={t("connectionConfig.section.parameters")} contentClassName="flex flex-col gap-4">
-        {protocol === "ssh" && <JumpChainField value={params.jump} records={jumpRecords} recordId={recordId}
-          onChange={(jump) => setParams({ ...params, jump })} />}
         {isApp && (
           <FormField htmlFor={uriId} label={t("connectionConfig.fields.uri")} help={t("connectionConfig.fields.appUriHint")}>
             <VariableField
@@ -445,7 +450,7 @@ const RecordForm = ({
         )}
         {isCctv && (
         <>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <FormField htmlFor={hostId} label={t("connectionConfig.fields.host")} help={t("connectionConfig.fields.variableHint")}>
             <VariableField
               id={hostId}
@@ -470,9 +475,9 @@ const RecordForm = ({
             onChange={(value) => setParams({ ...params, channel: numOrUndef(value) })}
             placeholder="0"
           />
-        </div>
+        </FormGrid>
 
-        <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
+        <FormGrid className="grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
             <FormSelect
               label={t("connectionConfig.fields.family", "Family")}
               value={params.family ?? ""}
@@ -492,12 +497,12 @@ const RecordForm = ({
             required
           />
           {renderPasswordField()}
-        </div>
+        </FormGrid>
         </>
         )}
         {!isApp && !isCctv && (
         <>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <FormField htmlFor={hostId} label={t("connectionConfig.fields.host")} help={t("connectionConfig.fields.variableHint")}>
             <VariableField
               id={hostId}
@@ -511,6 +516,8 @@ const RecordForm = ({
           <Field
             label={t("connectionConfig.fields.port")}
             type="number"
+            min={1}
+            max={65535}
             value={params.port != null ? String(params.port) : ""}
             onChange={(value) => setParams({ ...params, port: numOrUndef(value) })}
             placeholder={String(protocolDefaultPort(protocol))}
@@ -518,13 +525,15 @@ const RecordForm = ({
           <Field
             label={t("connectionConfig.fields.timeout")}
             type="number"
+            min={1}
+            max={300}
             value={params.timeout_secs != null ? String(params.timeout_secs) : ""}
             onChange={(value) => setParams({ ...params, timeout_secs: numOrUndef(value) })}
             placeholder="15"
           />
-        </div>
+        </FormGrid>
 
-        <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
+        <FormGrid className="grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
           {hasUsername && (
             <Field
               label={t("connectionConfig.fields.username")}
@@ -575,10 +584,10 @@ const RecordForm = ({
               />
             );
           })()}
-        </div>
+        </FormGrid>
 
         {(protocol === "rdp" || protocol === "vnc") && (
-          <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
+          <FormGrid className="grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2 lg:grid-cols-3">
             {protocol === "rdp" &&
               (["width", "height"] as const).map((key) => (
                 <Field
@@ -612,14 +621,21 @@ const RecordForm = ({
                 </p>
               </div>
             </div>
-          </div>
+          </FormGrid>
         )}
         </>
         )}
       </FormSection>
 
+      {protocol === "ssh" && <>
+        <FormSection title={t("connectionConfig.ssh.route")} contentClassName="flex flex-col gap-4">
+          <JumpChainField value={params.jump} records={jumpRecords} recordId={recordId}
+            onChange={(jump) => setParams({ ...params, jump })} />
+        </FormSection>
+        <SshOptionsField value={params.options} onChange={options => setParams({ ...params, options })} />
+      </>}
       <FormSection title={t("connectionConfig.section.presentation")}>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
           <Field
             label={t("connectionConfig.fields.label")}
             value={params.ui?.label ?? ""}
@@ -649,7 +665,7 @@ const RecordForm = ({
               />
             )}
           />
-        </div>
+        </FormGrid>
       </FormSection>
     </div>
   );

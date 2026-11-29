@@ -1,11 +1,11 @@
-import { useMemo } from "react";
+import { useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { Plus, Trash2 } from "lucide-react";
 
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import type { AutomationSecret } from "@/features/automation-secrets/api";
 import {
@@ -35,6 +35,7 @@ function PlaybookSecretsEditor({
   readOnly?: boolean;
 }>) {
   const { t } = useTranslation();
+  const editorId = useId();
 
   const secretByKey = useMemo(() => {
     const map = new Map<string, AutomationSecret>();
@@ -117,27 +118,30 @@ function PlaybookSecretsEditor({
                   <FormField
                     label={t("playbooks.page.secrets.envName")}
                     className="sm:col-span-5"
-                    labelClassName="text-sm font-medium text-foreground"
+                    labelClassName="text-foreground"
+                    htmlFor={`${editorId}-${row.id}-env-name`}
                   >
                     <Input
+                      id={`${editorId}-${row.id}-env-name`}
                       className="h-9 font-mono text-sm"
                       value={row.envName}
                       disabled={readOnly}
                       placeholder="GRAD_TOKEN"
-                      aria-label={t("playbooks.page.secrets.envName")}
                       aria-invalid={error ? true : undefined}
                       onChange={(e) => update(index, { envName: e.target.value })}
                     />
                     {error ? (
-                      <p className="mt-1 text-xs text-status-warning">{error}</p>
+                      <p className="text-xs text-status-warning">{error}</p>
                     ) : null}
                   </FormField>
                   <FormField
                     label={t("playbooks.page.secrets.secret")}
                     className="sm:col-span-6"
-                    labelClassName="text-sm font-medium text-foreground"
+                    labelClassName="text-foreground"
+                    htmlFor={`${editorId}-${row.id}-secret`}
                   >
                     <SearchableSelect
+                      id={`${editorId}-${row.id}-secret`}
                       value={row.key}
                       disabled={readOnly}
                       isLoading={secretsLoading}

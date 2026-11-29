@@ -1,6 +1,6 @@
 import type { ConnectionTarget } from "@/shared/api/types";
 import type { TreeNode } from "./TreeNodeInspector";
-import { AUTO_PREFERRED_ORDER, type TreeConfig, type TreeGroupKey } from "./treeConfig";
+import { AUTO_PREFERRED_ORDER, type TreeConfig, type TreeGroupKey } from "@/shared/settings/treeConfig";
 
 export interface GroupNode {
   key: string;
@@ -31,8 +31,7 @@ export function buildGroups(hosts: ConnectionTarget[], order: TreeGroupKey[], in
     list.push(host);
     bucket.set(label, list);
   }
-  return Array.from(bucket.keys()).sort((a, b) => a.localeCompare(b)).map((label) => {
-    const groupHosts = bucket.get(label) ?? [];
+  return Array.from(bucket, ([label, groupHosts]) => {
     const key = `${pathPrefix}${head}=${label}|`;
     return { key, label, groupKey: head, hosts: groupHosts, children: buildGroups(groupHosts, rest, includeUnknown, key) };
   });

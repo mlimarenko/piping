@@ -1,8 +1,18 @@
 use super::*;
 
+use chrono::DateTime;
 use serde_json::json;
 
+use crate::contexts::connections::infrastructure::persistence::repositories::connection_repository::SessionRuntimeScope;
 use crate::integrations::proxy::ProxyMetricsSample;
+
+enum RuntimeEndCause<'a> {
+    ProxyReport {
+        emitter: AuditEmitterKind,
+        request_id: Option<&'a str>,
+    },
+    EmbeddedProxyRestart,
+}
 
 /// Best-effort: turn the proxy's trust-on-first-use observed keys into pins.
 ///
@@ -75,8 +85,41 @@ where
         limit: u32,
     ) -> Result<Vec<ConnectionSession>, AppError> {
         self.repository
-            .list_reconcilable_sessions(after, limit)
+            .list_reconcilable_sessions(SessionRuntimeScope::Any, after, limit)
             .await
+    }
+
+    /// Called before serving in the singleton backend topology, where the prior embedded proxy has stopped.
+    pub(crate) async fn reconcile_embedded_restart(
+        &self,
+        boot_at: DateTime<Utc>,
+    ) -> Result<u64, AppError>
+    where
+        A: piping_inventory_domain::audit::application::AuditPostCommit,
+    {
+        const BATCH: u32 = 64;
+        let mut after = None;
+        let mut reconciled = 0;
+        loop {
+            let batch = self
+                .repository
+                .list_reconcilable_sessions(
+                    SessionRuntimeScope::EmbeddedBefore(boot_at),
+                    after,
+                    BATCH,
+                )
+                .await?;
+            for session in &batch {
+                let changed = self
+                    .persist_runtime_end(session, boot_at, RuntimeEndCause::EmbeddedProxyRestart)
+                    .await?;
+                reconciled += u64::from(changed);
+            }
+            if batch.len() < BATCH as usize {
+                return Ok(reconciled);
+            }
+            after = batch.last().map(|session| session.id);
+        }
     }
 
     pub async fn scan_session_candidates(
@@ -99,47 +142,91 @@ where
         request_id: Option<&str>,
     ) -> Result<bool, AppError>
     where
-        A: crate::contexts::audit::application::AuditPostCommit,
+        A: piping_inventory_domain::audit::application::AuditPostCommit,
     {
         if runtime.state != "ended" || session.ended_at.is_some() || session.status.is_terminal() {
             return Ok(false);
         }
-        let (Some(proxy_id), Some(pin), Some(generation), Some(ended_at)) = (
-            session.proxy_id,
-            session.runtime_generation(),
-            runtime
-                .generation
-                .as_deref()
-                .and_then(|value| Uuid::parse_str(value).ok()),
-            runtime
-                .ended_at
-                .as_deref()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| value.with_timezone(&Utc)),
-        ) else {
+        let Some(ended_at) = runtime
+            .ended_at
+            .as_deref()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc))
+        else {
             return Ok(false);
         };
-        if pin != generation || ended_at > Utc::now() {
+        if !session.matches_runtime_generation(runtime.generation.as_deref())
+            || ended_at > Utc::now()
+        {
             return Ok(false);
         }
+        self.persist_runtime_end(
+            session,
+            ended_at,
+            RuntimeEndCause::ProxyReport {
+                emitter,
+                request_id,
+            },
+        )
+        .await
+    }
+
+    async fn persist_runtime_end(
+        &self,
+        session: &ConnectionSession,
+        ended_at: DateTime<Utc>,
+        cause: RuntimeEndCause<'_>,
+    ) -> Result<bool, AppError>
+    where
+        A: piping_inventory_domain::audit::application::AuditPostCommit,
+    {
+        let (Some(proxy_id), Some(generation)) = (session.proxy_id, session.runtime_generation())
+        else {
+            return Ok(false);
+        };
+        let (scope, emitter, request_id, reason) = match cause {
+            RuntimeEndCause::ProxyReport {
+                emitter,
+                request_id,
+            } => (
+                SessionRuntimeScope::Any,
+                emitter,
+                request_id,
+                "runtime_ended",
+            ),
+            RuntimeEndCause::EmbeddedProxyRestart => (
+                SessionRuntimeScope::EmbeddedBefore(ended_at),
+                AuditEmitterKind::System,
+                None,
+                "embedded_proxy_restarted",
+            ),
+        };
         let mut ended_session = session.clone();
         ended_session.status = ConnectionStatus::Disconnected;
         let event = AuditEvent {
-                id: Uuid::now_v7(),
-                event_type: "connection.session.disconnected".to_string(),
-                actor_id: None,
-                actor_kind: "system".to_string(),
-                target_type: Some("connection_session".to_string()),
-                target_id: Some(session.id),
-                metadata: json!({"target_id": session.target_id.to_string(),
-                    "session_owner_id": session.user_id.to_string(), "protocol": session.protocol.as_str(),
-                    "reason": "runtime_ended"}),
-                created_at: Utc::now(),
-        }.with_context(session_audit_context(&ended_session, AuditOutcome::Unknown, emitter, request_id))?;
-        event.parse_audit_context()?;
+            id: Uuid::now_v7(),
+            event_type: "connection.session.disconnected".to_string(),
+            actor_id: None,
+            actor_kind: "system".to_string(),
+            target_type: Some("connection_session".to_string()),
+            target_id: Some(session.id),
+            metadata: json!({
+                "target_id": session.target_id.to_string(),
+                "session_owner_id": session.user_id.to_string(),
+                "protocol": session.protocol.as_str(),
+                "reason": reason,
+            }),
+            created_at: Utc::now(),
+        }
+        .with_context(session_audit_context(
+            &ended_session,
+            AuditOutcome::Unknown,
+            emitter,
+            request_id,
+        ))?;
         let reconciled = self
             .repository
-            .reconcile_runtime_end(session.id, proxy_id, pin, ended_at, &event)
+            .reconcile_runtime_end(scope, session.id, proxy_id, generation, ended_at, &event)
             .await?;
         if reconciled {
             self.audit_service.fanout_recorded_event(event);
@@ -287,10 +374,20 @@ where
         self.get_loaded_session_metrics(&session).await
     }
 
+    /// Proxy metrics for a persisted session.
+    ///
+    /// A session that already ended is never probed: the proxy releases the
+    /// connection, and every later poll for it can only answer "not found" —
+    /// a failed external call the caller cannot use. Live sessions keep asking
+    /// their own node as before; a proxy failure stays an `Err` and never
+    /// changes session state.
     pub async fn get_loaded_session_metrics(
         &self,
         session: &ConnectionSession,
     ) -> Result<Option<ProxyMetricsSample>, AppError> {
+        if !session.runtime_probe_applies() {
+            return Ok(None);
+        }
         let Some(proxy_id) = session.proxy_id else {
             return Ok(None);
         };

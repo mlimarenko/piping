@@ -31,6 +31,31 @@ export const DATAFLOW_ENDPOINTS = {
 
 export const DATAFLOW_ENDPOINT_TYPES = Object.keys(DATAFLOW_ENDPOINTS) as DataflowEndpoint["object_type"][];
 
+export function endpointTypeLabel(endpoint: DataflowEndpointResponse, t: (key: string, options?: Record<string, unknown>) => string): string {
+  const type = t(`dataflows.endpointTypes.${endpoint.object_type.replaceAll(".", "_")}`, {
+    defaultValue: DATAFLOW_ENDPOINTS[endpoint.object_type].entity ?? t("dataflows.unresolved"),
+  });
+  if (endpoint.object_type !== "extras.tag" || !endpoint.tag_object_type) return type;
+  return `${type} · ${t(endpoint.tag_object_type === "dcim.device" ? "dataflows.tagScopeDevice" : "dataflows.tagScopeVm")}`;
+}
+
+export function endpointDisplayName(endpoint: DataflowEndpointResponse, t: (key: string, options?: Record<string, unknown>) => string): string {
+  const kind = DATAFLOW_ENDPOINTS[endpoint.object_type].kind;
+  const type = endpointTypeLabel(endpoint, t);
+  if (kind === "internet" || kind === "all") return type;
+  const label = endpoint.label ?? t("dataflows.unresolved");
+  if (endpoint.object_type !== "extras.tag" || !endpoint.tag_object_type) return label;
+  return `${label} · ${t(endpoint.tag_object_type === "dcim.device" ? "dataflows.tagScopeDevice" : "dataflows.tagScopeVm")}`;
+}
+
+/** Bounded readable side summary: the first name plus the hidden count. */
+export function endpointSummaryText(endpoints: readonly DataflowEndpointResponse[], t: (key: string, options?: Record<string, unknown>) => string): string {
+  const [first, ...rest] = endpoints;
+  if (!first) return t("dataflows.unresolved");
+  const name = endpointDisplayName(first, t);
+  return rest.length > 0 ? `${name} +${rest.length}` : name;
+}
+
 export function dataflowEndpointInput(endpoint: DataflowEndpointResponse | DataflowEndpoint): DataflowEndpoint {
   return {
     object_type: endpoint.object_type,

@@ -9,20 +9,28 @@ import { changeAppLanguage } from "@/shared/i18n";
 import en from "@/shared/i18n/locales/en";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import { ApiError } from "@/shared/api/client";
 import type { MappingConfiguration, SyncProvider } from "@/shared/api/types";
 import SyncPage from "./SyncPage";
+import type * as SyncApi from "./sync-api";
 
 const apiMocks = vi.hoisted(() => ({
   listProviders: vi.fn(),
+  getProvider: vi.fn(),
   createProvider: vi.fn(),
   updateProvider: vi.fn(),
   deleteProvider: vi.fn(),
   validateProvider: vi.fn(),
   createSyncJob: vi.fn(),
   getLatestSyncJob: vi.fn(),
+  getSourcePrincipal: vi.fn(),
+  updateSourcePrincipal: vi.fn(),
 }));
 
-vi.mock("@/features/inventory/sync-api", () => ({ ...apiMocks }));
+vi.mock("@/features/inventory/sync-api", async (original) => ({
+  ...await original<typeof SyncApi>(),
+  ...apiMocks,
+}));
 
 const mappingApiMocks = vi.hoisted(() => ({
   listMappingConfigurations: vi.fn(),
@@ -67,7 +75,7 @@ function mappingConfig(overrides: Partial<MappingConfiguration>): MappingConfigu
     target: { kind: "local_inventory" },
     status: "active",
     direction: "pull",
-    conflict_mode: "netbox_wins",
+    conflict_mode: "source_wins",
     entity_mappings: [],
     created_at: "2026-01-01T00:00:00Z",
     in_flight_job_count: 0,
@@ -148,11 +156,82 @@ beforeEach(async () => {
   apiMocks.updateProvider.mockResolvedValue(NETBOX_PROVIDER);
   apiMocks.validateProvider.mockResolvedValue({ ok: true });
   apiMocks.getLatestSyncJob.mockResolvedValue(null);
+  apiMocks.getSourcePrincipal.mockResolvedValue({
+    service_principal_id: "principal-1", domain_id: "domain-1", status: "active", can_update: false,
+  });
+  // An off-page/deleted id is missing by default; a test that needs an
+  // out-of-page record resolves it explicitly.
+  apiMocks.getProvider.mockRejectedValue(
+    new ApiError({ status: 404, code: "NOT_FOUND", message: "Provider not found" }),
+  );
   mappingApiMocks.listMappingConfigurations.mockResolvedValue({
     items: [MAPPING_PULL, MAPPING_SITES],
     total: 2,
     limit: 200,
     offset: 0,
+  });
+});
+
+describe("source identity", () => {
+  it("does not fetch without both coarse read permissions", async () => {
+    const permissions: PermissionsValue = {
+      roles: [], isAdmin: false, userId: "reader", scopeKey: "reader",
+      can: (_action, resource) => resource !== "SERVICE_PRINCIPAL",
+      canAny: () => true, hasRole: () => false,
+    };
+    renderPage(permissions);
+    await screen.findByPlaceholderText(URL_PLACEHOLDER);
+    expect(apiMocks.getSourcePrincipal).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a denied read from an error without exposing details", async () => {
+    apiMocks.getSourcePrincipal.mockRejectedValue(new ApiError({ status: 403, message: "private backend detail" }));
+    await renderLoaded();
+    expect(await screen.findByText(sync.principalDenied)).toBeInTheDocument();
+    expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
+    expect(apiMocks.getSourcePrincipal).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows identity without mutation controls when the server denies updates", async () => {
+    await renderLoaded();
+    expect(await screen.findByText("principal-1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: sync.principalPause })).not.toBeInTheDocument();
+  });
+
+  it("pauses and resumes only after the server confirms", async () => {
+    const principal = { service_principal_id: "principal-1", domain_id: "domain-1", status: "active", can_update: true };
+    apiMocks.getSourcePrincipal.mockResolvedValue(principal);
+    apiMocks.updateSourcePrincipal.mockResolvedValueOnce({ ...principal, status: "disabled" }).mockResolvedValueOnce(principal);
+    await renderLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: sync.principalPause }));
+    expect(await screen.findByRole("button", { name: sync.principalResume })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: sync.principalResume }));
+    expect(await screen.findByRole("button", { name: sync.principalPause })).toBeInTheDocument();
+    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "disabled" });
+    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "active" });
+  });
+
+  it("requires confirmation before revocation", async () => {
+    const principal = { service_principal_id: "principal-1", domain_id: "domain-1", status: "active", can_update: true };
+    apiMocks.getSourcePrincipal.mockResolvedValue(principal);
+    apiMocks.updateSourcePrincipal.mockResolvedValue({ ...principal, status: "revoked" });
+    await renderLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: sync.principalRevoke }));
+    expect(apiMocks.updateSourcePrincipal).not.toHaveBeenCalled();
+    expect(screen.getByText(sync.principalRevokeDescription)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("alertdialog").querySelector("button:last-child")!);
+    await waitFor(() => expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "revoked" }));
+    expect(await screen.findByText(sync.principalStatus.revoked)).toBeInTheDocument();
+  });
+
+  it("does not expose an API rejection or change status", async () => {
+    apiMocks.getSourcePrincipal.mockResolvedValue({ service_principal_id: "principal-1", domain_id: "domain-1", status: "active", can_update: true });
+    apiMocks.updateSourcePrincipal.mockRejectedValue(new Error("private backend detail"));
+    await renderLoaded();
+    fireEvent.click(await screen.findByRole("button", { name: sync.principalPause }));
+    expect(await screen.findByText(sync.principalUpdateFailed)).toBeInTheDocument();
+    expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
+    expect(screen.getByText(sync.principalStatus.active)).toBeInTheDocument();
   });
 });
 
@@ -163,6 +242,22 @@ describe("SyncPage explicit connection form", () => {
     for (const title of [sync.inspectorTitle, sync.connectionSettings, sync.runSync, sync.sourceEntities, sync.dangerZone]) {
       expect(screen.getByRole("heading", { level: 2, name: title })).toBeInTheDocument();
     }
+  });
+
+  it("seeds the provider filter from ?search= and preserves the selected provider", async () => {
+    const currentUrl = renderPageWithLocation(`/inventory/sync?search=NetBox&provider=${NETBOX_PROVIDER.id}`);
+    await waitFor(() => expect(apiMocks.listProviders).toHaveBeenLastCalledWith(
+      expect.objectContaining({ search: "NetBox" }),
+    ));
+    expect(screen.getByRole("textbox", { name: sync.searchProviders })).toHaveValue("NetBox");
+    // The list only reads the seed; the provider selection and the rest of the URL survive.
+    expect(currentUrl()).toBe(`/inventory/sync?search=NetBox&provider=${NETBOX_PROVIDER.id}`);
+  });
+
+  it("sends no provider search filter when the URL carries none", async () => {
+    renderPageWithLocation("/inventory/sync");
+    await waitFor(() => expect(apiMocks.listProviders).toHaveBeenCalled());
+    expect(apiMocks.listProviders.mock.lastCall?.[0].search).toBeUndefined();
   });
 
   it("does not persist anything while the operator types", async () => {
@@ -246,25 +341,26 @@ describe("SyncPage explicit connection form", () => {
     await waitFor(() => expect(button).toBeDisabled());
 
     await act(async () => {
-      settle({ valid: true });
+      settle({ ok: true });
       await Promise.resolve();
     });
   });
 
-  it("reports the backend's own failure message instead of a fabricated result", async () => {
-    apiMocks.validateProvider.mockResolvedValue({ valid: false, message: "403 Forbidden" });
+  it("distinguishes a denied connection check without showing raw backend errors", async () => {
+    apiMocks.validateProvider.mockRejectedValue(new ApiError({ status: 403, message: "internal policy response" }));
     await renderLoaded();
 
     fireEvent.click(screen.getByRole("button", { name: sync.testConnection }));
 
-    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith("error", "403 Forbidden"));
+    expect(await screen.findByText(sync.sourceDetail.checkForbidden)).toBeInTheDocument();
+    expect(screen.queryByText("internal policy response")).toBeNull();
   });
 });
 
 describe("SyncPage job selection", () => {
   it("preserves the run card heading without exposing execution controls to a viewer", async () => {
     renderPage({
-      roles: ["viewer"], isAdmin: false,
+      roles: ["viewer"], userId: null, scopeKey: "test-fixture", isAdmin: false,
       can: (action) => action === "READ",
       canAny: (_resource, actions) => actions.includes("READ"),
       hasRole: (role) => role === "viewer",
@@ -353,28 +449,17 @@ describe("SyncPage job selection", () => {
 
   it("shows the latest job from the bounded endpoint", async () => {
     apiMocks.getLatestSyncJob.mockResolvedValue({
-      id: "job-1",
+      id: "aaaaaaaa-0000-4000-8000-000000000001",
       status: "completed",
       finishedAt: "2026-02-02T00:00:00Z",
       stats: {},
     });
     await renderLoaded();
 
-    expect(await screen.findByText(new RegExp(sync.jobStatusCompleted))).toBeInTheDocument();
-    // No counters were reported, so none are fabricated.
-    expect(screen.queryByText(/entities_extracted=/)).toBeNull();
-  });
-
-  it("shows job counters only when the job actually reported them", async () => {
-    apiMocks.getLatestSyncJob.mockResolvedValue({
-      id: "job-2",
-      status: "completed",
-      stats: { entities_extracted: 13, entities_committed: 13, tag_memberships_committed: 4 },
-    });
-    await renderLoaded();
-
-    expect(await screen.findByText(/entities_extracted=13/)).toBeInTheDocument();
-    expect(screen.getByText(/tag_memberships_committed=4/)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: sync.jobStatusCompleted })).toHaveAttribute(
+      "href",
+      `/inventory/sync/${NETBOX_PROVIDER.id}/runs/aaaaaaaa-0000-4000-8000-000000000001`,
+    );
   });
 
   it("shows a truthful empty state when the provider has never run", async () => {
@@ -404,6 +489,43 @@ describe("SyncPage provider URL selection", () => {
     mockTwoProviders();
     renderPageWithLocation(`/inventory/sync?provider=${OTHER_PROVIDER.id}`);
     expect(await screen.findByRole("heading", { level: 3, name: OTHER_PROVIDER.name })).toBeInTheDocument();
+    // A row on the loaded page needs no second read.
+    expect(apiMocks.getProvider).not.toHaveBeenCalled();
+  });
+
+  it("selects an out-of-page provider by id even when a listed provider has the same name", async () => {
+    // Same visible name, different record: only the id can tell them apart.
+    const OFF_PAGE_PROVIDER: SyncProvider = {
+      ...NETBOX_PROVIDER,
+      id: "03c0f419-0000-4000-8000-000000000003",
+      config: { base_url: "https://off-page.example.com" },
+    };
+    apiMocks.getProvider.mockResolvedValue(OFF_PAGE_PROVIDER);
+    const url = renderPageWithLocation(`/inventory/sync?provider=${OFF_PAGE_PROVIDER.id}`);
+
+    expect(await screen.findByDisplayValue("https://off-page.example.com")).toBeInTheDocument();
+    await waitFor(() => expect(apiMocks.getProvider).toHaveBeenCalledTimes(1));
+    expect(apiMocks.getProvider).toHaveBeenCalledWith(OFF_PAGE_PROVIDER.id);
+    // The inspector identity is the requested record, not the same-named row.
+    expect(
+      document.querySelector(`#sync-provider-field-${OFF_PAGE_PROVIDER.id}-base_url`),
+    ).not.toBeNull();
+    expect(url()).toContain(`provider=${OFF_PAGE_PROVIDER.id}`);
+  });
+
+  it("keeps a denied off-page id unavailable instead of selecting the first provider", async () => {
+    const deniedId = "04d0f419-0000-4000-8000-000000000004";
+    apiMocks.getProvider.mockRejectedValue(
+      new ApiError({ status: 403, message: "Forbidden" }),
+    );
+    const url = renderPageWithLocation(`/inventory/sync?provider=${deniedId}`);
+
+    expect(await screen.findByText(sync.sourceDetail.readForbidden)).toBeInTheDocument();
+    await waitFor(() => expect(apiMocks.getProvider).toHaveBeenCalledWith(deniedId));
+    expect(apiMocks.getProvider).toHaveBeenCalledTimes(1);
+    // No X→Y fallback to the listed provider.
+    expect(screen.queryByRole("heading", { level: 3, name: NETBOX_PROVIDER.name })).toBeNull();
+    expect(url()).toContain(`provider=${deniedId}`);
   });
 
   it("writes the selected provider id to the URL on row click", async () => {
@@ -418,7 +540,7 @@ describe("SyncPage provider URL selection", () => {
     // Only NETBOX_PROVIDER is returned; the URL points at an off-page/deleted id.
     const url = renderPageWithLocation("/inventory/sync?provider=ffffffff-0000-4000-8000-000000000000");
 
-    expect(await screen.findByText(sync.providerUnavailable)).toBeInTheDocument();
+    expect(await screen.findByText(sync.sourceDetail.notFound)).toBeInTheDocument();
     // The inspector must not silently resolve X→first provider.
     expect(screen.queryByRole("heading", { level: 3, name: NETBOX_PROVIDER.name })).toBeNull();
     // The URL keeps the explicit selection so it recovers after page/filter clear.
@@ -445,5 +567,18 @@ describe("SyncPage provider URL selection", () => {
     expect(url()).toContain(`provider=${OTHER_PROVIDER.id}`);
     expect(url()).toContain("context=fixture");
     expect(url()).toContain("#selection");
+  });
+
+  it("keeps the selected source and the live name filter on a detail link", async () => {
+    const url = renderPageWithLocation(`/inventory/sync?provider=${NETBOX_PROVIDER.id}#selection`);
+    const search = await screen.findByRole("textbox", { name: sync.searchProviders });
+    fireEvent.change(search, { target: { value: "NetBox" } });
+
+    await waitFor(() => expect(apiMocks.listProviders).toHaveBeenLastCalledWith(expect.objectContaining({ search: "NetBox" })));
+    expect(url()).toBe(`/inventory/sync?provider=${NETBOX_PROVIDER.id}&search=NetBox#selection`);
+    expect(await screen.findByRole("link", { name: sync.sourceDetail.open })).toHaveAttribute(
+      "href",
+      `/inventory/sync/${NETBOX_PROVIDER.id}?search=NetBox#selection`,
+    );
   });
 });

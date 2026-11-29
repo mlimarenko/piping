@@ -3,31 +3,38 @@
 //! The dispatcher is the fan-out target of the audit sink: for every recorded
 //! [`AuditEvent`] it finds enabled subscriptions matching the event's
 //! `event_type`, evaluates each subscription's optional condition set against
-//! the event JSON, and delivers a signed POST to matching targets.
+//! the projected event payload, and delivers a signed POST to matching targets.
 //!
 //! Delivery is best-effort: it runs in a spawned task off the audit/request
-//! path, applies an SSRF guard + bounded retries, and records the final outcome
-//! via the repository. A failure here never propagates back to audit recording.
+//! path, applies an SSRF guard with the validated DNS answers pinned to the HTTP
+//! client, bounded retries, and records the final outcome via the repository. A
+//! failure here never propagates back to audit recording.
+//!
+//! The delivered body is an explicit projection, not `AuditEvent`'s
+//! serialization: webhook rights are not audit-read rights, so metadata goes
+//! through the canonical audit read projection and conditions are evaluated
+//! against the same projected payload.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::contexts::audit::application::AuditEventFanout;
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::shared::ssrf::check_ssrf;
+use piping_inventory_domain::audit::application::AuditEventFanout;
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::audit::domain::safe_projection::project_metadata;
+use piping_inventory_domain::shared::ssrf::check_ssrf_and_pin;
 use crate::contexts::sync::application::webhook_conditions::ConditionSet;
 use crate::contexts::sync::application::webhook_subscription_service::{
-    compute_hmac_sha256, ssrf_safe_client,
+    compute_hmac_sha256, pinned_ssrf_safe_client,
 };
 use crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::{
     SqlxWebhookSubscriptionRepository, UpdateWebhookFired, WebhookSubscription,
 };
-use crate::observability::{EventFields, log_error_event};
-use crate::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
 
 const DELIVERY_TIMEOUT_SECS: u64 = 10;
 const MAX_ATTEMPTS: u32 = 3;
@@ -75,25 +82,14 @@ impl WebhookDispatcher {
             return;
         }
 
-        let event_json = match serde_json::to_value(event) {
-            Ok(value) => value,
-            Err(error) => {
-                log_error_event(
-                    DISPATCH_EVENT,
-                    "webhook_event_serialize_failed",
-                    error.to_string(),
-                    EventFields::default().with_operation(event.event_type.clone()),
-                );
-                return;
-            }
-        };
+        let payload = outbound_event_payload(event);
 
         for subscription in subscriptions {
-            if !condition_matches(&subscription, &event_json) {
+            if !condition_matches(&subscription, &payload) {
                 continue;
             }
             let repository = self.repository.clone();
-            let payload = event_json.clone();
+            let payload = payload.clone();
             tokio::spawn(async move {
                 deliver_with_retries(&repository, subscription, payload).await;
             });
@@ -108,16 +104,40 @@ impl AuditEventFanout for WebhookDispatcher {
     }
 }
 
+/// The outbound body for one audit event.
+///
+/// This is the delivered envelope, built explicitly rather than by serializing
+/// [`AuditEvent`]: `metadata` is replaced by the canonical audit read projection
+/// so a webhook receiver sees exactly what an `AUDIT_EVENT` reader may see.
+/// Webhook rights are not audit-read rights, so raw metadata must never leave
+/// through this path. A field added to `AuditEvent` later is not forwarded until
+/// it is deliberately added here.
+fn outbound_event_payload(event: &AuditEvent) -> Value {
+    json!({
+        "id": event.id,
+        "event_type": event.event_type,
+        "actor_id": event.actor_id,
+        "actor_kind": event.actor_kind,
+        "target_type": event.target_type,
+        "target_id": event.target_id,
+        "metadata": project_metadata(&event.event_type, &event.metadata),
+        "created_at": event.created_at,
+    })
+}
+
 /// Evaluate a subscription's condition set against the event JSON.
 /// No conditions (`None`) always matches. Malformed stored conditions are
 /// treated as "do not match" and logged (validation should have rejected them
 /// on write, so this is defensive only).
-fn condition_matches(subscription: &WebhookSubscription, event_json: &Value) -> bool {
+///
+/// `payload` is the projected payload, so conditions can only observe fields
+/// the receiver is allowed to see.
+fn condition_matches(subscription: &WebhookSubscription, payload: &Value) -> bool {
     let Some(raw) = &subscription.conditions else {
         return true;
     };
     match ConditionSet::parse(raw) {
-        Ok(set) => set.evaluate(event_json),
+        Ok(set) => set.evaluate(payload),
         Err(error) => {
             log_error_event(
                 DISPATCH_EVENT,
@@ -133,15 +153,20 @@ fn condition_matches(subscription: &WebhookSubscription, event_json: &Value) -> 
 async fn deliver_with_retries(
     repository: &SqlxWebhookSubscriptionRepository,
     subscription: WebhookSubscription,
-    event_json: Value,
+    payload: Value,
 ) {
-    // SSRF guard before any network call; block private/loopback/link-local.
-    if let Err(error) = check_ssrf(&subscription.target_url).await {
-        record_outcome(repository, subscription.id, 0, Some(error.to_string())).await;
-        return;
-    }
+    // SSRF guard before any network call: resolve once, verify every answer,
+    // and keep that resolution for the client below. Blocking operates on the
+    // pinned addresses, so a second DNS answer cannot bypass it.
+    let (pinned_host, pinned_addrs) = match check_ssrf_and_pin(&subscription.target_url).await {
+        Ok(resolution) => resolution,
+        Err(error) => {
+            record_outcome(repository, subscription.id, 0, Some(error.to_string())).await;
+            return;
+        }
+    };
 
-    let body_str = match serde_json::to_string(&event_json) {
+    let body_str = match serde_json::to_string(&payload) {
         Ok(s) => s,
         Err(error) => {
             record_outcome(repository, subscription.id, 0, Some(error.to_string())).await;
@@ -149,7 +174,7 @@ async fn deliver_with_retries(
         }
     };
 
-    let client = match ssrf_safe_client(DELIVERY_TIMEOUT_SECS) {
+    let client = match pinned_ssrf_safe_client(DELIVERY_TIMEOUT_SECS, &pinned_host, &pinned_addrs) {
         Ok(client) => client,
         Err(error) => {
             record_outcome(repository, subscription.id, 0, Some(error.to_string())).await;
@@ -248,5 +273,105 @@ async fn record_outcome(
             err.to_string(),
             EventFields::default().with_resource("webhook", id.to_string()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event_with_metadata(metadata: Value) -> AuditEvent {
+        AuditEvent {
+            id: Uuid::nil(),
+            event_type: "connection.session.created".to_string(),
+            actor_id: Some(Uuid::nil()),
+            actor_kind: "user".to_string(),
+            target_type: Some("connection_session".to_string()),
+            target_id: Some(Uuid::nil()),
+            metadata,
+            created_at: Utc::now(),
+        }
+    }
+
+    fn subscription(conditions: Option<Value>) -> WebhookSubscription {
+        WebhookSubscription {
+            id: Uuid::nil(),
+            name: "test".to_string(),
+            target_url: "https://example.com/hook".to_string(),
+            secret: None,
+            event_types: vec!["connection.session.created".to_string()],
+            enabled: true,
+            conditions,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_fired_at: None,
+            last_status: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn outbound_payload_keeps_the_event_envelope() {
+        let payload = outbound_event_payload(&event_with_metadata(Value::Null));
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .expect("envelope is a JSON object")
+            .keys()
+            .map(|key| key.as_str())
+            .collect();
+        keys.sort_unstable();
+
+        assert_eq!(
+            keys,
+            [
+                "actor_id",
+                "actor_kind",
+                "created_at",
+                "event_type",
+                "id",
+                "metadata",
+                "target_id",
+                "target_type",
+            ]
+        );
+        assert_eq!(payload["event_type"], "connection.session.created");
+        assert_eq!(payload["metadata"], json!({ "_omitted": false }));
+    }
+
+    #[test]
+    fn outbound_payload_projects_metadata_instead_of_exporting_it_raw() {
+        let raw = "raw-credential-material";
+        let event = event_with_metadata(json!({
+            "protocol": "ssh",
+            "password": raw,
+            "nested": { "credential": raw },
+        }));
+
+        let payload = outbound_event_payload(&event);
+        let body = serde_json::to_string(&payload).expect("payload serializes");
+
+        assert!(!body.contains(raw));
+        assert!(!body.contains("password"));
+        assert_eq!(
+            payload["metadata"],
+            json!({ "protocol": "ssh", "_omitted": true })
+        );
+    }
+
+    #[test]
+    fn conditions_observe_only_the_projected_payload() {
+        let payload = outbound_event_payload(&event_with_metadata(json!({
+            "name": "prod-tenant",
+        })));
+
+        let raw_metadata_condition = subscription(Some(json!({
+            "and": [{ "attr": "metadata.name", "op": "eq", "value": "prod-tenant" }]
+        })));
+        assert!(!condition_matches(&raw_metadata_condition, &payload));
+
+        let projected_condition = subscription(Some(json!({
+            "and": [{ "attr": "event_type", "op": "eq", "value": "connection.session.created" }]
+        })));
+        assert!(condition_matches(&projected_condition, &payload));
     }
 }

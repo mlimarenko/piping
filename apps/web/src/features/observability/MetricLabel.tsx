@@ -1,17 +1,15 @@
 import { useTranslation } from "react-i18next";
+import { cloneElement, createContext, useContext, type ReactElement } from "react";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 
-import type {
-  HostLabelMetric,
-  LatestMetricItem,
-} from "@/features/observability/api";
+import type { HostLabelMetric } from "@/features/observability/api";
 import {
   metricHasValue,
   metricValueSummary,
-  parseMetricNumericValue,
-  rawMetricValue,
 } from "@/features/observability/metricHelpers";
 import {
   metricCardStatus,
+  metricGauge,
   type MetricCardStatus,
 } from "@/features/observability/metricDisplay";
 import {
@@ -19,6 +17,20 @@ import {
   hostLabelMetricItem,
 } from "@/features/observability/hostLabelProjection";
 import { cn } from "@/shared/lib/utils";
+
+// The rich owner and standalone metric labels must share the same context.
+// eslint-disable-next-line react-refresh/only-export-components
+export const RichObservabilityContext = createContext(false);
+
+export function ObservabilityHint({ content, children }: { content: string; children: ReactElement<{ tabIndex?: number }> }) {
+  const rich = useContext(RichObservabilityContext);
+  return rich ? children : <Hint passive content={content}>{cloneElement(children, { tabIndex: 0 })}</Hint>;
+}
+
+export function ObservabilityText({ children, className }: { children: string; className?: string }) {
+  const rich = useContext(RichObservabilityContext);
+  return rich ? <span className={cn("break-all", className, "whitespace-normal")}>{children}</span> : <TooltipText className={className}>{children}</TooltipText>;
+}
 
 // Reuse the same CDS status tokens StatusChip / MetricWidgetCard use so colors
 // stay consistent and dark-mode safe. No bespoke palette.
@@ -80,17 +92,18 @@ function resolveRender(render: ListRender, metric: HostLabelMetric): ListRender 
   return "value";
 }
 
-function metricGaugePercent(item: LatestMetricItem): number | null {
-  const numeric = parseMetricNumericValue(rawMetricValue(item));
-  if (numeric === null) return null;
-  return Math.max(0, Math.min(100, numeric));
-}
-
 interface MetricLabelProps {
   metric: HostLabelMetric;
+  /**
+   * Show the metric's own label beside the formatted value, or beside the
+   * no-data/status state. Connections needs every cell identifiable — a bare
+   * `43%` does not say what it measures. The inspector/list strip keeps its
+   * compact value-only default because it does not pass the opt-in.
+   */
+  showLabel?: boolean;
 }
 
-const MetricLabel = ({ metric }: MetricLabelProps) => {
+const MetricLabel = ({ metric, showLabel = false }: MetricLabelProps) => {
   const { t } = useTranslation();
   const item = hostLabelMetricItem(metric);
   const descriptor = hostLabelMetricDescriptor(metric);
@@ -100,77 +113,87 @@ const MetricLabel = ({ metric }: MetricLabelProps) => {
   const render = resolveRender(normalizeRender(metric.list_render), metric);
 
   if (!metricHasValue(item)) {
-    const title = `${label}: ${t("observability.hostLabel.noValue", { defaultValue: "no data" })}`;
+    const labelWithValue = `${label}: ${t("observability.hostLabel.noValue", { defaultValue: "no data" })}`;
     return (
-      <span
-        className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-        title={title}
-        aria-label={title}
+      <ObservabilityHint content={labelWithValue}><span
+        className="inline-flex min-w-0 max-w-[12rem] shrink-0 items-center gap-1 text-xs text-muted-foreground"
+        aria-label={labelWithValue}
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/40" aria-hidden />
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/40" aria-hidden />
+        {showLabel && <span className="truncate">{label}</span>}
         <span aria-hidden>—</span>
-      </span>
+      </span></ObservabilityHint>
     );
   }
 
-  const title = `${label}: ${summary}`;
+  const labelWithValue = `${label}: ${summary}`;
 
   if (render === "dot") {
+    if (showLabel) {
+      return (
+        <ObservabilityHint content={labelWithValue}><span
+          className="inline-flex min-w-0 max-w-[18rem] items-center gap-1 text-xs text-muted-foreground"
+          aria-label={labelWithValue}
+        >
+          <span className="truncate">{label}</span>
+          <span className="h-2 w-2 shrink-0 rounded-full" aria-hidden>
+            <span className={cn("block h-full w-full rounded-full", STATUS_DOT[status])} aria-hidden />
+          </span>
+        </span></ObservabilityHint>
+      );
+    }
     return (
-      <span
+      <ObservabilityHint content={labelWithValue}><span
         className="inline-flex h-2 w-2 shrink-0 rounded-full"
-        title={title}
-        aria-label={title}
+        aria-label={labelWithValue}
       >
         <span className={cn("h-full w-full rounded-full", STATUS_DOT[status])} aria-hidden />
-      </span>
+      </span></ObservabilityHint>
     );
   }
 
   if (render === "gauge") {
-    // Only a percent-scaled metric maps cleanly to a 0–100 fill; a non-percent
-    // gauge (load average, bytes) would draw a misleading bar, so show value only.
-    const isPercentScaled =
-      normalizeToken(metric.value_type) === "percent" || normalizeToken(metric.unit) === "%";
-    const percent = isPercentScaled ? metricGaugePercent(item) : null;
+    const gauge = metricGauge(descriptor, item);
     return (
-      <span
+      <ObservabilityHint content={labelWithValue}><span
         className={cn(
-          "inline-flex max-w-[7rem] items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+          "inline-flex min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+          showLabel ? "max-w-[18rem]" : "max-w-[7rem]",
           STATUS_PILL[status],
         )}
-        title={title}
-        aria-label={title}
+        aria-label={labelWithValue}
       >
-        {percent !== null && (
-          <span className="h-1 w-6 overflow-hidden rounded-full bg-muted" aria-hidden>
+        {showLabel && <span className="min-w-0 truncate">{label}</span>}
+        {gauge && (
+          <span className="h-1 w-6 shrink-0 overflow-hidden rounded-full bg-muted" aria-hidden>
             <span
               className={cn("block h-full rounded-full", STATUS_BAR[status])}
-              style={{ width: `${percent}%` }}
+              style={{ width: `${gauge.fill}%` }}
             />
           </span>
         )}
-        <span className="truncate tabular-nums">{summary}</span>
-      </span>
+        <span className={cn("tabular-nums", showLabel ? "shrink-0" : "truncate")}>{summary}</span>
+      </span></ObservabilityHint>
     );
   }
 
   // `value` and `boolean` share the compact colored pill; the value text is the
   // already-formatted summary (boolean value types resolve to up/down).
   return (
-    <span
+    <ObservabilityHint content={labelWithValue}><span
       className={cn(
-        "inline-flex max-w-[8rem] items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+        "inline-flex min-w-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs font-medium leading-none",
+        showLabel ? "max-w-[18rem]" : "max-w-[8rem]",
         STATUS_PILL[status],
       )}
-      title={title}
-      aria-label={title}
+      aria-label={labelWithValue}
     >
       {render === "boolean" && (
         <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", STATUS_DOT[status])} aria-hidden />
       )}
-      <span className="truncate tabular-nums">{summary}</span>
-    </span>
+      {showLabel && <span className="min-w-0 truncate">{label}</span>}
+      <span className={cn("tabular-nums", showLabel ? "shrink-0" : "truncate")}>{summary}</span>
+    </span></ObservabilityHint>
   );
 };
 
@@ -185,6 +208,14 @@ export const HostLabelStrip = ({ metrics, max = 3 }: HostLabelStripProps) => {
 
   const shown = metrics.slice(0, max);
   const overflow = metrics.slice(max);
+  const overflowDetails = overflow.map((metric) => {
+    const label = metric.label?.trim() || metric.query;
+    const summary = metricValueSummary(hostLabelMetricItem(metric), {
+      value_type: metric.value_type,
+      unit: metric.unit,
+    });
+    return `${label}: ${summary}`;
+  }).join("\n");
 
   return (
     <span className="inline-flex min-w-0 items-center gap-1">
@@ -194,25 +225,15 @@ export const HostLabelStrip = ({ metrics, max = 3 }: HostLabelStripProps) => {
         <MetricLabel key={`${metric.query}:${index}`} metric={metric} />
       ))}
       {overflow.length > 0 && (
-        <span
+        <ObservabilityHint content={overflowDetails}><span
           className="inline-flex items-center rounded-full border border-border bg-muted px-1.5 py-0.5 text-xs font-medium leading-none text-muted-foreground"
-          title={overflow
-            .map((metric) => {
-              const label = metric.label?.trim() || metric.query;
-              const summary = metricValueSummary(hostLabelMetricItem(metric), {
-                value_type: metric.value_type,
-                unit: metric.unit,
-              });
-              return `${label}: ${summary}`;
-            })
-            .join("\n")}
           aria-label={t("observability.hostLabel.more", {
             count: overflow.length,
             defaultValue: "{{count}} more",
           })}
         >
           +{overflow.length}
-        </span>
+        </span></ObservabilityHint>
       )}
     </span>
   );

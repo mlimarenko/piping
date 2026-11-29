@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::contexts::connections::application::connection_params_schema::ConnectionParamValidationError;
+use piping_inventory_domain::connection_params_schema::ConnectionParamValidationError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct ValidationErrorDetail {
@@ -38,7 +38,7 @@ impl From<Vec<ConnectionParamValidationError>> for ValidationErrorResponse {
 #[cfg(test)]
 mod tests {
     use super::ValidationErrorResponse;
-    use crate::contexts::connections::application::connection_params_schema::ConnectionParamValidationError;
+    use piping_inventory_domain::connection_params_schema::ConnectionParamValidationError;
 
     #[test]
     fn maps_domain_validation_errors_to_rest_shape() {

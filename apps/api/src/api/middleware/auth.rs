@@ -11,13 +11,15 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::app::AppState;
-use crate::contexts::access_control::application::AuthService;
-use crate::contexts::shared::request_context::{
+use piping_inventory_domain::access_control::application::AuthService;
+use piping_inventory_domain::cache::redis::cache as redis_cache;
+use piping_inventory_domain::observability::{
+    EventFields, LogLevel, log_event, metrics, set_attribute,
+};
+use piping_inventory_domain::oidc::{OidcSessionMetadata, session_cache_key};
+use piping_inventory_domain::shared::request_context::{
     ApiTokenScopeContext, ApiTokenScopeResourceOverride, PlaybookJobBinding,
 };
-use crate::integrations::oidc::{OidcSessionMetadata, session_cache_key};
-use crate::observability::{EventFields, LogLevel, log_event, metrics, set_attribute};
-use crate::storage::cache::redis::cache as redis_cache;
 
 /// Authentication context for the current request.
 ///
@@ -95,8 +97,8 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
 pub(crate) async fn reauthenticate_observer(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-) -> Result<AuthContext, crate::errors::AppError> {
-    let denied = || crate::errors::AppError::Auth("AUTH_REQUIRED".to_string());
+) -> Result<AuthContext, piping_inventory_domain::errors::AppError> {
+    let denied = || piping_inventory_domain::errors::AppError::Auth("AUTH_REQUIRED".to_string());
     if headers.contains_key(AUTHORIZATION) {
         let token = extract_bearer_token(headers).ok_or_else(denied)?;
         if !state.settings.auth.api_tokens.enabled
@@ -210,8 +212,10 @@ async fn authenticate_bearer_token(
     token: String,
 ) -> Response {
     if !state.settings.auth.api_tokens.enabled {
-        return handle_app_error(crate::errors::AppError::Auth("TOKEN_INVALID".to_string()))
-            .into_response();
+        return handle_app_error(piping_inventory_domain::errors::AppError::Auth(
+            "TOKEN_INVALID".to_string(),
+        ))
+        .into_response();
     }
 
     match classify_bearer_token(token.as_str()) {
@@ -221,10 +225,10 @@ async fn authenticate_bearer_token(
         BearerTokenKind::PlaybookJobToken => {
             authenticate_playbook_job_token(state, request, next, token).await
         }
-        BearerTokenKind::Unknown => {
-            handle_app_error(crate::errors::AppError::Auth("TOKEN_INVALID".to_string()))
-                .into_response()
-        }
+        BearerTokenKind::Unknown => handle_app_error(
+            piping_inventory_domain::errors::AppError::Auth("TOKEN_INVALID".to_string()),
+        )
+        .into_response(),
     }
 }
 
@@ -304,8 +308,10 @@ async fn authenticate_playbook_job_token(
     token: String,
 ) -> Response {
     if !is_playbook_inventory_rest_endpoint(request.method(), request.uri().path()) {
-        return handle_app_error(crate::errors::AppError::Auth("TOKEN_INVALID".to_string()))
-            .into_response();
+        return handle_app_error(piping_inventory_domain::errors::AppError::Auth(
+            "TOKEN_INVALID".to_string(),
+        ))
+        .into_response();
     }
 
     match state
@@ -315,6 +321,23 @@ async fn authenticate_playbook_job_token(
         .await
     {
         Ok(validated) => {
+            let scopes = if validated.owner_user_id.is_none() {
+                if request.method() != Method::GET
+                    || request.uri().path() != "/api/v1/inventory/dataflows/firewall-policy"
+                {
+                    return handle_app_error(piping_inventory_domain::errors::AppError::Auth(
+                        "TOKEN_INVALID".to_string(),
+                    ))
+                    .into_response();
+                }
+                vec![ApiTokenScopeContext {
+                    action: "read".into(),
+                    resource_type: "inventory".into(),
+                    resource_pattern: PLAYBOOK_HOST_POLICY_SCOPE_RESOURCE.into(),
+                }]
+            } else {
+                inventory_job_token_scope_contexts(&validated.scopes)
+            };
             let token_id = validated.id.to_string();
             set_attribute("auth.method", "playbook_job_token");
             set_attribute("auth.playbook_job_token.id", token_id.as_str());
@@ -323,7 +346,7 @@ async fn authenticate_playbook_job_token(
                 auth_method: "playbook_job_token".to_string(),
                 oidc_groups: Vec::new(),
                 api_token_id: Some(token_id),
-                api_token_scopes: inventory_job_token_scope_contexts(&validated.scopes),
+                api_token_scopes: scopes,
                 api_token_scope_resource_override: None,
                 playbook_job_binding: Some(PlaybookJobBinding {
                     token_id: validated.id,
@@ -378,12 +401,18 @@ async fn resolve_session_into(state: &AppState, auth_context: &mut AuthContext, 
     }
 }
 
-fn token_auth_reason(error: &crate::errors::AppError) -> &'static str {
+fn token_auth_reason(error: &piping_inventory_domain::errors::AppError) -> &'static str {
     match error {
-        crate::errors::AppError::Auth(message) if message == "TOKEN_REVOKED" => "TOKEN_REVOKED",
-        crate::errors::AppError::Auth(message) if message == "TOKEN_EXPIRED" => "TOKEN_EXPIRED",
-        crate::errors::AppError::Auth(message) if message == "TOKEN_INVALID" => "TOKEN_INVALID",
-        crate::errors::AppError::Forbidden(message)
+        piping_inventory_domain::errors::AppError::Auth(message) if message == "TOKEN_REVOKED" => {
+            "TOKEN_REVOKED"
+        }
+        piping_inventory_domain::errors::AppError::Auth(message) if message == "TOKEN_EXPIRED" => {
+            "TOKEN_EXPIRED"
+        }
+        piping_inventory_domain::errors::AppError::Auth(message) if message == "TOKEN_INVALID" => {
+            "TOKEN_INVALID"
+        }
+        piping_inventory_domain::errors::AppError::Forbidden(message)
             if message.starts_with("TOKEN_SCOPE_DENIED:") =>
         {
             "TOKEN_SCOPE_DENIED"
@@ -462,7 +491,11 @@ fn is_playbook_inventory_rest_endpoint(method: &Method, path: &str) -> bool {
     ) && path.starts_with("/api/v1/inventory/")
 }
 
-fn inventory_job_token_scope_contexts(scopes: &serde_json::Value) -> Vec<ApiTokenScopeContext> {
+pub(crate) const PLAYBOOK_HOST_POLICY_SCOPE_RESOURCE: &str = "inventory:host-policy";
+
+pub(crate) fn inventory_job_token_scope_contexts(
+    scopes: &serde_json::Value,
+) -> Vec<ApiTokenScopeContext> {
     scopes
         .as_array()
         .into_iter()

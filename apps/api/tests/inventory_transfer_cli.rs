@@ -36,6 +36,7 @@ fn synthetic_descriptor(expires_at: chrono::DateTime<Utc>) -> TransferDescriptor
         format_version: TRANSFER_FORMAT_VERSION,
         run_id: Uuid::now_v7(),
         provider_id: Uuid::now_v7(),
+        source_domain_id: Uuid::now_v7(),
         bundle_digest: "a".repeat(64),
         mapping_ref: MappingRef::new(Uuid::now_v7(), 1),
         mapping_digest: "b".repeat(64),
@@ -222,7 +223,7 @@ fn structurally_invalid_descriptor_is_refused_before_any_environment() {
     let mut value: Value =
         serde_json::from_slice(&current_descriptor().pin().expect("pin").bytes())
             .expect("descriptor json");
-    value["format_version"] = json!(2);
+    value["format_version"] = json!(3);
     let unsupported = serde_json::to_vec(&value).expect("unsupported bytes");
     let descriptor_path = private.path().join("descriptor.json");
     std::fs::write(&descriptor_path, &unsupported).expect("descriptor file");
@@ -351,9 +352,11 @@ fn real_offline_assessment_is_deterministic_and_invalid_dry_run_needs_no_databas
     };
     let now = Utc::now();
     let provider_id = Uuid::now_v7();
+    let domain_id = Uuid::now_v7();
     let manifest = ExportManifest {
         format_version: EXPORT_FORMAT_VERSION,
         source_provider_id: provider_id,
+        source_domain_id: domain_id,
         observed_netbox_version: "4.7.1".into(),
         exporter_source_sha: "a".repeat(40),
         authority: SourceAuthority::live_capture(),
@@ -386,14 +389,16 @@ fn real_offline_assessment_is_deterministic_and_invalid_dry_run_needs_no_databas
     let bundle_digest = seal_bundle(&bundle, &manifest, &payloads).expect("seal synthetic bundle");
     let config = MappingConfigDocument {
         absence_policy: Default::default(),
+        selection: None,
         reference: MappingRef::new(Uuid::now_v7(), 1),
         name: "synthetic".into(),
         description: None,
         source_provider_id: provider_id,
+        source_domain_id: provider_id,
         target: MappingTarget::LocalInventory,
         status: MappingConfigurationStatus::Active,
         direction: MappingDirection::Pull,
-        conflict_mode: ConflictMode::NetboxWins,
+        conflict_mode: ConflictMode::SourceWins,
         created_by: None,
         created_at: now,
         retired_at: None,
@@ -510,6 +515,7 @@ async fn actual_export_cli_seals_incomplete_evidence_without_default_record_read
     let private = tempfile::tempdir().expect("private export");
     let bundle = private.path().join("bundle");
     let provider_id = Uuid::now_v7();
+    let domain_id = Uuid::now_v7();
     let mut cli = tokio::process::Command::new(env!("CARGO_BIN_EXE_inventory-transfer"));
     cli.env_clear()
         .env("INVENTORY_TRANSFER_NETBOX_TOKEN", "synthetic-test-token")
@@ -520,6 +526,8 @@ async fn actual_export_cli_seals_incomplete_evidence_without_default_record_read
             &format!("http://{address}"),
             "--provider-id",
             &provider_id.to_string(),
+            "--source-domain-id",
+            &domain_id.to_string(),
             "--exporter-source-sha",
             &"a".repeat(40),
             "--output",
@@ -535,6 +543,7 @@ async fn actual_export_cli_seals_incomplete_evidence_without_default_record_read
         &bundle,
         report["bundle_digest"].as_str().expect("manifest digest"),
         provider_id,
+        domain_id,
         100,
     )
     .expect("replay real CLI artifact");

@@ -14,7 +14,7 @@ use crate::contexts::device_management::application::resolver::{
     DeviceResolveError, ResolvedDevice,
 };
 use crate::contexts::device_management::application::ssh_exec::SshExecPort;
-use crate::contexts::device_management::domain::{DeviceDriver, DeviceFamily, DriverError, Secret};
+use crate::contexts::device_management::domain::{DeviceDriver, DriverError, Secret};
 use crate::contexts::device_management::infrastructure::drivers::dahua::DahuaDriver;
 use crate::contexts::device_management::infrastructure::drivers::dvrip::DvripDriver;
 use crate::contexts::device_management::infrastructure::drivers::hikvision::HikvisionDriver;
@@ -22,6 +22,7 @@ use crate::contexts::device_management::infrastructure::drivers::linux::LinuxDri
 use crate::contexts::device_management::infrastructure::drivers::onvif::OnvifDriver;
 use crate::contexts::device_management::infrastructure::http_client::ReqwestDigestClient;
 use crate::contexts::device_management::infrastructure::transport::DeviceTransport;
+use piping_inventory_domain::device_family::DeviceFamily;
 
 /// Builds a native [`DeviceDriver`] for a resolved device.
 ///

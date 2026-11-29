@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 use sqlx::postgres::PgTransaction;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Executes a function within a database transaction with automatic commit/rollback.
 ///

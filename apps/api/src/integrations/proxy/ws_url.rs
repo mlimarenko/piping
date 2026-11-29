@@ -2,7 +2,7 @@ use reqwest::Url;
 use uuid::Uuid;
 
 use crate::contexts::connections::domain::ConnectionProtocol;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 fn proxy_protocol_suffix(protocol: &ConnectionProtocol) -> Result<&'static str, AppError> {
     Ok(match protocol {

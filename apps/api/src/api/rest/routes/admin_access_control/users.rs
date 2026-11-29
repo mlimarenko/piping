@@ -131,10 +131,22 @@ pub async fn create_user(
     EnvelopeJson(payload): EnvelopeJson<UserInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    // Creating an account is user administration over the collection: the id is
+    // server-generated, so a grant scoped to one existing user cannot be the
+    // authority for a new one.
     if let Err(error) =
-        ensure_access(&state, &request_context, Action::Create, ResourceType::User).await
+        ensure_collection_access(&state, &request_context, Action::Create, ResourceType::User).await
     {
         return handle_app_error(error);
+    }
+    // An account minted with a credential, or bound to an external identity, is
+    // an identity provision: the caller must also hold role administration over
+    // the collection, so a user manager without it cannot bring an account into
+    // existence that signs in as someone else or starts with a known secret.
+    if payload.credential.is_some() || binds_external_identity(&payload) {
+        if let Err(error) = ensure_identity_administration(&state, &request_context).await {
+            return handle_app_error(error);
+        }
     }
 
     let credential_command = match parse_optional_credential_command(
@@ -204,16 +216,44 @@ pub async fn update_user(
     EnvelopeJson(payload): EnvelopeJson<UserInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Update, ResourceType::User).await
-    {
-        return handle_app_error(error);
-    }
 
     let user_id = match parse_uuid(&target_user_id, "user_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // A profile edit is authorized against THIS user: the target id is what
+    // lets a grant naming this user authorize it, and an object-scoped deny
+    // veto it.
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::Update,
+        ResourceType::User,
+        access_control_object_id(&ResourceType::User, user_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+
+    let service = state.services.access_control_admin.clone();
+    let existing = match service.get_user(user_id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return handle_app_error(AppError::NotFound("User not found".to_string())),
+        Err(error) => return handle_app_error(error),
+    };
+    // A credential write and an identity rebinding are identity administration,
+    // not profile editing. Retargeting `external_id` hands this account's
+    // access to another external principal, and a credential write takes the
+    // account over: neither may be reachable through a grant scoped to
+    // particular users. Cosmetic fields (username, email, status) stay on the
+    // object-scoped grant above.
+    if payload.credential.is_some() || identity_binding_changes(&payload, &existing) {
+        if let Err(error) = ensure_identity_administration(&state, &request_context).await {
+            return handle_app_error(error);
+        }
+    }
+
     let credential_command = match parse_optional_credential_command(
         payload.credential.as_ref(),
         &payload.auth_source,
@@ -232,7 +272,6 @@ pub async fn update_user(
         Err(error) => return handle_app_error(error),
     };
 
-    let service = state.services.access_control_admin.clone();
     match service.update_user(user).await {
         Ok(user) => {
             let generated_password = match credential_command {
@@ -280,16 +319,17 @@ pub async fn rotate_user_password(
     EnvelopeJson(payload): EnvelopeJson<PasswordRotationInput>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Update, ResourceType::User).await
-    {
-        return handle_app_error(error);
-    }
 
     let user_id = match parse_uuid(&target_user_id, "user_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // Setting any account's credential is identity administration over the
+    // collection. A grant scoped to particular users must not be able to take
+    // over an administrator's account by rotating its credential.
+    if let Err(error) = ensure_identity_administration(&state, &request_context).await {
+        return handle_app_error(error);
+    }
     let command = match parse_credential_command(payload.mode.as_str(), payload.password) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -343,16 +383,24 @@ pub async fn delete_user(
     Path(target_user_id): Path<String>,
 ) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Delete, ResourceType::User).await
-    {
-        return handle_app_error(error);
-    }
 
     let user_id = match parse_uuid(&target_user_id, "user_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // Authorized against this user, not against "users in general": a grant
+    // scoped to another account does not authorize deleting this one.
+    if let Err(error) = ensure_object_access(
+        &state,
+        &request_context,
+        Action::Delete,
+        ResourceType::User,
+        access_control_object_id(&ResourceType::User, user_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     let service = state.services.access_control_admin.clone();
     match service.delete_user(user_id).await {
@@ -370,4 +418,55 @@ pub async fn delete_user(
         Ok(_) => handle_app_error(AppError::NotFound("User not found".to_string())),
         Err(error) => handle_app_error(error),
     }
+}
+
+/// Enforce identity administration over the user collection.
+///
+/// Two grants are required and neither substitutes for the other:
+/// collection-wide `UPDATE` on USER (the caller administers the user
+/// collection at all) and collection-wide `MANAGE_ROLES` on ROLE (the caller
+/// may change what an account is able to do). A credential write or an identity
+/// rebinding hands over the account's authority, so a caller trusted to edit
+/// profiles must not reach it — otherwise any global user updater resets an
+/// administrator's credential and inherits its rights.
+pub(crate) async fn ensure_identity_administration(
+    state: &AppState,
+    request_context: &RequestContext,
+) -> Result<(), AppError> {
+    ensure_collection_access(state, request_context, Action::Update, ResourceType::User).await?;
+    ensure_collection_access(
+        state,
+        request_context,
+        Action::ManageRoles,
+        ResourceType::Role,
+    )
+    .await
+}
+
+/// Whether the payload asks for an account whose sign-in identity is bound to
+/// an external provider's subject. Such an account is provisioned for a
+/// principal the caller does not own.
+fn binds_external_identity(payload: &UserInput) -> bool {
+    !payload.auth_source.eq_ignore_ascii_case("local")
+        || payload
+            .external_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Whether the payload rebinds the account's authentication identity rather
+/// than editing its profile.
+///
+/// `auth_source` moves the account between credential owners and `external_id`
+/// chooses which external principal signs in as this user, so both are identity
+/// administration. `None` and `""` both mean "no external identity": the web
+/// client sends `""` for an absent value, and comparing raw options would turn
+/// every profile save into an identity change.
+pub(crate) fn identity_binding_changes(payload: &UserInput, existing: &DomainUser) -> bool {
+    let requested_external = payload.external_id.as_deref().map(str::trim).unwrap_or("");
+    let stored_external = existing.external_id.as_deref().map(str::trim).unwrap_or("");
+    !payload
+        .auth_source
+        .eq_ignore_ascii_case(existing.auth_source.as_str())
+        || requested_external != stored_external
 }

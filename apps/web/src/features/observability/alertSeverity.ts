@@ -103,10 +103,3 @@ export function rollupHostAlerts(
 
   return { count: list.length, status, alerts: list };
 }
-
-export function alertLine(alert: HostAlert): string {
-  const name = alert.name?.trim() || "alert";
-  const severity = normalizeSeverity(alert.severity) || "unknown";
-  const summary = alert.summary?.trim();
-  return summary ? `${name} — ${severity}: ${summary}` : `${name} — ${severity}`;
-}

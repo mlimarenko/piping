@@ -15,7 +15,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::contexts::playbooks::domain::ScheduleTargets;
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 
 /// Take the delete lock on one set. `false` means the row is already gone.
 pub(super) async fn lock_target_set_for_delete_tx(

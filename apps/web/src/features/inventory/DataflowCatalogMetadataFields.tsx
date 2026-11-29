@@ -4,7 +4,7 @@ import { Button } from "@/shared/ui-primitives/button";
 import EntityPicker from "@/shared/forms/EntityPicker";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import EntityCustomFieldsSection, { type EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
-import { listContentTypes, type CustomFieldEntityKind } from "./custom-fields-api";
+import { listContentTypes, type CustomFieldEntityKind, type CustomFieldSubject } from "./custom-fields-api";
 import { inventoryResourceOptions, inventoryResourceOptionsQuery } from "./resourceOptions";
 
 /** Form state shared by catalog editors. The wire payload remains schema-derived. */
@@ -32,14 +32,15 @@ function ResourceRelation({ entity, label, value, onChange, disabled }: Readonly
 }
 
 /** Native owner, tenant, tag and custom-field metadata; no parallel metadata subsystem. */
-export default function DataflowCatalogMetadataFields({ draft, onChange, disabled = false, tagsDisabled = false, entityKind, entityId, creationScopeToken, customFields, onRegisterCustomFields }: Readonly<{
+export default function DataflowCatalogMetadataFields({ draft, onChange, disabled = false, tagsDisabled = false, entityKind, entityId, subject, creating, customFields, onRegisterCustomFields }: Readonly<{
   draft: CatalogMetadataDraft;
   onChange: (change: CatalogMetadataDraft) => void;
   disabled?: boolean;
   tagsDisabled?: boolean;
   entityKind?: CustomFieldEntityKind;
   entityId?: string;
-  creationScopeToken?: string;
+  subject: CustomFieldSubject;
+  creating?: boolean;
   customFields?: Record<string, unknown>;
   onRegisterCustomFields?: (handle: EntityCustomFieldsHandle | null) => void;
 }>) {
@@ -59,7 +60,7 @@ export default function DataflowCatalogMetadataFields({ draft, onChange, disable
     </div>
     {entityKind && customFieldsSupported && <div className="min-w-0 border-t border-border pt-4">
       <EntityCustomFieldsSection entityKind={entityKind} entityId={entityId} customFields={customFields ?? {}}
-        creationScopeToken={creationScopeToken} onRegister={onRegisterCustomFields ?? (() => {})} />
+        subject={subject} creating={creating} onRegister={onRegisterCustomFields ?? (() => {})} />
     </div>}
   </>;
 }

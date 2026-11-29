@@ -6,7 +6,7 @@
 //! Run with: `cargo test --test service_layer`
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -15,34 +15,40 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
-use piping_backend::config::ApiTokenConfig;
-use piping_backend::contexts::access_control::application::{
-    AccessControlService, PolicyEvaluationService, UserApiTokenService,
-};
-use piping_backend::contexts::access_control::domain::{
-    Action, Group, Policy, PolicyDecision, PolicyEffect, ResourceType, Role, User, UserApiToken,
-    UserApiTokenScope, UserApiTokenStatus,
-};
-use piping_backend::contexts::access_control::infrastructure::persistence::{
-    NamedListFilter, PolicyFilter, PolicyRepository, RoleRepository, UserApiTokenListFilter,
-    UserApiTokenRepository, UserListFilter, UserRepository,
-};
-use piping_backend::contexts::audit::domain::AuditEvent;
-use piping_backend::contexts::shared::pagination::PageResult;
-use piping_backend::contexts::shared::request_context::{
-    ApiTokenScopeContext, RequestAuth, RequestContext,
-};
+use piping_backend::contexts::sync::application::lock::LivenessFence;
 use piping_backend::contexts::sync::application::{
-    PolicyRequestCommitAuthority, RequestCommitAuthorisation, SchedulePrincipal,
+    CommitPrincipal, PolicyPrincipalAuthority, PrincipalCommitAuthorisation,
 };
 use piping_backend::contexts::sync::domain::inventory_sync::{
     InventoryCommitAuthorisation, InventoryCommitOperation,
 };
-use piping_backend::errors::AppError;
+use piping_inventory_domain::access_control::application::{
+    AccessControlService, PolicyEvaluationService, UserApiTokenService,
+};
+use piping_inventory_domain::access_control::domain::principal::{
+    ServicePrincipalIdentity, ServicePrincipalRepository,
+};
+use piping_inventory_domain::access_control::domain::service_principal_preset::inventory_source_default_policy;
+use piping_inventory_domain::access_control::domain::{
+    Action, Group, Policy, PolicyDecision, PolicyEffect, ResourceType, Role, User, UserApiToken,
+    UserApiTokenScope, UserApiTokenStatus,
+};
+use piping_inventory_domain::access_control::infrastructure::persistence::{
+    NamedListFilter, PolicyFilter, PolicyRepository, RoleRepository, UserApiTokenListFilter,
+    UserApiTokenRepository, UserListFilter, UserRepository,
+};
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::config::ApiTokenConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::pagination::PageResult;
+use piping_inventory_domain::shared::request_context::{
+    ApiTokenScopeContext, RequestAuth, RequestContext,
+};
 
 // --- In-memory fake repositories ---
 
 /// In-memory UserRepository for service-layer tests.
+#[derive(Clone)]
 struct InMemoryUserRepository {
     /// Groups keyed by their `external_id`, returned when that external id is in
     /// the requested set — mirrors the production `external_id = ANY($1)` match.
@@ -646,38 +652,30 @@ async fn connect_is_gated_by_device_role_and_protocol_attributes() {
 // evaluator and token owner for the caller's *current* ceilings, including READ
 // of one persisted inventory object with the attributes stored on that row.
 
-/// A lease that always holds. Reference READ and object writes are still
-/// refused, because a lease never speaks for a request principal.
 struct HeldLease;
 
-impl InventoryCommitAuthorisation for HeldLease {
-    fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+impl LivenessFence for HeldLease {
+    fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async { Ok(()) })
     }
+}
 
-    fn ensure_reference_access(
-        &self,
-        _id: Uuid,
-        _attributes: Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async {
-            Err(AppError::Forbidden(
-                "Provider lease is not a request authorisation".into(),
-            ))
-        })
-    }
+#[derive(Default)]
+struct InMemoryServicePrincipals(Mutex<Option<ServicePrincipalIdentity>>);
 
-    fn ensure_mutation_access(
+#[async_trait]
+impl ServicePrincipalRepository for InMemoryServicePrincipals {
+    async fn get_service_principal(
         &self,
-        _action: Action,
-        _id: Uuid,
-        _attributes: Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async {
-            Err(AppError::Forbidden(
-                "Provider lease is not a request authorisation".into(),
-            ))
-        })
+        id: Uuid,
+    ) -> Result<Option<ServicePrincipalIdentity>, AppError> {
+        Ok(self
+            .0
+            .lock()
+            .expect("service principal fixture lock")
+            .as_ref()
+            .filter(|identity| identity.id == id)
+            .cloned())
     }
 }
 
@@ -802,21 +800,112 @@ fn deferred_authorisation(
     policies: Vec<Policy>,
     token: Option<UserApiToken>,
     request: RequestContext,
-) -> RequestCommitAuthorisation {
-    let policy = Arc::new(PolicyEvaluationService::new(AccessControlService::new(
-        InMemoryUserRepository::new().with_user(user.clone()),
-        InMemoryRoleRepository::new().with_roles(user.id, vec![role]),
-        InMemoryPolicyRepository::new().with_policies_for_subjects(policies),
-    )));
-    let users: Arc<dyn UserRepository> = Arc::new(InMemoryUserRepository::new().with_user(user));
+) -> PrincipalCommitAuthorisation {
+    let users = Arc::new(InMemoryUserRepository::new().with_user(user.clone()));
     let tokens = Arc::new(UserApiTokenService::new(
         Arc::new(InMemoryUserApiTokenRepository::new(token)),
         users.clone(),
         api_token_config(),
         None,
     ));
-    let authority = Arc::new(PolicyRequestCommitAuthority::new(policy, tokens, users));
-    RequestCommitAuthorisation::new(Arc::new(HeldLease), authority, request)
+    let authority = Arc::new(PolicyPrincipalAuthority::new(
+        users,
+        InMemoryRoleRepository::new().with_roles(user.id, vec![role]),
+        InMemoryPolicyRepository::new().with_policies_for_subjects(policies),
+        tokens,
+        Arc::new(InMemoryServicePrincipals::default()),
+    ));
+    PrincipalCommitAuthorisation::new(Arc::new(HeldLease), authority, request.into())
+}
+
+#[tokio::test]
+async fn source_commit_uses_the_target_domain_and_rechecks_revocation() {
+    let id = Uuid::now_v7();
+    let domain_id = Uuid::now_v7();
+    let target_id = Uuid::now_v7();
+    let source = Arc::new(InMemoryServicePrincipals(Mutex::new(Some(
+        ServicePrincipalIdentity {
+            id,
+            status: "active".into(),
+            revoked: false,
+            kind: "inventory_source".into(),
+            owner_domain_id: Some(domain_id),
+        },
+    ))));
+    let policy = inventory_source_default_policy(id, domain_id);
+    let users = Arc::new(InMemoryUserRepository::new());
+    let tokens = Arc::new(UserApiTokenService::new(
+        Arc::new(InMemoryUserApiTokenRepository::new(None)),
+        users.clone(),
+        api_token_config(),
+        None,
+    ));
+    let authority = Arc::new(PolicyPrincipalAuthority::new(
+        users,
+        InMemoryRoleRepository::new(),
+        InMemoryPolicyRepository::new().with_policies_for_subjects(vec![policy]),
+        tokens,
+        source.clone(),
+    ));
+    let wrong_domain = Uuid::now_v7();
+    let mismatched = PrincipalCommitAuthorisation::new(
+        Arc::new(HeldLease),
+        authority.clone(),
+        CommitPrincipal::InventorySource {
+            service_principal_id: id,
+            domain_id: wrong_domain,
+        },
+    );
+    assert!(matches!(
+        mismatched.ensure_owned().await,
+        Err(AppError::Forbidden(_))
+    ));
+    let commit = PrincipalCommitAuthorisation::new(
+        Arc::new(HeldLease),
+        authority,
+        CommitPrincipal::InventorySource {
+            service_principal_id: id,
+            domain_id,
+        },
+    );
+    let own = json!({"sync_domain_id": domain_id});
+    commit
+        .ensure_owned()
+        .await
+        .expect("active source may execute");
+    commit
+        .ensure_reference_access(target_id, own.clone())
+        .await
+        .expect("bound target may be read");
+    commit
+        .ensure_mutation_access(Action::Update, target_id, own.clone())
+        .await
+        .expect("bound target may be updated");
+    for attributes in [json!({}), json!({"sync_domain_id": wrong_domain})] {
+        assert!(matches!(
+            commit
+                .ensure_reference_access(target_id, attributes.clone())
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            commit
+                .ensure_mutation_access(Action::Update, target_id, attributes)
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
+    source.0.lock().unwrap().as_mut().unwrap().revoked = true;
+    assert!(matches!(
+        commit.ensure_reference_access(target_id, own.clone()).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        commit
+            .ensure_mutation_access(Action::Update, target_id, own)
+            .await,
+        Err(AppError::Forbidden(_))
+    ));
 }
 
 fn inventory_scope(action: Action, pattern: String) -> UserApiTokenScope {
@@ -848,10 +937,6 @@ async fn destructive_operation_requires_fresh_delete_even_without_candidates() {
         .ensure_operation_access(InventoryCommitOperation::Delete)
         .await
         .expect_err("execute is not delete");
-    HeldLease
-        .ensure_operation_access(InventoryCommitOperation::Delete)
-        .await
-        .expect_err("lease is not delete authority");
     let policies = vec![inventory_execute_policy(role.id), delete];
     let allowed = deferred_authorisation(
         active_user(user_id),
@@ -996,11 +1081,6 @@ async fn pull_writer_reads_one_object_only_with_its_persisted_attributes() {
         .ensure_owned()
         .await
         .expect("the same request may still execute inventory writes");
-
-    HeldLease
-        .ensure_reference_access(target, json!({"site_id": "site-a"}))
-        .await
-        .expect_err("a provider lease alone is never a reference authorization");
 }
 
 #[tokio::test]
@@ -1093,17 +1173,20 @@ async fn revoked_or_expired_personal_token_cannot_commit() {
 }
 
 #[tokio::test]
-async fn scheduled_request_rechecks_revoked_token_and_current_scopes() {
+async fn deferred_user_identity_rechecks_revoked_token_and_current_scopes() {
     let user_id = Uuid::now_v7();
     let user = active_user(user_id);
     let role = operator_role();
     let scopes = vec![inventory_scope(Action::Execute, "*".to_string())];
     let active = personal_token(user_id, scopes.clone(), UserApiTokenStatus::Active, None);
-    let principal = SchedulePrincipal::from_request(&api_token_request(user_id, active.id))
-        .expect("token identity can be persisted");
-    let encoded = serde_json::to_string(&principal).expect("serialize principal");
-    let principal: SchedulePrincipal = serde_json::from_str(&encoded).expect("restore principal");
-    let request = principal.request_context(Uuid::now_v7().to_string());
+    let incoming = api_token_request(user_id, active.id);
+    assert!(!incoming.api_token_scopes.is_empty());
+    let CommitPrincipal::User(request) = CommitPrincipal::from(incoming) else {
+        panic!("a deferred PAT retains its user identity");
+    };
+    let request = *request;
+    assert_eq!(request.user_id, Some(user_id));
+    assert_eq!(request.api_token_id, Some(active.id.to_string()));
     assert!(request.api_token_scopes.is_empty());
     let current = deferred_authorisation(
         user.clone(),
@@ -1128,7 +1211,7 @@ async fn scheduled_request_rechecks_revoked_token_and_current_scopes() {
     revoked_boundary
         .ensure_owned()
         .await
-        .expect_err("revoked scheduled token cannot commit");
+        .expect_err("a revoked deferred token cannot commit");
     let mut narrowed = active;
     narrowed.scopes.clear();
     let narrowed_boundary = deferred_authorisation(
@@ -1141,7 +1224,7 @@ async fn scheduled_request_rechecks_revoked_token_and_current_scopes() {
     narrowed_boundary
         .ensure_owned()
         .await
-        .expect_err("scheduled token without current execute scope cannot commit");
+        .expect_err("a deferred token without current execute scope cannot commit");
 }
 
 #[tokio::test]
@@ -1417,11 +1500,6 @@ async fn template_write_needs_the_object_action_not_only_execute() {
         .ensure_mutation_access(Action::Update, target, template_attributes(Uuid::now_v7()))
         .await
         .expect_err("an operation-level grant alone must not authorise the object write");
-
-    HeldLease
-        .ensure_mutation_access(Action::Update, target, template_attributes(Uuid::now_v7()))
-        .await
-        .expect_err("a provider lease alone is never a mutation authorization");
 }
 
 #[tokio::test]

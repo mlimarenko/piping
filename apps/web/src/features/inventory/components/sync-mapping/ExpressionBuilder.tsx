@@ -1,7 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { EntityMapping, FieldMapping, Transform } from "@/shared/api/types";
-import OperatorPicker from "./OperatorPicker";
-import OperatorArgsForm from "./OperatorArgsForm";
+import TransformForm from "./TransformForm";
 import ReverseSlot from "./ReverseSlot";
 import FormSection from "@/shared/ui-shared/FormSection";
 
@@ -28,24 +27,6 @@ const ExpressionBuilder = ({
   // Derive field path suggestions from already-configured field mappings on this entity.
   const entityFieldPaths = entityMapping.field_mappings.map((fm) => fm.source_field);
 
-  const handleForwardOperatorChange = (operator: Transform["operator"]) => {
-    onUpdate({
-      forward_transform: {
-        operator,
-        args: {},
-      },
-    });
-  };
-
-  const handleForwardArgsChange = (args: Record<string, unknown>) => {
-    onUpdate({
-      forward_transform: {
-        ...fieldMapping.forward_transform,
-        args,
-      },
-    });
-  };
-
   const handleReverseUpdate = (reverse: Transform | null) => {
     onUpdate({ reverse_transform: reverse });
   };
@@ -56,28 +37,14 @@ const ExpressionBuilder = ({
       <FormSection title={t("sync.mapping.forwardTransform", "Forward transform")}
         description={<span className="font-mono text-[11px]">{entityMapping.source_entity} → {entityMapping.target_entity}</span>}>
 
-        <div className="space-y-2">
-          <div className="text-sm font-medium">
-            {t("sync.mapping.operatorLabel", "Operator")}
-          </div>
-          <OperatorPicker
-            value={fieldMapping.forward_transform?.operator ?? "identity"}
-            onChange={handleForwardOperatorChange}
+          <TransformForm
+            value={fieldMapping.forward_transform}
+            onChange={(forward_transform) => onUpdate({ forward_transform })}
             disabled={readonly}
             slot="forward"
-          />
-        </div>
-
-        {fieldMapping.forward_transform && (
-          <OperatorArgsForm
-            operator={fieldMapping.forward_transform.operator}
-            args={fieldMapping.forward_transform.args}
-            onChange={handleForwardArgsChange}
-            disabled={readonly}
             sourceEntity={entityMapping.source_entity}
             entityFieldPaths={entityFieldPaths}
           />
-        )}
       </FormSection>
 
       {/* Reverse slot */}

@@ -1,7 +1,11 @@
-//! Inventory item roles REST routes — full CRUD + bulk.
+//! Inventory item roles REST routes — full CRUD + bulk through typed read scopes
+//! and the transaction-bound mutation port.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `InventoryItemRoleRepository` on `AppState`.
+//! `InventoryItemRoleRepository` on `AppState`. `dcim.inventoryitemrole` is a
+//! registered coarse type, so the row predicate carries the identity and the
+//! discriminator only. `owner_id` is not authored by the public payload and
+//! `owner_name` is the stored admin-owned `users_owner` name of the readable row.
 
 use axum::{
     Extension, Json,
@@ -12,23 +16,36 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::inventory_item_role_repository::NewInventoryItemRoleWithIntents;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkInventoryItemRoleResult, INVENTORY_ITEM_ROLE_COLUMNS, InventoryItemRoleRecord,
     InventoryItemRoleRepository, NewInventoryItemRole, UpdateInventoryItemRole,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{
+    InventoryListEnvelope, mask_inventory_projection_page, masked_inventory_response,
+    parse_required_string, parse_uuid, validate_and_split_custom_fields,
+    validate_subject_custom_fields,
+};
+
+const INVENTORY_ITEM_ROLE_CONTENT_TYPE: &str = "dcim.inventoryitemrole";
 
 /// Query parameters for inventory item role listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -99,6 +116,8 @@ fn map_inventory_item_role(record: InventoryItemRoleRecord) -> InventoryItemRole
     }
 }
 
+super::super::impl_inventory_custom_fields!(InventoryItemRoleResponse, "dcim.inventoryitemrole");
+
 fn map_bulk_inventory_item_role_result(
     result: BulkInventoryItemRoleResult,
 ) -> BulkInventoryItemRoleResponse {
@@ -116,6 +135,38 @@ fn resolve_slug(slug: Option<String>, name: &str) -> String {
     slug.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| derive_slug(name))
+}
+
+/// The facets of one Inventory class, derived from the content-type registry
+/// rather than restated here. `dcim.inventoryitemrole` is a coarse public policy
+/// row and declares no attribute keys today.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one inventory-item-role read. No applicable
+/// read grant is refused like the native collections; a hidden row reads as
+/// missing.
+async fn inventory_item_role_read_predicate(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    let facets = declared_facets(INVENTORY_ITEM_ROLE_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(
+        state,
+        context,
+        INVENTORY_ITEM_ROLE_CONTENT_TYPE,
+        &facets,
+    )
+    .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+    }
 }
 
 /// List inventory item roles.
@@ -138,16 +189,10 @@ pub async fn list_inventory_item_roles(
     Query(query): Query<InventoryItemRoleListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match inventory_item_role_read_predicate(&state, &request_context).await {
+        Ok(predicate) => (!predicate.is_always()).then_some(predicate),
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -167,17 +212,21 @@ pub async fn list_inventory_item_roles(
         .repositories
         .inventory_item_roles
         .list(
+            visibility.as_ref(),
             query.limit,
             query.offset,
             &owner_id,
-            crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            piping_inventory_domain::shared::list_query::search_pattern(query.search.as_deref()),
             sort,
         )
         .await
     {
         Ok((records, total)) => {
-            let items: Vec<InventoryItemRoleResponse> =
+            let mut items: Vec<InventoryItemRoleResponse> =
                 records.into_iter().map(map_inventory_item_role).collect();
+            if let Err(error) = mask_inventory_projection_page(&state, &mut items).await {
+                return handle_app_error(error);
+            }
             (
                 StatusCode::OK,
                 Json(InventoryListEnvelope {
@@ -216,22 +265,23 @@ pub async fn get_inventory_item_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match inventory_item_role_read_predicate(&state, &request_context).await {
+        Ok(predicate) => predicate,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.inventory_item_roles.get_by_id(id).await {
-        Ok(Some(record)) => (StatusCode::OK, Json(map_inventory_item_role(record))).into_response(),
+    match state
+        .repositories
+        .inventory_item_roles
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
+        Ok(Some(record)) => {
+            masked_inventory_response(&state, StatusCode::OK, map_inventory_item_role(record)).await
+        }
         Ok(None) => handle_app_error(AppError::NotFound(
             "Inventory item role not found".to_string(),
         )),
@@ -259,22 +309,28 @@ pub async fn create_inventory_item_role(
     EnvelopeJson(payload): EnvelopeJson<InventoryItemRoleCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let slug = resolve_slug(payload.slug, &name);
+    let outcome = match validate_and_split_custom_fields(
+        &state,
+        INVENTORY_ITEM_ROLE_CONTENT_TYPE,
+        payload.custom_fields,
+        true,
+    )
+    .await
+    {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => {
+            return handle_app_error(AppError::Internal(
+                "Inventory item role custom-field validation returned no outcome".to_string(),
+            ));
+        }
+        Err(error) => return handle_app_error(error),
+    };
 
     let new_role = NewInventoryItemRole {
         id: Uuid::now_v7(),
@@ -283,16 +339,28 @@ pub async fn create_inventory_item_role(
         color: payload.color,
         description: payload.description,
         owner_id: None,
-        custom_fields: payload.custom_fields,
+        custom_fields: Some(outcome.custom_field_data),
+    };
+    let secret_intents = match state
+        .services
+        .custom_field_values
+        .prepare_secret_intents(new_role.id, outcome.secret_intents)
+    {
+        Ok(intents) => intents,
+        Err(error) => return handle_app_error(error),
     };
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .inventory_item_roles
-        .create(&new_role)
+        .create(&new_role, secret_intents, &mut access)
         .await
     {
-        Ok(record) => (StatusCode::CREATED, Json(map_inventory_item_role(record))).into_response(),
+        Ok(record) => {
+            masked_inventory_response(&state, StatusCode::CREATED, map_inventory_item_role(record))
+                .await
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -322,18 +390,39 @@ pub async fn update_inventory_item_role(
     EnvelopeJson(payload): EnvelopeJson<InventoryItemRoleUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
+    let id = match parse_uuid(&id, "id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+
+    // The payload's custom fields are merged into the stored map before the
+    // write, so the merge base is captured here and re-checked under the row
+    // lock: a concurrent custom-field or secret-reference write must not be
+    // overwritten by this snapshot.
+    let custom_fields_base = match state
+        .repositories
+        .inventory_item_roles
+        .stored_custom_fields(id)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let writes_custom_fields = payload.custom_fields.is_some();
+    let outcome = match validate_subject_custom_fields(
         &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
+        INVENTORY_ITEM_ROLE_CONTENT_TYPE,
+        payload.custom_fields,
+        piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
+            existing_values: custom_fields_base.clone(),
+            entity_id: Some(id),
+            require_complete: true,
+            ..Default::default()
+        },
     )
     .await
     {
-        return handle_app_error(error);
-    }
-    let id = match parse_uuid(&id, "id") {
-        Ok(value) => value,
+        Ok(outcome) => outcome,
         Err(error) => return handle_app_error(error),
     };
 
@@ -342,16 +431,31 @@ pub async fn update_inventory_item_role(
         slug: payload.slug,
         color: payload.color,
         description: payload.description,
-        custom_fields: payload.custom_fields,
+        // A payload that carries no custom fields leaves the stored column and
+        // its bindings untouched; only an explicit payload merges and writes it
+        // back.
+        custom_fields: writes_custom_fields.then_some(outcome.custom_field_data),
+        custom_fields_base: writes_custom_fields.then_some(custom_fields_base),
+    };
+    let secret_intents = match state
+        .services
+        .custom_field_values
+        .prepare_secret_intents(id, outcome.secret_intents)
+    {
+        Ok(intents) => intents,
+        Err(error) => return handle_app_error(error),
     };
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .inventory_item_roles
-        .update(id, &changes)
+        .update(id, &changes, secret_intents, &mut access)
         .await
     {
-        Ok(Some(record)) => (StatusCode::OK, Json(map_inventory_item_role(record))).into_response(),
+        Ok(Some(record)) => {
+            masked_inventory_response(&state, StatusCode::OK, map_inventory_item_role(record)).await
+        }
         Ok(None) => handle_app_error(AppError::NotFound(
             "Inventory item role not found".to_string(),
         )),
@@ -381,21 +485,17 @@ pub async fn delete_inventory_item_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.inventory_item_roles.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .inventory_item_roles
+        .delete(id, &mut access)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -421,16 +521,6 @@ pub async fn bulk_create_inventory_item_roles(
     EnvelopeJson(payload): EnvelopeJson<InventoryItemRoleBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -441,28 +531,63 @@ pub async fn bulk_create_inventory_item_roles(
             }
         };
         let slug = resolve_slug(p.slug, &name);
-        items.push(NewInventoryItemRole {
+        let outcome = match validate_and_split_custom_fields(
+            &state,
+            INVENTORY_ITEM_ROLE_CONTENT_TYPE,
+            p.custom_fields,
+            true,
+        )
+        .await
+        {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                return handle_app_error(AppError::Validation(format!(
+                    "item {index}: custom-field validation returned no outcome"
+                )));
+            }
+            Err(error) => {
+                return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
+            }
+        };
+        let role = NewInventoryItemRole {
             id: Uuid::now_v7(),
             name,
             slug,
             color: p.color,
             description: p.description,
             owner_id: None,
-            custom_fields: p.custom_fields,
+            custom_fields: Some(outcome.custom_field_data),
+        };
+        let secret_intents = match state
+            .services
+            .custom_field_values
+            .prepare_secret_intents(role.id, outcome.secret_intents)
+        {
+            Ok(intents) => intents,
+            Err(error) => {
+                return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
+            }
+        };
+        items.push(NewInventoryItemRoleWithIntents {
+            role,
+            secret_intents,
         });
     }
 
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .inventory_item_roles
-        .bulk_create(&items)
+        .bulk_create(&items, &mut access)
         .await
     {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(map_bulk_inventory_item_role_result(result)),
-        )
-            .into_response(),
+        Ok(result) => {
+            let mut body = map_bulk_inventory_item_role_result(result);
+            match mask_inventory_projection_page(&state, &mut body.created).await {
+                Ok(()) => (StatusCode::OK, Json(body)).into_response(),
+                Err(error) => handle_app_error(error),
+            }
+        }
         Err(error) => handle_app_error(error),
     }
 }

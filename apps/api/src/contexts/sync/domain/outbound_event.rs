@@ -22,11 +22,30 @@ pub struct OutboundEvent {
     pub payload: Value,
     pub status: OutboundEventStatus,
     pub attempts: i32,
+    #[serde(default)]
+    pub claim_id: Option<Uuid>,
+    #[serde(default)]
+    pub claim_generation: i64,
+    #[serde(default)]
+    pub recovered: bool,
     pub next_attempt_at: Option<DateTime<Utc>>,
     pub processed_at: Option<DateTime<Utc>>,
     pub correlation_id: Option<String>,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// What happened to delivery work for a native row that no longer exists and has
+/// no remote binding. Only work that was never attempted may be cancelled; an
+/// attempted POST stays authoritative and keeps its dependent delete durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingSupersede {
+    /// The row had no pending or failed delivery work.
+    None,
+    /// Never-attempted work was cancelled in the caller's transaction.
+    Superseded(u64),
+    /// Work has a claim or a prior POST attempt and must resolve first.
+    Attempted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

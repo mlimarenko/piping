@@ -1,6 +1,6 @@
 //! Explicit offline operation; never runs migrations or starts the backend.
 
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::ipam::fhrp_auth_key_conversion::convert_fhrp_auth_keys_offline;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::fhrp_auth_key_conversion::convert_fhrp_auth_keys_offline;
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -23,8 +23,8 @@ async fn main() -> std::process::ExitCode {
         // through the backend's configuration owner. Using the default cipher
         // reference here could encrypt with a different key from the installation.
         std::env::var("PIPING_DATABASE__URL").map_err(|_| ())?;
-        let settings = piping_backend::config::load_settings().map_err(|_| ())?;
-        piping_backend::contexts::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
+        let settings = piping_inventory_domain::config::load_settings().map_err(|_| ())?;
+        piping_inventory_domain::secrets::infrastructure::crypto::configure_cipher_key_material_ref(
             &settings.secrets.cipher.key_material_ref,
         ).map_err(|_| ())?;
         let pool = PgPoolOptions::new()

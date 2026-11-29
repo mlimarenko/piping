@@ -20,6 +20,7 @@ import {
   readCachedSettingValue,
   writeCachedSettingValue,
 } from "./local-cache";
+import { publishSettingChange } from "./sync";
 
 type Normalizer<T> = (value: unknown) => T;
 type SettingSnapshot = {
@@ -40,6 +41,8 @@ export interface UseSettingResult<T> {
   resetValue: () => Promise<boolean>;
   isLoading: boolean;
   isFetching: boolean;
+  /** An effective setting response is available, including an explicit unset. */
+  isConfirmed: boolean;
   source: EffectiveSettingDto["source"] | "default";
   hasUserOverride: boolean;
 }
@@ -236,11 +239,22 @@ export function useSetting<T>(
         optimisticUserSetting(key, normalized, mutationSnapshot),
       );
       if (useBootstrapCache) writeCachedSettingValue(key, normalized);
+      const queryIdentity = qc.getQueryCache().find({ queryKey, exact: true });
+      const userId = qc.getQueryData<{ id?: string }>(["auth", "me"])?.id;
+      const isCurrent = () => qc.getQueryCache().find({ queryKey, exact: true }) === queryIdentity &&
+        qc.getQueryData<{ id?: string }>(["auth", "me"])?.id === userId;
       const persist = (): Promise<boolean> =>
-        enqueueWrite(() => upsertUserSetting(key, normalized))
-          .then(() => writeSequence === latestWriteSequence.current)
+        enqueueWrite(() => {
+          if (!isCurrent()) return Promise.reject(new Error("Setting session changed"));
+          return upsertUserSetting(key, normalized);
+        })
+          .then(() => {
+            if (!isCurrent()) return false;
+            publishSettingChange(qc, key, "user", userId);
+            return writeSequence === latestWriteSequence.current;
+          })
           .catch(() => {
-            if (writeSequence === latestWriteSequence.current) {
+            if (isCurrent() && writeSequence === latestWriteSequence.current) {
               restoreSettingSnapshot(qc, queryKey, mutationSnapshot);
               if (useBootstrapCache) {
                 syncCachedSettingValue(key, mutationSnapshot.data, normalize);
@@ -249,7 +263,7 @@ export function useSetting<T>(
             return false;
           })
           .finally(() => {
-            if (writeSequence !== latestWriteSequence.current) return;
+            if (!isCurrent() || writeSequence !== latestWriteSequence.current) return;
             void qc.invalidateQueries({ queryKey });
           });
 
@@ -296,9 +310,18 @@ export function useSetting<T>(
     const resetSetting = optimisticResetSetting(key, snapshot);
     void qc.cancelQueries({ queryKey });
     qc.setQueryData(queryKey, resetSetting);
+    const queryIdentity = qc.getQueryCache().find({ queryKey, exact: true });
+    const userId = qc.getQueryData<{ id?: string }>(["auth", "me"])?.id;
+    const isCurrent = () => qc.getQueryCache().find({ queryKey, exact: true }) === queryIdentity &&
+      qc.getQueryData<{ id?: string }>(["auth", "me"])?.id === userId;
 
-    return enqueueWrite(() => deleteUserSetting(key))
+    return enqueueWrite(() => {
+      if (!isCurrent()) return Promise.reject(new Error("Setting session changed"));
+      return deleteUserSetting(key);
+    })
       .then(() => {
+        if (!isCurrent()) return false;
+        publishSettingChange(qc, key, "user", userId);
         if (writeSequence !== latestWriteSequence.current) return false;
         qc.setQueryData(queryKey, resetSetting);
         if (!useBootstrapCache) {
@@ -309,7 +332,7 @@ export function useSetting<T>(
         return true;
       })
       .catch(() => {
-        if (writeSequence === latestWriteSequence.current) {
+        if (isCurrent() && writeSequence === latestWriteSequence.current) {
           restoreSettingSnapshot(qc, queryKey, snapshot);
           if (useBootstrapCache) {
             syncCachedSettingValue(key, snapshot.data, normalize);
@@ -318,7 +341,7 @@ export function useSetting<T>(
         return false;
       })
       .finally(() => {
-        void qc.invalidateQueries({ queryKey });
+        if (isCurrent() && writeSequence === latestWriteSequence.current) void qc.invalidateQueries({ queryKey });
       });
   }, [
     clearPendingDebounce,
@@ -336,6 +359,7 @@ export function useSetting<T>(
     resetValue,
     isLoading: query.isLoading,
     isFetching: query.isFetching,
+    isConfirmed: query.data !== undefined,
     source: query.data?.source ?? "default",
     hasUserOverride: query.data?.source === "user",
   };
@@ -358,24 +382,38 @@ export function useAdminSettingDefaults(options?: { enabled?: boolean }) {
     staleTime: 30_000,
     enabled: options?.enabled ?? true,
   });
+  const session = () => {
+    const userId = qc.getQueryData<{ id?: string }>(["auth", "me"])?.id;
+    const queryIdentity = qc.getQueryCache().find({ queryKey, exact: true });
+    return () => qc.getQueryData<{ id?: string }>(["auth", "me"])?.id === userId &&
+      qc.getQueryCache().find({ queryKey, exact: true }) === queryIdentity;
+  };
   const upsert = useMutation({
     mutationFn: ({ key, value }: { key: string; value: unknown }) =>
       upsertAdminSettingDefault(key, value),
-    onSuccess: (saved: SettingOverrideDto) => {
+    onMutate: session,
+    onSuccess: (saved: SettingOverrideDto, _variables, isCurrent) => {
+      if (!isCurrent?.()) return;
       qc.setQueryData<SettingOverrideDto[]>(queryKey, (current = []) => {
         const without = current.filter((item) => item.key !== saved.key);
         return [...without, saved].sort((a, b) => a.key.localeCompare(b.key));
       });
       void qc.invalidateQueries({ queryKey: ["settings"] });
+      if (saved.key.startsWith("assistant.instance.")) void qc.invalidateQueries({ queryKey: ["assistant", "bootstrap"] });
+      publishSettingChange(qc, saved.key, "instance");
     },
   });
   const remove = useMutation({
     mutationFn: deleteAdminSettingDefault,
-    onSuccess: (_data, key) => {
+    onMutate: session,
+    onSuccess: (_data, key, isCurrent) => {
+      if (!isCurrent?.()) return;
       qc.setQueryData<SettingOverrideDto[]>(queryKey, (current = []) =>
         current.filter((item) => item.key !== key),
       );
       void qc.invalidateQueries({ queryKey: ["settings"] });
+      if (key.startsWith("assistant.instance.")) void qc.invalidateQueries({ queryKey: ["assistant", "bootstrap"] });
+      publishSettingChange(qc, key, "instance");
     },
   });
 
@@ -383,6 +421,8 @@ export function useAdminSettingDefaults(options?: { enabled?: boolean }) {
     ...query,
     upsertDefault: upsert.mutate,
     deleteDefault: remove.mutate,
+    upsertDefaultAsync: upsert.mutateAsync,
+    deleteDefaultAsync: remove.mutateAsync,
     isSaving: upsert.isPending || remove.isPending,
   };
 }

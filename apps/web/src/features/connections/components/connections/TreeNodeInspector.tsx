@@ -1,4 +1,7 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useMemo, useState } from "react";
+import CollectedPresenceIndicator from "@/features/inventory/CollectedPresenceIndicator";
+import CollectedHostFields from "@/features/inventory/CollectedHostFields";
 import { useInspectorSections } from "./useInspectorSections";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -23,6 +26,8 @@ import { connectionTargetFallbackIcon, treeGroupIconFor } from "@/shared/entity-
 import { EntityIcon } from "@/shared/entity-icons";
 import HostMetricsDialog from "@/features/observability/HostMetricsDialog";
 import HostMetricsPreviewSection from "@/features/observability/HostMetricsPreviewSection";
+import { HostAlertList } from "@/features/observability/HostAlertList";
+import type { HostLabelEntry } from "@/features/observability/api";
 import HostPlaybooksPreviewSection from "@/features/playbooks/HostPlaybooksPreviewSection";
 import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
 import type { ConnectionTarget, InventoryEntityKey, Resource } from "@/shared/api/types";
@@ -51,7 +56,7 @@ import {
   revealEntityCustomFields,
   type CustomFieldEntityKind,
 } from "@/features/inventory/custom-fields-api";
-import type { TreeGroupKey } from "./treeConfig";
+import type { TreeGroupKey } from "@/shared/settings/treeConfig";
 import ConnectButtons from "./ConnectButtons";
 import { prefetchConnectionLaunchOptions } from "@/features/connections/hooks";
 import type { AdHocCredentialsContext } from "./AdHocCredentialsDialog";
@@ -78,7 +83,8 @@ import InspectorSection from "./InspectorSection";
 import RenderedConfigContextPanel from "@/features/inventory/components/config-contexts/RenderedConfigContextPanel";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import RelatedEntitySection, { CopyableDetailRow, RelatedEntityRow } from "./RelatedEntitySection";
-import { InspectorCopyButton, InspectorFieldRow } from "./InspectorFieldRow";
+import { InspectorAction, InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
+import { InspectorFieldRow } from "./InspectorFieldRow";
 
 export type TreeNodeType = TreeGroupKey | "host";
 
@@ -93,6 +99,7 @@ export interface TreeNode {
 
 interface Props {
   node: TreeNode;
+  monitoringEntry?: HostLabelEntry;
   onClose: () => void;
   onConnect?: (host: ConnectionTarget, protocol: OpenableProtocol, entryId?: string, username?: string) => void;
   /** Opens the ad-hoc credentials dialog (mounted at the workspace level). */
@@ -295,6 +302,7 @@ function mergeRevealedCustomFields(
 
 const TreeNodeInspector = ({
   node,
+  monitoringEntry,
   onClose,
   onConnect,
   onOpenAdHoc,
@@ -421,6 +429,7 @@ const TreeNodeInspector = ({
     !detailQuery.isLoading &&
     !groupResolved.loading;
   const detailsHasRows = Boolean(detail && detailEntity && (
+    (isHost && Array.isArray(detailRaw?.collected_host_fields) && detailRaw.collected_host_fields.length > 0) ||
     (inventoryInspectorHasStatus(detailEntity) && detail.status) ||
     inventoryInspectorFields(detailEntity).some((field) =>
       !formatInventoryValue(detail[field.key]).isEmpty ||
@@ -553,7 +562,7 @@ const TreeNodeInspector = ({
       {/* Identity shares the scroll viewport so long names cannot displace details. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="shrink-0 border-b border-border bg-muted/40 p-3">
-        <div className="flex items-center justify-between">
+        <div className="group/inspector-row flex items-center justify-between">
           <div className="flex items-center gap-2 min-w-0">
             <div className="h-9 w-9 rounded-md surface-inset flex items-center justify-center shrink-0">
               <EntityIcon
@@ -569,49 +578,36 @@ const TreeNodeInspector = ({
                 {canEditNode ? (
                   // Primary header action: navigate to the canonical full-page
                   // inventory editor for this node.
-                  <button
+                  <Hint content={t("connections.inspector.openEdit")}><button
                     type="button"
                     onClick={() => detailEntity && entityUuid && openEdit(detailEntity, entityUuid)}
                     className="group/edit flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-foreground hover:text-primary"
-                    title={t("connections.inspector.openEdit")}
                   >
                     <span className="[overflow-wrap:anywhere] group-hover/edit:underline">{displayName}</span>
-                    <Pencil className="size-4 shrink-0" aria-hidden="true" />
-                  </button>
+                    <Pencil className="size-4 shrink-0 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/inspector-row:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/inspector-row:opacity-100" aria-hidden="true" />
+                  </button></Hint>
                 ) : selfHref ? (
-                  <Link
+                  <Hint content={t("connections.inspector.openInInventory")}><Link
                     to={selfHref}
                     className="block text-sm font-semibold text-foreground [overflow-wrap:anywhere] hover:text-primary hover:underline"
-                    title={t("connections.inspector.openInInventory")}
                   >
                     {displayName}
-                  </Link>
+                  </Link></Hint>
                 ) : (
                   <h2 className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{displayName}</h2>
                 )}
                 {/* Secondary affordance: keep the inventory deep-link available as
                     a small icon when the primary click edits in-workspace. */}
                 {canEditNode && selfHref && (
-                  <Link
-                    to={selfHref}
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    aria-label={t("connections.inspector.openInInventory")}
-                    title={t("connections.inspector.openInInventory")}
-                  >
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </Link>
+                  <InspectorAction asChild label={t("connections.inspector.openInInventory")}>
+                    <Link to={selfHref}><ExternalLink aria-hidden="true" /></Link>
+                  </InspectorAction>
                 )}
                 {/* Shareable workspace deep-link to this host. */}
                 {copyHostLink && (
-                  <button
-                    type="button"
-                    onClick={copyHostLink}
-                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    aria-label={t("connections.inspector.copyLink")}
-                    title={t("connections.inspector.copyLink")}
-                  >
-                    <Link2 className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                  <InspectorAction onClick={copyHostLink} label={t("connections.inspector.copyLink")}>
+                    <Link2 aria-hidden="true" />
+                  </InspectorAction>
                 )}
               </div>
               <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>
@@ -690,7 +686,7 @@ const TreeNodeInspector = ({
               <LoadingRow t={t} />
             ) : isHost ? (
               detail ? (
-                <HostDetailFields targetKind={hostTargetKind} detail={detail} raw={detailRaw} onEdit={onEditRelated} t={t} />
+                <><HostDetailFields targetKind={hostTargetKind} detail={detail} raw={detailRaw} onEdit={onEditRelated} t={t} /><CollectedHostFields value={detailRaw?.collected_host_fields} /></>
               ) : (
                 <MutedRow text={t("connections.inspector.detailsUnavailable")} />
               )
@@ -712,7 +708,7 @@ const TreeNodeInspector = ({
           >
             {detailsLoading ? <LoadingRow t={t} /> : detailsUnavailable ? (
               <MutedRow text={t("connections.inspector.detailsUnavailable")} />
-            ) : <CustomFieldRows rows={customFields} t={t} />}
+            ) : <CustomFieldRows rows={customFields} />}
           </Section>
         )}
 
@@ -942,6 +938,7 @@ const TreeNodeInspector = ({
 
         {node.type === "host" && node.host && (
           <Section title={t("observability.selectedMetrics")} icon={Gauge} sectionKey="metrics" expanded={expandedSections} onToggle={toggleSection}>
+            <HostAlertList entry={monitoringEntry} />
             <HostMetricsPreviewSection
               host={node.host}
               kind={node.host.targetKind === "virtual_machine" ? "vm" : "device"}
@@ -998,12 +995,12 @@ const ExpandableTextRow = ({ icon: Icon, label, help, value, t }: {
   const [expanded, setExpanded] = useState(false);
   const isLong = value.length > 120 || value.includes("\n");
   return (
-    <div className="group/field text-xs py-0.5">
+    <div className="group/inspector-row text-xs py-0.5">
       <div className="mb-0.5 flex items-start justify-between gap-2">
         <div className="min-w-0 text-muted-foreground">
           <InspectorFieldLabel icon={Icon} label={label} help={help} iconClassName="h-2.5 w-2.5" />
         </div>
-        <InspectorCopyButton label={label} value={value} t={t} className="shrink-0" />
+        <InspectorCopyButton label={label} value={value} />
       </div>
       <p className={cn("text-foreground whitespace-pre-wrap break-words", !expanded && isLong && "line-clamp-3")}>
         {value}
@@ -1039,17 +1036,17 @@ function notifyClipboardWriteUnavailable(t: Translate) {
   });
 }
 
-const CustomFieldRows = ({ rows, t }: { rows: CustomFieldRow[]; t: Translate }) => (
+const CustomFieldRows = ({ rows }: { rows: CustomFieldRow[] }) => (
   <div className="space-y-0.5">
     {rows.map((row) => (
-      <CopyableInspectorFieldRow key={row.key} row={row} t={t} />
+      <CopyableInspectorFieldRow key={row.key} row={row} />
     ))}
   </div>
 );
 
-const CopyableInspectorFieldRow = ({ row, t }: { row: CustomFieldRow; t: Translate }) => (
+const CopyableInspectorFieldRow = ({ row }: { row: CustomFieldRow }) => (
   <div
-    className="group/field grid grid-cols-[minmax(0,42%)_minmax(0,1fr)_36px] items-start gap-1.5 py-1 text-sm"
+    className="group/inspector-row grid grid-cols-[minmax(0,42%)_minmax(0,1fr)_36px] items-start gap-1.5 py-1 text-sm"
     data-custom-field-row
   >
     <div className="min-w-0 text-muted-foreground">
@@ -1058,7 +1055,7 @@ const CopyableInspectorFieldRow = ({ row, t }: { row: CustomFieldRow; t: Transla
     <span className="min-w-0 cursor-text select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-right text-foreground">
       {row.value}
     </span>
-    <InspectorCopyButton label={row.label} value={row.value} t={t} />
+    <InspectorCopyButton label={row.label} value={row.value} />
   </div>
 );
 
@@ -1086,7 +1083,7 @@ const contactRow = (onEdit: OnEditRow, t: Translate) => (c: InspectorContact) =>
           onActivate={onEdit && contactId ? () => onEdit("Contacts", contactId) : undefined}
           linkScope="label"
           ariaLabel={`${t("connections.inspector.relations.contacts")}: ${c.name}`}
-          details={contactDetails(c, t)}
+          details={contactDetails(c)}
         />
       </div>
       {onEdit && (
@@ -1126,7 +1123,7 @@ interface ContactDetailItem {
   textClassName?: string;
 }
 
-const contactDetails = (contact: InspectorContact, t: Translate): React.ReactNode | undefined => {
+const contactDetails = (contact: InspectorContact): React.ReactNode | undefined => {
   const details: ContactDetailItem[] = [];
   for (const { key, icon, textClassName } of CONTACT_DETAIL_FIELDS) {
     const rawValue = contact[key];
@@ -1146,9 +1143,6 @@ const contactDetails = (contact: InspectorContact, t: Translate): React.ReactNod
       icon={Icon}
       value={value}
       textClassName={textClassName}
-      copyLabel={t("copy")}
-      copiedLabel={t("copied")}
-      onCopyUnavailable={() => notifyClipboardWriteUnavailable(t)}
     />
   ));
 };
@@ -1199,7 +1193,11 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
     <div className="border-b border-border/10 last:border-0">
       <div className="flex min-w-0 items-center gap-1">
         {hasAddresses ? (
-          <button
+          <Hint content={
+              expanded
+                ? t("connections.inspector.collapseInterfaceAddresses")
+                : t("connections.inspector.expandInterfaceAddresses")
+            }><button
             type="button"
             onClick={() => setExpanded((v) => !v)}
             className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -1209,14 +1207,9 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
                 ? t("connections.inspector.collapseInterfaceAddresses")
                 : t("connections.inspector.expandInterfaceAddresses")
             }
-            title={
-              expanded
-                ? t("connections.inspector.collapseInterfaceAddresses")
-                : t("connections.inspector.expandInterfaceAddresses")
-            }
           >
             {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-          </button>
+          </button></Hint>
         ) : (
           <span className="inline-flex h-6 w-6 shrink-0" aria-hidden="true" />
         )}
@@ -1231,6 +1224,7 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
             ariaLabel={`${iface.name}`}
           />
         </div>
+        <CollectedPresenceIndicator presence={iface.collectedPresence} />
       </div>
       {hasAddresses && expanded && (
         <div className="ml-6 border-l border-border/20 pl-2">

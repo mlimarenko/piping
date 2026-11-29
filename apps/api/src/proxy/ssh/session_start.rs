@@ -191,7 +191,6 @@ pub(super) fn normalized_ssh_password(launch: &SshLaunchConfig) -> Option<String
     launch
         .password
         .as_deref()
-        .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
@@ -223,21 +222,31 @@ pub(super) async fn write_ssh_session_key_files(
 pub(super) fn append_interactive_ssh_password_options(
     command: &mut Command,
     password: Option<&str>,
+    options: &BTreeMap<String, String>,
 ) {
     if password.is_none() {
         return;
     }
 
-    command
-        .arg("-o")
-        .arg("PreferredAuthentications=password,keyboard-interactive")
-        .arg("-o")
-        .arg("PubkeyAuthentication=no")
-        // Cap password attempts at one so a wrong password fails fast instead
-        // of exposing a raw prompt in the terminal. Askpass still covers both
-        // password and keyboard-interactive PAM flows.
-        .arg("-o")
-        .arg("NumberOfPasswordPrompts=1");
+    let configured_methods = [
+        "PreferredAuthentications",
+        "PubkeyAuthentication",
+        "PasswordAuthentication",
+        "BatchMode",
+    ]
+    .iter()
+    .any(|keyword| options.contains_key(*keyword));
+    for (keyword, default) in [
+        ("PreferredAuthentications", "password,keyboard-interactive"),
+        ("PubkeyAuthentication", "no"),
+        ("NumberOfPasswordPrompts", "1"),
+    ] {
+        if !options.contains_key(keyword)
+            && (!configured_methods || keyword == "NumberOfPasswordPrompts")
+        {
+            command.arg("-o").arg(format!("{keyword}={default}"));
+        }
+    }
 }
 
 pub(super) async fn build_interactive_ssh_command(
@@ -252,24 +261,23 @@ pub(super) async fn build_interactive_ssh_command(
     // Password authentication is supplied via SSH_ASKPASS instead.
     let mut command = Command::new("ssh");
     let known_hosts = job_known_hosts_path(&material.dir);
-    if !launch.jump.is_empty() {
-        write_ssh_route_config(
-            &material.dir,
-            launch,
-            key_paths.target_private_key.as_deref(),
-            &key_paths.jump_private_keys,
-            &known_hosts,
-            connect_timeout_secs,
-        )
-        .await?;
-        // OpenSSH interpolates -F into its shell-executed ProxyJump command
-        // without quoting it. Use a fixed relative name in the private working
-        // directory, not the potentially untrusted temporary-directory path.
-        command
-            .current_dir(&material.dir)
-            .arg("-F")
-            .arg("ssh_config");
-    }
+    write_ssh_route_config(
+        &material.dir,
+        launch,
+        key_paths.target_private_key.as_deref(),
+        &key_paths.jump_private_keys,
+        &known_hosts,
+        connect_timeout_secs,
+    )
+    .await?;
+    // OpenSSH interpolates -F into its shell-executed ProxyJump command
+    // without quoting it. Use a fixed relative name in the private working
+    // directory, not the potentially untrusted temporary-directory path.
+    command
+        .current_dir(&material.dir)
+        .arg("-F")
+        .arg("ssh_config");
+
     if let Some(password) = password {
         let askpass_path = write_askpass_helper(material.dir.clone()).await?;
         command
@@ -284,47 +292,18 @@ pub(super) async fn build_interactive_ssh_command(
         .env("TERM", "xterm")
         .env("COLORTERM", "truecolor")
         .env("LANG", "C.UTF-8")
-        .env("LC_ALL", "C.UTF-8")
-        .arg("-tt")
-        .arg("-M")
-        .arg("-S")
-        .arg(&material.control_path)
-        .arg("-o")
-        .arg("LogLevel=ERROR")
-        .arg("-o")
-        .arg(format!("ConnectTimeout={connect_timeout_secs}"))
-        // Detect silent half-open drops within roughly 45 seconds rather than
-        // hanging the interactive PTY forever.
-        .arg("-o")
-        .arg("ServerAliveInterval=15")
-        .arg("-o")
-        .arg("ServerAliveCountMax=3")
-        .arg("-p")
-        .arg(launch.port.to_string());
-    if launch.jump.is_empty() {
-        append_pinned_host_key_options(&mut command, &known_hosts);
-    }
-    append_ssh_authentication_marker_options(&mut command, &material.authentication_marker);
-    append_interactive_ssh_password_options(&mut command, password);
-    if let Some(key_path) = key_paths
-        .target_private_key
-        .as_deref()
-        .filter(|_| launch.jump.is_empty())
-    {
-        command.arg("-i").arg(key_path);
-    }
-    append_identities_only_when_keyed(&mut command, key_paths.target_private_key.is_some());
+        .env("LC_ALL", "C.UTF-8");
 
-    // The destination is either the validated IP or our fixed route alias;
-    // the validated username remains a separate argument.
-    command
-        .arg("-l")
-        .arg(&launch.username)
-        .arg(if launch.jump.is_empty() {
-            &launch.host
-        } else {
-            "piping-target"
-        });
+    if !launch.options.contains_key("RequestTTY") {
+        command.arg("-tt");
+    }
+
+    command.arg("-M").arg("-S").arg(&material.control_path);
+
+    append_ssh_authentication_marker_options(&mut command, &material.authentication_marker);
+    append_interactive_ssh_password_options(&mut command, password, &launch.options);
+
+    command.arg("piping-target");
     Ok(command)
 }
 
@@ -476,7 +455,7 @@ pub(super) async fn start_ssh_session_runtime(
     // SSH runtime that needs teardown.
     let connect_timeout_secs = super::super::extract_connect_timeout_seconds(payload)
         .map_err(|error| AppError::Validation(error.to_string()))?
-        .round() as u64;
+        .ceil() as u64;
 
     let material = create_ssh_session_material().await?;
     let (known_hosts, seed_lines) = match seed_job_known_hosts(&material.dir, payload) {

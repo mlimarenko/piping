@@ -89,7 +89,9 @@ export const inventoryOptionSubtitleFor = (
     case "Prefixes":
       return compactOptionParts(resource.site, resource.vrf, resource.tenant);
     case "IP Addresses":
-      return compactOptionParts(resource.dnsName, resource.primaryIp, resource.site, resource.vrf);
+      // The address alone is not unique across VRFs; show the resolved VRF
+      // name when the API supplies it, never an opaque FK fallback alone.
+      return compactOptionParts(resource.dnsName, resource.primaryIp, resource.site, resource.vrfName ?? resource.vrf);
     case "VLANs":
       return compactOptionParts(resource.vid, resource.site, resource.tenant);
     case "Clusters":
@@ -122,6 +124,7 @@ export const inventoryOptionSearchTextFor = (resource: Resource): string | undef
     resource.description,
     resource.dnsName,
     resource.vrf,
+    resource.vrfName,
     resource.vid,
     resource.parentObject?.label,
   );

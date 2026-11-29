@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use common::{TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, build_test_app_state, request};
 use license_activation_support::build_test_entitlement_token;
-use piping_backend::contexts::access_control::application::CreateUserApiTokenInput;
-use piping_backend::contexts::access_control::domain::{Action, ResourceType, UserApiTokenScope};
-use piping_backend::errors::AppError;
+use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType, UserApiTokenScope};
+use piping_inventory_domain::errors::AppError;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -153,6 +153,12 @@ async fn api_token_mutations_fail_when_their_audit_insert_fails() -> TestResult 
     let state = build_test_app_state().await?;
     let pool = state.db_pool.clone();
     let user_id = Uuid::parse_str("00000000-0000-7000-8000-000000000001")?;
+    reset_license_state(&pool).await?;
+    state
+        .services
+        .licensing
+        .enforce_seat_on_login(user_id)
+        .await?;
     let service = state.services.user_api_tokens.clone();
     let now = chrono::Utc::now();
 

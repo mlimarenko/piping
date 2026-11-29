@@ -7,7 +7,6 @@ import { ArrowDown, FileText, Terminal, XCircle } from "lucide-react";
 import { Badge } from "@/shared/ui-primitives/badge";
 import {
   listPlaybookRunArtifacts,
-  listPlaybookRunEvents,
   type PlaybookArtifact,
   type PlaybookRun,
   type PlaybookRunEvent,
@@ -35,6 +34,8 @@ import { PhaseGlyph } from "./RunStatusBar";
 import { formatArtifactTypeLabel, formatSize } from "./artifactFormat";
 import { latestReadableStatusMessage } from "./runEventText";
 import { useLiveRun } from "./useLiveRun";
+import { RunOutcomeSummary } from "./RunOutcomeSummary";
+import { useAccumulatedRunEvents } from "./useAccumulatedRunGroupEvents";
 
 // ---------------------------------------------------------------------------
 // RunEventsPanel — event stream with ansible-native colouring and auto-scroll
@@ -71,13 +72,8 @@ export function RunEventsPanel({
   const effectiveExitCode = stream.exitCode ?? live.exit_code ?? null;
   const effectiveError = stream.errorMessage ?? live.error_message ?? null;
 
-  const eventsQuery = useQuery({
-    queryKey: ["playbooks", "run-events", run.id],
-    queryFn: () => listPlaybookRunEvents(run.id, { limit: 500 }),
-    enabled: panelActive && !stream.isLive,
-    refetchInterval: terminal ? false : 2500,
-  });
-  const polledEvents = useMemo(() => eventsQuery.data?.items ?? [], [eventsQuery.data]);
+  const eventsQuery = useAccumulatedRunEvents(run.id, panelActive && (!stream.isLive || terminal), terminal);
+  const polledEvents = eventsQuery.events;
   const events = useMemo(
     () => (stream.events.length > 0 ? stream.events : polledEvents),
     [stream.events, polledEvents],
@@ -120,6 +116,7 @@ export function RunEventsPanel({
 
   return (
     <div ref={outputAnchor} role="region" aria-label={t("playbooks.nativeConsole.events", { defaultValue: "Run events (not native output)" })} tabIndex={-1} className="flex min-h-0 flex-1 flex-col space-y-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <RunOutcomeSummary events={polledEvents} loading={eventsQuery.isPending} failed={eventsQuery.isError} />
       {/* Per-run status row */}
       <div className="flex flex-wrap items-center gap-2 px-0.5">
         {failed ? (

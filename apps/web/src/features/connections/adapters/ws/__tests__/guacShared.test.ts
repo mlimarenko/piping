@@ -111,25 +111,25 @@ function makeClient() {
 }
 
 describe("buildGuacTunnelConnection", () => {
-  it("keeps WebSocketTunnel URL query-free and moves token into connect data", () => {
-    const result = buildGuacTunnelConnection("wss://edge.example/api/v1/ws/rdp/1?trace=abc", "secret");
+  it("keeps WebSocketTunnel URL query-free and moves query params into connect data", () => {
+    const result = buildGuacTunnelConnection("wss://edge.example/api/v1/ws/rdp/1?trace=abc");
 
     const tunnelUrl = new URL(result.tunnelUrl);
     expect(tunnelUrl.origin).toBe("wss://edge.example");
     expect(tunnelUrl.pathname).toBe("/api/v1/ws/rdp/1");
     expect(tunnelUrl.search).toBe("");
     expect(result.connectData.get("trace")).toBe("abc");
-    expect(result.connectData.get("token")).toBe("secret");
+    expect(result.connectData.get("token")).toBeNull();
   });
 
   it("resolves relative tunnel URLs directly to the browser WebSocket origin", () => {
-    const result = buildGuacTunnelConnection("/api/v1/ws/rdp/session-id", "token");
+    const result = buildGuacTunnelConnection("/api/v1/ws/rdp/session-id");
     const tunnelUrl = new URL(result.tunnelUrl);
 
     expect(tunnelUrl.protocol).toMatch(/^wss?:$/);
     expect(tunnelUrl.host).toBe(window.location.host);
     expect(tunnelUrl.pathname).toBe("/api/v1/ws/rdp/session-id");
-    expect(result.connectData.get("token")).toBe("token");
+    expect(result.connectData.get("token")).toBeNull();
   });
 });
 

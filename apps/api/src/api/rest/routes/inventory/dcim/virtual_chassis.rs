@@ -15,23 +15,28 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, InventoryReadPolicyContext, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::virtual_chassis_repository::VirtualChassisListParams;
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkVirtualChassisResult, NewVirtualChassis, UpdateVirtualChassis, VIRTUAL_CHASSIS_COLUMNS,
-    VirtualChassisRecord, VirtualChassisRepository,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::virtual_chassis_repository::{
+    VIRTUAL_CHASSIS_COLUMNS, VIRTUAL_CHASSIS_CONTENT_TYPE, VirtualChassisFilter,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    NewVirtualChassis, UpdateVirtualChassis, VirtualChassisRecord, VirtualChassisRepository,
+};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
 
 /// Query parameters for virtual chassis listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -61,7 +66,7 @@ pub struct VirtualChassisCreatePayload {
 pub struct VirtualChassisUpdatePayload {
     pub name: Option<String>,
     pub domain: Option<String>,
-    /// Pass `null` explicitly to clear the master device.
+    /// Omitted or `null` keeps the stored master; an id replaces it.
     pub master_id: Option<Option<Uuid>>,
     pub description: Option<String>,
     pub comments: Option<String>,
@@ -109,15 +114,22 @@ fn map_virtual_chassis(record: VirtualChassisRecord) -> VirtualChassisResponse {
     }
 }
 
-fn map_bulk_virtual_chassis_result(result: BulkVirtualChassisResult) -> BulkVirtualChassisResponse {
-    BulkVirtualChassisResponse {
-        created: result
-            .created
-            .into_iter()
-            .map(map_virtual_chassis)
-            .collect(),
-        errors: result.errors,
+super::super::impl_inventory_custom_fields!(VirtualChassisResponse, "dcim.virtualchassis");
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
     }
+}
+
+/// The typed Inventory row scope of one virtual-chassis read. The class is
+/// coarse, so only the identity and the `dcim.virtualchassis` discriminator are
+/// representable.
+fn virtual_chassis_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(VIRTUAL_CHASSIS_CONTENT_TYPE, &[])?)
 }
 
 /// List virtual chassis.
@@ -140,16 +152,14 @@ pub async fn list_virtual_chassis(
     Query(query): Query<VirtualChassisListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match virtual_chassis_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -169,22 +179,31 @@ pub async fn list_virtual_chassis(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let filter = VirtualChassisFilter {
+        master_ids,
+        owner_ids,
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
+        sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
+    };
     match state
         .repositories
         .virtual_chassis
-        .list(VirtualChassisListParams {
-            master_ids: &master_ids,
-            owner_ids: &owner_ids,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
-            limit: query.limit,
-            offset: query.offset,
-            sort,
-        })
+        .list(filter, query.limit, query.offset)
         .await
     {
         Ok((records, total)) => {
-            let items: Vec<VirtualChassisResponse> =
+            let mut items: Vec<VirtualChassisResponse> =
                 records.into_iter().map(map_virtual_chassis).collect();
+            // One masked projection for the readable page; the stored document and
+            // secret bindings are untouched.
+            if let Err(error) =
+                super::super::mask_inventory_projection_page(&state, &mut items).await
+            {
+                return handle_app_error(error);
+            }
             (
                 StatusCode::OK,
                 Json(InventoryListEnvelope {
@@ -223,22 +242,32 @@ pub async fn get_virtual_chassis(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match virtual_chassis_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.virtual_chassis.get_by_id(id).await {
-        Ok(Some(record)) => (StatusCode::OK, Json(map_virtual_chassis(record))).into_response(),
+    match state
+        .repositories
+        .virtual_chassis
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
+        Ok(Some(record)) => {
+            super::super::masked_inventory_response(
+                &state,
+                StatusCode::OK,
+                map_virtual_chassis(record),
+            )
+            .await
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Virtual chassis not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -264,16 +293,6 @@ pub async fn create_virtual_chassis(
     EnvelopeJson(payload): EnvelopeJson<VirtualChassisCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -287,11 +306,22 @@ pub async fn create_virtual_chassis(
         master_id: payload.master_id,
         description: payload.description.unwrap_or_default(),
         comments: payload.comments.unwrap_or_default(),
-        owner_id: None,
     };
 
-    match state.repositories.virtual_chassis.create(&new_vc).await {
-        Ok(record) => (StatusCode::CREATED, Json(map_virtual_chassis(record))).into_response(),
+    match state
+        .repositories
+        .virtual_chassis
+        .create(&new_vc, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(record) => {
+            super::super::masked_inventory_response(
+                &state,
+                StatusCode::CREATED,
+                map_virtual_chassis(record),
+            )
+            .await
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -321,16 +351,6 @@ pub async fn update_virtual_chassis(
     EnvelopeJson(payload): EnvelopeJson<VirtualChassisUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -347,10 +367,21 @@ pub async fn update_virtual_chassis(
     match state
         .repositories
         .virtual_chassis
-        .update(id, &changes)
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(Some(record)) => (StatusCode::OK, Json(map_virtual_chassis(record))).into_response(),
+        Ok(Some(record)) => {
+            super::super::masked_inventory_response(
+                &state,
+                StatusCode::OK,
+                map_virtual_chassis(record),
+            )
+            .await
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Virtual chassis not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -378,21 +409,16 @@ pub async fn delete_virtual_chassis(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.virtual_chassis.delete(id).await {
+    match state
+        .repositories
+        .virtual_chassis
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -418,16 +444,6 @@ pub async fn bulk_create_virtual_chassis(
     EnvelopeJson(payload): EnvelopeJson<VirtualChassisBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -444,16 +460,37 @@ pub async fn bulk_create_virtual_chassis(
             master_id: p.master_id,
             description: p.description.unwrap_or_default(),
             comments: p.comments.unwrap_or_default(),
-            owner_id: None,
         });
     }
 
-    match state.repositories.virtual_chassis.bulk_create(&items).await {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(map_bulk_virtual_chassis_result(result)),
-        )
-            .into_response(),
+    match state
+        .repositories
+        .virtual_chassis
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(result) => {
+            let mut created: Vec<VirtualChassisResponse> = result
+                .created
+                .into_iter()
+                .map(map_virtual_chassis)
+                .collect();
+            // One masked projection for the whole created page, through the same
+            // owner as list and detail; stored documents and bindings are untouched.
+            if let Err(error) =
+                super::super::mask_inventory_projection_page(&state, &mut created).await
+            {
+                return handle_app_error(error);
+            }
+            (
+                StatusCode::OK,
+                Json(BulkVirtualChassisResponse {
+                    created,
+                    errors: result.errors,
+                }),
+            )
+                .into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }

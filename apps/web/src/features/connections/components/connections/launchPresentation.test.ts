@@ -5,8 +5,36 @@ import {
   isSafeConnectionAppUri,
   launchConnectionAccount,
   openConnectionAppUri,
+  personalDefaultLaunchAccount,
 } from "./launchPresentation";
-import type { ConnectionLaunchAccount, ConnectionTarget } from "@/shared/api/types";
+import type { ConnectionLaunchAccount, ConnectionLaunchProtocol, ConnectionTarget } from "@/shared/api/types";
+
+describe("personalDefaultLaunchAccount", () => {
+  const shared: ConnectionLaunchAccount = { entryId: "config:ssh:0", kind: "shared", label: "Shared", source: {}, isDefault: false, requiresInput: false };
+  const personal: ConnectionLaunchAccount = { entryId: "user:ssh:0:me", kind: "personal", label: "Me", source: {}, isDefault: true, requiresInput: false };
+  const proto = (accounts: ConnectionLaunchAccount[], protocol: ConnectionLaunchProtocol["protocol"] = "ssh"): ConnectionLaunchProtocol => ({ protocol, render: "buttons", accounts });
+
+  it("selects the explicit personal default, not the first personal or shared login", () => {
+    expect(personalDefaultLaunchAccount(proto([shared, { ...personal, entryId: "other", isDefault: false }, personal]))).toBe(personal);
+  });
+  it("does not pick an arbitrary endpoint when several configurations apply", () => {
+    expect(personalDefaultLaunchAccount(proto([shared, { ...shared, entryId: "config:ssh:1" }, personal]))).toBeUndefined();
+  });
+  it("uses the only personal account without requiring an extra default setting", () => {
+    const only = { ...personal, isDefault: false };
+    expect(personalDefaultLaunchAccount(proto([shared, only]))).toBe(only);
+  });
+  it.each([
+    [shared, { ...personal, isDefault: false }, { ...personal, entryId: "other", isDefault: false }],
+    [shared, { ...personal, requiresInput: true }],
+    [personal, { ...personal, entryId: "another-default" }],
+  ])("does not infer a usable default from absent, incomplete or conflicting defaults", (...accounts) => {
+    expect(personalDefaultLaunchAccount(proto(accounts))).toBeUndefined();
+  });
+  it("never automatically chooses an app launcher", () => {
+    expect(personalDefaultLaunchAccount(proto([personal], "app"))).toBeUndefined();
+  });
+});
 
 describe("launchConnectionAccount", () => {
   const host = { id: "t1", name: "nvr-1" } as ConnectionTarget;

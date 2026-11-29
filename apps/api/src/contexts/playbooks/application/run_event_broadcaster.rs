@@ -41,6 +41,7 @@ pub enum RunStreamFrame {
         event_type: String,
         message: Option<String>,
         payload: serde_json::Value,
+        server_verified_ingest: bool,
         created_at: chrono::DateTime<chrono::Utc>,
     },
     /// The run reached a terminal status via the completion callback.
@@ -67,6 +68,7 @@ impl RunStreamFrame {
             event_type: event.event_type.clone(),
             message: event.message.clone(),
             payload: event.payload.clone(),
+            server_verified_ingest: event.server_verified_ingest,
             created_at: event.created_at,
         }
     }
@@ -173,6 +175,7 @@ mod tests {
             event_type: "runner_on_ok".to_string(),
             message: Some("ok: [host]".to_string()),
             payload: serde_json::json!({"host": "h1"}),
+            server_verified_ingest: false,
             created_at: chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch"),
         };
         let value = serde_json::to_value(&frame).expect("serialize event frame");

@@ -1,9 +1,9 @@
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use super::repository::SyncJobRepository;
+use super::repository::{CensusCandidateBatch, SyncJobListRow, SyncJobPage, SyncJobRepository};
 use crate::contexts::sync::domain::{SyncJob, SyncJobStep, SyncStatus, SyncStepStatus};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct SqlxSyncJobRepository {
@@ -85,6 +85,57 @@ impl SqlxSyncJobRepository {
 }
 
 impl SyncJobRepository for SqlxSyncJobRepository {
+    async fn list_for_provider(
+        &self,
+        provider_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Option<SyncJobPage>, AppError> {
+        if !(1..=100).contains(&limit) || offset < 0 {
+            return Err(AppError::Validation("Invalid pagination".into()));
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT counts.total, page.id, page.mapping_version, page.status,
+                   page.started_at, page.finished_at
+            FROM sync_provider provider
+            CROSS JOIN LATERAL (
+                SELECT COUNT(*) AS total FROM sync_job WHERE provider_id = provider.id
+            ) counts
+            LEFT JOIN LATERAL (
+                SELECT id, mapping_version, status, started_at, finished_at
+                FROM sync_job WHERE provider_id = provider.id
+                ORDER BY id DESC LIMIT $2 OFFSET $3
+            ) page ON TRUE
+            WHERE provider.id = $1
+            ORDER BY page.id DESC
+            "#,
+        )
+        .bind(provider_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok(None);
+        };
+        let total = first.try_get("total")?;
+        let mut items = Vec::new();
+        for row in rows {
+            let id: Option<Uuid> = row.try_get("id")?;
+            if let Some(id) = id {
+                items.push(SyncJobListRow {
+                    id,
+                    mapping_version: row.try_get("mapping_version")?,
+                    status: row.try_get("status")?,
+                    started_at: row.try_get("started_at")?,
+                    finished_at: row.try_get("finished_at")?,
+                });
+            }
+        }
+        Ok(Some(SyncJobPage { items, total }))
+    }
+
     async fn create(&self, job: SyncJob) -> Result<SyncJob, AppError> {
         let row = sqlx::query(
             r#"
@@ -176,6 +227,59 @@ impl SyncJobRepository for SqlxSyncJobRepository {
         }
     }
 
+    async fn confirmed_census_candidates(
+        &self,
+        provider_id: Uuid,
+        mapping_version: &str,
+        limit: i64,
+    ) -> Result<CensusCandidateBatch, AppError> {
+        // Coarse predicate only: the completed live traversal of this area whose
+        // receipt withheld nothing. The array length is checked behind a `CASE`
+        // type guard, so a wrong shape is skipped instead of raising. Statistics
+        // are read as text and decoded per row, because one unreadable receipt
+        // must not abort the candidates that follow it. The canonical typed
+        // projection decides which candidate actually proves a census.
+        let rows = sqlx::query(
+            r#"
+            SELECT id, provider_id, mapping_version, status,
+                   started_at, finished_at, stats::text AS stats
+            FROM sync_job
+            WHERE provider_id = $1
+              AND mapping_version = $2
+              AND status = 'completed'
+              AND finished_at IS NOT NULL
+              AND stats #>> '{origin,kind}' = 'live_traversal'
+              AND CASE
+                    WHEN jsonb_typeof(stats #> '{origin,receipt,traversed}') = 'array'
+                     AND jsonb_typeof(stats #> '{origin,receipt,counts}') = 'array'
+                     AND jsonb_typeof(stats #> '{origin,receipt,withheld}') = 'array'
+                    THEN jsonb_array_length(stats #> '{origin,receipt,withheld}') = 0
+                    ELSE false
+                  END
+            ORDER BY finished_at DESC, id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(provider_id)
+        .bind(mapping_version)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let scanned = rows.len();
+        let mut jobs = Vec::with_capacity(scanned);
+        for row in &rows {
+            let raw: String = row.try_get("stats")?;
+            // A receipt this shape cannot parse is skipped: it proves nothing,
+            // and it must not abort the candidates that follow it.
+            let Ok(stats) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            jobs.push(map_row_to_sync_job_with_stats(row, stats)?);
+        }
+        Ok(CensusCandidateBatch { scanned, jobs })
+    }
+
     async fn upsert_step(&self, step: SyncJobStep) -> Result<SyncJobStep, AppError> {
         let row = sqlx::query(
             r#"
@@ -220,6 +324,15 @@ impl SyncJobRepository for SqlxSyncJobRepository {
 }
 
 fn map_row_to_sync_job(row: &sqlx::postgres::PgRow) -> Result<SyncJob, AppError> {
+    let stats: serde_json::Value = row.try_get("stats")?;
+    map_row_to_sync_job_with_stats(row, stats)
+}
+
+/// Map one job row whose statistics the caller decoded.
+fn map_row_to_sync_job_with_stats(
+    row: &sqlx::postgres::PgRow,
+    stats: serde_json::Value,
+) -> Result<SyncJob, AppError> {
     let status: String = row.try_get("status")?;
     let status = parse_status(&status)?;
 
@@ -230,7 +343,7 @@ fn map_row_to_sync_job(row: &sqlx::postgres::PgRow) -> Result<SyncJob, AppError>
         status,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
-        stats: row.try_get("stats")?,
+        stats,
     })
 }
 

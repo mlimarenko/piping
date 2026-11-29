@@ -18,9 +18,9 @@ vi.mock("@/features/connections/components/connections/ConnectionsPanel", () => 
 beforeEach(() => { vi.clearAllMocks(); window.localStorage.clear(); mocks.close.mockResolvedValue(undefined); });
 
 it("fresh-launches a group Retry, preserves other tabs/focus and updates handoff identity", async () => {
-  for (const id of ["old-a", "live-b"]) writeDetachedHandoff(id, { sessionId: id, hostId: id, hostName: id, protocol: "ssh", websocketUrl: `/ssh/${id}`, token: "fixture" });
+  for (const id of ["old-a", "live-b"]) writeDetachedHandoff(id, { sessionId: id, hostId: id, hostName: id, protocol: "ssh", websocketUrl: `/ssh/${id}` });
   mocks.options.mockResolvedValue({ protocols: [{ protocol: "ssh", accounts: [{ entryId: "entry", kind: "shared", label: "Operator", requiresInput: false }] }] });
-  mocks.open.mockResolvedValue({ session: { id: "new-a", hostId: "old-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new-a", token: "fixture" } });
+  mocks.open.mockResolvedValue({ session: { id: "new-a", hostId: "old-a", protocol: "ssh" }, proxy: { websocketUrl: "/ssh/new-a" } });
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={["/connections/detached/group?ids=old-a,live-b"]}><DetachedGroup /></MemoryRouter></QueryClientProvider>);
   const b = screen.getByTestId("live-b");
   fireEvent.click(screen.getByRole("button", { name: "Select live-b" }));

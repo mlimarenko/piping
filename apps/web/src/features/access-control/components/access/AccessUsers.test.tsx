@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 
@@ -24,6 +25,24 @@ const accessDataMock = vi.hoisted(() => ({
   deleteUser: vi.fn(),
 }));
 
+/** Every dependent collection readable and loaded: these tests cover the
+ *  password/editor behaviour, not the metadata availability states. */
+const readyCollection = {
+  permitted: true,
+  isPending: false,
+  isError: false,
+  isDenied: false,
+  error: undefined,
+  refetch: () => {},
+};
+const readyCollections = {
+  users: readyCollection,
+  groups: readyCollection,
+  roles: readyCollection,
+  policies: readyCollection,
+  grants: readyCollection,
+};
+
 vi.mock("./AccessDataContext", async (importOriginal) => {
   const actual = await importOriginal<typeof AccessDataModule>();
   return {
@@ -37,6 +56,7 @@ vi.mock("./AccessDataContext", async (importOriginal) => {
         // The refreshed directory the editor re-reads before submitting.
         users: accessDataMock.users,
         grants: [],
+        collections: readyCollections,
       }) as unknown as ReturnType<typeof actual.useAccessData>,
     useAccessLabels: () =>
       ({
@@ -67,7 +87,9 @@ function renderUsers() {
   return render(
     <QueryClientProvider client={client}>
       <AllPermissions>
-        <AccessUsers />
+        <MemoryRouter initialEntries={["/access-control?tab=directory&section=users"]}>
+          <AccessUsers />
+        </MemoryRouter>
       </AllPermissions>
     </QueryClientProvider>,
   );
@@ -105,7 +127,7 @@ describe("AccessUsers password placeholder", () => {
   it("omits the menu for READ-only users", async () => {
     listUsersMock.mockResolvedValue({ items: [{ id: "user-1", username: "alice", email: "alice@example.test", status: "active", authSource: "local", externalId: "" }], total: 1 });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}><AccessUsers /></PermissionsContext.Provider></QueryClientProvider>);
+    render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false, userId: null, scopeKey: "test:read-only" }}><MemoryRouter initialEntries={["/access-control?tab=directory&section=users"]}><AccessUsers /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>);
     await screen.findByText("alice");
     expect(screen.queryByRole("button", { name: "Actions: alice" })).toBeNull();
   });

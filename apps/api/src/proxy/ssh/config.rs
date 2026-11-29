@@ -1,4 +1,43 @@
 use super::*;
+
+pub(super) async fn validate_native_ssh_options(
+    options: &BTreeMap<String, String>,
+) -> Result<(), AppError> {
+    piping_contracts::ssh_options::validate_openssh_options(options)
+        .map_err(|error| AppError::Validation(error.to_string()))?;
+    if options.is_empty() {
+        return Ok(());
+    }
+    let mut command = Command::new("ssh");
+    command
+        .args(["-G", "-F", "/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (keyword, value) in options {
+        command.arg("-o").arg(format!("{keyword}={value}"));
+    }
+    let result = timeout(Duration::from_secs(5), command.arg("127.0.0.1").status())
+        .await
+        .map_err(|_| AppError::External("OpenSSH option validation timed out".into()))?
+        .map_err(|_| AppError::External("OpenSSH option validation is unavailable".into()))?;
+    if !result.success() {
+        return Err(AppError::Validation(
+            "One or more option values are unsupported by the installed OpenSSH client".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_ssh_record_options(params: &Value) -> Result<(), AppError> {
+    if let Some(options) = params.get("options") {
+        let options = piping_contracts::ssh_options::validate_ssh_options_value(options)
+            .map_err(|error| AppError::Validation(error.to_string()))?;
+        validate_native_ssh_options(&options.openssh).await?;
+    }
+    Ok(())
+}
 pub(super) fn log_ssh_inbound_frame(
     connection_id: Uuid,
     frame_index: u64,
@@ -197,6 +236,14 @@ pub(super) fn extract_ssh_launch_config(payload: &Value) -> Result<SshLaunchConf
 
     let jump = extract_ssh_jump_chain(payload)?;
 
+    let options = if let Some(options_val) = payload.get("options") {
+        let parsed = piping_contracts::ssh_options::validate_ssh_options_value(options_val)
+            .map_err(|_| "Invalid SSH connection options")?;
+        parsed.openssh
+    } else {
+        BTreeMap::new()
+    };
+
     Ok(SshLaunchConfig {
         host,
         port,
@@ -204,6 +251,7 @@ pub(super) fn extract_ssh_launch_config(payload: &Value) -> Result<SshLaunchConf
         password,
         private_key,
         jump,
+        options,
     })
 }
 
@@ -260,11 +308,27 @@ pub(super) fn extract_ssh_jump_chain(payload: &Value) -> Result<Vec<SshJumpHop>,
         if Uuid::parse_str(private_key).is_ok() {
             return Err("SSH jump hop private key reference must be resolved before transport");
         }
+        let hop_options = if let Some(options_val) = hop.get("options") {
+            let parsed =
+                piping_contracts::ssh_options::validate_ssh_jump_options_value(options_val)
+                    .map_err(|_| "Invalid SSH jump hop options")?;
+            parsed.openssh
+        } else {
+            BTreeMap::new()
+        };
         hops.push(SshJumpHop {
             host,
             port,
             username,
             private_key: Some(private_key.to_string()),
+            options: hop_options,
+            connect_timeout_secs: hop
+                .get("timeout")
+                .map(|_| {
+                    super::super::extract_connect_timeout_seconds(item)
+                        .map(|value| value.ceil() as u64)
+                })
+                .transpose()?,
         });
     }
     Ok(hops)

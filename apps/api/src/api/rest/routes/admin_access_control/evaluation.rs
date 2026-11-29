@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
-use crate::contexts::shared::request_context::RequestAuth;
+use piping_inventory_domain::shared::request_context::RequestAuth;
 
 /// Evaluate whether a subject may perform an action on a resource.
 #[utoipa::path(

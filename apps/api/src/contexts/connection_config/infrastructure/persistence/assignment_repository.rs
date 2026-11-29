@@ -2,17 +2,17 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::Error as SqlxError;
 use sqlx::Row;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use crate::contexts::connection_config::domain::{
     ConnConfAssignment, ConnConfScope, NewConnConfAssignment, UpdateConnConfAssignment,
 };
-use crate::contexts::shared::list_query::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::list_query::{
     ListColumn, SortSpec, WhereState, push_order_by, push_string_in, push_uuid_in,
 };
-use crate::contexts::shared::row::col;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::row::col;
 
 macro_rules! assignment_sql {
     ($prefix:literal, $suffix:literal) => {
@@ -407,39 +407,73 @@ impl ConnConfAssignmentRepository for SqlxConnConfAssignmentRepository {
         &self,
         scopes: &[(ConnConfScope, Option<Uuid>)],
     ) -> Result<Vec<ConnConfAssignment>, AppError> {
-        // Build a VALUES-driven match set so we resolve all layers in one
-        // round-trip. `global` rows carry NULL scope_id; the COALESCE-to-nil
-        // pattern matches the unique-index convention from the migration.
-        if scopes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut builder = QueryBuilder::<Postgres>::new(assignment_sql!(
-            "SELECT ",
-            " FROM connconf_assignment WHERE enabled AND ("
-        ));
-        for (i, (scope_type, scope_id)) in scopes.iter().enumerate() {
-            if i != 0 {
-                builder.push(" OR ");
-            }
-            builder.push("(scope_type = ");
-            builder.push_bind(scope_type.as_str().to_string());
-            builder.push(" AND COALESCE(scope_id, '00000000-0000-0000-0000-000000000000') = ");
-            builder.push_bind(scope_id.unwrap_or_else(Uuid::nil));
-            builder.push(")");
-        }
-        builder.push(")");
-        let rows =
-            builder.build().fetch_all(&self.pool).await.map_err(|e| {
-                AppError::Database(format!("list_for_scopes connconf_assignment: {e}"))
-            })?;
-        rows.into_iter().map(map_row).collect()
+        let mut connection = self.pool.acquire().await.map_err(|e| {
+            AppError::Database(format!("acquire connconf_assignment connection: {e}"))
+        })?;
+        list_enabled_assignments_for_scopes_on(&mut connection, scopes).await
     }
 
     async fn get_device_scopes(&self, target_id: Uuid) -> Result<Option<DeviceScopeIds>, AppError> {
-        // Device path: pull direct FKs and derive region/site_group from the
-        // device's site. VM path: VMs carry site/tenant/role/cluster only.
-        let row = sqlx::query(
-            r#"
+        let mut connection = self.pool.acquire().await.map_err(|e| {
+            AppError::Database(format!("acquire connconf_assignment connection: {e}"))
+        })?;
+        load_device_scope_ids_on(&mut connection, target_id).await
+    }
+}
+
+/// List enabled assignments matching any of `scopes` through an existing
+/// connection.
+///
+/// This is [`ConnConfAssignmentRepository::list_for_scopes`] over a
+/// caller-owned connection, so a consumer re-resolving a launch route inside its
+/// own database snapshot sees the same assignment rows as the connect path.
+pub async fn list_enabled_assignments_for_scopes_on(
+    connection: &mut PgConnection,
+    scopes: &[(ConnConfScope, Option<Uuid>)],
+) -> Result<Vec<ConnConfAssignment>, AppError> {
+    // Build a VALUES-driven match set so we resolve all layers in one
+    // round-trip. `global` rows carry NULL scope_id; the COALESCE-to-nil
+    // pattern matches the unique-index convention from the migration.
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut builder = QueryBuilder::<Postgres>::new(assignment_sql!(
+        "SELECT ",
+        " FROM connconf_assignment WHERE enabled AND ("
+    ));
+    for (i, (scope_type, scope_id)) in scopes.iter().enumerate() {
+        if i != 0 {
+            builder.push(" OR ");
+        }
+        builder.push("(scope_type = ");
+        builder.push_bind(scope_type.as_str().to_string());
+        builder.push(" AND COALESCE(scope_id, '00000000-0000-0000-0000-000000000000') = ");
+        builder.push_bind(scope_id.unwrap_or_else(Uuid::nil));
+        builder.push(")");
+    }
+    builder.push(")");
+    let rows = builder
+        .build()
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(|e| AppError::Database(format!("list_for_scopes connconf_assignment: {e}")))?;
+    rows.into_iter().map(map_row).collect()
+}
+
+/// Resolve a device's or VM's inventory scope ancestry through an existing
+/// connection.
+///
+/// This is [`ConnConfAssignmentRepository::get_device_scopes`] over a
+/// caller-owned connection, so a consumer re-resolving a launch route inside its
+/// own database snapshot sees the same ancestry as the connect path.
+pub async fn load_device_scope_ids_on(
+    connection: &mut PgConnection,
+    target_id: Uuid,
+) -> Result<Option<DeviceScopeIds>, AppError> {
+    // Device path: pull direct FKs and derive region/site_group from the
+    // device's site. VM path: VMs carry site/tenant/role/cluster only.
+    let row = sqlx::query(
+        r#"
             SELECT
                 s.region_id        AS region_id,
                 s.group_id         AS site_group_id,
@@ -475,24 +509,23 @@ impl ConnConfAssignmentRepository for SqlxConnConfAssignmentRepository {
             WHERE v.id = $1
             LIMIT 1
             "#,
-        )
-        .bind(target_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(format!("get_device_scopes: {e}")))?;
+    )
+    .bind(target_id)
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(|e| AppError::Database(format!("get_device_scopes: {e}")))?;
 
-        let Some(row) = row else {
-            return Ok(None);
-        };
+    let Some(row) = row else {
+        return Ok(None);
+    };
 
-        Ok(Some(decode_device_scope_ids(|name| col(&row, name))?))
-    }
+    Ok(Some(decode_device_scope_ids(|name| col(&row, name))?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::decode_device_scope_ids;
-    use crate::errors::AppError;
+    use piping_inventory_domain::errors::AppError;
 
     #[test]
     fn absent_scope_ids_remain_none_but_failed_scope_reads_are_errors() {

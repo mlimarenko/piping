@@ -1,4 +1,3 @@
-//! Outbound integrations: NetBox, OIDC and proxy clients.
+//! Outbound integrations: NetBox and proxy clients.
 pub mod netbox;
-pub mod oidc;
 pub mod proxy;

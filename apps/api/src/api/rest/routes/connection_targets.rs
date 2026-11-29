@@ -18,16 +18,18 @@ use crate::api::rest::routes::connection_launch_options::{
     ConnectionLaunchOptionsResponse, get_connection_launch_options,
 };
 use crate::app::AppState;
-use crate::config::constants::MAX_CONNECTION_TARGET_LIST_LIMIT;
-use crate::contexts::inventory::infrastructure::persistence::repositories::{
+use piping_inventory_domain::inventory::domain::search::{InventorySearchHit, SearchObjectType, SearchText};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::search_repository::ConnectionTargetSearch;
+use piping_inventory_domain::config::constants::MAX_CONNECTION_TARGET_LIST_LIMIT;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::{
     ConnectionTarget, ConnectionTargetFilters, ConnectionTargetKind, ConnectionTargetKindFilter,
     ConnectionTargetRepository,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::native::connection_target_repository::CONNECTION_TARGET_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit_with_max, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::connection_target_repository::CONNECTION_TARGET_COLUMNS;
+use piping_inventory_domain::shared::list_query::{OrderingKey, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit_with_max, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -49,9 +51,9 @@ impl From<ConnectionTargetKind> for ConnectionTargetKindQueryParam {
 ///
 /// Mirrors the shared pagination shape but adds an optional free-text `search`.
 /// An empty or whitespace-only `search` is treated as no filter; otherwise it is
-/// applied as a case-insensitive `ILIKE '%term%'` across the target's text
-/// columns (`name`, `address`, `device_name`, `vm_name`).
+/// matched and ranked by the permission-filtered inventory scalar search owner.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionTargetListQuery {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -72,12 +74,16 @@ pub struct ConnectionTargetListQuery {
     pub platform_id: Option<String>,
     /// Comma-separated device type UUIDs; matches any (`IN`).
     pub device_type_id: Option<String>,
+    /// Comma-separated cluster UUIDs; matches any (`IN`).
+    pub cluster_id: Option<String>,
     /// Comma-separated target kinds; matches any (`IN`).
     pub target_kind: Option<String>,
-    /// Logical sort column key (allowlisted; unknown keys are rejected).
-    pub sort: Option<String>,
-    /// Sort direction: `asc` (default) or `desc`.
-    pub order: Option<String>,
+    /// JSON array of ordering keys. An explicit empty array selects stable identity order.
+    pub ordering: Option<String>,
+    /// Group dimensions after resolving visible ordering keys. Empty adds no prefix.
+    pub group_order: Option<String>,
+    /// JSON object of workspace facet names and selected exact values.
+    pub facets: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -104,7 +110,7 @@ pub struct ConnectionTargetListRowResponse {
     pub region_name: Option<String>,
     pub role_id: Option<String>,
     pub role_name: Option<String>,
-    pub role_custom_fields: Option<serde_json::Value>,
+    pub role_icon: Option<ConnectionTargetRoleIcon>,
     pub platform_id: Option<String>,
     pub platform_name: Option<String>,
     /// Cctv device family (stable wire slug, e.g. `dvrip_sofia`) derived from the
@@ -117,6 +123,8 @@ pub struct ConnectionTargetListRowResponse {
     pub device_type_name: Option<String>,
     pub cluster_id: Option<String>,
     pub cluster_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_hit: Option<InventorySearchHit>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -125,6 +133,123 @@ pub struct ConnectionTargetListEnvelope {
     pub total: i64,
     pub limit: i64,
     pub offset: i64,
+    /// Authoritative effective user ordering applied (before any `group_order`
+    /// prefixing), allowing callers to synchronize sort state without a separate
+    /// `/api/v1/inventory/list-fields` round-trip.
+    pub ordering: Vec<OrderingKey>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ConnectionTargetRoleIcon {
+    pub name: Option<String>,
+    pub data_url: Option<String>,
+}
+
+impl ConnectionTargetRoleIcon {
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let value = value.as_object()?;
+        let name = value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            })
+            .map(str::to_string);
+        let data_url = value
+            .get("data_url")
+            .and_then(serde_json::Value::as_str)
+            .filter(|data| {
+                if data.len() > 96_000 {
+                    return false;
+                }
+                let Some((prefix, content)) = data.split_once(',') else {
+                    return false;
+                };
+                matches!(
+                    prefix.to_ascii_lowercase().as_str(),
+                    "data:image/png;base64"
+                        | "data:image/jpeg;base64"
+                        | "data:image/jpg;base64"
+                        | "data:image/webp;base64"
+                ) && !content.is_empty()
+                    && content.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+            })
+            .map(str::to_string);
+        (name.is_some() || data_url.is_some()).then_some(Self { name, data_url })
+    }
+}
+
+async fn populate_role_icons(
+    state: &AppState,
+    request_context: &RequestContext,
+    items: &mut [ConnectionTargetListRowResponse],
+) -> Result<(), AppError> {
+    use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+    let ids: std::collections::BTreeSet<Uuid> = items
+        .iter()
+        .filter_map(|item| {
+            item.role_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let roles = state
+        .repositories
+        .device_roles
+        .get_by_ids(&ids.into_iter().collect::<Vec<_>>())
+        .await?;
+    let mut permitted = Vec::with_capacity(roles.len());
+    for role in roles {
+        let attributes = std::collections::HashMap::from([(
+            "name".to_string(),
+            serde_json::Value::String(role.name),
+        )]);
+        match state
+            .services
+            .policy_evaluation
+            .ensure_access_with_attributes(
+                request_context,
+                Action::Read,
+                ResourceType::Inventory,
+                Some(&format!("inventory:{}", role.id)),
+                Some(attributes),
+            )
+            .await
+        {
+            Ok(()) => permitted.push((role.id, role.custom_fields.unwrap_or_default())),
+            Err(AppError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let views = state
+        .services
+        .custom_field_values
+        .read_for_entities_token_masked("dcim.devicerole", &permitted)
+        .await?;
+    let icons: std::collections::HashMap<String, ConnectionTargetRoleIcon> = permitted
+        .into_iter()
+        .zip(views)
+        .filter_map(|((id, _), view)| {
+            view.fields
+                .iter()
+                .find(|field| field.name == "piping_icon" && !field.is_secret)
+                .and_then(|field| ConnectionTargetRoleIcon::from_value(&field.value))
+                .map(|icon| (id.to_string(), icon))
+        })
+        .collect();
+    for item in items {
+        item.role_icon = item.role_id.as_ref().and_then(|id| icons.get(id).cloned());
+    }
+    Ok(())
 }
 
 impl From<ConnectionTarget> for ConnectionTargetListRowResponse {
@@ -148,7 +273,7 @@ impl From<ConnectionTarget> for ConnectionTargetListRowResponse {
             region_name: target.region_name,
             role_id: target.role_id.map(|value| value.to_string()),
             role_name: target.role_name,
-            role_custom_fields: target.role_custom_fields,
+            role_icon: None,
             platform_id: target.platform_id.map(|value| value.to_string()),
             platform_name: target.platform_name,
             family: target.family,
@@ -157,6 +282,7 @@ impl From<ConnectionTarget> for ConnectionTargetListRowResponse {
             device_type_name: target.device_type_name,
             cluster_id: target.cluster_id.map(|value| value.to_string()),
             cluster_name: target.cluster_name,
+            search_hit: target.search_hit,
         }
     }
 }
@@ -166,9 +292,9 @@ fn connection_target_filters_from_query(
 ) -> Result<ConnectionTargetFilters, AppError> {
     Ok(ConnectionTargetFilters {
         id: None,
-        search: clean_query_string(query.search),
+        search: None,
         name: clean_query_string(query.name),
-        status: crate::contexts::shared::list_query::parse_csv_strings(query.status.as_deref()),
+        status: piping_inventory_domain::shared::list_query::parse_csv_strings(query.status.as_deref()),
         address: clean_query_string(query.address),
         region_id: parse_csv_uuids(query.region_id.as_deref(), "region_id")?,
         site_id: parse_csv_uuids(query.site_id.as_deref(), "site_id")?,
@@ -176,12 +302,12 @@ fn connection_target_filters_from_query(
         role_id: parse_csv_uuids(query.role_id.as_deref(), "role_id")?,
         platform_id: parse_csv_uuids(query.platform_id.as_deref(), "platform_id")?,
         device_type_id: parse_csv_uuids(query.device_type_id.as_deref(), "device_type_id")?,
+        cluster_id: parse_csv_uuids(query.cluster_id.as_deref(), "cluster_id")?,
         target_kind: parse_csv_target_kinds(query.target_kind.as_deref())?,
-        sort: SortSpec::parse_columns(
-            query.sort.as_deref(),
-            query.order.as_deref(),
-            CONNECTION_TARGET_COLUMNS,
-        )?,
+        ordering: None,
+        custom_field_visibility: None,
+        site_visibility: None,
+        facets: piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::connection_target_repository::ConnectionTargetFacets::parse(query.facets.as_deref())?,
         // Set by the handler from the caller's resolved policies.
         visibility: None,
     })
@@ -222,6 +348,12 @@ pub async fn resolve_connection_target_list(
     request_context: &RequestContext,
     query: ConnectionTargetListQuery,
 ) -> Result<ConnectionTargetListEnvelope, AppError> {
+    let search_text = query
+        .search
+        .as_deref()
+        .map(SearchText::parse)
+        .transpose()?
+        .filter(|text| !text.query.is_empty());
     // Row-level authorization: the caller's `Read × CONNECTION_TARGET` policies
     // compile to a per-row visibility predicate the read-model applies in SQL.
     // The coarse `ensure_access(Read, CT)` gate is not used here: it evaluates
@@ -238,17 +370,55 @@ pub async fn resolve_connection_target_list(
     let offset_u32 = clamp_offset(query.offset);
     let limit = i64::from(limit_u32);
     let offset = i64::from(offset_u32);
+    let visibility = visibility.into_filter();
+    let search_access =
+        super::inventory::search::resolve_search_access(state, request_context, false).await?;
+    let site_visibility = search_access
+        .inventory
+        .get("dcim.site")
+        .cloned()
+        .unwrap_or(piping_inventory_domain::access_control::domain::VisibilityPredicate::Never);
+    let group_order =
+        super::inventory::list_fields::parse_connection_group_order(query.group_order.as_deref())?;
+    let (ordering, field_visibility, effective_ordering) =
+        super::inventory::list_fields::resolve_connection_list_ordering(
+            state,
+            request_context,
+            query.ordering.as_deref(),
+            group_order.as_deref(),
+            visibility.clone(),
+            &site_visibility,
+            &search_access,
+        )
+        .await?;
     let mut filters = connection_target_filters_from_query(query)?;
-    filters.visibility = visibility.into_filter();
+    filters.visibility = visibility;
+    filters.ordering = Some(ordering);
+    filters.custom_field_visibility = Some(field_visibility);
+    filters.site_visibility = Some(site_visibility);
+    if let Some(text) = search_text {
+        filters.search = Some(ConnectionTargetSearch {
+            text,
+            access: search_access,
+            definitions: super::inventory::search::search_definitions(
+                state,
+                &[SearchObjectType::Device, SearchObjectType::VirtualMachine],
+            )
+            .await?,
+        });
+    }
 
     let repo = state.repositories.connection_targets.clone();
     let (rows, total) = repo.list(limit, offset, filters).await?;
-    let items = rows.into_iter().map(Into::into).collect();
+    let mut items: Vec<ConnectionTargetListRowResponse> =
+        rows.into_iter().map(Into::into).collect();
+    populate_role_icons(state, request_context, &mut items).await?;
     Ok(ConnectionTargetListEnvelope {
         items,
         total,
         limit,
         offset,
+        ordering: effective_ordering,
     })
 }
 
@@ -258,18 +428,45 @@ pub async fn resolve_connection_target(
     id: &str,
 ) -> Result<ConnectionTargetListRowResponse, AppError> {
     let visibility = resolve_connection_target_visibility(state, request_context).await?;
-    resolve_connection_target_with_visibility(
+    let access =
+        super::inventory::search::resolve_search_access(state, request_context, false).await?;
+    let site_visibility = access
+        .inventory
+        .get("dcim.site")
+        .cloned()
+        .unwrap_or(piping_inventory_domain::access_control::domain::VisibilityPredicate::Never);
+    let host_visibility =
+        match crate::api::connection_target_visibility::resolve_host_custom_field_visibility(
+            state,
+            request_context,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(AppError::Validation(_)) => {
+                piping_inventory_domain::access_control::domain::VisibilityPredicate::Never
+            }
+            Err(error) => return Err(error),
+        };
+    let mut target = resolve_connection_target_with_visibility(
         &state.repositories.connection_targets,
         visibility,
         id,
+        Some((host_visibility, site_visibility)),
     )
-    .await
+    .await?;
+    populate_role_icons(state, request_context, std::slice::from_mut(&mut target)).await?;
+    Ok(target)
 }
 
 async fn resolve_connection_target_with_visibility(
     repository: &dyn ConnectionTargetRepository,
     visibility: ConnectionTargetVisibility,
     id: &str,
+    inventory_visibility: Option<(
+        piping_inventory_domain::access_control::domain::VisibilityPredicate,
+        piping_inventory_domain::access_control::domain::VisibilityPredicate,
+    )>,
 ) -> Result<ConnectionTargetListRowResponse, AppError> {
     if matches!(visibility, ConnectionTargetVisibility::None) {
         return Err(AppError::Forbidden("Access denied".to_string()));
@@ -280,6 +477,8 @@ async fn resolve_connection_target_with_visibility(
     let filters = ConnectionTargetFilters {
         id: Some(target_id),
         visibility: visibility.into_filter(),
+        custom_field_visibility: inventory_visibility.as_ref().map(|value| value.0.clone()),
+        site_visibility: inventory_visibility.map(|value| value.1),
         ..ConnectionTargetFilters::default()
     };
     let (targets, _) = repository.list(2, 0, filters).await?;
@@ -301,7 +500,7 @@ async fn resolve_connection_target_with_visibility(
     params(
         ("limit" = Option<u32>, Query, description = "Maximum number of connection targets to return"),
         ("offset" = Option<u32>, Query, description = "Number of connection targets to skip"),
-        ("search" = Option<String>, Query, description = "Optional case-insensitive substring filter applied to target name/address/device_name/vm_name. Empty or whitespace-only is treated as no filter."),
+        ("search" = Option<String>, Query, description = "Permission-aware ranked scalar search with all terms required, including visible related Site scalars. Match kind precedes identifying, structural and descriptive field priority. At most 256 characters and 16 distinct terms. Empty or whitespace-only is treated as no filter."),
         ("name" = Option<String>, Query, description = "Optional case-insensitive substring filter applied to target name."),
         ("status" = Option<String>, Query, description = "Filter by status (comma-separated, case-insensitive, matches any)."),
         ("address" = Option<String>, Query, description = "Optional case-insensitive substring filter applied to primary address."),
@@ -311,9 +510,11 @@ async fn resolve_connection_target_with_visibility(
         ("role_id" = Option<String>, Query, description = "Filter by role UUID (comma-separated, matches any)."),
         ("platform_id" = Option<String>, Query, description = "Filter by platform UUIDs (comma-separated, matches any)."),
         ("device_type_id" = Option<String>, Query, description = "Filter by device type UUIDs (comma-separated, matches any)."),
+        ("cluster_id" = Option<String>, Query, description = "Filter by cluster UUIDs (comma-separated, matches any)."),
         ("target_kind" = Option<String>, Query, description = "Filter by target kind: device or virtual_machine (comma-separated, matches any)."),
-        ("sort" = Option<String>, Query, description = "Sort key: name, status, targetKind, region, site, tenant, role, platform, deviceType, primaryIp (allowlisted; unknown rejected)."),
-        ("order" = Option<String>, Query, description = "Sort direction: asc (default) or desc."),
+        ("ordering" = Option<String>, Query, description = "JSON array of field, direction and optional category_value_ids ordering directives. Available related Site scalars use site.<field> or site.cf_<name>; missing, invalid, inapplicable or inaccessible values sort last."),
+        ("group_order" = Option<String>, Query, description = "Comma-separated group dimensions (region, site, tenant, role, cluster, deviceType, platform, status). When supplied, unavailable ordering keys are discarded before grouping. An empty value resolves ordering without a group prefix. Related site.* directives precede site."),
+        ("facets" = Option<String>, Query, description = "JSON object of workspace facet names and arrays of exact values; OR within a facet, AND across facets. Applied before pagination and count."),
     ),
     operation_id = "list_connection_targets",
     responses(
@@ -429,6 +630,26 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn explicit_ordering_rejects_unknown_fields_and_invalid_categories() {
+        for ordering in [
+            r#"[{"field":"cf.secret","direction":"asc"}]"#,
+            r#"[{"field":"name","direction":"asc","category_value_ids":["00000000-0000-0000-0000-000000000001"]}]"#,
+        ] {
+            let keys = piping_inventory_domain::shared::list_query::parse_ordering(Some(ordering))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                piping_inventory_domain::shared::list_query::resolve_list_ordering(
+                    &keys,
+                    CONNECTION_TARGET_COLUMNS,
+                    &[]
+                ),
+                Err(AppError::Validation(_))
+            ));
+        }
+    }
+
     #[derive(Clone, Default)]
     struct StubConnectionTargetRepository {
         targets: Vec<ConnectionTarget>,
@@ -444,7 +665,7 @@ mod tests {
         ) -> Result<(Vec<ConnectionTarget>, i64), AppError> {
             let rows_are_visible = !matches!(
                 filters.visibility.as_ref(),
-                Some(crate::contexts::access_control::domain::VisibilityPredicate::Never)
+                Some(piping_inventory_domain::access_control::domain::VisibilityPredicate::Never)
             );
             let targets = self
                 .targets
@@ -477,7 +698,6 @@ mod tests {
             region_name: None,
             role_id: None,
             role_name: None,
-            role_custom_fields: None,
             platform_id: None,
             platform_name: Some("DVRIP".to_string()),
             platform_driver: Some("dvrip_sofia".to_string()),
@@ -487,6 +707,7 @@ mod tests {
             device_type_name: Some("NVR".to_string()),
             cluster_id: None,
             cluster_name: None,
+            search_hit: None,
         }
     }
 
@@ -511,6 +732,7 @@ mod tests {
             &repository,
             ConnectionTargetVisibility::All,
             &id.to_string(),
+            None,
         )
         .await
         .expect("visible target");
@@ -536,7 +758,6 @@ mod tests {
                 "region_name": null,
                 "role_id": null,
                 "role_name": null,
-                "role_custom_fields": null,
                 "platform_id": null,
                 "platform_name": "DVRIP",
                 "family": "dvrip_sofia",
@@ -555,6 +776,7 @@ mod tests {
             &StubConnectionTargetRepository::default(),
             ConnectionTargetVisibility::All,
             &Uuid::now_v7().to_string(),
+            None,
         )
         .await
         .expect_err("missing target");
@@ -575,9 +797,10 @@ mod tests {
         let error = resolve_connection_target_with_visibility(
             &repository,
             ConnectionTargetVisibility::Restricted(
-                crate::contexts::access_control::domain::VisibilityPredicate::Never,
+                piping_inventory_domain::access_control::domain::VisibilityPredicate::Never,
             ),
             &id.to_string(),
+            None,
         )
         .await
         .expect_err("restricted target");
@@ -593,6 +816,7 @@ mod tests {
             &StubConnectionTargetRepository::default(),
             ConnectionTargetVisibility::None,
             &Uuid::now_v7().to_string(),
+            None,
         )
         .await
         .expect_err("missing read permission");

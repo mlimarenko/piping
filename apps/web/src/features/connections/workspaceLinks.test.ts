@@ -37,4 +37,7 @@ describe("workspaceLinks", () => {
     expect(parseConnectionsGroupIdentity(group)).toEqual({ type: "site", path: "site=Old|", anchor: "host-1", entityId: null });
     expect(parseConnectionsGroupIdentity('["site","path","host",{}]')).toBeNull();
   });
+  it("rejects malformed group identity URL input", () => {
+    expect(parseConnectionsGroupIdentity('["site","path","host",{}]')).toBeNull();
+  });
 });

@@ -101,6 +101,113 @@ fn sync_contract_exposes_typed_targets_and_catalog_resources() {
     );
 }
 
+#[test]
+fn bound_preview_openapi_describes_value_free_wire_reasons() {
+    use piping_backend::contexts::sync::domain::inventory_selection::SelectionReason;
+
+    let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let schemas = &document["components"]["schemas"];
+    assert_eq!(
+        schemas["BoundPreviewRow"]["properties"]["reason"]["$ref"],
+        "#/components/schemas/SelectionReason"
+    );
+    let variants = schemas["SelectionReason"]["oneOf"]
+        .as_array()
+        .expect("tagged reason variants");
+    for reason in [
+        SelectionReason::Matched,
+        SelectionReason::IncludeUnknown {
+            field: "name".into(),
+        },
+    ] {
+        let wire = serde_json::to_value(reason).expect("reason serializes");
+        let variant = variants
+            .iter()
+            .find(|variant| {
+                variant["properties"]["reason"]["enum"]
+                    .as_array()
+                    .is_some_and(|values| values.contains(&wire["reason"]))
+            })
+            .expect("OpenAPI describes the serialized reason tag");
+        let properties = variant["properties"]
+            .as_object()
+            .expect("reason properties");
+        let wire = wire.as_object().expect("tagged reason object");
+        assert_eq!(properties.len(), wire.len());
+        assert!(wire.keys().all(|field| properties.contains_key(field)));
+        let required = variant["required"].as_array().expect("required fields");
+        assert!(wire.keys().all(|field| {
+            required
+                .iter()
+                .any(|value| value.as_str() == Some(field.as_str()))
+        }));
+    }
+}
+
+#[test]
+fn saved_pull_selection_wire_matches_its_openapi_schema() {
+    use piping_backend::contexts::sync::domain::inventory_selection::PullSelection;
+    use serde_json::{Value, json};
+
+    let selection: PullSelection = serde_json::from_str(
+        r#"{"filters":{"dcim.devices":{"include_ids":["opaque:001"],"include":[{"field":"name","equals":"name"},{"field":"enabled","equals":true},{"field":"serial","equals":9007199254740993},{"field":"tags","contains":"tag"}]}}}"#,
+    )
+    .expect("selection deserializes");
+    let wire = serde_json::to_value(Some(selection)).expect("selection serializes");
+    let rules = &wire["filters"]["dcim.devices"];
+    assert_eq!(rules["include_ids"][0], "opaque:001");
+    assert_eq!(rules["include"][0]["equals"], "name");
+    assert_eq!(rules["include"][1]["equals"], true);
+    assert_eq!(
+        rules["include"][2]["equals"].to_string(),
+        "9007199254740993"
+    );
+    assert_eq!(rules["include"][3]["contains"], "tag");
+    assert_eq!(
+        serde_json::to_value(Option::<PullSelection>::None).unwrap(),
+        Value::Null
+    );
+
+    let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let schemas = &document["components"]["schemas"];
+    for operator in ["equals", "contains"] {
+        assert!(
+            schemas["FieldPredicate"]["properties"]
+                .get(operator)
+                .is_some(),
+            "predicate schema must describe {operator}"
+        );
+    }
+    let null = serde_json::to_value(Option::<PullSelection>::None).unwrap();
+    let invalid_filters = json!({"filters": []});
+    let invalid_field = json!({"filters": {"dcim.devices": {
+        "include": [{"field": 42, "equals": "name"}]
+    }}});
+    let mut draft = wire.clone();
+    draft["filters"]["dcim.devices"]["include"][0]["equals"] = json!({"uncompiled": [1, true]});
+    draft["filters"]["dcim.devices"]["include"][3]["contains"] = json!([1, "uncompiled"]);
+    for carrier in [
+        "MappingConfigurationDraft",
+        "MappingConfigurationResponse",
+        "SyncMappingConfigurationResponse",
+    ] {
+        let schema = json!({
+            "$ref": format!("#/components/schemas/{carrier}/properties/selection"),
+            "components": document["components"]
+        });
+        let validator = jsonschema::options()
+            .offline()
+            .build(&schema)
+            .expect("selection schema resolves locally");
+        for valid in [&wire, &null, &draft] {
+            assert!(validator.is_valid(valid), "{carrier} rejected {valid}");
+        }
+        for invalid in [&invalid_filters, &invalid_field] {
+            assert!(!validator.is_valid(invalid), "{carrier} accepted {invalid}");
+        }
+    }
+}
+
 /// NetBox 4.7.1 PWA-75/PWA-80 gap cases, not the full model census.
 /// This checks the published document, not routing, authorization or CRUD behavior.
 #[test]

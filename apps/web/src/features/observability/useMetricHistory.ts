@@ -1,7 +1,7 @@
-import { useQuery, keepPreviousData } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 
-import { getMetricHistory, type MetricHistorySeries } from "@/features/observability/api";
-import { parseMetricNumericValue } from "@/features/observability/metricHelpers";
+import { getMetricHistory, type MetricHistorySeries, type MonitoringMetricDescriptor } from "@/features/observability/api";
+import { metricRequestKey, parseMetricNumericValue } from "@/features/observability/metricHelpers";
 import type { MetricSparklinePoint } from "@/features/observability/MetricWidgetCard";
 
 const DEFAULT_STEP_SECONDS = 60;
@@ -49,28 +49,35 @@ export function mapHistorySeriesToPoints(
  */
 export function useMetricHistory(
   targetId: string | undefined,
-  query: string | undefined,
+  metric: MonitoringMetricDescriptor | undefined,
   { rangeSeconds, step, enabled = true, refetchInterval }: UseMetricHistoryOptions,
 ): UseMetricHistoryResult {
   const bucket = step ?? DEFAULT_STEP_SECONDS;
   const anchor = Math.floor(Date.now() / 1000 / bucket) * bucket;
   const start = anchor - rangeSeconds;
   const end = anchor;
-  const canFetch = enabled && Boolean(targetId) && Boolean(query);
+  const identity = metric ? metricRequestKey(metric) : "";
+  const canFetch = enabled && Boolean(targetId) && Boolean(metric?.query);
 
   const historyQuery = useQuery({
     queryKey: [
       "observability",
       "metric-history",
       targetId ?? "",
-      query ?? "",
+      identity,
       rangeSeconds,
       step ?? null,
       anchor,
     ],
-    queryFn: () => getMetricHistory(targetId ?? "", query ?? "", start, end, step),
+    queryFn: () => {
+      if (!targetId || !metric) throw new Error("A target and metric are required for history");
+      return getMetricHistory(targetId, metric, start, end, step);
+    },
     enabled: canFetch,
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey[2] === targetId && previousQuery?.queryKey[3] === identity
+        ? previous
+        : undefined,
     refetchInterval: canFetch ? refetchInterval : false,
     refetchIntervalInBackground: false,
   });
@@ -90,7 +97,7 @@ export function useMetricHistory(
 //
 // Rate budget: opening the hover card for a host with N metrics fires N
 // independent `/monitoring/history` requests in parallel. The query key
-// `(host_id, query, bucketed-by-minute anchor)` lets renders that fall in
+// `(host_id, metric identity, bucketed-by-minute anchor)` lets renders that fall in
 // the *same* minute share a cache entry — neighbouring cards on the same
 // host within the same minute hit cache instantly — but the anchor rotates
 // each minute so a hover re-opened across the boundary refetches. The
@@ -107,10 +114,10 @@ const MINI_REFETCH_MS = 5 * 60 * 1000;
  */
 export function useMetricHistorySeries(
   targetId: string | undefined,
-  query: string | undefined,
+  metric: MonitoringMetricDescriptor | undefined,
   enabled = true,
 ): MetricSparklinePoint[] {
-  const { points } = useMetricHistory(targetId, query, {
+  const { points } = useMetricHistory(targetId, metric, {
     rangeSeconds: MINI_RANGE_SECONDS,
     step: MINI_STEP_SECONDS,
     enabled,

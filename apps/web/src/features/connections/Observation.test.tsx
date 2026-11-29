@@ -16,9 +16,9 @@ vi.mock("@/features/access-control/api", async original => ({ ...await original<
 vi.mock("@/shared/hooks/useTablePageSize", () => ({ useTablePageSize: () => ({ value: 25, setValue: vi.fn() }) }));
 vi.mock("@/features/connections/components/connections/LiveSessionViewer", async () => {
   const React = await import("react");
-  function MockObserver(props: {readOnly?: boolean; websocketUrl: string; token: string}) {
+  function MockObserver(props: {readOnly?: boolean; websocketUrl: string}) {
     React.useEffect(() => () => mocks.viewerUnmount(), []);
-    return <div data-testid="observer-viewer">{String(props.readOnly)} {props.websocketUrl} {props.token}</div>;
+    return <div data-testid="observer-viewer">{String(props.readOnly)} {props.websocketUrl}</div>;
   }
   return { default: MockObserver };
 });

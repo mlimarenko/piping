@@ -12,26 +12,29 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, InventoryReadPolicyContext, resolve_inventory_read_context,
+};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::console_port_repository::{
-    CONSOLE_PORT_COLUMNS, ConsolePortFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::console_port_repository::{
+    CONSOLE_PORT_COLUMNS, CONSOLE_PORT_CONTENT_TYPE, ConsolePortFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkCreateResult, ConsolePortRecord, ConsolePortRepository, NewConsolePort, UpdateConsolePort,
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkConsolePortResult, ConsolePortRecord, ConsolePortRepository, NewConsolePort,
+    UpdateConsolePort,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for console port listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -115,13 +118,27 @@ fn map_console_port(record: ConsolePortRecord) -> ConsolePortResponse {
     }
 }
 
-fn map_bulk_console_port_result(
-    result: BulkCreateResult<ConsolePortRecord>,
-) -> BulkConsolePortResponse {
+fn map_bulk_console_port_result(result: BulkConsolePortResult) -> BulkConsolePortResponse {
     BulkConsolePortResponse {
         created: result.created.into_iter().map(map_console_port).collect(),
         errors: result.errors,
     }
+}
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one console-port read. The class is coarse,
+/// so only the identity and the `dcim.consoleport` discriminator are
+/// representable.
+fn console_port_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(CONSOLE_PORT_CONTENT_TYPE, &[])?)
 }
 
 /// List console ports.
@@ -144,16 +161,14 @@ pub async fn list_console_ports(
     Query(query): Query<ConsolePortListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match console_port_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(v) => v,
@@ -181,8 +196,11 @@ pub async fn list_console_ports(
         type_: parse_csv_strings(query.type_.as_deref()),
         mark_connected: parse_csv_strings(query.mark_connected.as_deref()),
         cable_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     let resolved_limit = clamp_limit(query.limit);
@@ -234,21 +252,24 @@ pub async fn get_console_port(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match console_port_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.console_ports.get_by_id(id).await {
+    match state
+        .repositories
+        .console_ports
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_console_port(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Console port not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -275,16 +296,6 @@ pub async fn create_console_port(
     EnvelopeJson(payload): EnvelopeJson<ConsolePortCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -311,7 +322,15 @@ pub async fn create_console_port(
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.console_ports.create(&new_port).await {
+    match state
+        .repositories
+        .console_ports
+        .create(
+            &new_port,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_console_port(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -342,16 +361,6 @@ pub async fn update_console_port(
     EnvelopeJson(payload): EnvelopeJson<ConsolePortUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -366,7 +375,16 @@ pub async fn update_console_port(
         mark_connected: payload.mark_connected,
     };
 
-    match state.repositories.console_ports.update(id, &changes).await {
+    match state
+        .repositories
+        .console_ports
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_console_port(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Console port not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -395,21 +413,16 @@ pub async fn delete_console_port(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.console_ports.delete(id).await {
+    match state
+        .repositories
+        .console_ports
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -435,16 +448,6 @@ pub async fn bulk_create_console_ports(
     EnvelopeJson(payload): EnvelopeJson<ConsolePortBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -479,7 +482,12 @@ pub async fn bulk_create_console_ports(
         });
     }
 
-    match state.repositories.console_ports.bulk_create(&items).await {
+    match state
+        .repositories
+        .console_ports
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_console_port_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

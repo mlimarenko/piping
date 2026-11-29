@@ -1,7 +1,9 @@
 //! RIR REST routes — full CRUD + bulk.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `RirRepository` on `AppState`.
+//! `RirRepository` on `AppState`. Reads are scoped by the caller's typed
+//! Inventory row predicate and every mutation is decided by the canonical
+//! authorizer inside the repository's write transaction.
 
 use axum::{
     Extension, Json,
@@ -12,23 +14,27 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::repositories::ipam::rir_repository::RirListParams;
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkCreateResult, NewRir, RIR_COLUMNS, RirRecord, RirRepository, UpdateRir,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::rir_repository::RirListParams;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCreateResult, NewRir, RIR_COLUMNS, RIR_CONTENT_TYPE, RirRecord, RirRepository, UpdateRir,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
 
 /// Query parameters for RIR listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -111,6 +117,64 @@ fn resolve_slug(slug: Option<String>, name: &str) -> String {
         .unwrap_or_else(|| derive_slug(name))
 }
 
+/// The typed Inventory row scope of one RIR read. No applicable read grant is
+/// refused like the native collections; a hidden row reads as missing.
+async fn rir_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, RIR_CONTENT_TYPE, &[]).await? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+async fn create_rir_record(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: RirCreatePayload,
+) -> Result<RirRecord, AppError> {
+    let name = parse_required_string(&payload.name, "name")?;
+    let new_rir = NewRir {
+        id: Uuid::now_v7(),
+        slug: resolve_slug(payload.slug, &name),
+        name,
+        is_private: payload.is_private.unwrap_or(false),
+        description: payload.description,
+        owner_id: None,
+    };
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        state,
+        request_context,
+    );
+    state.repositories.rirs.create(&new_rir, &mut access).await
+}
+
+async fn update_rir_record(
+    state: &AppState,
+    request_context: &RequestContext,
+    rir_id: Uuid,
+    payload: RirUpdatePayload,
+) -> Result<Option<RirRecord>, AppError> {
+    let changes = UpdateRir {
+        name: payload.name,
+        slug: payload.slug,
+        is_private: payload.is_private,
+        description: payload.description,
+    };
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        state,
+        request_context,
+    );
+    state
+        .repositories
+        .rirs
+        .update(rir_id, &changes, &mut access)
+        .await
+}
+
 /// List RIRs.
 #[utoipa::path(
     get,
@@ -131,16 +195,10 @@ pub async fn list_rirs(
     Query(query): Query<RirListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rir_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -162,8 +220,11 @@ pub async fn list_rirs(
             offset: query.offset,
             is_private: &is_private,
             owner_ids: &owner_ids,
-            search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
+            visibility: visibility.as_ref(),
         })
         .await
     {
@@ -207,21 +268,20 @@ pub async fn get_rir(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match rir_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rirs.get_by_id(id).await {
+    match state
+        .repositories
+        .rirs
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rir(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("RIR not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -248,33 +308,7 @@ pub async fn create_rir(
     EnvelopeJson(payload): EnvelopeJson<RirCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-
-    let name = match parse_required_string(&payload.name, "name") {
-        Ok(value) => value,
-        Err(error) => return handle_app_error(error),
-    };
-    let slug = resolve_slug(payload.slug, &name);
-
-    let new_rir = NewRir {
-        id: Uuid::now_v7(),
-        name,
-        slug,
-        is_private: payload.is_private.unwrap_or(false),
-        description: payload.description,
-        owner_id: None,
-    };
-
-    match state.repositories.rirs.create(&new_rir).await {
+    match create_rir_record(&state, &request_context, payload).await {
         Ok(record) => (StatusCode::CREATED, Json(map_rir(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -305,29 +339,11 @@ pub async fn update_rir(
     EnvelopeJson(payload): EnvelopeJson<RirUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-
-    let changes = UpdateRir {
-        name: payload.name,
-        slug: payload.slug,
-        is_private: payload.is_private,
-        description: payload.description,
-    };
-
-    match state.repositories.rirs.update(id, &changes).await {
+    match update_rir_record(&state, &request_context, id, payload).await {
         Ok(Some(record)) => (StatusCode::OK, Json(map_rir(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("RIR not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -356,23 +372,19 @@ pub async fn delete_rir(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.rirs.delete(id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state.repositories.rirs.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -396,17 +408,9 @@ pub async fn bulk_create_rirs(
     EnvelopeJson(payload): EnvelopeJson<RirBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
+    // The whole request is parsed and validated before the batch transaction
+    // starts: a malformed item is a request error, not a partial result.
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
         let name = match parse_required_string(&p.name, "name") {
@@ -415,18 +419,26 @@ pub async fn bulk_create_rirs(
                 return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
             }
         };
-        let slug = resolve_slug(p.slug, &name);
         items.push(NewRir {
             id: Uuid::now_v7(),
+            slug: resolve_slug(p.slug, &name),
             name,
-            slug,
             is_private: p.is_private.unwrap_or(false),
             description: p.description,
             owner_id: None,
         });
     }
 
-    match state.repositories.rirs.bulk_create(&items).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .rirs
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_rir_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

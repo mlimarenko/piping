@@ -1,4 +1,4 @@
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 // Guacamole status codes (must align with guacamole-common-js).
 pub(crate) const GUAC_STATUS_UPSTREAM_TIMEOUT: u16 = 0x0202;
@@ -153,7 +153,8 @@ fn utf8_scalar_width(byte: u8) -> Option<usize> {
 /// delimiter)))` on success, and `Err` for malformed encoding, invalid UTF-8 or
 /// an element whose declared length or encoded bytes exceed the bound.
 fn parse_guac_element(buf: &[u8], offset: usize) -> Result<Option<(usize, String, u8)>, AppError> {
-    const MAX_ELEMENT_BYTES: usize = crate::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES;
+    const MAX_ELEMENT_BYTES: usize =
+        piping_inventory_domain::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES;
 
     if offset >= buf.len() {
         return Ok(None);
@@ -224,7 +225,7 @@ fn parse_guac_element(buf: &[u8], offset: usize) -> Result<Option<(usize, String
 }
 
 pub(crate) fn parse_guac_instruction(buf: &[u8]) -> Result<Option<GuacInstruction>, AppError> {
-    const MAX_ELEMENTS: usize = crate::config::PROXY_WS_CONTROL_MAX_ELEMENTS;
+    const MAX_ELEMENTS: usize = piping_inventory_domain::config::PROXY_WS_CONTROL_MAX_ELEMENTS;
 
     let mut offset = 0usize;
     let mut elements: Vec<String> = Vec::new();
@@ -293,7 +294,7 @@ mod tests {
     fn rejects_unbounded_prefixes_and_invalid_utf8() {
         let digits = vec![
             b'9';
-            crate::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES
+            piping_inventory_domain::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES
                 .to_string()
                 .len()
                 + 1
@@ -308,7 +309,10 @@ mod tests {
 
     #[test]
     fn errors_on_an_oversized_element_length() {
-        let oversized = format!("{}.", crate::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES + 1);
+        let oversized = format!(
+            "{}.",
+            piping_inventory_domain::config::PROXY_WS_CONTROL_MAX_ELEMENT_BYTES + 1
+        );
         let error = parse_guac_instruction(oversized.as_bytes()).expect_err("must reject");
         assert!(matches!(error, AppError::Validation(_)));
     }
@@ -321,7 +325,10 @@ mod tests {
 
     #[test]
     fn errors_when_too_many_elements_are_present() {
-        let elements = vec!["a".to_string(); crate::config::PROXY_WS_CONTROL_MAX_ELEMENTS + 1];
+        let elements = vec![
+            "a".to_string();
+            piping_inventory_domain::config::PROXY_WS_CONTROL_MAX_ELEMENTS + 1
+        ];
         let encoded = encode_guac_instruction(&elements);
         let error = parse_guac_instruction(&encoded).expect_err("must reject");
         assert!(matches!(error, AppError::Validation(_)));

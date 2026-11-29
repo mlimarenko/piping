@@ -1,4 +1,139 @@
+import type { WebSocketRoute } from "@playwright/test";
 import { apiRequest, captureLayoutThemes, expect, test, waitForConnectionsPageReady } from "./fixtures";
+
+test("programmatic Targets control deactivates retained inputs and clean close disables keyboard", async ({ page }, testInfo) => {
+  const sockets: WebSocketRoute[] = [];
+  await page.routeWebSocket(/\/terminal-focus-proof\//, socket => {
+    sockets.push(socket);
+    socket.send("\r\nSynthetic terminal\r\n");
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/connections");
+  await waitForConnectionsPageReady(page);
+  await page.evaluate(() => {
+    const DemoWebSocket = window.WebSocket;
+    window.WebSocket = class extends DemoWebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(String(url).replace("wss://demo.invalid/relay/ssh/", `ws://${location.host}/terminal-focus-proof/`), protocols);
+      }
+    };
+  });
+  await page.getByTestId("quick-access-00000000-0000-4000-8001-000000000001").click();
+  await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const workspace = page.getByTestId("session-workspace");
+  const terminal = workspace.getByTestId("live-terminal");
+  await expect(terminal).toBeVisible();
+  await expect.poll(() => sockets.length).toBe(1);
+  const original = await terminal.elementHandle();
+  const command = workspace.locator('input[name="terminal-command"]');
+  const xterm = terminal.locator(".xterm-helper-textarea");
+  const keyboard = workspace.getByRole("button", { name: /^(Show|Hide) keyboard$/, includeHidden: true });
+  const results: Array<{ input: string; before: string | null; after: string | null; retained: boolean; sockets: number }> = [];
+  for (const input of ["command", "direct"] as const) {
+    if (input === "direct") {
+      await workspace.getByRole("button", { name: "More controls" }).click();
+      await workspace.getByRole("button", { name: "Direct terminal input" }).click();
+    }
+    await workspace.getByRole("button", { name: "Show keyboard" }).click();
+    const owner = input === "command" ? command : xterm;
+    await expect(owner).toBeFocused();
+    const before = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? null);
+    // Native click invokes the real handler without moving focus to the control first.
+    await workspace.getByRole("button", { name: "Back to connections" }).evaluate((button: HTMLElement) => button.click());
+    await expect(workspace).toBeHidden();
+    await expect(owner).not.toBeFocused();
+    await expect(keyboard).toBeDisabled();
+    const after = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? null);
+    const retained = await terminal.evaluate((node, saved) => node === saved, original);
+    expect(retained).toBe(true);
+    expect(sockets).toHaveLength(1);
+    const focusUnchanged = await keyboard.evaluate((button: HTMLElement) => {
+      const active = document.activeElement;
+      button.click();
+      return document.activeElement === active;
+    });
+    expect(focusUnchanged).toBe(true);
+    await expect(owner).not.toBeFocused();
+    results.push({ input, before, after, retained, sockets: sockets.length });
+    await page.getByRole("button", { name: /1 open tab/i }).click();
+    await expect(terminal).toBeVisible();
+    expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
+    expect(sockets).toHaveLength(1);
+  }
+  await sockets[0]!.close({ code: 1000, reason: "fixture ended" });
+  await expect(keyboard).toBeDisabled();
+  expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
+  const nonLiveFocusUnchanged = await keyboard.evaluate((button: HTMLElement) => {
+    const active = document.activeElement;
+    button.click();
+    return document.activeElement === active;
+  });
+  expect(nonLiveFocusUnchanged).toBe(true);
+  expect(sockets).toHaveLength(1);
+  await testInfo.attach("focus-transitions.json", {
+    body: JSON.stringify({ transitions: results, nonLiveFocusUnchanged, nonLiveRetained: true, sockets: sockets.length }, null, 2),
+    contentType: "application/json",
+  });
+});
+
+test("retained SSH terminal releases native focus when switching sessions", async ({ page }) => {
+  const opens: string[] = [];
+  await page.routeWebSocket(/\/focus-proof\//, socket => {
+    opens.push(new URL(socket.url()).pathname);
+    socket.send("\r\nSynthetic terminal\r\n");
+  });
+  await page.addInitScript(() => {
+    (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ =
+      ["focus-1", "focus-2"].map((id, index) => ({
+        sessionId: id, hostId: id, hostName: `Focus ${index + 1}`, protocol: "ssh",
+        websocketUrl: `ws://${location.host}/focus-proof/${id}`, token: "fixture",
+      }));
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/connections/detached-group?ids=focus-1,focus-2");
+  const workspace = page.getByTestId("session-workspace");
+  const pane = workspace.locator('[data-session-pane-viewer="focus-1"]');
+  const terminal = pane.getByTestId("live-terminal");
+  const xterm = terminal.locator(".xterm-helper-textarea");
+  await expect(terminal).toBeVisible();
+  await expect.poll(() => opens.length).toBe(2);
+  await expect(xterm).toBeFocused();
+  const original = await terminal.elementHandle();
+  const first = workspace.getByRole("tab", { name: "SSH Focus 1", exact: true });
+  const second = workspace.getByRole("tab", { name: "SSH Focus 2", exact: true });
+  await second.click();
+  await expect(xterm).not.toBeFocused();
+  await expect(terminal).toBeHidden();
+  await first.click();
+  await expect(terminal).toBeVisible();
+  expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
+  await expect.poll(() => opens.length).toBe(2);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const keyboard = pane.getByRole("button", { name: "Show keyboard" });
+  await keyboard.click();
+  const command = pane.locator('input[name="terminal-command"]');
+  await expect(command).toBeFocused();
+  await page.getByRole("button", { name: "Switch session or playbook" }).click();
+  await page.getByRole("menuitemradio", { name: /Focus 2/ }).click();
+  await expect(command).not.toBeFocused();
+  await expect(terminal).toBeHidden();
+  await expect(pane.getByRole("button", { name: /^(Show|Hide) keyboard$/, includeHidden: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Switch session or playbook" }).click();
+  await page.getByRole("menuitemradio", { name: /Focus 1/ }).click();
+  await expect(terminal).toBeVisible();
+  expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
+  await pane.getByRole("button", { name: "More controls" }).click();
+  await pane.getByRole("button", { name: "Direct terminal input" }).click();
+  await pane.getByRole("button", { name: "Show keyboard" }).click();
+  await expect(xterm).toBeFocused();
+  await page.getByRole("button", { name: "Switch session or playbook" }).click();
+  await page.getByRole("menuitemradio", { name: /Focus 2/ }).click();
+  await expect(xterm).not.toBeFocused();
+  await expect(terminal).toBeHidden();
+  await expect(pane.getByRole("button", { name: /^(Show|Hide) keyboard$/, includeHidden: true })).toBeDisabled();
+  expect(opens).toHaveLength(2);
+});
 
 test("standalone split guard explains how to retain the existing work group", async ({ page }) => {
   const ids = ["guard-1", "guard-2", "guard-3"];
@@ -6,7 +141,7 @@ test("standalone split guard explains how to retain the existing work group", as
   await page.addInitScript(ids => {
     (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = ids.map((id, index) => ({
       sessionId: id, hostId: id, hostName: `Guard ${index + 1}`, protocol: "ssh",
-      websocketUrl: `ws://${location.host}/guard-proof/${id}`, token: "fixture",
+      websocketUrl: `ws://${location.host}/guard-proof/${id}`,
     }));
   }, ids);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -207,7 +342,7 @@ test("standalone navigation preserves the real group canvas and socket identitie
   await page.addInitScript(ids => {
     (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = ids.map((id, index) => ({
       sessionId: id, hostId: id, hostName: `Terminal ${index + 1}`, protocol: "ssh",
-      websocketUrl: `ws://127.0.0.1:4289/presentation-proof/${id}`, token: "fixture",
+      websocketUrl: `ws://127.0.0.1:4289/presentation-proof/${id}`,
     }));
   }, ids);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -253,7 +388,7 @@ test("standalone navigation preserves the real group canvas and socket identitie
   await selectThird.click();
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "standalone-phone");
   for (const [index, viewer] of viewers.entries()) {
-    expect(await viewer.evaluate((element, original) => element === original, originals[index]!)).toBe(true);
+    expect(await viewer.evaluate((element, original) => element === original, originals[index])).toBe(true);
   }
   expect(opens).toHaveLength(3);
   expect(closes).toHaveLength(0);

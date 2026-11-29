@@ -2,31 +2,31 @@
 //!
 //! `inventory_dataflow_selector` holds one row per selector with an owner
 //! column (`dataflow_id` for flow endpoints, `group_id` for address-group
-//! members), a side, a position and exactly one typed endpoint column. The
+//! members), a side, a position and its native endpoint representation. The
 //! generic two-column junction writer cannot express that shape, so this module
-//! owns the binder, the change check and the ordered replace write for
+//! owns the binder, the change check and the additive write for
 //! [`FieldKind::SelectorRows`].
 //!
 //! Every identity is resolved through the shared provider binding table by the
 //! caller: a selector never carries an upstream id into a local column. Array
-//! order is the only ordering authority, exactly as the native repository does
-//! for `insert_side` and `replace_members`.
+//! order determines the order of additions; existing positions are preserved.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use sqlx::{Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use piping_inventory_domain::inventory::domain::native::catalog::MAX_ADDRESS_GROUP_MEMBERS;
+use piping_inventory_domain::inventory::domain::native::dataflow::{DataflowAddressMode, DataflowEndpointInput, EndpointType};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::dataflow_repository::selectors::{self, Owner};
 use crate::contexts::sync::domain::{FieldKind, FieldSpec, InventoryEntity};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::{ReferenceBinding, external_id_of};
 
-/// One flow side admits 1..=32 selectors, the native endpoint bound.
+/// One flow side admits at most 32 selectors, the native endpoint bound.
 const MAX_FLOW_SELECTORS: usize = 32;
-/// One address group admits 1..=64 members, the native member bound.
-const MAX_MEMBERS: usize = 64;
 /// The only address mode the optional projection emits.
 const ADDRESS_MODE: &str = "default";
 /// The only keys a projected selector object may carry.
@@ -65,7 +65,7 @@ impl SelectorShape {
 
     fn limit(self) -> usize {
         if self.side == "member" {
-            MAX_MEMBERS
+            MAX_ADDRESS_GROUP_MEMBERS
         } else {
             MAX_FLOW_SELECTORS
         }
@@ -84,17 +84,6 @@ impl SelectorShape {
             .find(|(token, _, _)| *token == object_type)
             .map(|(_, _, entity)| *entity)
     }
-
-    /// Every endpoint column an existing row of this side may use.
-    fn endpoint_columns(self) -> Vec<&'static str> {
-        let mut columns = Vec::new();
-        for (_, column, _) in self.allowed {
-            if !columns.contains(column) {
-                columns.push(*column);
-            }
-        }
-        columns
-    }
 }
 
 /// Bind one projected selector array into ordered provider references.
@@ -111,9 +100,9 @@ pub(super) fn bind(
     let items = value.as_array().ok_or_else(|| {
         AppError::Validation(format!("relation {source_entity}::{name} is not a list"))
     })?;
-    if items.is_empty() || items.len() > shape.limit() {
+    if items.len() > shape.limit() {
         return Err(AppError::Validation(format!(
-            "relation {source_entity}::{name} must contain 1..={} selectors",
+            "relation {source_entity}::{name} must contain 0..={} selectors",
             shape.limit()
         )));
     }
@@ -178,9 +167,21 @@ pub(super) fn bind(
 /// One resolved selector row, in source order.
 #[derive(Debug, Clone)]
 pub(super) struct PlannedSelectorRow {
-    object_type: String,
-    column: &'static str,
-    local_id: Uuid,
+    pub(super) object_type: String,
+    pub(super) local_id: Uuid,
+}
+
+impl PlannedSelectorRow {
+    /// The native selector input this planned row appends.
+    pub(super) fn endpoint(&self) -> Result<DataflowEndpointInput, AppError> {
+        Ok(DataflowEndpointInput {
+            object_type: EndpointType::parse(&self.object_type)?,
+            object_id: Some(self.local_id),
+            address_mode: DataflowAddressMode::Default,
+            tag_object_type: None,
+            ipaddresses: Vec::new(),
+        })
+    }
 }
 
 /// The complete ordered selector set of one owner and side.
@@ -194,6 +195,40 @@ pub(super) struct PlannedSelectorRows {
 }
 
 impl PlannedSelectorRows {
+    pub(super) fn side(&self) -> &'static str {
+        self.side
+    }
+    pub(super) fn field_name(&self, entity: InventoryEntity) -> Result<&'static str, AppError> {
+        entity
+            .field_iter()
+            .find_map(|field| match field.kind() {
+                FieldKind::SelectorRows {
+                    table,
+                    owner_column,
+                    side,
+                    ..
+                } if table == self.table
+                    && owner_column == self.owner_column
+                    && side == self.side =>
+                {
+                    Some(field.name())
+                }
+                _ => None,
+            })
+            .ok_or_else(|| reject("selector_field"))
+    }
+
+    pub(super) fn contains(&self, stored: &selectors::StoredSelector) -> bool {
+        stored.side == self.side
+            && stored.input.address_mode == DataflowAddressMode::Default
+            && stored.input.tag_object_type.is_none()
+            && stored.input.ipaddresses.is_empty()
+            && self.rows.iter().any(|row| {
+                stored.input.object_id == Some(row.local_id)
+                    && stored.input.object_type.as_str() == row.object_type
+            })
+    }
+
     /// Hash the resolved selector set so the transfer pin covers it.
     pub(super) fn digest(&self) -> Value {
         let rows: Vec<_> = self
@@ -230,7 +265,7 @@ pub(super) fn plan(
                 field.name
             ))
         })?;
-        let column = shape.column_of(object_type).ok_or_else(|| {
+        shape.column_of(object_type).ok_or_else(|| {
             AppError::Validation(format!(
                 "selector {}::{} admits no object type '{}'",
                 field.entity.source_key(),
@@ -247,7 +282,6 @@ pub(super) fn plan(
         })?;
         rows.push(PlannedSelectorRow {
             object_type: object_type.to_string(),
-            column,
             local_id,
         });
     }
@@ -260,114 +294,132 @@ pub(super) fn plan(
     })
 }
 
-/// Whether the stored rows already match the planned set exactly, in order.
+/// Whether the source contains selectors that are not already stored.
 pub(super) async fn changed(
     transaction: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     planned: &PlannedSelectorRows,
 ) -> Result<bool, AppError> {
     let stored = stored_rows(transaction, owner_id, planned).await?;
-    let desired: Vec<(String, Uuid)> = planned
+    Ok(!missing_rows(&stored, planned).is_empty())
+}
+
+#[derive(Debug)]
+struct StoredSelectorRow {
+    object_type: String,
+    local_id: Option<Uuid>,
+    position: i16,
+    default_mode: bool,
+}
+
+fn missing_rows<'a>(
+    stored: &[StoredSelectorRow],
+    planned: &'a PlannedSelectorRows,
+) -> Vec<&'a PlannedSelectorRow> {
+    let mut seen: HashSet<(&str, Uuid)> = stored
+        .iter()
+        .filter(|row| row.default_mode)
+        .filter_map(|row| row.local_id.map(|id| (row.object_type.as_str(), id)))
+        .collect();
+    planned
         .rows
         .iter()
-        .map(|row| (row.object_type.to_string(), row.local_id))
-        .collect();
-    Ok(stored != desired)
+        .filter(|row| seen.insert((row.object_type.as_str(), row.local_id)))
+        .collect()
+}
+
+fn ensure_capacity(stored: usize, missing: usize, limit: usize) -> Result<(), AppError> {
+    if stored.saturating_add(missing) > limit {
+        return Err(AppError::Conflict(
+            "inventory_ownership:selector_capacity_clear_target_manually".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn stored_rows(
     transaction: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     planned: &PlannedSelectorRows,
-) -> Result<Vec<(String, Uuid)>, AppError> {
-    let columns = planned.shape().endpoint_columns();
-    let mut query = QueryBuilder::<Postgres>::new("SELECT object_type");
-    for column in &columns {
-        query.push(", ").push(*column);
-    }
-    query
-        .push(" FROM ")
-        .push(planned.table)
-        .push(" WHERE ")
-        .push(planned.owner_column)
-        .push(" = ")
-        .push_bind(owner_id)
-        .push(" AND side = ")
-        .push_bind(planned.side)
-        .push(" ORDER BY position");
-    let rows = query.build().fetch_all(&mut **transaction).await?;
-    let mut stored = Vec::with_capacity(rows.len());
-    for row in rows {
-        let object_type: String = row.try_get("object_type")?;
-        let mut id = None;
-        for column in &columns {
-            let value: Option<Uuid> = row.try_get(*column)?;
-            if value.is_some() {
-                id = value;
-            }
-        }
-        let id = id.ok_or_else(|| reject("selector_endpoint"))?;
-        stored.push((object_type, id));
-    }
-    Ok(stored)
+) -> Result<Vec<StoredSelectorRow>, AppError> {
+    Ok(stored_view(
+        &native_rows(transaction, owner_id, planned).await?,
+    ))
 }
 
-/// Replace the owner's rows for one side when the ordered set differs.
+/// The preimage view the append compares against: default-mode rows by their
+/// resolved identity, keeping the stored position for the next addition.
+fn stored_view(rows: &[selectors::StoredSelector]) -> Vec<StoredSelectorRow> {
+    rows.iter()
+        .map(|row| StoredSelectorRow {
+            object_type: row.input.object_type.as_str().to_string(),
+            local_id: row.input.object_id,
+            position: row.position,
+            default_mode: row.input.address_mode == DataflowAddressMode::Default
+                && row.input.tag_object_type.is_none()
+                && row.input.ipaddresses.is_empty(),
+        })
+        .collect()
+}
+
+/// The planned selectors the append inserts over this persisted preimage.
 ///
-/// The native repository replaces a side wholesale inside the same transaction;
-/// this keeps that behaviour while skipping the write when nothing changed.
-pub(super) async fn replace(
+/// A caller that decides the references those rows attach reads the same
+/// preimage, so an unchanged selector never becomes a new dependency.
+pub(super) fn appended_rows<'a>(
+    planned: &'a PlannedSelectorRows,
+    stored: &[selectors::StoredSelector],
+) -> Vec<&'a PlannedSelectorRow> {
+    missing_rows(&stored_view(stored), planned)
+}
+
+pub(super) async fn native_rows(
     transaction: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     planned: &PlannedSelectorRows,
-) -> Result<(), AppError> {
-    if !changed(transaction, owner_id, planned).await? {
-        return Ok(());
-    }
-    let mut delete = QueryBuilder::<Postgres>::new("DELETE FROM ");
-    delete
-        .push(planned.table)
-        .push(" WHERE ")
-        .push(planned.owner_column)
-        .push(" = ")
-        .push_bind(owner_id)
-        .push(" AND side = ")
-        .push_bind(planned.side);
-    delete
-        .build()
-        .execute(&mut **transaction)
-        .await
-        .map_err(|error| AppError::Database(format!("Failed to clear selectors: {error}")))?;
+) -> Result<Vec<selectors::StoredSelector>, AppError> {
+    let owner = match planned.owner_column {
+        "dataflow_id" => Owner::Flow(owner_id),
+        "group_id" => Owner::Group(owner_id),
+        _ => return Err(reject("selector_owner")),
+    };
+    let mut rows = selectors::load(&mut **transaction, owner).await?;
+    rows.sort_by_key(|row| (row.position, row.id));
+    Ok(rows
+        .into_iter()
+        .filter(|row| row.side == planned.side)
+        .collect())
+}
 
-    for (index, row) in planned.rows.iter().enumerate() {
-        let position = i16::try_from(index + 1).map_err(|_| reject("selector_position"))?;
-        let mut insert = QueryBuilder::<Postgres>::new("INSERT INTO ");
-        insert
-            .push(planned.table)
-            .push(" (")
-            .push(planned.owner_column)
-            .push(", side, position, object_type, address_mode, ")
-            .push(row.column)
-            .push(") VALUES (")
-            .push_bind(owner_id)
-            .push(", ")
-            .push_bind(planned.side)
-            .push(", ")
-            .push_bind(position)
-            .push(", ")
-            .push_bind(row.object_type.as_str())
-            .push(", ")
-            .push_bind(ADDRESS_MODE)
-            .push(", ")
-            .push_bind(row.local_id)
-            .push(")");
-        insert
-            .build()
-            .execute(&mut **transaction)
-            .await
-            .map_err(|error| AppError::Database(format!("Failed to write a selector: {error}")))?;
+/// Add source selectors without removing or rewriting existing native rows.
+pub(super) async fn append(
+    transaction: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    planned: &PlannedSelectorRows,
+) -> Result<Vec<Uuid>, AppError> {
+    let stored = stored_rows(transaction, owner_id, planned).await?;
+    let missing = missing_rows(&stored, planned);
+    if missing.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(())
+    ensure_capacity(stored.len(), missing.len(), planned.shape().limit())?;
+    let mut position = stored.iter().map(|row| row.position).max().unwrap_or(0);
+    let mut inserted = Vec::with_capacity(missing.len());
+    for row in missing {
+        position = position
+            .checked_add(1)
+            .ok_or_else(|| reject("selector_position"))?;
+        let owner = match planned.owner_column {
+            "dataflow_id" => Owner::Flow(owner_id),
+            "group_id" => Owner::Group(owner_id),
+            _ => return Err(reject("selector_owner")),
+        };
+        let input = row.endpoint()?;
+        inserted.push(
+            selectors::insert(&mut **transaction, owner, planned.side, position, &input).await?,
+        );
+    }
+    Ok(inserted)
 }
 
 #[cfg(test)]
@@ -376,6 +428,16 @@ mod tests {
 
     use super::*;
     use crate::contexts::sync::domain::{Absent, FieldKind, PgType};
+
+    #[test]
+    fn selector_union_capacity_requires_manual_clearance() {
+        assert!(ensure_capacity(31, 1, 32).is_ok());
+        assert!(matches!(
+            ensure_capacity(32, 1, 32),
+            Err(AppError::Conflict(message))
+                if message == "inventory_ownership:selector_capacity_clear_target_manually"
+        ));
+    }
 
     fn flow() -> FieldKind {
         FieldKind::SelectorRows {
@@ -417,6 +479,78 @@ mod tests {
     }
 
     #[test]
+    fn missing_rows_retains_unobserved_and_local_members() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        let stored = vec![
+            StoredSelectorRow {
+                object_type: "ipam.prefix".into(),
+                local_id: Some(a),
+                position: 1,
+                default_mode: true,
+            },
+            StoredSelectorRow {
+                object_type: "ipam.prefix".into(),
+                local_id: Some(b),
+                position: 3,
+                default_mode: true,
+            },
+        ];
+        let planned = PlannedSelectorRows {
+            table: "inventory_dataflow_selector",
+            owner_column: "group_id",
+            side: "member",
+            allowed: SelectorShape::of(&members()).expect("shape").allowed,
+            rows: vec![
+                PlannedSelectorRow {
+                    object_type: "ipam.prefix".into(),
+                    local_id: a,
+                },
+                PlannedSelectorRow {
+                    object_type: "ipam.prefix".into(),
+                    local_id: c,
+                },
+            ],
+        };
+        let missing = missing_rows(&stored, &planned);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].local_id, c);
+        assert_eq!(stored[1].local_id, Some(b));
+        assert_eq!(planned.rows.len(), 2);
+    }
+
+    #[test]
+    fn native_builtins_and_nondefault_rows_do_not_satisfy_source_selection() {
+        let id = Uuid::from_u128(7);
+        let stored = vec![
+            StoredSelectorRow {
+                object_type: "all".into(),
+                local_id: None,
+                position: 1,
+                default_mode: true,
+            },
+            StoredSelectorRow {
+                object_type: "ipam.prefix".into(),
+                local_id: Some(id),
+                position: 2,
+                default_mode: false,
+            },
+        ];
+        let planned = PlannedSelectorRows {
+            table: "inventory_dataflow_selector",
+            owner_column: "group_id",
+            side: "member",
+            allowed: SelectorShape::of(&members()).expect("shape").allowed,
+            rows: vec![PlannedSelectorRow {
+                object_type: "ipam.prefix".into(),
+                local_id: id,
+            }],
+        };
+        assert_eq!(missing_rows(&stored, &planned).len(), 1);
+    }
+
+    #[test]
     fn ordered_selector_entries_keep_their_provider_identities() {
         let bindings = bind(
             &members(),
@@ -449,9 +583,47 @@ mod tests {
     }
 
     #[test]
+    fn address_group_members_follow_native_bounds() {
+        assert!(
+            bind(&members(), "data-flows.objectalias", "members", &json!([]))
+                .expect("empty group")
+                .is_empty()
+        );
+        let values: Vec<Value> = (1..=MAX_ADDRESS_GROUP_MEMBERS + 1)
+            .map(|id| json!({"object_type": "ipam.prefix", "object_id": id}))
+            .collect();
+        assert!(
+            bind(
+                &members(),
+                "data-flows.objectalias",
+                "members",
+                &json!(&values[..MAX_ADDRESS_GROUP_MEMBERS])
+            )
+            .is_ok()
+        );
+        assert!(
+            bind(
+                &members(),
+                "data-flows.objectalias",
+                "members",
+                &json!(values)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn flow_side_can_be_empty() {
+        assert!(
+            bind(&flow(), "data-flows.dataflows", "sources", &json!([]))
+                .expect("empty flow side")
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn unsupported_selector_shapes_fail_closed() {
         for value in [
-            json!([]),
             json!([{"object_type": "dcim.device", "object_id": 1}]),
             json!([{"object_type": "inventory.addressgroup"}]),
             json!([{"object_type": "inventory.addressgroup", "object_id": 1, "widgets": 2}]),
@@ -514,13 +686,13 @@ mod tests {
         let rows: Vec<_> = planned
             .rows
             .iter()
-            .map(|row| (row.object_type.as_str(), row.column, row.local_id))
+            .map(|row| (row.object_type.as_str(), row.local_id))
             .collect();
         assert_eq!(
             rows,
             [
-                ("ipam.prefix", "prefix_id", Uuid::from_u128(11)),
-                ("ipam.ipaddress", "ipaddress_id", Uuid::from_u128(12)),
+                ("ipam.prefix", Uuid::from_u128(11)),
+                ("ipam.ipaddress", Uuid::from_u128(12)),
             ]
         );
         assert_eq!(

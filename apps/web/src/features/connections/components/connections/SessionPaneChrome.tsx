@@ -3,6 +3,7 @@ import { Root as Separator } from "@radix-ui/react-separator";
 import { useTranslation } from "react-i18next";
 import { Columns2, Rows2, Maximize2, Minimize2, X, MoreHorizontal } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import { cn } from "@/shared/lib/utils";
@@ -27,15 +28,16 @@ function SplitActions({ layout, paneSize, onChange, mobile, splitBlockedReason }
   splitBlockedReason?: "returnToGroup";
 }>) {
   const { t } = useTranslation();
+  const reasonId = useId();
   const full = sessionPanes(layout.root).length >= MAX_SESSION_PANES;
   const directions = mobile ? ["vertical"] as const : ["horizontal", "vertical"] as const;
   return <>{directions.map(direction => {
     const reason = splitBlockedReason ?? splitBlockReason(direction, mobile ? null : paneSize, full);
     const label = t(direction === "horizontal" ? "connections.panes.splitBeside" : "connections.panes.splitStacked");
-    return <DropdownMenuItem key={direction} disabled={reason !== null} title={reason ? t(`connections.panes.${reason}`) : label}
+    return <DropdownMenuItem key={direction} disabled={reason !== null} aria-label={label} aria-describedby={reason ? `${reasonId}-${direction}` : undefined}
       className={mobile ? "min-h-[44px]" : undefined} onSelect={() => onChange(splitSessionPane(layout, direction))}>
       {direction === "horizontal" ? <Columns2 className="size-4" aria-hidden="true" /> : <Rows2 className="size-4" aria-hidden="true" />}
-      {label}
+      <span>{label}{reason && <span id={`${reasonId}-${direction}`} className="block whitespace-normal text-xs">{t(`connections.panes.${reason}`)}</span>}</span>
     </DropdownMenuItem>;
   })}</>;
 }
@@ -125,8 +127,8 @@ export function PaneActions({ compact, ...props }: Readonly<PaneActionsProps>) {
   const hint = splitBlockedReason ? t(`connections.panes.${splitBlockedReason}`) : null;
   return <><span id={hintId} className="sr-only">{hint}</span><DropdownMenu>
     <TooltipProvider><Tooltip><TooltipTrigger asChild>
-      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" className={cn("shrink-0", mobile ? "size-11" : compact ? "size-7" : "size-9")} aria-label={t("connections.panes.actions", { number })} aria-describedby={hint ? hintId : undefined} title={t("connections.panes.actions", { number })}><MoreHorizontal className="size-4" aria-hidden="true" /></Button></DropdownMenuTrigger>
-    </TooltipTrigger>{hint && <TooltipContent>{hint}</TooltipContent>}</Tooltip></TooltipProvider>
+      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" className={cn("shrink-0", mobile ? "size-11" : compact ? "size-7" : "size-9")} aria-label={t("connections.panes.actions", { number })} aria-describedby={hint ? hintId : undefined}><MoreHorizontal className="size-4" aria-hidden="true" /></Button></DropdownMenuTrigger>
+    </TooltipTrigger><TooltipContent>{hint ?? t("connections.panes.actions", { number })}</TooltipContent></Tooltip></TooltipProvider>
     <DropdownMenuContent align="end">
       <PaneActionItems {...props} />
     </DropdownMenuContent>
@@ -147,10 +149,10 @@ function PaneHeader({ node, rect, number, layout, sessions, gridSize, onChange, 
         {node.sessionId ? <PaneSessionSelect node={node} number={number} layout={layout} sessions={sessions} onChange={onChange} onFocus={onFocus} mobile={mobile} className="flex-1" />
           : <span className="min-w-0 flex-1 truncate px-2 text-sm text-muted-foreground">{t("connections.panes.paneNumber", { number })}</span>}
         {session && renderHealth?.(session, compact)}
-        {!compact && <Button variant="ghost" size="icon-sm" className={actionSize} aria-label={t(`connections.panes.${maximizeKey}`)} title={t(`connections.panes.${maximizeKey}`)}
+        {!compact && <Hint content={t(`connections.panes.${maximizeKey}`)}><Button variant="ghost" size="icon-sm" className={actionSize} aria-label={t(`connections.panes.${maximizeKey}`)}
           onClick={() => onChange({ ...layout, focusedPaneId: node.id, maximizedPaneId: layout.maximizedPaneId ? null : node.id })}>
           {layout.maximizedPaneId ? <Minimize2 className="size-4" aria-hidden="true" /> : <Maximize2 className="size-4" aria-hidden="true" />}
-        </Button>}
+        </Button></Hint>}
         <PaneActions node={node} number={number} layout={layout} paneSize={paneSize} onChange={onChange} mobile={mobile} compact={compact} showMaximize={compact} />
       </div>
       {!node.sessionId && <div className="pointer-events-auto flex h-[calc(100%-var(--session-pane-header-height,2.25rem))] flex-col items-center justify-center gap-3 p-5 text-center text-sm text-muted-foreground">

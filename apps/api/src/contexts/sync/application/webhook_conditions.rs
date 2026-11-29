@@ -19,7 +19,7 @@
 use regex::Regex;
 use serde_json::Value;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 const MAX_DEPTH: usize = 16;
 

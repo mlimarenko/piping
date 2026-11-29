@@ -1,9 +1,10 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Server, Globe, Users } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import EmptyState from "@/shared/ui-shared/EmptyState";
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useDataflowEndpointResolution } from "./useDataflowEndpointResolution";
 import type { DataflowEndpoint, DataflowEndpointResolution } from "./dataflows-api";
 
@@ -81,7 +82,7 @@ export function DataflowMemberList({ data, label }: Readonly<{ data: DataflowEnd
     <output className="text-xs text-muted-foreground">{t("dataflows.membersShown", { shown: members.length, total: data.members.length })}</output></>}
     <ul id={listId} aria-label={t("dataflows.membersLabel", { label })} tabIndex={0} className="flex max-h-72 flex-col gap-2 overflow-y-auto rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
       {members.map(member => <li key={`${member.host.object_type}:${member.host.object_id}`} className="flex min-w-0 flex-col gap-1 rounded-md bg-muted/40 p-2">
-        <span className="flex items-start gap-2 text-sm font-medium"><Server aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" /><span title={member.host.object_id} className="break-words">{member.host.label ?? t("dataflows.unresolved")}</span></span>
+        <span className="flex items-start gap-2 text-sm font-medium"><Server aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" /><Hint passive content={member.host.object_id}><span tabIndex={0} className="break-words">{member.host.label ?? t("dataflows.unresolved")}</span></Hint></span>
         {member.addresses.length ? member.addresses.map(address => <span key={addressKey(address)} className="break-all font-mono text-xs">{address.cidr} · {address.vrf_id ?? t("dataflows.defaultVrf")}</span>) : <span className="text-xs text-muted-foreground">{t("dataflows.noMemberAddresses")}</span>}
         {uniqueDataflowDiagnostics(member.diagnostics).map(item => <span key={dataflowDiagnosticKey(item)} className="text-xs text-muted-foreground">{diagnostic(item.code)}</span>)}
       </li>)}
@@ -104,15 +105,26 @@ export function DataflowMemberList({ data, label }: Readonly<{ data: DataflowEnd
   </div>;
 }
 
-export default function DataflowEndpointMembers({ value, label }: Readonly<{ value: DataflowEndpoint; label: string }>) {
+export default function DataflowEndpointMembers({ value, label, details, fresh = false, showLabel = true }: Readonly<{
+  value: DataflowEndpoint;
+  label: string;
+  /** Optional read-only context rendered above the canonical member list once the resolver answered. */
+  details?: (data: DataflowEndpointResolution) => ReactNode;
+  /** Explicit operator preview: force a current check and mask cached rows until it answers. */
+  fresh?: boolean;
+  showLabel?: boolean;
+}>) {
   const { t } = useTranslation();
-  const resolution = useDataflowEndpointResolution(value);
+  const resolution = useDataflowEndpointResolution(value, true, fresh);
   let content;
-  if (resolution.isPending) content = <output className="text-sm text-muted-foreground">{t("dataflows.membersLoading")}</output>;
-  else if (resolution.isError) content = <div className="flex flex-col gap-2"><p role="alert" className="text-sm text-destructive">{t("dataflows.resolutionFailed")}</p><Button size="sm" variant="outline" onClick={() => void resolution.refetch()}>{t("retry")}</Button></div>;
-  else content = <DataflowMemberList data={resolution.data} label={label} />;
+  if (!resolution.readable) content = <p role="status" className="text-sm text-muted-foreground">{t("dataflows.resolutionUnavailable")}</p>;
+  else if (resolution.isError) content = <div className="flex flex-col gap-2"><p role="alert" className="text-sm text-destructive">{t("dataflows.resolutionFailed")}</p><Button size="sm" variant="outline" onClick={resolution.retry}>{t("retry")}</Button></div>;
+  else if (resolution.isPending) content = <output className="text-sm text-muted-foreground">{t("dataflows.membersLoading")}</output>;
+  else if (resolution.data) content = <DataflowMemberList data={resolution.data} label={label} />;
+  else content = <p role="status" className="text-sm text-muted-foreground">{t("dataflows.unresolved")}</p>;
   return <section aria-label={t("dataflows.membersLabel", { label })} className="flex min-w-0 flex-col gap-2 text-foreground">
-    <h3 className="text-sm font-semibold">{label}</h3>
+    {resolution.data && details?.(resolution.data)}
+    {showLabel && <h3 className="text-sm font-semibold">{label}</h3>}
     {content}
   </section>;
 }

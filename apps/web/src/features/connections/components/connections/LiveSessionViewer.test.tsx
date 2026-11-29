@@ -37,7 +37,7 @@ vi.mock("@/features/connections/components/connections/LiveRDP", () => ({
 describe("shared desktop renderer", () => {
   it("routes operator VNC to Guacamole and reports display and disconnect events without requesting credentials", async () => {
     const onOpen = vi.fn(); const onClose = vi.fn();
-    render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl="/api/v1/ws/vnc/session-1" token="operator" isActive onOpen={onOpen} onClose={onClose} />);
+    render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl="/api/v1/ws/vnc/session-1" isActive onOpen={onOpen} onClose={onClose} />);
     const display = await screen.findByTestId("guacamole-display");
     expect(display).toHaveAttribute("data-url", "/api/v1/ws/vnc/session-1");
     expect(display).toHaveAttribute("data-readonly", "false");
@@ -50,7 +50,7 @@ describe("shared desktop renderer", () => {
   });
 
   it("routes VNC observation to the same display in read-only mode without terminating its owner", async () => {
-    const { unmount } = render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl="/api/v1/ws/observe/session-1" token="" isActive readOnly />);
+    const { unmount } = render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl="/api/v1/ws/observe/session-1" isActive readOnly />);
     const display = await screen.findByTestId("guacamole-display");
     expect(display).toHaveAttribute("data-url", "/api/v1/ws/observe/session-1");
     expect(display).toHaveAttribute("data-readonly", "true");
@@ -77,7 +77,7 @@ describe("observation lease renewal", () => {
   it("re-handshakes the same observe route when the SSH lease expires", async () => {
     const onOpen = vi.fn();
     const onClose = vi.fn();
-    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} token="" isActive readOnly onOpen={onOpen} onClose={onClose} />);
+    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} isActive readOnly onOpen={onOpen} onClose={onClose} />);
     const first = await screen.findByTestId("ssh-terminal");
     expect(first).toHaveAttribute("data-url", observeUrl);
     fireEvent.click(within(first).getByRole("button", { name: "Attach" }));
@@ -102,7 +102,7 @@ describe("observation lease renewal", () => {
   });
 
   it("re-handshakes a Guacamole observation that only carries the lease reason", async () => {
-    render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl={observeUrl} token="" isActive readOnly />);
+    render(<LiveSessionViewer sessionId="session-1" protocol="vnc" websocketUrl={observeUrl} isActive readOnly />);
     const first = await screen.findByTestId("guacamole-display");
     fireEvent.click(within(first).getByRole("button", { name: "Paint" }));
     vi.useFakeTimers();
@@ -130,7 +130,7 @@ describe("observation lease renewal", () => {
     ["a Guacamole clean close with another reason", "guacamole-display", "Close with other reason"],
     ["a Guacamole close whose code the transport lost", "guacamole-display", "Expire with unknown code"],
   ])("keeps %s terminal", async (_label, testId, action) => {
-    render(<LiveSessionViewer sessionId="session-1" protocol={testId === "ssh-terminal" ? "ssh" : "rdp"} websocketUrl={observeUrl} token="" isActive readOnly />);
+    render(<LiveSessionViewer sessionId="session-1" protocol={testId === "ssh-terminal" ? "ssh" : "rdp"} websocketUrl={observeUrl} isActive readOnly />);
     const first = await screen.findByTestId(testId);
     fireEvent.click(within(first).getByRole("button", { name: testId === "ssh-terminal" ? "Attach" : "Paint" }));
     vi.useFakeTimers();
@@ -145,7 +145,7 @@ describe("observation lease renewal", () => {
   });
 
   it("does not renew a fresh handshake that expires before it serves the viewer", async () => {
-    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} token="" isActive readOnly />);
+    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} isActive readOnly />);
     const first = await screen.findByTestId("ssh-terminal");
     fireEvent.click(within(first).getByRole("button", { name: "Attach" }));
     vi.useFakeTimers();
@@ -167,7 +167,7 @@ describe("observation lease renewal", () => {
 
   it("cancels a pending renewal when the observation closes", async () => {
     const clearTimeout = vi.spyOn(window, "clearTimeout");
-    const view = render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} token="" isActive readOnly />);
+    const view = render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl={observeUrl} isActive readOnly />);
     const first = await screen.findByTestId("ssh-terminal");
     fireEvent.click(within(first).getByRole("button", { name: "Attach" }));
     fireEvent.click(within(first).getByRole("button", { name: "Expire lease" }));
@@ -179,7 +179,7 @@ describe("observation lease renewal", () => {
 
   it("keeps an operator viewer's close terminal", async () => {
     const onClose = vi.fn();
-    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl="/api/v1/ws/ssh/session-1" token="tok" isActive onClose={onClose} />);
+    render(<LiveSessionViewer sessionId="session-1" protocol="ssh" websocketUrl="/api/v1/ws/ssh/session-1" isActive onClose={onClose} />);
     const first = await screen.findByTestId("ssh-terminal");
     fireEvent.click(within(first).getByRole("button", { name: "Attach" }));
     vi.useFakeTimers();

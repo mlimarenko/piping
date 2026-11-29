@@ -3,10 +3,8 @@ use std::env;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openssl::rand::rand_bytes;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
-pub const PROXY_NODE_ID_ENV_KEY: &str = "PIPING_PROXY__NODE_ID";
-pub const PROXY_NODE_SECRET_ENV_KEY: &str = "PIPING_PROXY__NODE_SECRET";
 const EMBEDDED_PROXY_NODE_ID: &str = "embedded";
 
 #[derive(Debug, Clone, Eq, PartialEq)]

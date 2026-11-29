@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::contexts::sync::application::{
     EntityMappingDraft, FieldMappingDraft, MappingConfigurationDraft,
 };
+use crate::contexts::sync::domain::inventory_selection::PullSelection;
 use crate::contexts::sync::domain::{AbsencePolicy, FieldMapping, MappingRef, MappingTarget};
 use crate::contexts::sync::infrastructure::persistence::MappingConfigDocument;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 // Shared with the rest of the `mapping_specs` subtree via `super::transform`.
 pub(super) use crate::api::rest::routes::validation::parse_uuid;
@@ -81,16 +83,19 @@ pub(super) fn transform_operator_name(expression: &Value) -> Option<&str> {
     })
 }
 
-fn normalize_sync_transform_to_domain(expression: Value) -> Value {
+fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppError> {
     let Some(map) = expression.as_object() else {
-        return expression;
+        return Ok(expression);
     };
+    if map.contains_key("canonical_json") {
+        return decode_opaque_concat(map);
+    }
     if map.contains_key("op") {
-        return expression;
+        return Ok(expression);
     }
 
     let Some(op) = map.get("operator").and_then(Value::as_str) else {
-        return expression;
+        return Ok(expression);
     };
     let args = map
         .get("args")
@@ -103,6 +108,7 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Value {
             vec![field_arg(args.get("field"))]
         }
         "literal" => vec![args.get("value").cloned().unwrap_or(Value::Null)],
+        "concat" => concat_domain_args(&args)?,
         "coerce" => vec![
             field_arg(args.get("field")),
             Value::String(
@@ -177,12 +183,99 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Value {
             .unwrap_or_default(),
     };
 
-    json!({ "op": op, "args": domain_args })
+    Ok(json!({ "op": op, "args": domain_args }))
 }
 
-fn normalize_entity_mappings_transforms(mut value: Value) -> Value {
+#[derive(Deserialize)]
+struct CanonicalConcat {
+    op: String,
+    args: Vec<Value>,
+    #[serde(flatten)]
+    metadata: Map<String, Value>,
+}
+
+fn decode_opaque_concat(map: &Map<String, Value>) -> Result<Value, AppError> {
+    let invalid = || AppError::Validation("invalid opaque concat expression".to_string());
+    if map.len() != 2 || map.get("operator").and_then(Value::as_str) != Some("concat") {
+        return Err(invalid());
+    }
+    let text = map
+        .get("canonical_json")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    let canonical: CanonicalConcat = serde_json::from_str(text).map_err(|_| invalid())?;
+    if canonical.op != "concat"
+        || (canonical.metadata.is_empty() && concat_editor_args(&canonical.args).is_some())
+    {
+        return Err(invalid());
+    }
+    let mut domain = canonical.metadata;
+    domain.insert("op".to_string(), Value::String(canonical.op));
+    domain.insert("args".to_string(), Value::Array(canonical.args));
+    Ok(Value::Object(domain))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcatOperand {
+    kind: ConcatOperandKind,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ConcatOperandKind {
+    Field,
+    Literal,
+}
+
+/// `resolve_field_path` skips empty segments, so a path like `"."` selects the
+/// whole record instead of a field.
+fn has_field_segment(path: &str) -> bool {
+    path.split('.').any(|segment| !segment.trim().is_empty())
+}
+
+fn concat_domain_args(args: &Map<String, Value>) -> Result<Vec<Value>, AppError> {
+    if args
+        .keys()
+        .any(|key| !matches!(key.as_str(), "operands" | "sep"))
+    {
+        return Err(AppError::Validation("concat: unknown argument".into()));
+    }
+    let operands = args
+        .get("operands")
+        .ok_or_else(|| AppError::Validation("concat: missing operands".into()))?;
+    let operands = Vec::<ConcatOperand>::deserialize(operands)
+        .map_err(|error| AppError::Validation(format!("concat: {error}")))?;
+    if operands.len() < 2 {
+        return Err(AppError::Validation(
+            "concat: expected at least 2 operands".into(),
+        ));
+    }
+    let mut domain_args = Vec::with_capacity(operands.len() + 1);
+    for operand in operands {
+        domain_args.push(match operand.kind {
+            ConcatOperandKind::Field if has_field_segment(&operand.value) => {
+                json!({ "field": operand.value })
+            }
+            ConcatOperandKind::Field => {
+                return Err(AppError::Validation("concat: empty field path".into()));
+            }
+            ConcatOperandKind::Literal => json!({ "literal": operand.value }),
+        });
+    }
+    if let Some(separator) = args.get("sep") {
+        let text = separator
+            .as_str()
+            .ok_or_else(|| AppError::Validation("concat: separator must be a string".into()))?;
+        domain_args.push(json!({ "sep": text }));
+    }
+    Ok(domain_args)
+}
+
+fn normalize_entity_mappings_transforms(mut value: Value) -> Result<Value, AppError> {
     let Value::Array(entities) = &mut value else {
-        return value;
+        return Ok(value);
     };
 
     for entity in entities {
@@ -202,26 +295,45 @@ fn normalize_entity_mappings_transforms(mut value: Value) -> Value {
             if let Some(forward) = field_map.remove("forward_transform") {
                 field_map.insert(
                     "forward_transform".to_string(),
-                    normalize_sync_transform_to_domain(forward),
+                    normalize_sync_transform_to_domain(forward)?,
                 );
             }
             if let Some(reverse) = field_map.remove("reverse_transform") {
                 let reverse = if reverse.is_null() {
                     reverse
                 } else {
-                    normalize_sync_transform_to_domain(reverse)
+                    normalize_sync_transform_to_domain(reverse)?
                 };
                 field_map.insert("reverse_transform".to_string(), reverse);
             }
         }
     }
 
-    value
+    Ok(value)
 }
 
 pub(super) fn entity_drafts_from_value(value: Value) -> Result<Vec<EntityMappingDraft>, AppError> {
-    serde_json::from_value(normalize_entity_mappings_transforms(value))
+    serde_json::from_value(normalize_entity_mappings_transforms(value)?)
         .map_err(|error| AppError::Validation(format!("invalid entity_mappings: {error}")))
+}
+
+/// Preview and persistence evaluate the same normalized editor expressions.
+pub(super) fn draft_from_mapping_config_value(
+    value: Value,
+) -> Result<MappingConfigurationDraft, AppError> {
+    let Value::Object(mut map) = value else {
+        return Err(AppError::Validation(
+            "mapping_config must be a JSON object".to_string(),
+        ));
+    };
+    if let Some(entity_mappings) = map.remove("entity_mappings") {
+        map.insert(
+            "entity_mappings".to_string(),
+            normalize_entity_mappings_transforms(entity_mappings)?,
+        );
+    }
+    serde_json::from_value(Value::Object(map))
+        .map_err(|error| AppError::Validation(format!("invalid mapping_config: {error}")))
 }
 
 pub(super) fn create_draft_from_sync_payload(
@@ -254,9 +366,27 @@ pub(super) fn create_draft_from_sync_payload(
             direction: string_field(&map, "direction")?,
             conflict_mode: string_field(&map, "conflict_mode")?,
             absence_policy: absence_policy_from_payload(&map)?.unwrap_or_default(),
+            selection: selection_from_payload(&map, None)?,
             entity_mappings,
         },
     ))
+}
+
+/// Resolve the wire `selection` against the current value.
+///
+/// A missing key keeps `current`, so a patch that edits unrelated fields never
+/// changes the stored selection; an explicit `null` means the full rule.
+fn selection_from_payload(
+    map: &Map<String, Value>,
+    current: Option<PullSelection>,
+) -> Result<Option<PullSelection>, AppError> {
+    match map.get("selection") {
+        None => Ok(current),
+        Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|error| AppError::Validation(format!("invalid selection: {error}"))),
+    }
 }
 
 fn absence_policy_from_payload(
@@ -319,6 +449,7 @@ fn document_to_draft(document: &MappingConfigDocument) -> MappingConfigurationDr
         direction: document.direction.as_str().to_string(),
         conflict_mode: document.conflict_mode.as_str().to_string(),
         absence_policy: document.absence_policy,
+        selection: document.selection.clone(),
         entity_mappings,
     }
 }
@@ -351,6 +482,7 @@ pub(super) fn patch_draft_from_sync_payload(
             .map(str::to_owned)
             .unwrap_or(current.conflict_mode),
         absence_policy: absence_policy_from_payload(&map)?.unwrap_or(current.absence_policy),
+        selection: selection_from_payload(&map, current.selection)?,
         entity_mappings,
     })
 }
@@ -367,7 +499,7 @@ fn sync_transform_from_domain(expression: &Value) -> Value {
     let Some(map) = expression.as_object() else {
         return expression.clone();
     };
-    if map.contains_key("operator") {
+    if map.contains_key("operator") && !map.contains_key("op") {
         return expression.clone();
     }
 
@@ -388,6 +520,17 @@ fn sync_transform_from_domain(expression: &Value) -> Value {
             "value": args.first().cloned().unwrap_or(Value::Null),
             "value_type": "string",
         }),
+        // Only the editor's `operands` (and its optional `sep`) can be shown in
+        // the args form; otherwise preserve numbers and types in server JSON.
+        "concat" if map.len() != 2 || !map.contains_key("args") => {
+            return json!({ "operator": "concat", "canonical_json": expression.to_string() });
+        }
+        "concat" => match concat_editor_args(&args) {
+            Some(args_value) => args_value,
+            None => {
+                return json!({ "operator": "concat", "canonical_json": expression.to_string() });
+            }
+        },
         "coerce" => json!({
             "field": field_path_from_arg(args.first()),
             "to": args.get(1).and_then(Value::as_str).unwrap_or("string"),
@@ -448,6 +591,35 @@ fn sync_transform_from_domain(expression: &Value) -> Value {
     json!({ "operator": op, "args": args_value })
 }
 
+/// A saved part without an exact editor representation remains in domain form.
+fn concat_editor_args(args: &[Value]) -> Option<Value> {
+    let mut operands = Vec::with_capacity(args.len());
+    let mut result = Map::new();
+    for (index, part) in args.iter().enumerate() {
+        let node = part.as_object()?;
+        if node.len() != 1 {
+            return None;
+        }
+        let (key, value) = node.iter().next()?;
+        let text = value.as_str()?;
+        match key.as_str() {
+            "sep" if index + 1 == args.len() => {
+                result.insert(key.clone(), value.clone());
+            }
+            "literal" => operands.push(json!({ "kind": "literal", "value": text })),
+            "field" if has_field_segment(text) => {
+                operands.push(json!({ "kind": "field", "value": text }))
+            }
+            _ => return None,
+        }
+    }
+    if operands.len() < 2 {
+        return None;
+    }
+    result.insert("operands".into(), Value::Array(operands));
+    Some(Value::Object(result))
+}
+
 pub(super) fn sync_entity_mappings(document: &MappingConfigDocument) -> Vec<Value> {
     let mut fields_by_entity: HashMap<Uuid, Vec<&FieldMapping>> = HashMap::new();
     for field in &document.field_mappings {
@@ -506,6 +678,7 @@ pub(super) fn sync_mapping_configuration_response(
         direction: document.direction.as_str().to_string(),
         conflict_mode: document.conflict_mode.as_str().to_string(),
         absence_policy: document.absence_policy,
+        selection: document.selection.clone(),
         entity_mappings: sync_entity_mappings(document),
         created_at: document.created_at.to_rfc3339(),
         created_by: document.created_by.map(|id| id.to_string()),
@@ -515,33 +688,41 @@ pub(super) fn sync_mapping_configuration_response(
 }
 
 #[cfg(test)]
-mod absence_policy_tests {
+mod mapping_payload_tests {
     use super::*;
+    use crate::contexts::sync::application::validate_mapping_configuration;
     use crate::contexts::sync::domain::{
-        ConflictMode, MappingConfigurationStatus, MappingDirection,
+        ConflictMode, MappingConfigurationStatus, MappingDirection, TransformDirection,
+        evaluate_expression,
     };
 
-    #[test]
-    fn policy_defaults_rejects_unknown_and_survives_patch_and_digest() {
+    fn mapping_document() -> MappingConfigDocument {
         let provider = Uuid::now_v7();
-        let document = MappingConfigDocument {
+        MappingConfigDocument {
             reference: MappingRef::new(Uuid::now_v7(), 1),
             name: "test".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: provider,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             absence_policy: AbsencePolicy::RetainAndReport,
+            selection: None,
             created_by: None,
             created_at: chrono::Utc::now(),
             retired_at: None,
             entity_mappings: vec![],
             field_mappings: vec![],
-        };
-        let payload = json!({"provider_id": provider, "name":"test", "target": document.target,
-            "direction":"pull", "conflict_mode":"netbox_wins"});
+        }
+    }
+
+    #[test]
+    fn policy_defaults_rejects_unknown_and_survives_patch_and_digest() {
+        let document = mapping_document();
+        let payload = json!({"provider_id": document.source_provider_id, "name":"test", "target": document.target,
+            "direction":"pull", "conflict_mode":"source_wins"});
         let (_, draft) = create_draft_from_sync_payload(payload.clone()).unwrap();
         assert_eq!(draft.absence_policy, AbsencePolicy::RetainAndReport);
         let mut invalid = payload;
@@ -564,5 +745,368 @@ mod absence_policy_tests {
         let decoded: MappingConfigDocument =
             serde_json::from_value(serde_json::to_value(&destructive).unwrap()).unwrap();
         assert_eq!(decoded.absence_policy, AbsencePolicy::DeleteSourceOwned);
+    }
+
+    #[test]
+    fn patch_keeps_saved_selection_unless_wire_null_is_explicit() {
+        let mut document = mapping_document();
+        document.selection = Some(
+            serde_json::from_value(json!({
+                "filters": { "virtualization.virtual-machines": { "include_ids": ["vm-1"] } }
+            }))
+            .unwrap(),
+        );
+        let renamed = patch_draft_from_sync_payload(json!({"name": "renamed"}), &document).unwrap();
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(renamed.selection, document.selection);
+        let cleared = patch_draft_from_sync_payload(json!({"selection": null}), &document).unwrap();
+        assert!(cleared.selection.is_none());
+    }
+
+    #[test]
+    fn preview_decodes_editor_transforms_into_domain_expressions() {
+        let provider = Uuid::now_v7();
+        let mapping_config = json!({
+            "name": "Device name mapping",
+            "source_provider_id": provider,
+            "target": { "kind": "local_inventory" },
+            "direction": "pull",
+            "conflict_mode": "source_wins",
+            "entity_mappings": [{
+                "source_entity": "dcim.device",
+                "target_entity": "device",
+                "field_mappings": [
+                    {
+                        "source_field": "name",
+                        "target_field": "name",
+                        "forward_transform": { "operator": "trim", "args": { "field": "name" } },
+                        "reverse_transform": null
+                    },
+                    {
+                        "source_field": "serial",
+                        "target_field": "serial",
+                        "forward_transform": { "operator": "upper", "args": { "field": "serial" } },
+                        "reverse_transform": null
+                    }
+                ]
+            }]
+        });
+
+        let draft = draft_from_mapping_config_value(mapping_config).unwrap();
+        let fields = &draft.entity_mappings[0].field_mappings;
+        assert_eq!(
+            fields[0].forward_transform,
+            json!({ "op": "trim", "args": [{ "field": "name" }] })
+        );
+        assert_eq!(
+            fields[1].forward_transform,
+            json!({ "op": "upper", "args": [{ "field": "serial" }] })
+        );
+        assert!(fields[0].reverse_transform.is_none());
+        assert!(fields[1].reverse_transform.is_none());
+        assert!(
+            validate_mapping_configuration(&draft)
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+        );
+
+        let sample = json!({ "name": "  core-sw-01  ", "serial": "ab12cd" });
+        assert_eq!(
+            evaluate_expression(
+                &fields[0].forward_transform,
+                &sample,
+                TransformDirection::Forward,
+            )
+            .unwrap(),
+            json!("core-sw-01")
+        );
+        assert_eq!(
+            evaluate_expression(
+                &fields[1].forward_transform,
+                &sample,
+                TransformDirection::Forward,
+            )
+            .unwrap(),
+            json!("AB12CD")
+        );
+    }
+
+    /// Preview request body in the shape the editor sends (mapping-config body
+    /// also carries `provider_id` so the persistence entry accepts it).
+    fn concat_mapping_config(forward_transform: Value) -> Value {
+        let provider = Uuid::now_v7();
+        json!({
+            "provider_id": provider,
+            "source_provider_id": provider,
+            "name": "Device name mapping",
+            "target": { "kind": "local_inventory" },
+            "direction": "pull",
+            "conflict_mode": "source_wins",
+            "entity_mappings": [{
+                "source_entity": "dcim.device",
+                "target_entity": "device",
+                "field_mappings": [{
+                    "source_field": "name",
+                    "target_field": "name",
+                    "forward_transform": forward_transform,
+                    "reverse_transform": null
+                }]
+            }]
+        })
+    }
+
+    fn concat_forward(draft: &MappingConfigurationDraft) -> Value {
+        draft.entity_mappings[0].field_mappings[0]
+            .forward_transform
+            .clone()
+    }
+
+    #[test]
+    fn concat_editor_operands_preview_and_persist_in_canonical_form() {
+        let mapping_config = concat_mapping_config(json!({
+            "operator": "concat",
+            "args": {
+                "operands": [
+                    { "kind": "field", "value": "site.slug" },
+                    { "kind": "literal", "value": "-" },
+                    { "kind": "field", "value": "name" }
+                ]
+            }
+        }));
+        let canonical = json!({
+            "op": "concat",
+            "args": [
+                { "field": "site.slug" },
+                { "literal": "-" },
+                { "field": "name" }
+            ]
+        });
+
+        // Preview entry point.
+        let draft = draft_from_mapping_config_value(mapping_config.clone()).unwrap();
+        assert_eq!(concat_forward(&draft), canonical);
+        assert!(
+            validate_mapping_configuration(&draft)
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+        );
+        let sample = json!({ "site": { "slug": "dc1" }, "name": "core-sw-01" });
+        assert_eq!(
+            evaluate_expression(
+                &concat_forward(&draft),
+                &sample,
+                TransformDirection::Forward,
+            )
+            .unwrap(),
+            json!("dc1-core-sw-01")
+        );
+
+        // Persistence entry point stores the same canonical expression.
+        let (_, created) = create_draft_from_sync_payload(mapping_config).unwrap();
+        assert_eq!(concat_forward(&created), canonical);
+        assert_eq!(
+            evaluate_expression(
+                &concat_forward(&created),
+                &sample,
+                TransformDirection::Forward,
+            )
+            .unwrap(),
+            json!("dc1-core-sw-01")
+        );
+    }
+
+    #[test]
+    fn concat_saved_expression_reads_back_as_editor_operands() {
+        let saved = json!({
+            "op": "concat",
+            "args": [
+                { "field": "site.slug" },
+                { "literal": "-" },
+                { "field": "name" },
+                { "sep": "/" }
+            ]
+        });
+        let editor = sync_transform_from_domain(&saved);
+        assert_eq!(
+            editor,
+            json!({
+                "operator": "concat",
+                "args": {
+                    "operands": [
+                        { "kind": "field", "value": "site.slug" },
+                        { "kind": "literal", "value": "-" },
+                        { "kind": "field", "value": "name" }
+                    ],
+                    "sep": "/"
+                }
+            })
+        );
+
+        // Editing and saving the read-back form keeps the saved expression,
+        // including the separator the args form does not render.
+        let resaved = draft_from_mapping_config_value(concat_mapping_config(editor)).unwrap();
+        assert_eq!(concat_forward(&resaved), saved);
+        let sample = json!({ "site": { "slug": "dc1" }, "name": "core-sw-01" });
+        assert_eq!(
+            evaluate_expression(
+                &concat_forward(&resaved),
+                &sample,
+                TransformDirection::Forward
+            )
+            .unwrap(),
+            json!("dc1/-/core-sw-01")
+        );
+
+        // Every other saved shape stays lossless: a part mixing keys, a nested
+        // operator (which the evaluator resolves before `literal`), and plain
+        // scalars keep their own type instead of being retyped as text.
+        for opaque in [
+            json!(null),
+            json!(7),
+            json!("plain"),
+            json!(["a"]),
+            json!({ "literal": null }),
+            json!({ "operator": "concat", "canonical_json": "data" }),
+            json!({ "literal": { "operator": "concat", "canonical_json": "data" } }),
+            json!({ "op": "literal", "args": [{ "operator": "concat", "canonical_json": "data" }] }),
+            json!({ "op": "lookup", "args": [{ "operator": "concat", "canonical_json": "data", "core-sw-01": "found" }, { "field": "name" }] }),
+            json!({ "field": "name", "literal": "-" }),
+            json!({ "op": "upper", "args": [{ "field": "name" }], "literal": "-" }),
+            json!({ "op": "upper", "args": [{ "field": "name" }] }),
+            json!({ "field": "name", "extra": true }),
+        ] {
+            let saved = json!({
+                "op": "concat",
+                "args": [{ "field": "site.slug" }, opaque, { "field": "name" }]
+            });
+            let editor = sync_transform_from_domain(&saved);
+            assert_eq!(editor["operator"], "concat");
+            let wire = serde_json::to_string(&editor).unwrap();
+            let received: Value = serde_json::from_str(&wire).unwrap();
+            let payload = concat_mapping_config(received);
+            let preview = draft_from_mapping_config_value(payload.clone()).unwrap();
+            let created = create_draft_from_sync_payload(payload).unwrap().1;
+            for draft in [preview, created] {
+                let restored = concat_forward(&draft);
+                assert_eq!(restored, saved);
+                assert!(
+                    validate_mapping_configuration(&draft)
+                        .iter()
+                        .all(|diagnostic| !diagnostic.is_error())
+                );
+                assert_eq!(
+                    evaluate_expression(&restored, &sample, TransformDirection::Forward).unwrap(),
+                    evaluate_expression(&saved, &sample, TransformDirection::Forward).unwrap()
+                );
+            }
+        }
+
+        let saved = json!({
+            "op": "concat",
+            "args": [{ "field": "name" }, { "literal": "!" }],
+            "operator": "metadata",
+            "canonical_json": { "nested": 9007199254740993_u64 },
+            "extra": true
+        });
+        let editor = sync_transform_from_domain(&saved);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        let wire = serde_json::to_string(&editor).unwrap();
+        let received: Value = serde_json::from_str(&wire).unwrap();
+        let payload = concat_mapping_config(received);
+        let preview = draft_from_mapping_config_value(payload.clone()).unwrap();
+        let created = create_draft_from_sync_payload(payload).unwrap().1;
+        for draft in [preview, created] {
+            assert_eq!(concat_forward(&draft), saved);
+            assert_eq!(
+                evaluate_expression(
+                    &concat_forward(&draft),
+                    &sample,
+                    TransformDirection::Forward
+                )
+                .unwrap(),
+                json!("core-sw-01!")
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_concat_roundtrips_uint_through_wire_and_evaluator() {
+        let saved = json!({
+            "op": "concat",
+            "args": [{ "literal": 9007199254740993_u64 }, { "literal": "-" }, { "field": "name" }]
+        });
+        let editor = sync_transform_from_domain(&saved);
+        let wire = serde_json::to_string(&editor).unwrap();
+        let received: Value = serde_json::from_str(&wire).unwrap();
+        let payload = concat_mapping_config(received);
+        let preview = draft_from_mapping_config_value(payload.clone()).unwrap();
+        let (_, created) = create_draft_from_sync_payload(payload).unwrap();
+        for draft in [preview, created] {
+            assert_eq!(concat_forward(&draft), saved);
+            assert!(
+                validate_mapping_configuration(&draft)
+                    .iter()
+                    .all(|diagnostic| !diagnostic.is_error())
+            );
+            assert_eq!(
+                evaluate_expression(
+                    &concat_forward(&draft),
+                    &json!({ "name": "router" }),
+                    TransformDirection::Forward
+                )
+                .unwrap(),
+                json!("9007199254740993-router")
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_concat_rejects_ambiguous_or_invalid_wrappers() {
+        for wrapper in [
+            json!({ "operator": "trim", "canonical_json": "{\"op\":\"concat\",\"args\":[1,2]}" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"trim\",\"args\":[1,2]}" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"args\":{}}" }),
+            json!({ "operator": "concat", "canonical_json": "{" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"op\":\"concat\",\"args\":[1,2]}" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"args\":[1,2]}", "args": {} }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"args\":[1,2]}", "op": "concat" }),
+            json!({ "operator": "concat", "canonical_json": "{\"operator\":\"concat\",\"canonical_json\":\"{}\"}" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"args\":[1],\"args\":[2]}" }),
+            json!({ "operator": "concat", "canonical_json": "{\"op\":\"concat\",\"args\":[{\"field\":\"name\"},{\"literal\":\"x\"}]}" }),
+        ] {
+            assert!(matches!(
+                draft_from_mapping_config_value(concat_mapping_config(wrapper)),
+                Err(AppError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn concat_invalid_operands_are_rejected_not_dropped() {
+        let field = json!({ "kind": "field", "value": "name" });
+        let valid = json!([field, {"kind":"literal", "value":"!"}]);
+        let mut invalid = vec![
+            json!({}),
+            json!({"operands":[field]}),
+            json!({"operands":[field,{"kind":"expression","value":"name"}]}),
+            json!({"operands":[field,{"kind":"literal","value":"x","extra":true}]}),
+            json!({"operands":valid,"sep":null}),
+            json!({"operands":valid,"sep":1}),
+        ];
+        for path in ["", ".", "..", " . "] {
+            invalid.push(json!({"operands":[field, {"kind":"field","value":path}]}));
+        }
+        for args in invalid {
+            let draft = concat_mapping_config(json!({"operator":"concat", "args":args}));
+            assert!(matches!(
+                draft_from_mapping_config_value(draft),
+                Err(AppError::Validation(_))
+            ));
+        }
     }
 }

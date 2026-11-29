@@ -2,14 +2,33 @@
 //! graph ownership, including omitted-side movers and attachment phantoms.
 
 use super::*;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::interface_repository::{
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::interface_repository::{
     InterfaceRepository, SqlxInterfaceRepository, UpdateInterface,
 };
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+/// Test-only authorization for these lock-order regressions: they prove the
+/// graph serialization, not policy. Policy proof is the router-level suite.
+struct PermitAuthorizer;
+
+impl InventoryMutationAuthorizer for PermitAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: Action,
+        _id: Uuid,
+        _attributes: serde_json::Value,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 async fn pools() -> Result<(PgPool, PgPool), sqlx::Error> {
     let url = std::env::var("PIPING_DATABASE__URL")
@@ -45,7 +64,7 @@ async fn seed(pool: &PgPool, attached: bool) -> Result<(Uuid, Uuid), AppError> {
 fn empty_selected_side(cable: Uuid) -> (LocalInventoryBatch, HashMap<(String, String), Uuid>) {
     let provider = Uuid::now_v7();
     let identity = SourceIdentity {
-        source_provider_id: provider,
+        source_domain_id: provider,
         entity: SourceEntity::new(InventoryEntity::Cable.source_key())
             .expect("canonical Cable source entity"),
         external_id: "selected-cable".into(),
@@ -56,7 +75,7 @@ fn empty_selected_side(cable: Uuid) -> (LocalInventoryBatch, HashMap<(String, St
     )]);
     (
         LocalInventoryBatch {
-            source_provider_id: provider,
+            source_domain_id: provider,
             cable_sides: vec![SideAssertion {
                 cable: identity,
                 end: InterfaceCableEnd::A,
@@ -170,9 +189,10 @@ async fn source_preflight_serializes_native_interface_omitted_b_to_selected_a() 
         source.commit().await?;
         observed
     };
+    let mut authorizer = PermitAuthorizer;
     let mutation = tokio::time::timeout(
         Duration::from_secs(10),
-        repository.update(endpoint, &changes),
+        repository.update(endpoint, &changes, &mut authorizer),
     );
     let (released, updated) = tokio::join!(release, mutation);
     released?;
@@ -299,7 +319,7 @@ async fn source_preflight_serializes_incoming_interface_attachment_phantom() -> 
             selectors: Vec::new(),
             reference_targets: HashMap::new(),
         }];
-        apply_planned_rows(&mut tx, &plans).await?;
+        apply_planned_rows(&mut tx, &plans, &HashSet::new(), false).await?;
         tx.commit().await?;
         Ok::<(), AppError>(())
     };

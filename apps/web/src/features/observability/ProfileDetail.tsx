@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,8 +10,9 @@ import PageState from "@/shared/ui-shared/PageState";
 import { Button } from "@/shared/ui-primitives/button";
 import { getProfile, deleteProfile, listAllProfileAssignments } from "./api";
 import { PROFILES_KEY, PROFILE_ASSIGNMENTS_KEY } from "./keys";
-import { PROFILES_BASE } from "./ProfilesScreen";
+import { PROFILES_BASE } from "./observabilityRoutes";
 import { PROFILE_ASSIGNMENTS_BASE } from "./observabilityRoutes";
+import { ipScopeIds } from "./scope";
 import { useScopeEntities } from "./useScopeEntities";
 
 export default function ProfileDetail() {
@@ -21,9 +23,10 @@ export default function ProfileDetail() {
   const qc = useQueryClient();
   const profile = useQuery({ queryKey: [...PROFILES_KEY, id], queryFn: () => getProfile(id!) });
   const assignments = useQuery({ queryKey: [...PROFILE_ASSIGNMENTS_KEY, { profile_id: id }], queryFn: () => listAllProfileAssignments({ profile_id: id }) });
-  const entities = useScopeEntities(t("observability.scope.global"), { includeConnectionTargets: true });
+  const ipAddressIds = useMemo(() => ipScopeIds(assignments.data ?? []), [assignments.data]);
+  const entities = useScopeEntities(t("observability.scope.global"), { includeConnectionTargets: true, ipAddressIds });
   const mutation = useApiMutation({ mutationFn: () => {
-    if (!id || !can("DELETE", "MONITORING")) throw new Error("Permission removed");
+    if (!id || !can("DELETE", "MONITORING", "entry")) throw new Error("Permission removed");
     return deleteProfile(id);
   }, onSuccess: () => { void qc.invalidateQueries({ queryKey: PROFILES_KEY }); void navigate("/observability?tab=profiles"); } });
   if (profile.isPending) return <PageState kind="loading" title={t("loading")} />;
@@ -39,9 +42,9 @@ export default function ProfileDetail() {
       { label: t("observability.profiles.assignments"), value: assignments.isPending ? t("loading") : assignments.isError ? <div role="alert">{t("observability.entityLoadFailed")}<Button onClick={() => void assignments.refetch()}>{t("retry")}</Button></div> : <ul className="grid gap-2">{assignments.data?.length ? assignments.data.map(assignment => <li key={assignment.id}><Link className="break-words text-primary hover:underline" to={`${PROFILE_ASSIGNMENTS_BASE}/${assignment.id}`}>{entities.resolveName(assignment.scope_type, assignment.scope_id)} · {t(assignment.enabled ? "enabled" : "disabled")}</Link></li>) : <li>{t("observability.profiles.noAssignments")}</li>}</ul> },
     ]}
     actions={[
-      { key: "apply", label: t("observability.profiles.newAssignment"), icon: Plus, allowed: can("CREATE", "MONITORING"), disabled: mutation.isPending, onClick: () => void navigate(`${PROFILE_ASSIGNMENTS_BASE}/new?profile_id=${encodeURIComponent(item.id)}`) },
-      { key: "edit", label: t("edit"), icon: Pencil, allowed: can("UPDATE", "MONITORING"), disabled: mutation.isPending, onClick: () => void navigate(`${PROFILES_BASE}/${id}/edit`) },
-      { key: "delete", label: t("delete"), icon: Trash2, allowed: can("DELETE", "MONITORING"), disabled: mutation.isPending || item.assignment_count > 0 || !assignments.isSuccess || !!assignments.data?.length, confirm: { title: t("delete"), description: t("observability.profiles.deleteHint"), onConfirm: () => mutation.mutate() } },
+      { key: "apply", label: t("observability.profiles.newAssignment"), icon: Plus, allowed: can("CREATE", "MONITORING", "entry"), disabled: mutation.isPending, onClick: () => void navigate(`${PROFILE_ASSIGNMENTS_BASE}/new?profile_id=${encodeURIComponent(item.id)}`) },
+      { key: "edit", label: t("edit"), icon: Pencil, allowed: can("UPDATE", "MONITORING", "entry"), disabled: mutation.isPending, onClick: () => void navigate(`${PROFILES_BASE}/${id}/edit`) },
+      { key: "delete", label: t("delete"), icon: Trash2, allowed: can("DELETE", "MONITORING", "entry"), disabled: mutation.isPending || item.assignment_count > 0 || !assignments.isSuccess || !!assignments.data?.length, confirm: { title: t("delete"), description: t("observability.profiles.deleteHint"), onConfirm: () => mutation.mutate() } },
     ]}
   />;
 }

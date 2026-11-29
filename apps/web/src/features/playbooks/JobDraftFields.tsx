@@ -7,7 +7,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import type { AutomationSecret } from "@/features/automation-secrets/api";
 
-import { FormField } from "./PlaybookFormFields";
+import FormField from "@/shared/ui-shared/FormField";
 import { formatStringArray, formatStringMap, jobDraftErrorDefaults, stringArrayOrNull, stringMapOrNull, type JobDraftError } from "./jobTemplateModel";
 
 export function JobFieldError({ code }: Readonly<{ code?: JobDraftError }>) {
@@ -61,7 +61,7 @@ export function EntrypointsField({ value, onChange, files, filesLoading = false,
         : t("playbooks.jobDraft.addEntrypoint", { defaultValue: "Add an entrypoint" });
 
   return (
-    <FormField label={t("playbooks.jobDraft.entrypoints")} className="md:col-span-2">
+    <FormField group label={t("playbooks.jobDraft.entrypoints")} className="md:col-span-2">
       {paths === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
       {selected.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("playbooks.jobDraft.noEntrypoints", { defaultValue: "No entrypoints selected yet." })}</p>
@@ -111,7 +111,7 @@ export function EnvironmentField({ value, onChange, error, disabled = false }: E
   const commit = (entries: [string, string][]) => onChange(formatStringMap(Object.fromEntries(entries)));
 
   return (
-    <FormField label={t("playbooks.jobDraft.environment", { defaultValue: "Environment variables" })} className="md:col-span-2">
+    <FormField group label={t("playbooks.jobDraft.environment", { defaultValue: "Environment variables" })} className="md:col-span-2">
       {environment === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
       {rows.length > 0 ? (
         <div className="space-y-2">
@@ -175,7 +175,7 @@ export function SecretReferencesField({ value, onChange, secrets, secretsLoading
   })), [secrets]);
 
   return (
-    <FormField label={t("playbooks.jobDraft.secretReferences", { defaultValue: "Secret references" })} className="md:col-span-2">
+    <FormField group label={t("playbooks.jobDraft.secretReferences", { defaultValue: "Secret references" })} className="md:col-span-2">
       <p className="text-xs text-muted-foreground">{t("playbooks.jobDraft.secretReferencesHint", { defaultValue: "Each row exports a named secret into the run environment. Values are never shown." })}</p>
       {references === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
       {rows.length > 0 ? (

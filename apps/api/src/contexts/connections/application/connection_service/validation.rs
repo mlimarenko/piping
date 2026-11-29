@@ -67,9 +67,9 @@ where
             };
 
             let allowed: &[&str] = match protocol {
-                ConnectionProtocol::Rdp
-                | ConnectionProtocol::Winrm
-                | ConnectionProtocol::Psrp => &["username", "password", "domain"],
+                ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => {
+                    &["username", "password", "domain"]
+                }
                 ConnectionProtocol::Ssh => &["username", "password", "private_key"],
                 ConnectionProtocol::Vnc => &["password"],
                 ConnectionProtocol::App | ConnectionProtocol::Cctv => &[],

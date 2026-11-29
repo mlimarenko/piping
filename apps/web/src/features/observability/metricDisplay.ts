@@ -68,10 +68,14 @@ export function metricStatusMode(options: unknown): string {
   return typeof mode === "string" && mode.trim() ? mode : "auto";
 }
 
+function usesStateRule(mode: string, metric: MonitoringMetricDescriptor): boolean {
+  return mode === "state" || ((!mode || mode === "auto") && normalizeToken(metric.value_type) === "state");
+}
+
 function numericRule(config: JsonRecord | null, metric: MonitoringMetricDescriptor): NumericStatusRule | null {
+  const mode = normalizeToken(config?.mode);
+  if (usesStateRule(mode, metric) || (mode && mode !== "auto" && mode !== "numeric")) return null;
   if (config) {
-    const mode = normalizeToken(config.mode);
-    if (mode && mode !== "auto" && mode !== "numeric") return null;
     const warning = asNumber(config.warning);
     const critical = asNumber(config.critical);
     if (mode === "numeric" || warning !== null || critical !== null) {
@@ -90,6 +94,22 @@ function numericRule(config: JsonRecord | null, metric: MonitoringMetricDescript
     return { direction: "higher_is_worse", warning: 80, critical: 90 };
   }
   return null;
+}
+
+export function metricNumericThresholds(metric: MonitoringMetricDescriptor): NumericStatusRule | null {
+  return numericRule(statusConfig(metric), metric);
+}
+
+export function metricGauge(metric: MonitoringMetricDescriptor, latest?: LatestMetricItem) {
+  if (!latest) return null;
+  const options = asRecord(asRecord(metric.options)?.display);
+  const range = asRecord(options?.range);
+  const isPercent = normalizeToken(metric.value_type || latest.value_type) === "percent" || normalizeToken(metric.unit) === "%";
+  const min = asNumber(options?.min ?? range?.min) ?? 0;
+  const max = asNumber(options?.max ?? range?.max) ?? (isPercent ? 100 : null);
+  const value = asNumber(rawMetricValue(latest));
+  if (value === null || max === null || max <= min) return null;
+  return { min, max, fill: Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) };
 }
 
 function stateStatus(
@@ -140,7 +160,7 @@ export function metricCardStatus(
   if (mode === "none") return "neutral";
 
   const raw = latest ? rawMetricValue(latest) : undefined;
-  if (mode === "state" || ((!mode || mode === "auto") && normalizeToken(metric.value_type) === "state")) {
+  if (usesStateRule(mode, metric)) {
     return stateStatus(config, raw, summary) ?? "neutral";
   }
 

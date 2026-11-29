@@ -14,6 +14,27 @@ const FIELD: &str = "compute_atomic_secret";
 const UPDATE_FIELD: &str = "compute_update_secret";
 const MODE: &str = "PWA79_COMPUTE_ATOMIC_CHILD";
 
+/// Secret-free child stage marker for the redacted parent receipt.
+///
+/// Emits only a static stage label, the HTTP status and the machine-readable
+/// error `code`. It never prints a body, payload, SQL argument, credential or
+/// secret value, so a failure inside the storage phase can be attributed to an
+/// exact step without leaking anything the child deliberately suppresses.
+fn stage_marker(stage: &str, kind: &str, status: Option<StatusCode>, body: &Value) {
+    let code = body
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| {
+            code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+        .unwrap_or("unavailable");
+    let status = status.map_or_else(|| "none".to_owned(), |status| status.as_u16().to_string());
+    eprintln!("PIP368_STAGE stage={stage} kind={kind} status={status} code={code}");
+}
+
 async fn request(
     app: &Router,
     cookie: Option<&str>,
@@ -119,7 +140,7 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     settings.security.allow_weak_dev_secrets = true;
@@ -160,7 +181,7 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
         .bind(Uuid::now_v7()).bind(refs.2).execute(&pool).await?;
     // Module bays have a native graph-maintained device counter; console-port
     // counters are currently rebuilt by the sync path rather than native writes.
-    sqlx::query("INSERT INTO dcim_modulebaytemplate (name, label, description, device_type_id, position, enabled) VALUES ('bay-atomic', '', '', $1, 'A', true)")
+    sqlx::query("INSERT INTO dcim_modulebaytemplate (name, label, position, description, device_type_id) VALUES ('bay-atomic', '', '1', '', $1)")
         .bind(refs.2).execute(&pool).await?;
     let vm_type = create(&app, &cookie, "/api/v1/inventory/virtual-machine-types", json!({"name":"atomic-type", "slug":"atomic-type", "default_vcpus":2, "default_memory":4096})).await?;
     let cases = [
@@ -284,6 +305,7 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
         let store_probe = probe(&pool, "compute_atomic_store_probe").await?;
         let (status, failure) =
             request(&app, Some(&cookie), "POST", collection, bad.clone()).await?;
+        stage_marker("late-create", kind, Some(status), &failure);
         assert!(
             status.is_server_error(),
             "{kind}: late create did not report failure"
@@ -306,11 +328,16 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
             snapshot(&pool).await? == before,
             "{kind}: late create left entity, component, counter or secret state"
         );
+        stage_marker("storage-phase", kind, None, &Value::Null);
         if !encryption_fault {
-            assert!(
-                probe(&pool, "compute_atomic_store_probe").await? > store_probe,
-                "{kind}: storage fault not reached"
+            let reached_storage = probe(&pool, "compute_atomic_store_probe").await? > store_probe;
+            stage_marker(
+                "storage-probe",
+                kind,
+                None,
+                &json!({"code": if reached_storage { "ADVANCED" } else { "UNCHANGED" }}),
             );
+            assert!(reached_storage, "{kind}: storage fault not reached");
         }
 
         let bulk_items = if encryption_fault {
@@ -335,6 +362,14 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
             json!({"items":bulk_items}),
         )
         .await?;
+        let created_count = bulk["created"].as_array().map_or(0, Vec::len);
+        let error_count = bulk["errors"].as_array().map_or(0, Vec::len);
+        stage_marker(
+            "bulk-result",
+            kind,
+            Some(status),
+            &json!({"code": format!("CREATED_{created_count}_ERRORS_{error_count}")}),
+        );
         assert!(status == StatusCode::OK, "{kind}: bulk envelope failed");
         assert!(
             probe(&pool, "compute_atomic_entity_probe").await? > entity_probe,
@@ -373,8 +408,10 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
             let single_payload = payload(&base, &format!("{kind}-single-ok"));
             let expected = single_payload["custom_fields"][FIELD].clone();
             let row = create(&app, &cookie, collection, single_payload).await?;
+            stage_marker("single-created", kind, None, &Value::Null);
             verify_mask_and_reveal(&app, &cookie, collection, reveal_entity, &row, &expected)
                 .await?;
+            stage_marker("reveal-verified", kind, None, &Value::Null);
             verify_scoped_access(
                 &app,
                 &cookie,
@@ -384,6 +421,7 @@ async fn exercise(url: &str, encryption_fault: bool) -> TestResult {
                 &expected,
             )
             .await?;
+            stage_marker("scoped-access-verified", kind, None, &Value::Null);
             let mut query =
                 sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT custom_field_data FROM ");
             query.push(table).push(" WHERE id=$1");
@@ -744,9 +782,15 @@ async fn verify_scoped_access(
         let other_path = format!("{collection}/{other_id}");
         let (status, _) =
             common::request_with_auth(app, "GET", &other_path, None, None, Some(bearer)).await?;
+        let hidden_get =
+            case != "secret-only" && matches!(reveal_entity, "devices" | "virtual-machines");
         assert_eq!(
             status,
-            StatusCode::FORBIDDEN,
+            if hidden_get {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            },
             "{collection}: {case} scope must not grant GET for another object"
         );
         let (status, _) = common::request_with_auth(
@@ -760,7 +804,11 @@ async fn verify_scoped_access(
         .await?;
         assert_eq!(
             status,
-            StatusCode::FORBIDDEN,
+            if case == "secret-only" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NOT_FOUND
+            },
             "{collection}: {case} scope must not reveal another object"
         );
     }
@@ -799,9 +847,21 @@ async fn native_compute_creates_are_atomic_with_secret_fields() -> TestResult {
             tokio::time::timeout(std::time::Duration::from_secs(180), command.output()).await;
         let cleanup = child.cleanup().await;
         let output = output??;
+        let mut stages = Vec::new();
+        for stream in [&output.stdout, &output.stderr] {
+            let stream = String::from_utf8_lossy(stream);
+            stages.extend(
+                stream
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("PIP368_STAGE "))
+                    .take(32)
+                    .map(str::to_owned),
+            );
+        }
         assert!(
             output.status.success(),
-            "{mode} child failed; output suppressed to protect secret-bearing diagnostics"
+            "{mode} child failed; secret-free stages: {stages:?}; remaining output suppressed"
         );
         cleanup?;
     }

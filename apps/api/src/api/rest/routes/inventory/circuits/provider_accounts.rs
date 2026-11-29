@@ -1,3 +1,23 @@
+//! Provider Accounts REST routes — full CRUD + per-item bulk.
+//!
+//! Handlers never run SQL directly; all persistence goes through
+//! `ProviderAccountRepository` on `AppState`. Reads are scoped by the caller's
+//! typed Inventory row predicate, the hydrated `provider_name` label is scoped by
+//! the referenced provider's own predicate, and every mutation is decided by the
+//! canonical authorizer inside the repository's write transaction — no coarse
+//! Inventory preflight stands in for a per-object decision.
+//!
+//! The payload owns `account`, `name`, `provider_id`, `description` and
+//! `comments` only. `owner_id`, `tags`, the custom-field document and the import
+//! watermark (`external_id`, `piping_synced_at`) are not in the request body and
+//! are never rewritten. A single-object response is the stored row read back
+//! inside the write transaction, with the canonical masked custom-field view; the
+//! collection row carries no custom-field column. `account` stays free text.
+//!
+//! The port has no `bulk_create`: the bulk route runs the same per-item canonical
+//! writer, so an allowed item survives a denied or conflicting sibling and a
+//! denied item stores no row.
+
 use axum::{
     Extension, Json,
     extract::State,
@@ -6,26 +26,39 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+    resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
-use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ProviderAccount;
-use crate::contexts::inventory::infrastructure::persistence::{
-    PROVIDER_ACCOUNT_COLUMNS, ProviderAccountListItem, ProviderAccountRepository, SortSpec,
-    parse_csv_uuids,
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
 };
-use crate::errors::AppError;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
+use crate::app::AppState;
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::ProviderAccount;
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    PROVIDER_ACCOUNT_COLUMNS, PROVIDER_ACCOUNT_CONTENT_TYPE,
+    PROVIDER_ACCOUNT_PROVIDER_CONTENT_TYPE, ProviderAccountListItem, ProviderAccountListParams,
+    ProviderAccountRepository, ProviderAccountWrite, SortSpec, parse_csv_uuids,
+};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
+    bump_host_config_cache_generation, mask_inventory_projection_page, masked_inventory_response,
     parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+
+super::super::impl_inventory_custom_fields!(ProviderAccount, "circuits.provideraccount");
 
 #[derive(Debug, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -49,7 +82,8 @@ pub struct ProviderAccountPayload {
 }
 
 /// Hydrated provider account list item — includes the provider name for the
-/// collection list endpoint.
+/// collection list endpoint. The collection row has no owner, tags, custom fields
+/// or derived counts.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct ProviderAccountListItemResponse {
     pub id: Uuid,
@@ -79,34 +113,80 @@ fn map_provider_account_list_item(
     }
 }
 
-struct ParsedProviderAccount {
-    account: String,
-    provider_id: Uuid,
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `circuits.provideraccount`
+/// derives a coarse public policy row and declares no attribute keys today;
+/// deriving keeps a future typed key from being silently dropped from the read
+/// predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
 }
 
-fn parse_provider_account_payload(
-    payload: &ProviderAccountPayload,
-) -> Result<ParsedProviderAccount, AppError> {
-    Ok(ParsedProviderAccount {
-        account: parse_required_string(&payload.account, "account")?,
-        provider_id: parse_uuid(&payload.provider_id, "provider_id")?,
-    })
-}
-
-fn build_provider_account(
-    id: Uuid,
-    parsed: ParsedProviderAccount,
-    payload: ProviderAccountPayload,
-) -> ProviderAccount {
-    ProviderAccount {
-        id,
-        account: parsed.account,
-        name: payload.name.unwrap_or_default(),
-        provider_id: parsed.provider_id,
-        description: payload.description.unwrap_or_default(),
-        comments: payload.comments.unwrap_or_default(),
-        ..Default::default()
+/// The typed Inventory row scope of one provider-account read. No applicable
+/// read grant is refused like the native collections; a hidden row reads as
+/// missing.
+async fn provider_account_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(PROVIDER_ACCOUNT_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(
+        state,
+        context,
+        PROVIDER_ACCOUNT_CONTENT_TYPE,
+        &facets,
+    )
+    .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
     }
+}
+
+/// The provider label scope of one provider-account collection read. The label is
+/// decided on the referenced provider's own typed predicate, derived from the
+/// canonical association helper; no scope is inherited from the account rows and
+/// a missing grant for the provider stays the constant `Never` (label withheld).
+async fn provider_label_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let policy_context: InventoryReadPolicyContext =
+        resolve_inventory_read_context(state, context).await?;
+    let mut host_visibility = HostVisibility::default();
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host_visibility,
+        PROVIDER_ACCOUNT_PROVIDER_CONTENT_TYPE,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
+}
+
+/// The payload-owned columns of one request. `account` and `provider_id` are
+/// required; `name`, `description` and `comments` are `NOT NULL` without a schema
+/// default, so an omitted or explicit-`null` value is stored as the empty string
+/// exactly as the DTO spells it.
+fn provider_account_write(
+    id: Uuid,
+    payload: &ProviderAccountPayload,
+) -> Result<ProviderAccountWrite, AppError> {
+    Ok(ProviderAccountWrite {
+        id,
+        account: parse_required_string(&payload.account, "account")?,
+        name: payload.name.clone().unwrap_or_default(),
+        provider_id: parse_uuid(&payload.provider_id, "provider_id")?,
+        description: payload.description.clone().unwrap_or_default(),
+        comments: payload.comments.clone().unwrap_or_default(),
+    })
 }
 
 /// List provider accounts.
@@ -129,17 +209,15 @@ pub async fn list_provider_accounts(
     Query(query): Query<ProviderAccountListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    let provider_id = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
+    let visibility = match provider_account_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let provider_visibility = match provider_label_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let provider_ids = match parse_csv_uuids(query.provider_id.as_deref(), "provider_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -156,13 +234,17 @@ pub async fn list_provider_accounts(
     match state
         .repositories
         .provider_accounts
-        .list_paginated_hydrated(
-            provider_id,
-            crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        .list_hydrated(ProviderAccountListParams {
+            limit: query.limit,
+            offset: query.offset,
+            provider_ids,
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
-            query.limit,
-            query.offset,
-        )
+            visibility: visibility.as_ref(),
+            provider_visibility: provider_visibility.as_ref(),
+        })
         .await
     {
         Ok((records, total)) => {
@@ -207,16 +289,10 @@ pub async fn get_provider_account(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match provider_account_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let entity_id = match parse_uuid(&id, "provider_account_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -224,10 +300,10 @@ pub async fn get_provider_account(
     match state
         .repositories
         .provider_accounts
-        .get_by_id(entity_id)
+        .get_by_id(entity_id, visibility.as_ref())
         .await
     {
-        Ok(Some(item)) => (StatusCode::OK, Json(item)).into_response(),
+        Ok(Some(item)) => masked_inventory_response(&state, StatusCode::OK, item).await,
         Ok(None) => handle_app_error(AppError::NotFound("Provider account not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -254,31 +330,35 @@ pub async fn create_provider_account(
     EnvelopeJson(payload): EnvelopeJson<ProviderAccountPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    let parsed = match parse_provider_account_payload(&payload) {
+    let new_account = match provider_account_write(Uuid::now_v7(), &payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let item = build_provider_account(Uuid::now_v7(), parsed, payload);
-    match state.repositories.provider_accounts.create(&item).await {
-        Ok(()) => {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .provider_accounts
+        .create(&new_account, &mut access)
+        .await
+    {
+        Ok(item) => {
+            // The canonical writer committed this row inside its own transaction;
+            // the retained cache invalidation therefore runs on the committed
+            // fact, before the custom-field projection below, so a projection
+            // failure cannot leave a committed row without its invalidation.
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::CREATED, Json(item)).into_response()
+            masked_inventory_response(&state, StatusCode::CREATED, item).await
         }
         Err(error) => handle_app_error(error),
     }
 }
 
 /// Bulk-create provider accounts.
+///
+/// The batch is not atomic: every item runs the canonical writer in its own
+/// transaction with its own authority decision and reference check, so an
+/// authorized sibling keeps its row while a denied, conflicting or invalid item
+/// reports its own indexed outcome.
 #[utoipa::path(
     post,
     path = "/api/v1/inventory/provider-accounts/bulk",
@@ -299,9 +379,6 @@ pub async fn bulk_create_provider_accounts(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<ProviderAccountPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
@@ -312,23 +389,48 @@ pub async fn bulk_create_provider_accounts(
     let mut errors = Vec::new();
 
     for (index, payload) in items.into_iter().enumerate() {
-        let parsed = match parse_provider_account_payload(&payload) {
+        let new_account = match provider_account_write(Uuid::now_v7(), &payload) {
             Ok(value) => value,
             Err(error) => {
                 push_bulk_error(&mut errors, index, error);
                 continue;
             }
         };
-        let item = build_provider_account(Uuid::now_v7(), parsed, payload);
-
-        match state.repositories.provider_accounts.create(&item).await {
-            Ok(()) => created.push(item),
+        let mut access = MutationAccess::new(&state, &request_context);
+        match state
+            .repositories
+            .provider_accounts
+            .create(&new_account, &mut access)
+            .await
+        {
+            Ok(item) => created.push(item),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
     }
 
+    // Every allowed item has already committed in its own transaction. The
+    // retained cache invalidation runs on that committed set, before the
+    // custom-field projection below, so a later projection failure cannot skip
+    // it. A batch with no committed row (all denied or invalid) bumps nothing,
+    // and a repository error is never reported as a creation.
     if !created.is_empty() {
         bump_host_config_cache_generation(&state).await;
+    }
+
+    if let Err(error) = mask_inventory_projection_page(&state, &mut created).await {
+        // The rows are already committed, so a projection failure must not read
+        // as "nothing was created": report the committed ids and the per-item
+        // outcomes instead of a bare server error.
+        tracing::error!(%error, "Provider account bulk projection failed after writes");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "Custom-field projection failed after bulk writes; created_ids are committed",
+                "created_ids": created.iter().map(|item| item.id).collect::<Vec<_>>(),
+                "errors": errors,
+            })),
+        )
+            .into_response();
     }
 
     (StatusCode::OK, Json(BulkCreateResponse { created, errors })).into_response()
@@ -360,44 +462,29 @@ pub async fn update_provider_account(
     EnvelopeJson(payload): EnvelopeJson<ProviderAccountPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "provider_account_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let parsed = match parse_provider_account_payload(&payload) {
+    let account = match provider_account_write(entity_id, &payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .provider_accounts
-        .get_by_id(entity_id)
+        .update(&account, &mut access)
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Provider account not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
-    let item = build_provider_account(entity_id, parsed, payload);
-    match state.repositories.provider_accounts.update(&item).await {
-        Ok(()) => {
+        Ok(Some(item)) => {
+            // The canonical writer committed the payload inside its own
+            // transaction; invalidate on that fact before the projection, so a
+            // projection failure cannot leave the committed update uninvalidated.
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(item)).into_response()
+            masked_inventory_response(&state, StatusCode::OK, item).await
         }
+        Ok(None) => handle_app_error(AppError::NotFound("Provider account not found".to_string())),
         Err(error) => handle_app_error(error),
     }
 }
@@ -424,37 +511,28 @@ pub async fn delete_provider_account(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let entity_id = match parse_uuid(&id, "provider_account_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .provider_accounts
-        .get_by_id(entity_id)
+        .delete(entity_id, &mut access)
         .await
     {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Provider account not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state.repositories.provider_accounts.delete(entity_id).await {
-        Ok(()) => {
+        // The existing contract is kept: an authorized delete of an absent row
+        // stays 404, and Delete authority is decided on the requested identity
+        // before any lookup, so an unauthorized caller sees the same refusal for
+        // a present and a missing id.
+        Ok(0) => handle_app_error(AppError::NotFound("Provider account not found".to_string())),
+        Ok(_) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

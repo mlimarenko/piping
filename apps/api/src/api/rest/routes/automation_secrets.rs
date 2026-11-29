@@ -23,11 +23,11 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::secrets::domain::NamedSecretSummary;
-use crate::contexts::secrets::infrastructure::SecretRepository;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::domain::NamedSecretSummary;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// Public projection of a named automation secret. Never carries the value.
 #[derive(Debug, Serialize, utoipa::ToSchema)]

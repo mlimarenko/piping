@@ -5,7 +5,7 @@ use crate::contexts::licensing::infrastructure::repositories::repository::Refres
 use crate::contexts::licensing::infrastructure::repositories::{
     ActivationContext, LicensingRepository, RefreshFailure,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::{
     LicenseRefreshResult, LicensingService, ResolvedEntitlement, classify_refresh_failure_kind,

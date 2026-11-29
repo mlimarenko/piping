@@ -47,6 +47,7 @@ const STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   "custom_fields",
   "custom_field_data",
   "role_custom_fields",
+  "collected_host_fields",
 ]);
 
 /**
@@ -98,6 +99,8 @@ export function curatedSnakeKeys(entity: InventoryEntityKey, host: boolean): Set
     if (field.idKey) keys.add(snakeKey(field.idKey));
   }
   if (host) {
+    // Device and VM hosts render this data in the configuration context panel.
+    keys.add("local_context_data");
     for (const key of HOST_RENDERED_KEYS) keys.add(key);
   }
   return keys;

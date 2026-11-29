@@ -28,7 +28,7 @@ export function MapGroupList({ points, onSelect, onClose, fallbackFocusRef }: {
         <span>{t("inventory.map.clusterMembers", { defaultValue: "Locations in this group" })}</span>
         <Button type="button" variant="ghost" size="lg" onClick={onClose}>{t("inventory.map.closeCluster", { defaultValue: "Close" })}</Button>
       </div>
-      <ul>{points.map((point, index) => <li key={point.id}><Button ref={index === 0 ? firstMemberRef : undefined} type="button" variant="ghost" size="lg" className="h-auto min-h-11 w-full justify-start whitespace-normal break-words text-left [overflow-wrap:anywhere]" title={point.label ?? point.id} onClick={() => { onSelect?.(point.id); onClose(); }}>{point.label ?? point.id}</Button></li>)}</ul>
+      <ul>{points.map((point, index) => <li key={point.id}><Button ref={index === 0 ? firstMemberRef : undefined} type="button" variant="ghost" size="lg" className="h-auto min-h-11 w-full justify-start whitespace-normal break-words text-left [overflow-wrap:anywhere]" onClick={() => { onSelect?.(point.id); onClose(); }}>{point.label ?? point.id}</Button></li>)}</ul>
     </section>
   );
 }

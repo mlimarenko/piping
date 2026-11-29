@@ -47,7 +47,7 @@ describe("patched Guacamole wire close", () => {
     observeTunnelWireClose(tunnel, wireClose);
     const stubbedSocket = globalThis.WebSocket;
 
-    tunnel.connect("token=");
+    tunnel.connect("");
     expect(FakeWebSocket.instances).toHaveLength(1);
     // Product code subscribes; it never swaps the socket constructor.
     expect(globalThis.WebSocket).toBe(stubbedSocket);
@@ -69,7 +69,7 @@ describe("patched Guacamole wire close", () => {
     const wireClose = vi.fn();
     observeTunnelWireClose(tunnel, wireClose);
 
-    tunnel.connect("token=");
+    tunnel.connect("");
     FakeWebSocket.instances[0]!.deliverClose(1000, "observer_lease_expired");
 
     // Identical Guacamole status for both codes; only the wire pair differs.
@@ -84,7 +84,7 @@ describe("patched Guacamole wire close", () => {
     observeTunnelWireClose(tunnel);
     expect((tunnel as WireCloseObservable).onwsclose).toBeNull();
 
-    tunnel.connect("token=");
+    tunnel.connect("");
     FakeWebSocket.instances[0]!.deliverClose(1000, "observer_lease_expired");
 
     expect(statuses).toHaveLength(1);

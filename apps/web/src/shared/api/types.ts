@@ -56,6 +56,9 @@ export interface ListQuery {
 
 export type ResourceStatus = "active" | "planned" | "staged" | "decommissioning" | "offline" | "reserved" | "disabled" | "deprecated" | "connected";
 
+// Generated once the integrated backend OpenAPI is frozen.
+export type CollectedPresence = components["schemas"]["CollectedPresence"];
+
 /**
  * UI projection of a materialized polymorphic generic-FK target (the backend
  * `ObjectRef`). `objectType` is the canonical `app_label.model` token,
@@ -70,6 +73,7 @@ export interface ObjectRefProjection {
 }
 
 export interface Resource {
+  collectedPresence?: CollectedPresence | null;
   ssid?: string;
   scopeType?: string | null;
   scopeId?: string | null;
@@ -80,6 +84,7 @@ export interface Resource {
   interfaceBId?: string | null;
   wirelessLinkId?: string | null;
   wirelessLans?: string[];
+  asnIds?: string[];
   tags?: string[];
   /** Native Tag scope tokens; [] permits every taggable target. */
   objectTypes?: string[];
@@ -227,6 +232,7 @@ export interface Resource {
   deviceTypeId?: string | null;
   clusterId?: string;
   siteGroupId?: string;
+  siteTypeId?: string | null;
   deviceId?: string;
   vmId?: string;
   parentId?: string | null;
@@ -308,6 +314,7 @@ export interface Resource {
   // Resolved names returned by the hydrated list endpoint (optional, for
   // FK-carrying entities such as devices/sites/vms/tenants/regions).
   siteGroupName?: string;
+  siteTypeName?: string;
   parentName?: string;
   groupName?: string;
   deviceName?: string;
@@ -404,6 +411,10 @@ export interface Resource {
   /** PowerOutletTemplate feed: its power port on the same hardware parent. */
   powerPortId?: string | null;
   feedLeg?: string | null;
+  /** Attached cable UUID on a physical port/outlet component. */
+  cableId?: string | null;
+  /** Whether a DeviceType occupies both front and rear rack faces. */
+  isFullDepth?: boolean;
   /** InterfaceTemplate bridge port on the same hardware parent. */
   bridgeId?: string | null;
   /** Front/RearPortTemplate physical position count (1..1024). */
@@ -459,7 +470,7 @@ export type InventoryEntityKey =
   | "Regions" | "Device Roles"
   | "Tenant Groups" | "Contacts" | "Contact Roles"
   | "Contact Groups" | "Contact Assignments"
-  | "Manufacturers" | "Site Groups" | "Platforms"
+  | "Manufacturers" | "Site Groups" | "Site Types" | "Platforms"
   | "Device Types" | "Racks" | "Interfaces" | "Cables"
   | "Cluster Types" | "Cluster Groups" | "Clusters" | "Virtual Machine Types"
   | "VLANs" | "Prefixes" | "IP Addresses" | "VM Interfaces"
@@ -483,7 +494,12 @@ export type InventoryEntityKey =
   | "FHRP Groups"
   | "FHRP Group Assignments" | "Circuit Group Assignments"
   | "VLAN Translation Policies" | "VLAN Translation Rules"
-  | "Virtual Circuit Terminations" | "L2VPNs" | "L2VPN Terminations";
+  | "Virtual Circuit Terminations" | "L2VPNs" | "L2VPN Terminations"
+  // Read-only component and catalogue records: addressable by search and the
+  // persisted detail route, with no rail tab of their own.
+  | "Console Ports" | "Console Server Ports" | "Device Bays"
+  | "Front Ports" | "Power Outlets" | "Power Ports" | "Rear Ports"
+  | "Application Roles" | "IPAM Roles" | "VLAN Groups";
 
 export const INVENTORY_ENTITIES_WITH_STATUS: readonly InventoryEntityKey[] = [
   "L2VPNs",
@@ -519,6 +535,7 @@ export function inventoryEntityHasStatus(entity: InventoryEntityKey): boolean {
 // ── Connections: targets (workspace) ─────────────────────
 
 export interface ConnectionTarget {
+  searchHit?: components["schemas"]["InventorySearchHit"] | null;
   id: Uuid;
   name: string;
   targetKind: "device" | "virtual_machine";
@@ -666,6 +683,7 @@ export interface ConnectionLaunchAccount {
   source: ConnectionLaunchAccountSource;
   isDefault: boolean;
   requiresInput: boolean;
+  usernameOnly?: boolean;
 }
 
 export interface ConnectionLaunchProtocol {
@@ -683,13 +701,12 @@ export interface ConnectionLaunchOptions {
 
 /**
  * Proxy WebSocket bootstrap data returned together with the session.
- * UI opens `wss://{host}{websocketUrl}?token=…` to attach a viewer.
+ * UI opens `wss://{host}{websocketUrl}` with the session cookie; the API keeps
+ * the proxy credential to itself.
  */
 export interface ProxyConnectionDetails {
   connectionId: string;
   websocketUrl: string;
-  token: string;
-  tokenTtlSeconds: number;
 }
 
 export interface OpenSessionResponse {
@@ -826,6 +843,8 @@ export interface AccessCheckResponse {
 // ── SSO config ───────────────────────────────────────────
 
 export interface SsoConfig {
+  /** Current request decision for the distinct test-connection endpoint. */
+  canTestConnection: boolean;
   enabled: boolean;
   issuerUrl: string;
   clientId: string;
@@ -850,6 +869,9 @@ export interface AuditObjectRef {
 }
 
 export type AuditLookupOption = components["schemas"]["AuditTargetOption"];
+
+/** A principal recorded on a visible audit row (never a user-directory entry). */
+export type AuditActorOption = components["schemas"]["AuditActorOption"];
 
 export interface AuditContext {
   outcome: "succeeded" | "failed" | "denied" | "unknown" | "not_applicable";
@@ -1012,7 +1034,7 @@ export interface TemplateRunStep {
 // ── Sync providers ───────────────────────────────────────
 
 export type SyncDirection = "pull" | "push" | "bidirectional";
-export type SyncConflictResolution = "netbox_wins" | "piping_wins" | "last_write_wins" | "field_level";
+export type SyncConflictResolution = "source_wins" | "target_wins" | "last_write_wins" | "field_level";
 
 // ── Sync mapping (canonical types — forward/reverse two-slot model) ───────
 
@@ -1040,12 +1062,15 @@ export type OperatorName =
 /** Invertibility classification returned by the operator registry. */
 export type InvertibilityHint = "invertible" | "forward_only" | "normalization";
 
-/** A single transform expression: operator + variadic args. */
-export interface Transform {
+/** An expression represented by the editor's operator form. */
+export interface AuthoredTransform {
   operator: OperatorName;
   /** Operator-specific arguments — shape varies per operator. */
   args: Record<string, unknown>;
 }
+
+/** A saved concat that cannot be represented losslessly by the editor form. */
+export type Transform = AuthoredTransform | { operator: "concat"; canonical_json: string };
 
 /** Canonical field mapping with forward + reverse two-slot model. */
 export interface FieldMapping {
@@ -1103,6 +1128,9 @@ export interface MappingConfiguration {
   status: MappingConfigurationStatus;
   direction: SyncDirection;
   conflict_mode: SyncConflictResolution;
+  /** Saved selector presence only; the editor neither displays nor rewrites its rules. */
+  has_selection?: boolean;
+  retired_at?: string;
   entity_mappings: EntityMapping[];
   created_at: string;
   created_by?: string;

@@ -14,10 +14,6 @@ use piping_contracts::playbook_runner::{
 };
 use uuid::Uuid;
 
-use crate::config::constants::{
-    PLAYBOOK_CATALOG_MAX_FILE_BYTES, PLAYBOOK_CATALOG_MAX_FILES, PLAYBOOK_CATALOG_MAX_MANIFEST_BYTES,
-    PLAYBOOK_CATALOG_MAX_TOTAL_BYTES,
-};
 use crate::contexts::playbooks::domain::{
     CATALOG_DEFAULT_ROOT, CATALOG_MANIFEST_FILE, CATALOG_PROJECT_DESCRIPTION,
     CATALOG_PROJECT_DISPLAY_NAME, CatalogManifest, LoadedSystemCatalog, LoadedSystemTemplate,
@@ -27,7 +23,11 @@ use crate::contexts::playbooks::domain::{
 use crate::contexts::playbooks::infrastructure::persistence::{
     PlaybookRepository, SeedSystemCatalogRecord, SeedSystemTemplateRecord,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::config::constants::{
+    PLAYBOOK_CATALOG_MAX_FILE_BYTES, PLAYBOOK_CATALOG_MAX_FILES,
+    PLAYBOOK_CATALOG_MAX_MANIFEST_BYTES, PLAYBOOK_CATALOG_MAX_TOTAL_BYTES,
+};
+use piping_inventory_domain::errors::AppError;
 
 /// Root of the packaged catalog: the configured directory when set, otherwise
 /// the single documented image path. There is no per-directory fallback.
@@ -79,7 +79,9 @@ pub fn read_catalog(root: &Path) -> Result<CatalogDocument, AppError> {
     let files: BTreeMap<&str, &[u8]> = entries
         .iter()
         .filter_map(|entry| match &entry.content {
-            ProjectEntryContent::File { bytes, .. } => Some((entry.path.as_str(), bytes.as_slice())),
+            ProjectEntryContent::File { bytes, .. } => {
+                Some((entry.path.as_str(), bytes.as_slice()))
+            }
             ProjectEntryContent::Symlink { .. } => None,
         })
         .collect();
@@ -172,7 +174,11 @@ fn read_catalog_tree(root: &Path) -> Result<Vec<ProjectEntry>, AppError> {
     Ok(entries)
 }
 
-fn collect_files(root: &Path, directory: &Path, files: &mut BTreeSet<String>) -> Result<(), AppError> {
+fn collect_files(
+    root: &Path,
+    directory: &Path,
+    files: &mut BTreeSet<String>,
+) -> Result<(), AppError> {
     let listing = std::fs::read_dir(directory).map_err(|error| {
         AppError::Validation(format!(
             "playbook catalog directory {} is unreadable: {error}",
@@ -251,6 +257,7 @@ pub async fn load_system_catalog(
     root: &Path,
     execution_environment_id: Option<Uuid>,
     repository: &dyn PlaybookRepository,
+    inventory_owner_user_id: Option<Uuid>,
 ) -> Result<LoadedSystemCatalog, AppError> {
     let document = read_catalog(root)?;
     let environment = match execution_environment_id {
@@ -265,18 +272,17 @@ pub async fn load_system_catalog(
             .map(|environment| environment.id),
         None => None,
     };
-    let system_entries: Vec<_> = document
-        .manifest
-        .system_entries()
-        .cloned()
-        .collect();
+    let system_entries: Vec<_> = document.manifest.system_entries().cloned().collect();
     let mut templates = Vec::with_capacity(system_entries.len());
     let mut seed_templates = Vec::new();
     for entry in &system_entries {
         // A new row needs the configured environment (the canonical job model
         // requires one); an existing row keeps its own instance-owned
         // environment and its definition is still refreshed without it.
-        let existing_row = repository.get_job_template(entry.template_id()).await?.is_some();
+        let existing_row = repository
+            .get_job_template(entry.template_id())
+            .await?
+            .is_some();
         let seeded = if seedable_environment.is_some() || existing_row {
             seed_templates.push(SeedSystemTemplateRecord {
                 id: entry.template_id(),
@@ -296,6 +302,7 @@ pub async fn load_system_catalog(
     let project_id = project_id();
     repository
         .seed_system_catalog(SeedSystemCatalogRecord {
+            inventory_owner_user_id,
             source_key: crate::contexts::playbooks::domain::CATALOG_API_VERSION.to_string(),
             project_id,
             project_name: CATALOG_PROJECT_DISPLAY_NAME.to_string(),
@@ -306,6 +313,13 @@ pub async fn load_system_catalog(
             templates: seed_templates,
         })
         .await?;
+    for template in &mut templates {
+        if let Some(id) = template.template_id {
+            if repository.get_job_template(id).await?.is_none() {
+                template.template_id = None;
+            }
+        }
+    }
     Ok(LoadedSystemCatalog {
         project_id,
         revision_id,
@@ -313,4 +327,3 @@ pub async fn load_system_catalog(
         templates,
     })
 }
-

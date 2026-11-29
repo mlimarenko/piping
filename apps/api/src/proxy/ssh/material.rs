@@ -32,6 +32,7 @@ pub(super) async fn write_ssh_route_config(
         key: Option<&'a str>,
         previous: Option<&'a str>,
         jump: bool,
+        options: &'a BTreeMap<String, String>,
     }
     fn stanza(
         output: &mut String,
@@ -49,10 +50,17 @@ pub(super) async fn write_ssh_route_config(
             key,
             previous,
             jump,
+            options,
         } = endpoint;
         // A stored pin is mandatory for that endpoint. Empty seeds retain the
         // proxy's first-contact TOFU policy, never a disabled host-key check.
-        let checking = if stored_fingerprint_for(host, port, seeds).is_some() {
+        let checking = if let Some(val) = options.get("StrictHostKeyChecking") {
+            if stored_fingerprint_for(host, port, seeds).is_some() {
+                "yes"
+            } else {
+                val.as_str()
+            }
+        } else if stored_fingerprint_for(host, port, seeds).is_some() {
             "yes"
         } else {
             "accept-new"
@@ -62,14 +70,44 @@ pub(super) async fn write_ssh_route_config(
             writeln!(output, "  IdentityFile {}", quote(key)?)
                 .expect("writing to String cannot fail");
         }
-        if jump || key.is_some() {
-            output.push_str("  IdentitiesOnly yes\n");
+        if key.is_none() {
+            output.push_str("  IdentityFile none\n");
         }
+        output.push_str("  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  ForwardX11 no\n  PermitLocalCommand no\n");
         if jump {
-            output.push_str("  BatchMode yes\n");
+            for (keyword, value) in piping_contracts::ssh_options::JUMP_AUTHENTICATION_OPTIONS {
+                writeln!(output, "  {keyword} {value}").expect("writing to String cannot fail");
+            }
         }
         if let Some(previous) = previous {
             writeln!(output, "  ProxyJump {previous}").expect("writing to String cannot fail");
+        }
+        if !jump {
+            if !options.contains_key("LogLevel") {
+                output.push_str("  LogLevel ERROR\n");
+            }
+            if !options.contains_key("ServerAliveInterval") {
+                output.push_str("  ServerAliveInterval 15\n");
+            }
+            if !options.contains_key("ServerAliveCountMax") {
+                output.push_str("  ServerAliveCountMax 3\n");
+            }
+            if !options.contains_key("UpdateHostKeys") {
+                output.push_str("  UpdateHostKeys no\n");
+            }
+        }
+        for (keyword, value) in options {
+            if jump
+                && piping_contracts::ssh_options::JUMP_AUTHENTICATION_OPTIONS
+                    .iter()
+                    .any(|(managed, _)| keyword.as_str() == *managed)
+            {
+                continue;
+            }
+            if matches!(keyword.as_str(), "StrictHostKeyChecking" | "ConnectTimeout") {
+                continue;
+            }
+            writeln!(output, "  {keyword} {value}").expect("writing to String cannot fail");
         }
         Ok(())
     }
@@ -86,8 +124,15 @@ pub(super) async fn write_ssh_route_config(
         .ok_or_else(|| AppError::Validation("Invalid SSH known_hosts path".to_string()))?;
     let known_hosts = quote(known_hosts)?;
     let mut config = String::new();
+    validate_native_ssh_options(&launch.options).await?;
     let mut keys = jump_keys.iter();
     for (index, hop) in launch.jump.iter().enumerate() {
+        piping_contracts::ssh_options::validate_openssh_options_in_context(
+            &hop.options,
+            piping_contracts::ssh_options::SshOptionContext::JumpHop,
+        )
+        .map_err(|error| AppError::Validation(error.to_string()))?;
+        validate_native_ssh_options(&hop.options).await?;
         if hop
             .private_key
             .as_deref()
@@ -113,10 +158,11 @@ pub(super) async fn write_ssh_route_config(
                 key,
                 previous: previous.as_deref(),
                 jump: true,
+                options: &hop.options,
             },
             &known_hosts,
             &seeds,
-            connect_timeout_secs,
+            hop.connect_timeout_secs.unwrap_or(connect_timeout_secs),
         )?;
     }
     let previous = launch
@@ -134,6 +180,7 @@ pub(super) async fn write_ssh_route_config(
             key: target_key,
             previous: previous.as_deref(),
             jump: false,
+            options: &launch.options,
         },
         &known_hosts,
         &seeds,

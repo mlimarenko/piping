@@ -16,15 +16,15 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::helpers::normalize_string;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::Action;
+use piping_inventory_domain::access_control::domain::Action;
 
-use crate::contexts::monitoring::application::validate_monitoring_query_source_url;
+use piping_monitoring::application::validate_monitoring_query_source_url;
 
 // ===========================================================================
 // Preset apply + quick-start composites
@@ -131,7 +131,7 @@ pub struct ExporterPresetApplyResponse {
 /// Apply a built-in exporter preset to the given scope.
 ///
 /// The path `{slug}` is the **exporter slug** (e.g. `node`, `docker`,
-/// `blackbox`, `postgres`). The endpoint runs in a single transaction:
+/// `postgres`). The endpoint runs in a single transaction:
 ///   * resolves the exporter catalog profile (fails 404 if absent);
 ///   * validates `query_source_id` references an enabled query source;
 ///   * ensures every preset metric query exists for that exporter
@@ -189,6 +189,15 @@ pub async fn apply_exporter_preset(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // The preset's profile items are created inside the apply transaction, so
+    // only the scope target is authorized here; the endpoint policy belongs to
+    // the profile-assignment owner and to its preview.
+    if let Err(error) =
+        validate_monitoring_scope_target(&state, &request_context, &scope_type, payload.scope_id)
+            .await
+    {
+        return handle_app_error(error);
+    }
     let weight = payload.weight.unwrap_or(0);
     let create_scrape_assignment = payload.create_scrape_assignment.unwrap_or(true);
 
@@ -334,6 +343,15 @@ pub async fn monitoring_quick_start(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // Same split as the preset apply: the query-source assignment and the
+    // optional scrape assignment are written by the transaction, so this route
+    // authorizes the scope target only.
+    if let Err(error) =
+        validate_monitoring_scope_target(&state, &request_context, &scope_type, payload.scope_id)
+            .await
+    {
+        return handle_app_error(error);
+    }
 
     let name = payload
         .name

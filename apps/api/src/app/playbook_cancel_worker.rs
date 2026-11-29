@@ -8,7 +8,9 @@ use crate::contexts::playbooks::domain::{
 use crate::contexts::playbooks::infrastructure::{
     AnsibleDispatchStatus, AnsibleJobState, AnsibleRunnerClient,
 };
-use crate::observability::{EventFields, LogLevel, log_error_event, log_event, metrics};
+use piping_inventory_domain::observability::{
+    EventFields, LogLevel, log_error_event, log_event, metrics,
+};
 
 use super::AppState;
 
@@ -248,6 +250,7 @@ mod tests {
 
     fn launch_spec() -> LaunchSpec {
         LaunchSpec {
+            catalog_capability: None,
             template_id: uuid::Uuid::from_u128(0x100),
             project_id: uuid::Uuid::from_u128(0x101),
             revision_id: uuid::Uuid::from_u128(0x102),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use openssl::rand::rand_bytes;
 use openssl::sha::sha256;
 use piping_contracts::playbook_runner::{
@@ -17,24 +17,19 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
-use crate::config::constants::{
-    PLAYBOOK_RUN_DEFAULT_TIMEOUT_SECONDS, PLAYBOOK_RUN_MAX_TIMEOUT_SECONDS,
-};
-use crate::contexts::access_control::domain::Principal;
-use crate::contexts::audit::domain::{AuditContext, AuditCorrelation, AuditDecision};
 use crate::contexts::playbooks::domain::{
     BuiltinCatalog, BuiltinJobLookup, BuiltinUnavailableReason, InventorySelection, JobTemplate,
-    JobTokenAudience, LaunchOptions, LaunchSpec, builtin_definition_change,
-    ParameterOverrides, PlaybookArtifact, PlaybookAssignment, PlaybookAssignmentScopeKind,
-    PlaybookCancelOutcome, PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun,
-    PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
-    PlaybookRunTriggerKind, PlaybookSchedule, PlaybookScheduleConcurrencyPolicy,
-    PlaybookScheduleMisfirePolicy, PlaybookServicePrincipalStatus, PlaybookTargetPreviewItem,
-    PlaybookTargetSelectorPreview, PlaybookTargetSet, PlaybookTargetSetListItem,
-    PlaybookTargetSetMode, PlaybookTargetSetPreview, Project, ProjectAuth, ProjectEntry,
-    ProjectEntryContent, ProjectRevision, ProjectSource, ResolvedTarget, ResolvedVarsSchema, job_id,
-    RevisionSelection, SCHEDULE_OWNER_ACCESS_REVOKED, ScheduleTargets, VarsSchemaSource,
-    compile_vars_schema, resolve_parameters, resolve_vars_schema, validate_parameter_declarations,
+    JobTokenAudience, LaunchOptions, LaunchSpec, ParameterOverrides, PlaybookArtifact,
+    PlaybookAssignment, PlaybookAssignmentScopeKind, PlaybookCancelOutcome,
+    PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun, PlaybookRunEvent,
+    PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus, PlaybookRunTriggerKind,
+    PlaybookSchedule, PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy,
+    PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
+    PlaybookTargetSet, PlaybookTargetSetListItem, PlaybookTargetSetMode, PlaybookTargetSetPreview,
+    Project, ProjectAuth, ProjectEntry, ProjectEntryContent, ProjectRevision, ProjectSource,
+    ResolvedTarget, ResolvedVarsSchema, RevisionSelection, SCHEDULE_OWNER_ACCESS_REVOKED,
+    ScheduleTargets, VarsSchemaSource, builtin_definition_change, compile_vars_schema, job_id,
+    resolve_parameters, resolve_vars_schema, validate_parameter_declarations,
 };
 use crate::contexts::playbooks::infrastructure::persistence::{
     AppendRunGroupEventBatchOutcome, CallbackTokenAuth, CompleteRunBatchItemRecord,
@@ -44,16 +39,30 @@ use crate::contexts::playbooks::infrastructure::persistence::{
     CreateRunGroupEventRecord, CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord,
     DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
     LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
-    PlaybookAssignmentListFilter, PlaybookRepository, PlaybookRunListFilter,
-    PlaybookScheduleListFilter, PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord,
-    RunGroupWithRuns, ScheduleOccurrenceAdvanceRecord, SetActiveRunTimeoutsRecord,
+    PlaybookAssignmentListFilter, PlaybookIdentitySearch, PlaybookIdentitySearchItem,
+    PlaybookRepository, PlaybookRunListFilter, PlaybookScheduleListFilter,
+    PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
+    ScheduleOccurrenceAdvanceRecord, SetActiveRunTimeoutsRecord, SqlxPlaybookRepository,
     StartLeasedRunsRecord, StaticTargetMemberRecord, TimeoutStuckRunsRecord,
     UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
 };
-use crate::contexts::shared::pagination::PageResult;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::observability::metrics;
+use piping_inventory_domain::access_control::application::OwnedStatusAuthority;
+use piping_inventory_domain::access_control::domain::Principal;
+use piping_inventory_domain::access_control::domain::principal::{
+    ServicePrincipalScope, load_service_principal,
+};
+use piping_inventory_domain::audit::domain::{AuditContext, AuditCorrelation, AuditDecision};
+use piping_inventory_domain::config::ApprovedPlaybookLaunchConfig;
+use piping_inventory_domain::config::constants::{
+    PLAYBOOK_RUN_DEFAULT_TIMEOUT_SECONDS, PLAYBOOK_RUN_MAX_TIMEOUT_SECONDS,
+};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics;
+use piping_inventory_domain::secrets::infrastructure::crypto::purpose_hmac_sha256;
+use piping_inventory_domain::shared::pagination::PageResult;
+use piping_inventory_domain::shared::request_context::{PlaybookJobBinding, RequestContext};
+
+use crate::contexts::playbooks::domain::parameters::canonical_json;
 
 const PLAYBOOK_NAME_MAX_CHARS: usize = 200;
 const PLAYBOOK_TEMPLATE_NAME_MAX_CHARS: usize = 200;
@@ -74,6 +83,10 @@ const PLAYBOOK_JOB_TOKEN_DEFAULT_TTL_SECONDS: i64 = 3_600;
 const PLAYBOOK_JOB_TOKEN_MAX_TTL_SECONDS: i64 = 86_400;
 const PLAYBOOK_ARTIFACT_CREATE_SCOPE: &str = "artifact:create";
 const PLAYBOOK_INVENTORY_READ_SCOPE: &str = "inventory:read";
+pub(crate) const PLAYBOOK_SP_SANDBOX_SCOPES: &[&str] = &[
+    PLAYBOOK_ARTIFACT_CREATE_SCOPE,
+    PLAYBOOK_INVENTORY_READ_SCOPE,
+];
 const PLAYBOOK_INVENTORY_CREATE_SCOPE: &str = "inventory:create";
 const PLAYBOOK_INVENTORY_UPDATE_SCOPE: &str = "inventory:update";
 const PLAYBOOK_LEASE_DEFAULT_LIMIT: i64 = 25;
@@ -103,6 +116,10 @@ const PLAYBOOK_RUN_GROUP_EVENT_BATCH_MAX_ITEMS: usize = 1_000;
 const PLAYBOOK_RUN_GROUP_COMPLETION_BATCH_MAX_ITEMS: usize = 50_000;
 const PLAYBOOK_JOB_TOKEN_MAX_SCOPES: usize = 16;
 const PLAYBOOK_RUNTIME_SECRET_ENV_NAME_MAX_CHARS: usize = 128;
+/// Wire version of the server-authenticated approved-launch digest.
+const APPROVED_LAUNCH_DIGEST_VERSION: &str = "v1";
+/// Domain separation for the derived approved-launch authentication key.
+const APPROVED_LAUNCH_DIGEST_KEY_PURPOSE: &str = "piping.playbook.approved-launch.launch-spec.v1";
 const PLAYBOOK_SCHEDULE_CRON_MAX_CHARS: usize = 200;
 const PLAYBOOK_SCHEDULE_TIMEZONE_MAX_CHARS: usize = 120;
 const PLAYBOOK_JOB_TOKEN_ALLOWED_SCOPES: &[&str] = &[
@@ -236,46 +253,30 @@ pub fn validate_workspace_job_template(template: &JobTemplate) -> Result<(), App
     Ok(())
 }
 
-pub(crate) fn split_pinned_image(value: &str) -> Result<(String, String), AppError> {
-    let invalid = || {
-        AppError::Validation(
-            "Execution image must be a repository pinned by a lowercase sha256 digest".into(),
-        )
+pub(crate) fn image_resolution_request(
+    environment: &PlaybookExecutionEnvironment,
+) -> Result<piping_contracts::execution_image::ResolveImageRequest, AppError> {
+    use piping_contracts::execution_image::{
+        ImagePullPolicy, ResolveImageRequest, parse_image_reference,
     };
-    let (repository, digest) = value.split_once("@sha256:").ok_or_else(invalid)?;
-    let parts: Vec<&str> = repository.split('/').collect();
-    if repository.is_empty()
-        || repository.len() > PLAYBOOK_CONTAINER_IMAGE_MAX_CHARS
-        || parts.iter().enumerate().any(|(index, part)| {
-            let name = if let Some((host, port)) = part.split_once(':') {
-                if index != 0
-                    || parts.len() < 2
-                    || port.is_empty()
-                    || !port.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return true;
-                }
-                host
-            } else {
-                part
-            };
-            name.is_empty()
-                || !name.as_bytes()[0].is_ascii_lowercase() && !name.as_bytes()[0].is_ascii_digit()
-                || !name.as_bytes()[name.len() - 1].is_ascii_lowercase()
-                    && !name.as_bytes()[name.len() - 1].is_ascii_digit()
-                || !name.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-                })
-                || name.contains("..")
-        })
-        || digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(invalid());
-    }
-    Ok((repository.to_string(), format!("sha256:{digest}")))
+
+    parse_image_reference(&environment.image)
+        .map_err(|error| AppError::Validation(error.into()))?;
+    let pull_policy = match environment.pull_policy.as_str() {
+        "always" => ImagePullPolicy::Always,
+        "if_not_present" => ImagePullPolicy::IfNotPresent,
+        "never" => ImagePullPolicy::Never,
+        _ => {
+            return Err(AppError::Validation(
+                "Invalid execution image pull policy".into(),
+            ));
+        }
+    };
+    Ok(ResolveImageRequest {
+        protocol_version: piping_contracts::playbook_runner::RUNNER_CONTRACT_VERSION,
+        image: environment.image.clone(),
+        pull_policy,
+    })
 }
 
 fn validate_schedule_targets(targets: &ScheduleTargets) -> Result<(), AppError> {
@@ -312,9 +313,15 @@ pub(crate) const LAUNCH_TRACEPARENT_KEY: &str = "traceparent";
 
 fn validate_launch_metadata(value: Value) -> Result<Value, AppError> {
     let metadata = validate_metadata(value)?;
-    if ["audit_context", "audit_actor_kind", LAUNCH_TRACEPARENT_KEY]
-        .iter()
-        .any(|key| metadata.get(key).is_some())
+    if [
+        "audit_context",
+        "audit_actor_kind",
+        "source_actor_id",
+        "correlation_depth",
+        LAUNCH_TRACEPARENT_KEY,
+    ]
+    .iter()
+    .any(|key| metadata.get(key).is_some())
     {
         return Err(AppError::Validation(
             "Launch audit identity is server-owned".into(),
@@ -328,7 +335,24 @@ fn validate_launch_metadata(value: Value) -> Result<Value, AppError> {
     Ok(metadata)
 }
 
-fn stamp_launch_audit_metadata(mut metadata: Value, context: Option<&RequestContext>) -> Value {
+fn launch_api_token_id(context: &RequestContext) -> Result<Option<Uuid>, AppError> {
+    if context.auth_method != "api_token" {
+        return Ok(None);
+    }
+    let id = context
+        .api_token_id
+        .as_deref()
+        .ok_or_else(|| AppError::Forbidden("Authenticated API token has no identity".into()))?;
+    Uuid::parse_str(id)
+        .map(Some)
+        .map_err(|_| AppError::Forbidden("Authenticated API token identity is invalid".into()))
+}
+
+fn stamp_launch_audit_metadata(
+    mut metadata: Value,
+    context: Option<&RequestContext>,
+    principal: &Principal,
+) -> Value {
     metadata["audit_context"] = json!(AuditContext {
         decision: Some(AuditDecision::Allowed),
         correlation: AuditCorrelation {
@@ -337,11 +361,11 @@ fn stamp_launch_audit_metadata(mut metadata: Value, context: Option<&RequestCont
         },
         ..Default::default()
     });
-    if let Some(context) = context {
+    if let (Some(context), Principal::User { .. }) = (context, principal) {
         metadata["audit_actor_kind"] = json!(context.audit_actor_kind());
     }
     // Lets the background worker continue the launching request's trace.
-    if let Some(traceparent) = crate::observability::current_traceparent() {
+    if let Some(traceparent) = piping_inventory_domain::observability::current_traceparent() {
         metadata[LAUNCH_TRACEPARENT_KEY] = json!(traceparent);
     }
     metadata
@@ -385,6 +409,112 @@ fn narrow_manual_targets(
     spec.targets
         .retain(|target| target.target_id.is_some_and(|id| selected.contains(&id)));
     Ok(())
+}
+
+/// Require the dedicated approved-launch pin's exact identities.
+///
+/// The pin is an extra ceiling: matching it grants nothing, and every normal
+/// RBAC, API-token, target and secret check still runs afterwards. Returns the
+/// accepted authenticated user and the actual API token used, so the caller can
+/// bind both into the launch proof.
+fn require_approved_launch_identity(
+    pin: &ApprovedPlaybookLaunchConfig,
+    template_id: Uuid,
+    target_id: Uuid,
+    context: &RequestContext,
+) -> Result<(Uuid, Uuid), AppError> {
+    if pin.user_id.is_nil()
+        || pin.api_token_id.is_nil()
+        || pin.template_id.is_nil()
+        || pin.target_id.is_nil()
+    {
+        return Err(AppError::Forbidden(
+            "Approved launch configuration is invalid".into(),
+        ));
+    }
+    if template_id != pin.template_id || target_id != pin.target_id {
+        return Err(AppError::Forbidden(
+            "Approved launch is restricted to its configured template and target".into(),
+        ));
+    }
+    let user_id = context.require_authenticated_user_id()?;
+    if user_id != pin.user_id {
+        return Err(AppError::Forbidden(
+            "Approved launch requires its configured user".into(),
+        ));
+    }
+    let api_token_id = launch_api_token_id(context)?
+        .filter(|token_id| *token_id == pin.api_token_id)
+        .ok_or_else(|| {
+            AppError::Forbidden("Approved launch requires its configured API token".into())
+        })?;
+    Ok((user_id, api_token_id))
+}
+
+fn approved_launch_digest_message(
+    spec: &LaunchSpec,
+    user_id: Uuid,
+    api_token_id: Uuid,
+) -> Result<Vec<u8>, AppError> {
+    // A pin may change while the template and target stay the same. Include
+    // the accepted identities in the proof, not just in the request gate.
+    let spec = serde_json::to_value(spec)
+        .map_err(|_| AppError::Internal("Failed to encode approved launch spec".into()))?;
+    let payload = json!({
+        "user_id": user_id,
+        "api_token_id": api_token_id,
+        "launch_spec": spec,
+    });
+    let canonical = canonical_json(&payload);
+    serde_json::to_vec(&canonical)
+        .map_err(|_| AppError::Internal("Failed to encode approved launch digest".into()))
+}
+
+fn approved_launch_digest_mac(
+    spec: &LaunchSpec,
+    user_id: Uuid,
+    api_token_id: Uuid,
+) -> Result<[u8; 32], AppError> {
+    let bytes = approved_launch_digest_message(spec, user_id, api_token_id)?;
+    purpose_hmac_sha256(APPROVED_LAUNCH_DIGEST_KEY_PURPOSE, &bytes)
+        .map_err(|_| AppError::Config("Approved launch signing key is unavailable".into()))
+}
+
+fn encode_approved_launch_digest(
+    spec: &LaunchSpec,
+    user_id: Uuid,
+    api_token_id: Uuid,
+) -> Result<String, AppError> {
+    let mac = approved_launch_digest_mac(spec, user_id, api_token_id)?;
+    Ok(format!(
+        "{APPROVED_LAUNCH_DIGEST_VERSION}.{}",
+        URL_SAFE_NO_PAD.encode(mac)
+    ))
+}
+
+/// Parse the wire proof's version and MAC, rejecting anything malformed.
+fn decode_approved_launch_digest(value: &str) -> Result<[u8; 32], AppError> {
+    let (version, encoded) = value
+        .trim()
+        .split_once('.')
+        .ok_or_else(|| AppError::Validation("Approved launch digest is malformed".into()))?;
+    if version != APPROVED_LAUNCH_DIGEST_VERSION {
+        return Err(AppError::Validation(
+            "Approved launch digest version is not supported".into(),
+        ));
+    }
+    // A 32-byte digest has 43 unpadded base64url characters.
+    if encoded.len() != 43 {
+        return Err(AppError::Validation(
+            "Approved launch digest is malformed".into(),
+        ));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| AppError::Validation("Approved launch digest is malformed".into()))?;
+    bytes
+        .try_into()
+        .map_err(|_| AppError::Validation("Approved launch digest is malformed".into()))
 }
 
 fn validate_revision_changes(
@@ -448,6 +578,7 @@ pub struct UpdateProjectInput {
 /// path identifier always wins over any identifier carried by the body.
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateJobTemplateInput {
+    pub enabled: Option<bool>,
     pub name: Option<String>,
     pub project_id: Option<Uuid>,
     pub workdir: Option<String>,
@@ -531,6 +662,7 @@ pub struct UpdateAssignmentInput {
 #[serde(deny_unknown_fields)]
 pub struct LaunchJobTemplateInput {
     pub metadata: Option<Value>,
+    pub service_principal_id: Option<Uuid>,
     pub target_ids: Option<Vec<Uuid>>,
     /// Run-level parameter values; they override the template's job layer.
     pub overrides: Option<ParameterOverrides>,
@@ -625,6 +757,7 @@ pub fn job_template_credential_references(
 #[serde(deny_unknown_fields)]
 pub struct CreateScheduleInput {
     pub template_id: Uuid,
+    pub service_principal_id: Option<Uuid>,
     pub targets: ScheduleTargets,
     /// Run-level parameter values applied at every fire.
     pub overrides: Option<ParameterOverrides>,
@@ -863,10 +996,14 @@ where
 {
     repo: Arc<R>,
     launch_authorizer: Option<Arc<dyn PlaybookLaunchAuthorizer>>,
+    runner_client: Option<crate::contexts::playbooks::infrastructure::AnsibleRunnerClient>,
     builtin_catalog: BuiltinCatalog,
     /// Explicitly configured execution environment for builtin jobs; unset means
     /// builtin jobs stay unavailable.
     builtin_environment: Option<Uuid>,
+    /// Dedicated nonsecret pin for the approved-launch preview/launch pair.
+    /// Unset keeps both restricted methods unavailable.
+    approved_launch: Option<ApprovedPlaybookLaunchConfig>,
 }
 
 /// Server-authored authorization for the immutable launch spec.
@@ -876,10 +1013,74 @@ pub struct LaunchAuthorizationSnapshot {
     pub ssh_record_contexts: Vec<Uuid>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EventRunLaunch {
+    pub delivery_id: Uuid,
+    pub rule_id: Uuid,
+    pub event_id: Uuid,
+    pub rule_revision: i64,
+    pub template_id: Uuid,
+    pub service_principal_id: Uuid,
+    pub author_user_id: Uuid,
+    pub source_actor_id: Uuid,
+    pub source_request_id: Option<Uuid>,
+    pub correlation_depth: i32,
+}
+
 /// Authorizes the final, immutable launch snapshot before it is persisted.
 #[async_trait]
 pub trait PlaybookLaunchAuthorizer: Send + Sync {
+    /// Authorize the template and return the one authorization snapshot the
+    /// target questions must reuse, so both are answered from the same state.
+    async fn authorize_owned_status_template(
+        &self,
+        _context: &RequestContext,
+        _template_id: Uuid,
+    ) -> Result<OwnedStatusAuthority, AppError> {
+        Err(AppError::Forbidden(
+            "Owned status authorization is unavailable".into(),
+        ))
+    }
     async fn validate_schedule_owner(&self, user_id: Uuid) -> Result<(), AppError>;
+
+    /// Recheck event enqueue grants after the repository acquires the row locks.
+    async fn recheck_event_enqueue(
+        &self,
+        _connection: &mut sqlx::PgConnection,
+        _input: &EventRunLaunch,
+        _source: &crate::contexts::event_rules::SourceEvent,
+    ) -> Result<(), AppError> {
+        Err(AppError::Config(
+            "Event enqueue authorizer is not configured".into(),
+        ))
+    }
+
+    /// Checks the authenticated user's Execute grant on the exact service principal.
+    async fn authorize_service_principal_use(
+        &self,
+        principal: &Principal,
+        request_context: Option<&RequestContext>,
+        service_principal_id: Uuid,
+    ) -> Result<(), AppError>;
+
+    async fn authorize_template(
+        &self,
+        principal: &Principal,
+        request_context: Option<&RequestContext>,
+        template_id: Uuid,
+    ) -> Result<(), AppError>;
+
+    async fn authorize_owned_status(
+        &self,
+        _principal: &Principal,
+        _context: &RequestContext,
+        _spec: &LaunchSpec,
+        _authority: &OwnedStatusAuthority,
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Owned status authorization is unavailable".into(),
+        ))
+    }
 
     async fn authorize_launch(
         &self,
@@ -889,23 +1090,120 @@ pub trait PlaybookLaunchAuthorizer: Send + Sync {
     ) -> Result<LaunchAuthorizationSnapshot, AppError>;
 }
 
+impl PlaybookService<SqlxPlaybookRepository> {
+    /// Revalidate the middleware-authenticated job binding on the writer's
+    /// already-locked connection.
+    ///
+    /// The writer keeps scope-only job semantics: no user identity is
+    /// synthesized and no Inventory policy leg is added. The returned token
+    /// carries the CURRENT scopes, so the caller re-evaluates the action
+    /// ceiling instead of reusing the scopes captured at request authentication.
+    pub(crate) async fn revalidate_current_job_binding(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        binding: &PlaybookJobBinding,
+        now: DateTime<Utc>,
+    ) -> Result<PlaybookJobToken, AppError> {
+        self.repo
+            .revalidate_current_job_binding(connection, binding, now)
+            .await
+    }
+
+    /// Store a run artifact inside the caller's transaction.
+    ///
+    /// Same token binding, callback quotas and artifact row as
+    /// [`Self::create_artifact_with_job_token`]; only the commit belongs to the
+    /// caller, which commits it together with the projection the artifact
+    /// authorises.
+    pub(crate) async fn create_artifact_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: Uuid,
+        raw_token: &str,
+        input: CreateArtifactInput,
+        audience: JobTokenAudience,
+        now: DateTime<Utc>,
+    ) -> Result<(PlaybookArtifact, Uuid), AppError> {
+        let record = normalize_artifact_input(run_id, input)?;
+        let auth = callback_token_auth(raw_token, now)?;
+        self.repo
+            .create_artifact_in_tx(tx, &auth, record, audience)
+            .await
+    }
+}
+
 impl<R> PlaybookService<R>
 where
     R: PlaybookRepository,
 {
+    pub async fn owned_run_status(
+        &self,
+        template_id: Uuid,
+        group_id: Uuid,
+        context: &RequestContext,
+    ) -> Result<Option<PlaybookRunStatus>, AppError> {
+        let user_id = context.require_authenticated_user_id()?;
+        let Some(token_id) = launch_api_token_id(context)? else {
+            return Err(AppError::Forbidden("API token required".into()));
+        };
+        let authorizer = self.launch_authorizer.as_ref().ok_or_else(|| {
+            AppError::Config("Playbook launch authorizer is not configured".into())
+        })?;
+        let authority = authorizer
+            .authorize_owned_status_template(context, template_id)
+            .await?;
+        let Some((spec, status)) = self
+            .repo
+            .get_owned_run_status(template_id, group_id, user_id, token_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if spec.template_id != template_id
+            || !matches!(&spec.inventory, InventorySelection::Managed { .. })
+            || spec.targets.len() != 1
+            || spec.targets[0].target_id.is_none()
+        {
+            return Ok(None);
+        }
+        authorizer
+            .authorize_owned_status(&Principal::user(user_id), context, &spec, &authority)
+            .await?;
+        Ok(Some(status))
+    }
     pub fn new(repo: Arc<R>) -> Self {
         Self {
             repo,
             launch_authorizer: None,
+            runner_client: None,
             builtin_catalog: BuiltinCatalog::unavailable(
                 "the bundled playbook catalog has not been loaded",
             ),
             builtin_environment: None,
+            approved_launch: None,
         }
+    }
+
+    /// Install the dedicated approved-launch pin. `None` disables the
+    /// restricted preview/launch pair; the pin never grants permissions.
+    pub fn with_approved_launch(
+        mut self,
+        approved_launch: Option<ApprovedPlaybookLaunchConfig>,
+    ) -> Self {
+        self.approved_launch = approved_launch;
+        self
     }
 
     pub fn with_launch_authorizer(mut self, authorizer: Arc<dyn PlaybookLaunchAuthorizer>) -> Self {
         self.launch_authorizer = Some(authorizer);
+        self
+    }
+
+    pub fn with_runner_client(
+        mut self,
+        runner_client: crate::contexts::playbooks::infrastructure::AnsibleRunnerClient,
+    ) -> Self {
+        self.runner_client = Some(runner_client);
         self
     }
 
@@ -957,13 +1255,11 @@ where
                 slug: slug.to_string(),
                 template_id: None,
                 available: false,
-                unavailable_reason: Some(
-                    if self.configured_execution_environment().is_none() {
-                        BuiltinUnavailableReason::ExecutionEnvironmentNotConfigured
-                    } else {
-                        BuiltinUnavailableReason::TemplateNotSeeded
-                    },
-                ),
+                unavailable_reason: Some(if self.configured_execution_environment().is_none() {
+                    BuiltinUnavailableReason::ExecutionEnvironmentNotConfigured
+                } else {
+                    BuiltinUnavailableReason::TemplateNotSeeded
+                }),
             });
         };
         // Availability follows the persisted row, because the execution
@@ -1005,12 +1301,118 @@ where
         self.builtin_environment
     }
 
+    /// One page of execution environments. `search` is applied by the owner to
+    /// `name` before paging and counting.
     pub async fn list_execution_environments(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<PlaybookExecutionEnvironment>, AppError> {
-        self.repo.list_execution_environments(limit, offset).await
+        self.repo
+            .list_execution_environments(search, limit, offset)
+            .await
+    }
+
+    /// Bounded identity search of execution environments by name.
+    ///
+    /// The caller authorizes the read before this call (the list route's own
+    /// collection gate); the owner applies the ranked window and the count of
+    /// every name match, so the caller never re-counts or lists the table.
+    pub async fn search_execution_environments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_execution_environments(search).await
+    }
+
+    /// Bounded identity search of projects by name. The caller authorizes the
+    /// project read before this call; the owner applies the ranked window and
+    /// the count of every name match.
+    pub async fn search_projects(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_projects(search).await
+    }
+
+    /// Bounded identity search of job templates by name. The caller authorizes
+    /// the job-template read first.
+    pub async fn search_job_templates(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_job_templates(search).await
+    }
+
+    /// Bounded identity search of schedules by name. The caller authorizes the
+    /// schedule read first; no cron expression, override or run state is matched.
+    pub async fn search_schedules(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_schedules(search).await
+    }
+
+    /// Bounded identity search of target sets by name. The caller authorizes the
+    /// target-set read first.
+    pub async fn search_target_sets(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_target_sets(search).await
+    }
+
+    /// Bounded identity search of named assignments. The caller authorizes the
+    /// assignment read first; an unnamed assignment is not an identity and the
+    /// owner excludes it.
+    pub async fn search_assignments(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_assignments(search).await
+    }
+
+    /// Bounded identity search of service principals by name and description.
+    /// The caller authorizes the service-principal read first; tokens and
+    /// credentials are not searchable.
+    pub async fn search_service_principals(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_service_principals(search).await
+    }
+
+    /// Read-only settings list of service principals, one page plus the total
+    /// count of the same search predicate.
+    ///
+    /// The caller authorizes `Read` on the resource first. `terms` are the
+    /// portal search terms: all of them must occur in `name` or `description`.
+    pub async fn list_service_principals(
+        &self,
+        terms: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<PageResult<PlaybookServicePrincipalSummary>, AppError> {
+        self.repo
+            .list_service_principals(terms, limit, offset)
+            .await
+    }
+
+    /// Bounded identity search of run groups by stable identifier.
+    pub async fn search_run_groups(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_run_groups(search).await
+    }
+
+    /// Bounded identity search of runs by stable identifier.
+    pub async fn search_runs(
+        &self,
+        search: &PlaybookIdentitySearch,
+    ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError> {
+        self.repo.search_runs(search).await
     }
 
     pub async fn get_execution_environment(
@@ -1025,6 +1427,8 @@ where
         input: CreateExecutionEnvironmentInput,
         user_id: Option<Uuid>,
     ) -> Result<PlaybookExecutionEnvironment, AppError> {
+        piping_contracts::execution_image::parse_image_reference(&input.image)
+            .map_err(|error| AppError::Validation(error.into()))?;
         let record = CreateExecutionEnvironmentRecord {
             name: normalize_required_text(input.name, "name", PLAYBOOK_TEMPLATE_NAME_MAX_CHARS)?,
             description: normalize_optional_text(
@@ -1055,12 +1459,15 @@ where
         self.repo.create_execution_environment(record).await
     }
 
+    /// One page of playbook projects. `search` is applied by the owner to `name`
+    /// before paging and counting.
     pub async fn list_projects(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<Project>, AppError> {
-        self.repo.list_projects(limit, offset).await
+        self.repo.list_projects(search, limit, offset).await
     }
 
     pub async fn get_project(&self, id: Uuid) -> Result<Option<Project>, AppError> {
@@ -1110,8 +1517,6 @@ where
             })
             .collect();
         validate_snapshot_entries(&snapshot).map_err(AppError::Validation)?;
-        self.validate_project_revision_parameters(project_id, &entries)
-            .await?;
         self.repo
             .import_project_revision(
                 project_id,
@@ -1212,12 +1617,15 @@ where
         self.repo.update_project(id, record).await
     }
 
+    /// One page of job templates. `search` is applied by the owner to `name`
+    /// before paging and counting.
     pub async fn list_job_templates(
         &self,
+        search: Option<String>,
         limit: u32,
         offset: u32,
     ) -> Result<PageResult<JobTemplate>, AppError> {
-        self.repo.list_job_templates(limit, offset).await
+        self.repo.list_job_templates(search, limit, offset).await
     }
 
     pub async fn get_job_template(&self, id: Uuid) -> Result<Option<JobTemplate>, AppError> {
@@ -1351,29 +1759,6 @@ where
         Ok(())
     }
 
-    /// Reject a candidate Git revision that breaks a template pinned to
-    /// `Current`: its schema file must still exist, parse and compile, and the
-    /// template's job layer must still satisfy it. Nothing is rewritten.
-    async fn validate_project_revision_parameters(
-        &self,
-        project_id: Uuid,
-        entries: &[ProjectEntry],
-    ) -> Result<(), AppError> {
-        for template in self.repo.list_job_templates_for_project(project_id).await? {
-            if !matches!(template.revision, RevisionSelection::Current) {
-                continue;
-            }
-            let schema = resolve_vars_schema(&template.vars_schema, entries)?;
-            validate_parameter_declarations(
-                schema.as_ref(),
-                &template.options.extra_vars,
-                &json!({}),
-                &template.options.secret_refs,
-            )?;
-        }
-        Ok(())
-    }
-
     /// Effective schema and revision for the launch form and parameter editor.
     pub async fn get_job_template_vars_schema(
         &self,
@@ -1413,6 +1798,10 @@ where
         input: UpdateExecutionEnvironmentInput,
         user_id: Option<Uuid>,
     ) -> Result<Option<PlaybookExecutionEnvironment>, AppError> {
+        if let Some(image) = input.image.as_deref() {
+            piping_contracts::execution_image::parse_image_reference(image)
+                .map_err(|error| AppError::Validation(error.into()))?;
+        }
         let Some(existing) = self.repo.get_execution_environment(id).await? else {
             return Ok(None);
         };
@@ -1480,6 +1869,10 @@ where
             return Ok(None);
         };
         let mut template = existing.clone();
+        let enabled_change = input.enabled;
+        if let Some(enabled) = enabled_change {
+            template.enabled = enabled;
+        }
         if let Some(name) = input.name {
             template.name = name;
         }
@@ -1522,7 +1915,11 @@ where
         }
         self.validate_job_template_parameters(&template).await?;
         self.repo
-            .update_job_template(id, CreateJobTemplateRecord { template, user_id })
+            .update_job_template(
+                id,
+                CreateJobTemplateRecord { template, user_id },
+                enabled_change,
+            )
             .await
     }
 
@@ -1958,7 +2355,7 @@ where
     pub async fn create_schedule(
         &self,
         input: CreateScheduleInput,
-        user_id: Option<Uuid>,
+        request_context: &RequestContext,
     ) -> Result<PlaybookSchedule, AppError> {
         let enabled = input.enabled.unwrap_or(true);
         if enabled && input.next_run_at.is_none() {
@@ -1966,30 +2363,36 @@ where
                 "next_run_at is required for enabled playbook schedules".to_string(),
             ));
         }
-        let owner_user_id = user_id.ok_or_else(|| {
-            AppError::Forbidden("A schedule requires an authenticated owner".into())
-        })?;
+        let user_id = request_context.require_authenticated_user_id()?;
         validate_schedule_targets(&input.targets)?;
         let overrides = input.overrides.unwrap_or_default();
-        let authorizer = self.launch_authorizer.as_ref().ok_or_else(|| {
-            AppError::Config("Playbook launch authorizer is not configured".into())
-        })?;
-        authorizer.validate_schedule_owner(owner_user_id).await?;
+        let authorizer = self.launch_authorizer()?;
+        let (principal, policy_context) = self
+            .request_launch_principal(request_context, input.service_principal_id)
+            .await?;
+        let (owner_user_id, service_principal_id) = launch_principal_ids(&principal);
+        if let Some(owner) = owner_user_id {
+            authorizer.validate_schedule_owner(owner).await?;
+        }
         let spec = self
             .prepare_launch_with_targets(
                 input.template_id,
                 Some(&input.targets),
                 overrides.extra_vars(),
+                &principal,
+                policy_context,
+                false,
             )
             .await?;
         authorizer
-            .authorize_launch(&Principal::user(owner_user_id), None, &spec)
+            .authorize_launch(&principal, policy_context, &spec)
             .await?;
         let record = CreateScheduleRecord {
             template_id: input.template_id,
             targets: input.targets,
             overrides,
             owner_user_id,
+            service_principal_id,
             name: normalize_name(input.name)?,
             cron_expression: normalize_cron_expression(input.cron_expression)?,
             timezone: normalize_timezone(input.timezone)?,
@@ -2002,7 +2405,7 @@ where
             enabled,
             next_run_at: input.next_run_at,
             metadata: validate_launch_metadata(normalize_metadata(input.metadata)?)?,
-            user_id,
+            user_id: Some(user_id),
         };
         self.repo.create_schedule(record).await
     }
@@ -2026,13 +2429,23 @@ where
         &self,
         id: Uuid,
         input: UpdateScheduleInput,
-        user_id: Option<Uuid>,
+        request_context: &RequestContext,
     ) -> Result<Option<PlaybookSchedule>, AppError> {
+        let user_id = request_context.require_authenticated_user_id()?;
         // The schedule must exist before we can validate the resulting enabled
         // state against its (possibly unchanged) `next_run_at`.
         let Some(existing) = self.repo.get_schedule(id).await? else {
             return Ok(None);
         };
+        match (existing.owner_user_id, existing.service_principal_id) {
+            (Some(owner), None) if owner == user_id => {}
+            (None, Some(_)) => {} // The exact SP delegation is checked below.
+            _ => {
+                return Err(AppError::Forbidden(
+                    "Only the schedule owner can update this schedule".into(),
+                ));
+            }
+        }
         // Re-validate cron with saffron and timezone with chrono-tz on update,
         // exactly as the create path does, so a schedule that updates is always
         // runnable by `compute_next_run_at`.
@@ -2049,12 +2462,13 @@ where
         if let Some(targets) = &input.targets {
             validate_schedule_targets(targets)?;
         }
-        let authorizer = self.launch_authorizer.as_ref().ok_or_else(|| {
-            AppError::Config("Playbook launch authorizer is not configured".into())
-        })?;
-        authorizer
-            .validate_schedule_owner(existing.owner_user_id)
+        let authorizer = self.launch_authorizer()?;
+        let (principal, policy_context) = self
+            .request_launch_principal(request_context, existing.service_principal_id)
             .await?;
+        if let Principal::User { id } = &principal {
+            authorizer.validate_schedule_owner(*id).await?;
+        }
         let targets = input.targets.as_ref().unwrap_or(&existing.targets);
         let overrides = input.overrides.as_ref().unwrap_or(&existing.overrides);
         let spec = self
@@ -2062,22 +2476,32 @@ where
                 existing.template_id,
                 Some(targets),
                 overrides.extra_vars(),
+                &principal,
+                policy_context,
+                false,
             )
             .await?;
         authorizer
-            .authorize_launch(&Principal::user(existing.owner_user_id), None, &spec)
+            .authorize_launch(&principal, policy_context, &spec)
             .await?;
-        // `chk_playbook_schedule_enabled_due`: a schedule that ends up enabled must
-        // have a non-null `next_run_at`. Reject enabling without a usable cursor
-        // (either supplied in this request or already present on the row).
-        if input.enabled == Some(true)
+        let next_run_at = if input.enabled == Some(true)
             && input.next_run_at.is_none()
             && existing.next_run_at.is_none()
         {
-            return Err(AppError::Validation(
-                "next_run_at is required to enable a playbook schedule".to_string(),
-            ));
-        }
+            Some(
+                compute_next_run_at(
+                    cron_expression
+                        .as_deref()
+                        .unwrap_or(&existing.cron_expression),
+                    timezone.as_deref().unwrap_or(&existing.timezone),
+                    Utc::now(),
+                    input.misfire_policy.unwrap_or(existing.misfire_policy),
+                )?
+                .ok_or_else(|| AppError::Validation("schedule has no future occurrence".into()))?,
+            )
+        } else {
+            input.next_run_at
+        };
         let record = UpdateScheduleRecord {
             id,
             targets: input.targets,
@@ -2088,9 +2512,9 @@ where
             misfire_policy: input.misfire_policy,
             concurrency_policy: input.concurrency_policy,
             enabled: input.enabled,
-            next_run_at: input.next_run_at,
+            next_run_at,
             metadata,
-            user_id,
+            user_id: Some(user_id),
         };
         self.repo.update_schedule(record).await
     }
@@ -2202,6 +2626,9 @@ where
         template_id: Uuid,
         schedule_targets: Option<&ScheduleTargets>,
         overrides: &Value,
+        principal: &Principal,
+        request_context: Option<&RequestContext>,
+        require_enabled: bool,
     ) -> Result<LaunchSpec, AppError> {
         let template = self
             .repo
@@ -2213,28 +2640,17 @@ where
                 "Job template identity mismatch".into(),
             ));
         }
-        validate_workspace_job_template(&template)?;
-        let revision = self.resolve_template_revision(&template).await?;
-        if self
-            .repo
-            .get_project(template.project_id)
-            .await?
-            .is_some_and(|project| matches!(project.source, ProjectSource::System { .. }))
-        {
-            Self::validate_builtin_snapshot(&template, &revision)?;
+        // The restricted approved-launch pair checks the very template row this
+        // preparation consumes, so a concurrently disabled template cannot slip
+        // through a stale pre-read.
+        if require_enabled && !template.enabled {
+            return Err(AppError::Forbidden("Job template is disabled".into()));
         }
-        let revision_id = revision.revision_id;
-        let tree_sha256 = revision.tree_sha256.clone();
-        let vars_schema = resolve_vars_schema(&template.vars_schema, &revision.entries)?;
-        let parameters = resolve_parameters(
-            vars_schema.as_ref(),
-            &template.options.extra_vars,
-            overrides,
-            &template.options.secret_refs,
-        )?;
-        let mut options = template.options;
-        options.extra_vars = parameters.effective;
-        let vars_schema = parameters.schema;
+        validate_workspace_job_template(&template)?;
+        let authorizer = self.launch_authorizer()?;
+        authorizer
+            .authorize_template(principal, request_context, template_id)
+            .await?;
         let environment = self
             .repo
             .get_execution_environment(template.execution_environment_id)
@@ -2250,7 +2666,41 @@ where
                 "Execution environment is disabled".into(),
             ));
         }
-        let (image, image_digest) = split_pinned_image(&environment.image)?;
+        let request = image_resolution_request(&environment)?;
+        let resolved = self
+            .runner_client
+            .as_ref()
+            .ok_or_else(|| AppError::Config("Execution image resolver is not configured".into()))?
+            .resolve_image(&request)
+            .await?;
+        let (image, image_digest) = (resolved.image, resolved.image_digest);
+        let revision = self.resolve_template_revision(&template).await?;
+        let project = self.repo.get_project(template.project_id).await?;
+        if project
+            .as_ref()
+            .is_some_and(|project| matches!(project.source, ProjectSource::System { .. }))
+        {
+            Self::validate_builtin_snapshot(&template, &revision)?;
+        }
+        let revision_id = revision.revision_id;
+        let tree_sha256 = revision.tree_sha256.clone();
+        let catalog_capability = project.as_ref().and_then(|project| {
+            crate::contexts::playbooks::domain::catalog::certify_child_scan(
+                &template,
+                &project.source,
+                &revision,
+            )
+        });
+        let vars_schema = resolve_vars_schema(&template.vars_schema, &revision.entries)?;
+        let parameters = resolve_parameters(
+            vars_schema.as_ref(),
+            &template.options.extra_vars,
+            overrides,
+            &template.options.secret_refs,
+        )?;
+        let mut options = template.options;
+        options.extra_vars = parameters.effective;
+        let vars_schema = parameters.schema;
         let targets = match (&template.inventory, schedule_targets) {
             (InventorySelection::Native { sources, .. }, _) => {
                 // Storing a template may leave its targets unconfigured; a launch
@@ -2335,6 +2785,7 @@ where
             }
         };
         Ok(LaunchSpec {
+            catalog_capability,
             template_id: template.id,
             project_id: template.project_id,
             revision_id,
@@ -2351,6 +2802,73 @@ where
         })
     }
 
+    async fn ensure_job_enabled(&self, template_id: Uuid) -> Result<(), AppError> {
+        let template = self
+            .repo
+            .get_job_template(template_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Job template not found".into()))?;
+        if !template.enabled {
+            return Err(AppError::Forbidden("Job template is disabled".into()));
+        }
+        Ok(())
+    }
+
+    /// Resolve and narrow the targets before authorizing the final snapshot.
+    async fn prepare_manual_launch_spec(
+        &self,
+        template_id: Uuid,
+        overrides: &Value,
+        target_ids: Option<&[Uuid]>,
+        require_enabled: bool,
+        principal: &Principal,
+        policy_context: Option<&RequestContext>,
+    ) -> Result<LaunchSpec, AppError> {
+        let mut spec = self
+            .prepare_launch_with_targets(
+                template_id,
+                None,
+                overrides,
+                principal,
+                policy_context,
+                require_enabled,
+            )
+            .await?;
+        narrow_manual_targets(&mut spec, target_ids)?;
+        Ok(spec)
+    }
+
+    async fn create_manual_run_group(
+        &self,
+        spec: LaunchSpec,
+        principal: &Principal,
+        metadata: Value,
+        authorization: LaunchAuthorizationSnapshot,
+        context: &RequestContext,
+    ) -> Result<PlaybookRunGroupCreated, AppError> {
+        let (requested_by_user_id, service_principal_id) = launch_principal_ids(principal);
+        let metadata = stamp_launch_audit_metadata(metadata, Some(context), principal);
+        let created = self
+            .repo
+            .create_run_group(CreateRunGroupRecord {
+                launch_spec: spec,
+                schedule_id: None,
+                scheduled_for: None,
+                trigger_kind: PlaybookRunTriggerKind::Manual,
+                requested_by_user_id,
+                requested_by_api_token_id: launch_api_token_id(context)?,
+                service_principal_id,
+                metadata,
+                secret_env_authorization: authorization.secret_env,
+                ssh_record_contexts: authorization.ssh_record_contexts,
+            })
+            .await?;
+        Ok(PlaybookRunGroupCreated {
+            run_group: created.run_group,
+            runs: created.runs,
+        })
+    }
+
     pub async fn launch_job_template(
         &self,
         template_id: Uuid,
@@ -2363,37 +2881,243 @@ where
                 "Request identity does not match launch principal".into(),
             ));
         }
-        let authorizer = self.launch_authorizer.as_ref().ok_or_else(|| {
-            AppError::Config("Playbook launch authorizer is not configured".into())
-        })?;
+        // The pinned user and PAT must not reach the unrestricted manual path:
+        // their only manual entry is the digest-checked approved pair.
+        if let Some(pin) = &self.approved_launch {
+            if request_context.user_id == Some(pin.user_id)
+                || launch_api_token_id(request_context)? == Some(pin.api_token_id)
+            {
+                return Err(AppError::Forbidden(
+                    "This identity must use the approved launch path".into(),
+                ));
+            }
+        }
+        self.ensure_job_enabled(template_id).await?;
+        let authorizer = self.launch_authorizer()?;
+        let (principal, policy_context) = self
+            .request_launch_principal(request_context, input.service_principal_id)
+            .await?;
         let metadata = validate_launch_metadata(normalize_metadata(input.metadata)?)?;
         let overrides = input.overrides.unwrap_or_default();
-        let mut spec = self
-            .prepare_launch_with_targets(template_id, None, overrides.extra_vars())
+        let spec = self
+            .prepare_manual_launch_spec(
+                template_id,
+                overrides.extra_vars(),
+                input.target_ids.as_deref(),
+                false,
+                &principal,
+                policy_context,
+            )
             .await?;
-        narrow_manual_targets(&mut spec, input.target_ids.as_deref())?;
         let authorization = authorizer
-            .authorize_launch(&Principal::user(user_id), Some(request_context), &spec)
+            .authorize_launch(&principal, policy_context, &spec)
             .await?;
-        let metadata = stamp_launch_audit_metadata(metadata, Some(request_context));
-        let created = self
-            .repo
-            .create_run_group(CreateRunGroupRecord {
-                launch_spec: spec,
-                schedule_id: None,
-                scheduled_for: None,
-                trigger_kind: PlaybookRunTriggerKind::Manual,
-                requested_by_user_id: Some(user_id),
-                service_principal_id: None,
-                metadata,
-                secret_env_authorization: authorization.secret_env,
-                ssh_record_contexts: authorization.ssh_record_contexts,
-            })
+        self.create_manual_run_group(spec, &principal, metadata, authorization, request_context)
+            .await
+    }
+
+    /// Shared preparation for the dedicated approved-launch pair.
+    ///
+    /// Reuses the exact manual preparation and target narrowing, then requires
+    /// the single resolved target to be the pinned concrete managed connection
+    /// target. Overrides and client metadata are not accepted here.
+    async fn prepare_approved_launch(
+        &self,
+        pin: &ApprovedPlaybookLaunchConfig,
+        target_id: Uuid,
+        principal: &Principal,
+        context: &RequestContext,
+    ) -> Result<(LaunchSpec, LaunchAuthorizationSnapshot), AppError> {
+        let overrides = ParameterOverrides::default();
+        let spec = self
+            .prepare_manual_launch_spec(
+                pin.template_id,
+                overrides.extra_vars(),
+                Some(&[target_id]),
+                true,
+                principal,
+                Some(context),
+            )
             .await?;
-        Ok(PlaybookRunGroupCreated {
-            run_group: created.run_group,
-            runs: created.runs,
-        })
+        if !matches!(&spec.inventory, InventorySelection::Managed { .. })
+            || spec.targets.len() != 1
+            || spec.targets[0].target_id != Some(target_id)
+            || spec.targets[0].source_id.is_none()
+            || spec.targets[0].hostname.trim().is_empty()
+            || spec.targets[0].hostname.contains('\0')
+        {
+            return Err(AppError::Forbidden(
+                "Approved launch target is not a concrete managed connection target".into(),
+            ));
+        }
+        let authorization = self
+            .launch_authorizer()?
+            .authorize_launch(principal, Some(context), &spec)
+            .await?;
+        Ok((spec, authorization))
+    }
+
+    /// Preview the exact digest that an approval must carry.
+    ///
+    /// Available to the pinned API token only. It performs the same RBAC, API
+    /// token, target and secret checks as launch, so a preview cannot name a
+    /// run the caller would be denied. The digest binds the accepted user and
+    /// API token so a later repin invalidates an old proof.
+    pub async fn preview_approved_job_template(
+        &self,
+        template_id: Uuid,
+        target_id: Uuid,
+        context: &RequestContext,
+    ) -> Result<String, AppError> {
+        let pin = self.approved_launch.as_ref().ok_or_else(|| {
+            AppError::Forbidden("Approved playbook launch is not configured".into())
+        })?;
+        let (user_id, api_token_id) =
+            require_approved_launch_identity(pin, template_id, target_id, context)?;
+        let (spec, _authorization) = self
+            .prepare_approved_launch(pin, target_id, &Principal::user(user_id), context)
+            .await?;
+        encode_approved_launch_digest(&spec, user_id, api_token_id)
+    }
+
+    /// Launch the pinned template/target only when the caller presents the
+    /// server-authenticated digest of the identical final launch specification
+    /// and of the same accepted user and API token.
+    ///
+    /// The digest covers the same value that is moved into persistence: no
+    /// rewrite, reload or second target resolution happens after verification.
+    pub async fn launch_approved_job_template(
+        &self,
+        template_id: Uuid,
+        target_id: Uuid,
+        expected_launch_digest: &str,
+        context: &RequestContext,
+    ) -> Result<PlaybookRunGroupCreated, AppError> {
+        let pin = self.approved_launch.as_ref().ok_or_else(|| {
+            AppError::Forbidden("Approved playbook launch is not configured".into())
+        })?;
+        let (user_id, api_token_id) =
+            require_approved_launch_identity(pin, template_id, target_id, context)?;
+        let principal = Principal::user(user_id);
+        let expected = decode_approved_launch_digest(expected_launch_digest)?;
+        let (spec, authorization) = self
+            .prepare_approved_launch(pin, target_id, &principal, context)
+            .await?;
+        let actual = approved_launch_digest_mac(&spec, user_id, api_token_id)?;
+        if !openssl::memcmp::eq(&actual, &expected) {
+            return Err(AppError::Conflict(
+                "Approved launch digest does not match the current launch specification".into(),
+            ));
+        }
+        self.create_manual_run_group(spec, &principal, json!({}), authorization, context)
+            .await
+    }
+
+    pub async fn authorize_event_rule_configuration(
+        &self,
+        template_id: Uuid,
+        service_principal_id: Uuid,
+        request: &RequestContext,
+    ) -> Result<(), AppError> {
+        let user = Principal::user(request.require_authenticated_user_id()?);
+        let authorizer = self.launch_authorizer()?;
+        authorizer
+            .authorize_template(&user, Some(request), template_id)
+            .await?;
+        let (service_principal, _) = self
+            .request_launch_principal(request, Some(service_principal_id))
+            .await?;
+        self.ensure_job_enabled(template_id).await?;
+        authorizer
+            .authorize_template(&service_principal, None, template_id)
+            .await
+    }
+
+    async fn authorize_live_event_author(&self, input: &EventRunLaunch) -> Result<(), AppError> {
+        let authorizer = self.launch_authorizer()?;
+        authorizer
+            .validate_schedule_owner(input.author_user_id)
+            .await?;
+        let author = Principal::user(input.author_user_id);
+        authorizer
+            .authorize_service_principal_use(&author, None, input.service_principal_id)
+            .await?;
+        authorizer
+            .authorize_template(&author, None, input.template_id)
+            .await
+    }
+
+    pub(crate) async fn create_event_run_group(
+        &self,
+        input: EventRunLaunch,
+    ) -> Result<(), AppError> {
+        if [
+            input.delivery_id,
+            input.rule_id,
+            input.event_id,
+            input.template_id,
+            input.service_principal_id,
+            input.author_user_id,
+            input.source_actor_id,
+        ]
+        .contains(&Uuid::nil())
+            || input.source_request_id == Some(Uuid::nil())
+            || !(1..=3).contains(&input.correlation_depth)
+            || input.rule_revision < 1
+        {
+            return Err(AppError::Validation(
+                "Invalid event launch identity or depth".into(),
+            ));
+        }
+        self.authorize_live_event_author(&input).await?;
+        self.ensure_job_enabled(input.template_id).await?;
+        let principal = self
+            .load_validated_service_principal(input.service_principal_id)
+            .await?;
+        let authorizer = self.launch_authorizer()?;
+        let overrides = ParameterOverrides::default();
+        let spec = self
+            .prepare_launch_with_targets(
+                input.template_id,
+                None,
+                overrides.extra_vars(),
+                &principal,
+                None,
+                false,
+            )
+            .await?;
+        let authorization = authorizer.authorize_launch(&principal, None, &spec).await?;
+
+        let mut metadata = stamp_launch_audit_metadata(json!({}), None, &principal);
+        metadata["source_actor_id"] = json!(input.source_actor_id);
+        metadata["correlation_depth"] = json!(input.correlation_depth);
+        metadata["audit_context"] = json!(AuditContext {
+            decision: Some(AuditDecision::Allowed),
+            correlation: AuditCorrelation {
+                request_id: input.source_request_id,
+                causation_id: Some(input.event_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        self.repo
+            .create_run_group_guarded(
+                CreateRunGroupRecord {
+                    launch_spec: spec,
+                    schedule_id: None,
+                    scheduled_for: None,
+                    trigger_kind: PlaybookRunTriggerKind::Event,
+                    requested_by_user_id: None,
+                    requested_by_api_token_id: None,
+                    service_principal_id: Some(input.service_principal_id),
+                    metadata,
+                    secret_env_authorization: authorization.secret_env,
+                    ssh_record_contexts: authorization.ssh_record_contexts,
+                },
+                Some((input, authorizer)),
+            )
+            .await
+            .map(|_| ())
     }
 
     pub async fn create_scheduled_run_group(
@@ -2409,23 +3133,25 @@ where
         if schedule.id != schedule_id || !schedule.enabled {
             return Err(AppError::Forbidden("Schedule is not enabled".into()));
         }
-        let authorizer = self.launch_authorizer.as_ref().ok_or_else(|| {
-            AppError::Config("Playbook launch authorizer is not configured".into())
-        })?;
-        authorizer
-            .validate_schedule_owner(schedule.owner_user_id)
+        self.ensure_job_enabled(schedule.template_id).await?;
+        let authorizer = self.launch_authorizer()?;
+        let principal = self
+            .resolve_live_principal(schedule.owner_user_id, schedule.service_principal_id)
             .await?;
-        let principal = Principal::user(schedule.owner_user_id);
         let metadata = validate_launch_metadata(schedule.metadata)?;
         let spec = self
             .prepare_launch_with_targets(
                 schedule.template_id,
                 Some(&schedule.targets),
                 schedule.overrides.extra_vars(),
+                &principal,
+                None,
+                false,
             )
             .await?;
         let authorization = authorizer.authorize_launch(&principal, None, &spec).await?;
-        let metadata = stamp_launch_audit_metadata(metadata, None);
+        let (requested_by_user_id, service_principal_id) = launch_principal_ids(&principal);
+        let metadata = stamp_launch_audit_metadata(metadata, None, &principal);
         let created = self
             .repo
             .create_run_group(CreateRunGroupRecord {
@@ -2433,8 +3159,9 @@ where
                 schedule_id: Some(schedule_id),
                 scheduled_for: Some(scheduled_for),
                 trigger_kind: PlaybookRunTriggerKind::Schedule,
-                requested_by_user_id: Some(schedule.owner_user_id),
-                service_principal_id: None,
+                requested_by_user_id,
+                requested_by_api_token_id: None,
+                service_principal_id,
                 metadata,
                 secret_env_authorization: authorization.secret_env,
                 ssh_record_contexts: authorization.ssh_record_contexts,
@@ -2458,35 +3185,72 @@ where
             .await
     }
 
-    /// Load a playbook service principal and enforce the active/non-revoked
-    /// gate, returning the opaque [`Principal::ServicePrincipal`].
-    ///
-    /// This is the canonical load + validated-construct site: a service
-    /// principal is never built from a bare UUID anywhere else. The scheduled
-    /// authoring path and the dispatch worker both reach the SP identity through
-    /// this method, so a revoked or inactive principal can neither author nor
-    /// dispatch a run.
-    pub async fn load_validated_service_principal(
+    pub async fn load_validated_service_principal(&self, id: Uuid) -> Result<Principal, AppError> {
+        load_service_principal(self.repo.as_ref(), id, ServicePrincipalScope::Playbook).await
+    }
+
+    /// Resolves the durable launch identity again at a worker or job-token boundary.
+    pub async fn resolve_run_principal(
         &self,
-        service_principal_id: Uuid,
+        group: &PlaybookRunGroup,
     ) -> Result<Principal, AppError> {
-        let Some(principal) = self
-            .repo
-            .get_service_principal(service_principal_id)
-            .await?
-        else {
-            return Err(AppError::NotFound(
-                "Playbook service principal not found".to_string(),
-            ));
+        self.resolve_live_principal(group.requested_by_user_id, group.service_principal_id)
+            .await
+    }
+
+    fn launch_authorizer(&self) -> Result<&dyn PlaybookLaunchAuthorizer, AppError> {
+        self.launch_authorizer
+            .as_deref()
+            .ok_or_else(|| AppError::Config("Playbook launch authorizer is not configured".into()))
+    }
+
+    pub(crate) async fn resolve_live_principal(
+        &self,
+        user_id: Option<Uuid>,
+        service_principal_id: Option<Uuid>,
+    ) -> Result<Principal, AppError> {
+        match (user_id, service_principal_id) {
+            (Some(user), None) => {
+                self.launch_authorizer()?
+                    .validate_schedule_owner(user)
+                    .await?;
+                Ok(Principal::user(user))
+            }
+            (None, Some(id)) => self.load_validated_service_principal(id).await,
+            _ => Err(AppError::Forbidden(
+                "Playbook execution requires exactly one principal".into(),
+            )),
+        }
+    }
+
+    async fn request_launch_principal<'a>(
+        &self,
+        request_context: &'a RequestContext,
+        service_principal_id: Option<Uuid>,
+    ) -> Result<(Principal, Option<&'a RequestContext>), AppError> {
+        let user_id = request_context.require_authenticated_user_id()?;
+        let Some(id) = service_principal_id else {
+            return Ok((Principal::user(user_id), Some(request_context)));
         };
-        if principal.status != PlaybookServicePrincipalStatus::Active
-            || principal.revoked_at.is_some()
+        if request_context.api_token_id.is_some()
+            || matches!(
+                request_context.auth_method.as_str(),
+                "api_token" | "playbook_job_token"
+            )
         {
             return Err(AppError::Forbidden(
-                "Playbook service principal is not active".to_string(),
+                "Tokens cannot delegate playbook execution to a service principal".into(),
             ));
         }
-        Ok(Principal::service_principal(principal.id))
+        let authorizer = self.launch_authorizer()?;
+        authorizer.validate_schedule_owner(user_id).await?;
+        authorizer
+            .authorize_service_principal_use(&Principal::user(user_id), Some(request_context), id)
+            .await?;
+        // The request authorizes delegation, not execution. Only the SP's
+        // live policies authorize the prepared launch.
+        let principal = self.load_validated_service_principal(id).await?;
+        Ok((principal, None))
     }
 
     pub async fn create_job_token(
@@ -3056,6 +3820,21 @@ where
         let mut sandbox_token_records = Vec::with_capacity(run_ids.len());
         let mut raw_tokens = HashMap::with_capacity(run_ids.len());
         let mut sandbox_run_tokens = BTreeMap::new();
+        let sandbox_scopes = match (
+            group.run_group.requested_by_user_id,
+            group.run_group.service_principal_id,
+        ) {
+            (Some(_), None) => sandbox_job_token_scopes(),
+            (None, Some(_)) => PLAYBOOK_SP_SANDBOX_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            _ => {
+                return Err(AppError::Forbidden(
+                    "Playbook execution requires exactly one principal".into(),
+                ));
+            }
+        };
         for run_id in &run_ids {
             let token = self
                 .build_job_token_record(
@@ -3074,7 +3853,7 @@ where
                     *run_id,
                     JobTokenAudience::Sandbox,
                     Some(ttl),
-                    Some(sandbox_job_token_scopes()),
+                    Some(sandbox_scopes.clone()),
                     None,
                     now,
                 )
@@ -3288,6 +4067,13 @@ fn record_terminal_run_metrics(run: &PlaybookRun) {
         run.started_at,
         run.finished_at,
     );
+}
+
+fn launch_principal_ids(principal: &Principal) -> (Option<Uuid>, Option<Uuid>) {
+    match principal {
+        Principal::User { id } => (Some(*id), None),
+        Principal::ServicePrincipal(id) => (None, Some(id.get())),
+    }
 }
 
 /// Canonical `subject` string for a principal (`user:{uuid}` /
@@ -3548,6 +4334,56 @@ fn normalize_cron_expression(value: String) -> Result<String, AppError> {
     Ok(parseable)
 }
 
+/// Return the next real UTC firing after `after`, resolving the cron in its IANA timezone.
+pub(crate) fn compute_next_run_at(
+    cron_expression: &str,
+    timezone: &str,
+    after: DateTime<Utc>,
+    misfire_policy: PlaybookScheduleMisfirePolicy,
+) -> Result<Option<DateTime<Utc>>, AppError> {
+    let cron = Cron::from_str(cron_expression).map_err(|error| {
+        AppError::Validation(format!("Invalid schedule cron expression: {error}"))
+    })?;
+    let tz = chrono_tz::Tz::from_str(timezone)
+        .map_err(|error| AppError::Validation(format!("Invalid schedule timezone: {error}")))?;
+    let local_after = after.with_timezone(&tz).naive_local();
+    let saffron_input = Utc.from_utc_datetime(&local_after);
+    let Some(next_naive_wall) = cron.next_after(saffron_input).map(|dt| dt.naive_utc()) else {
+        return Ok(None);
+    };
+    // Skip wall-clock instants in a DST gap; bound the number of advances.
+    const MAX_GAP_ADVANCES: u32 = 1500;
+    let mut candidate_naive = next_naive_wall;
+    let mut next_utc = None;
+    for _ in 0..MAX_GAP_ADVANCES {
+        match tz.from_local_datetime(&candidate_naive) {
+            chrono::LocalResult::Single(dt) => {
+                next_utc = Some(dt.with_timezone(&Utc));
+                break;
+            }
+            chrono::LocalResult::Ambiguous(earliest, _latest) => {
+                next_utc = Some(earliest.with_timezone(&Utc));
+                break;
+            }
+            chrono::LocalResult::None => {
+                let Some(advanced) = cron
+                    .next_after(Utc.from_utc_datetime(&candidate_naive))
+                    .map(|dt| dt.naive_utc())
+                else {
+                    return Ok(None);
+                };
+                candidate_naive = advanced;
+            }
+        }
+    }
+    let Some(next_utc) = next_utc else {
+        return Ok(None);
+    };
+    match misfire_policy {
+        PlaybookScheduleMisfirePolicy::FireOnce => Ok(Some(next_utc)),
+    }
+}
+
 fn normalize_timezone(value: Option<String>) -> Result<String, AppError> {
     let normalized = value
         .unwrap_or_else(|| "UTC".to_string())
@@ -3631,6 +4467,11 @@ fn normalize_run_event_type(value: String) -> Result<String, AppError> {
     {
         return Err(AppError::Validation(
             "Playbook run event type must be machine-readable".to_string(),
+        ));
+    }
+    if normalized == "collected_facts_ingest_verified" {
+        return Err(AppError::Validation(
+            "Playbook run event type is reserved for the server".to_string(),
         ));
     }
     Ok(normalized)

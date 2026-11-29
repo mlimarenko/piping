@@ -2,14 +2,14 @@ use super::callback_tx::append_run_group_events_tx;
 use super::row_mappers::{run_from_row, run_group_from_row};
 use super::selector::run_event_host;
 use super::{CreateRunGroupEventRecord, RunGroupWithRuns};
-use crate::contexts::audit::domain::{AuditEmitterKind, AuditEvent};
-use crate::contexts::audit::infrastructure::persistence::insert_audit_event;
 use crate::contexts::playbooks::domain::{
     PlaybookCancelOutcome, PlaybookRun, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
     automation_execution_outcome, automation_lifecycle_event, parse_run_status,
 };
-use crate::errors::{AppError, classify_sqlx_error_owned};
-use crate::observability::metrics;
+use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditEvent};
+use piping_inventory_domain::audit::infrastructure::persistence::insert_audit_event;
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::observability::metrics;
 use sqlx::Postgres;
 use uuid::Uuid;
 

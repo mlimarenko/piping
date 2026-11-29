@@ -20,6 +20,10 @@ use tauri::{
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+mod connection_window_geometry;
+mod port_forward;
+use connection_window_geometry::{Rect, next_grid_cell};
+
 const DESKTOP_CONFIG_FILE: &str = "app.json";
 const LEGACY_DESKTOP_CONFIG_FILE: &str = "desktop-config.json";
 const DESKTOP_SERVICE_URL_SEED_FILE: &str = "desktop-service-url.txt";
@@ -47,6 +51,8 @@ const MENU_LANG_RU_ID: &str = "desktop-menu-language-ru";
 const DETACHED_HANDOFF_GLOBAL: &str = "__PIPING_DETACHED_HANDOFF__";
 const DETACHED_HANDOFF_MAX_BYTES: usize = 64 * 1024;
 const SERVICE_CHROME_SCRIPT: &str = concat!(
+    include_str!(env!("DESKTOP_CONTROLS_JS")),
+    "\n;",
     include_str!("../../ui/desktop-menu.js"),
     "\n;",
     include_str!("../../ui/service-chrome.js")
@@ -81,6 +87,124 @@ impl DesktopConfig {
 
 #[derive(Default)]
 struct ServiceWindows(Mutex<HashMap<String, Url>>);
+
+#[derive(Default)]
+struct GridReservations(Mutex<HashMap<String, GridReservation>>);
+
+struct GridReservation {
+    scope: String,
+    monitor: String,
+    rect: Rect,
+}
+
+#[derive(Clone)]
+struct WindowPlacement {
+    label: String,
+    rect: Rect,
+    scale: f64,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct WindowLayout {
+    rows: u32,
+    columns: u32,
+}
+
+#[derive(Deserialize)]
+struct WindowOffset {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorDescription {
+    id: String,
+    name: String,
+    work_area: RectDescription,
+    scale: f64,
+}
+
+#[derive(Serialize)]
+struct RectDescription {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn monitor_id(monitor: &tauri::Monitor) -> String {
+    format!(
+        "{:?}:{:?}:{:?}",
+        monitor.name(),
+        monitor.position(),
+        monitor.size()
+    )
+}
+
+fn selected_monitor_index(ids: &[String], requested: &str) -> Option<usize> {
+    ids.iter().position(|id| id == requested)
+}
+
+#[tauri::command]
+fn connection_monitors(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<Vec<MonitorDescription>, String> {
+    service_for_window(&app, &window)?;
+    let monitors = window
+        .available_monitors()
+        .map_err(|error| error.to_string())?;
+    Ok(monitors
+        .iter()
+        .map(|monitor| {
+            let area = monitor.work_area();
+            MonitorDescription {
+                id: monitor_id(monitor),
+                name: monitor
+                    .name()
+                    .cloned()
+                    .unwrap_or_else(|| "Display".to_string()),
+                work_area: RectDescription {
+                    x: area.position.x,
+                    y: area.position.y,
+                    width: area.size.width,
+                    height: area.size.height,
+                },
+                scale: monitor.scale_factor(),
+            }
+        })
+        .collect())
+}
+
+#[derive(Clone, Copy, Deserialize)]
+struct ConnectionWindowSize {
+    width: u32,
+    height: u32,
+}
+
+fn bounded_connection_window_size(
+    requested: ConnectionWindowSize,
+    work_width: u32,
+    work_height: u32,
+    scale: f64,
+) -> Result<(f64, f64), String> {
+    if !(480..=7680).contains(&requested.width) || !(320..=4320).contains(&requested.height) {
+        return Err("connection window size is outside the allowed range".to_string());
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("monitor scale is unavailable".to_string());
+    }
+    let available_width = f64::from(work_width) / scale;
+    let available_height = f64::from(work_height) / scale;
+    if available_width < 600.0 || available_height < 400.0 {
+        return Err("monitor work area is too small for a connection window".to_string());
+    }
+    Ok((
+        f64::from(requested.width).clamp(600.0, available_width),
+        f64::from(requested.height).clamp(400.0, available_height),
+    ))
+}
 
 #[derive(Default)]
 // Canceled downloads may omit their final path; retain reserved names until exit.
@@ -592,23 +716,184 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_detached_window(
+async fn open_detached_window(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
     handoff: Option<serde_json::Value>,
     title: Option<String>,
+    size: Option<ConnectionWindowSize>,
+    layout: Option<WindowLayout>,
+    user_scope: Option<String>,
+    monitor_id: Option<String>,
+    offset: Option<WindowOffset>,
 ) -> Result<(), String> {
     let detached_path = normalize_detached_route_path(&path)?;
     let window_title = normalize_window_title(title);
     let service_url = service_for_window(&app, &window)?;
+    let layout = layout.unwrap_or(WindowLayout {
+        rows: 1,
+        columns: 1,
+    });
+    if !(1..=6).contains(&layout.rows)
+        || !(1..=6).contains(&layout.columns)
+        || layout.rows * layout.columns > 12
+    {
+        return Err("invalid grid layout".to_string());
+    }
+    if monitor_id.as_ref().is_some_and(|id| id.len() > 256)
+        || offset
+            .as_ref()
+            .is_some_and(|p| p.x.unsigned_abs() > 32768 || p.y.unsigned_abs() > 32768)
+    {
+        return Err("invalid monitor or window offset".to_string());
+    }
+    let current = window
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "current monitor is unavailable".to_string())?;
+    let monitor = if let Some(id) = monitor_id.as_deref() {
+        let monitors = window
+            .available_monitors()
+            .map_err(|error| error.to_string())?;
+        let ids: Vec<_> = monitors.iter().map(self::monitor_id).collect();
+        selected_monitor_index(&ids, id)
+            .and_then(|index| monitors.into_iter().nth(index))
+            .unwrap_or(current)
+    } else {
+        current
+    };
+    let size = size
+        .map(|requested| {
+            let area = monitor.work_area();
+            bounded_connection_window_size(
+                requested,
+                area.size.width,
+                area.size.height,
+                monitor.scale_factor(),
+            )
+        })
+        .transpose()?;
     let handoff_script = detached_handoff_initialization_script(&service_url, handoff)?;
     let detached_url = service_url
         .join(&detached_path)
         .map_err(|error| format!("failed to build detached window URL: {error}"))?;
 
-    schedule_detached_service_window(app, detached_url, handoff_script, Some(window_title))?;
-    Ok(())
+    let placement = if layout.rows * layout.columns > 1 {
+        let user = user_scope
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+            })
+            .ok_or_else(|| "a valid user scope is required for grid placement".to_string())?;
+        let area = monitor.work_area();
+        let work = Rect {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+        };
+        let monitor_key = self::monitor_id(&monitor);
+        let scope = format!("{}:{user}", service_url.origin().ascii_serialization());
+        let label = format!(
+            "detached-{}",
+            DETACHED_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let registry = app.state::<GridReservations>();
+        let mut reservations = registry
+            .0
+            .lock()
+            .map_err(|_| "grid reservation registry is unavailable".to_string())?;
+        let occupied: Vec<_> = reservations
+            .values()
+            .filter(|entry| entry.scope == scope && entry.monitor == monitor_key)
+            .map(|entry| entry.rect)
+            .collect();
+        let rect = next_grid_cell(
+            work,
+            monitor.scale_factor(),
+            layout.rows,
+            layout.columns,
+            &occupied,
+        )
+        .map_err(str::to_string)?;
+        reservations.insert(
+            label.clone(),
+            GridReservation {
+                scope,
+                monitor: monitor_key,
+                rect,
+            },
+        );
+        Some(WindowPlacement {
+            label,
+            rect,
+            scale: monitor.scale_factor(),
+        })
+    } else if let Some((width, height)) = size {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let physical_width = (width * scale).floor() as u32;
+        let physical_height = (height * scale).floor() as u32;
+        let offset = offset.unwrap_or(WindowOffset { x: 0, y: 0 });
+        let x = (f64::from(offset.x) * scale).round().clamp(
+            0.0,
+            f64::from(area.size.width.saturating_sub(physical_width)),
+        ) as i64;
+        let y = (f64::from(offset.y) * scale).round().clamp(
+            0.0,
+            f64::from(area.size.height.saturating_sub(physical_height)),
+        ) as i64;
+        let rect = Rect {
+            x: i32::try_from(i64::from(area.position.x) + x)
+                .map_err(|_| "invalid monitor coordinates")?,
+            y: i32::try_from(i64::from(area.position.y) + y)
+                .map_err(|_| "invalid monitor coordinates")?,
+            width: physical_width,
+            height: physical_height,
+        };
+        Some(WindowPlacement {
+            label: format!(
+                "detached-{}",
+                DETACHED_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ),
+            rect,
+            scale,
+        })
+    } else {
+        None
+    };
+    let cleanup_app = app.clone();
+    let cleanup_label = placement.as_ref().map(|item| item.label.clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(SERVICE_WINDOW_TRANSITION_DELAY_MS));
+        open_detached_service_window(
+            &app,
+            detached_url,
+            handoff_script,
+            Some(window_title),
+            size,
+            placement,
+        )
+    })
+    .await
+    .map_err(|error| format!("failed to open detached window: {error}"))
+    .and_then(|result| result);
+    if result.is_err() {
+        if let Some(label) = cleanup_label {
+            release_grid_reservation(&cleanup_app, &label);
+        }
+    }
+    result
+}
+
+fn release_grid_reservation(app: &AppHandle, label: &str) {
+    if let Ok(mut reservations) = app.state::<GridReservations>().0.lock() {
+        reservations.remove(label);
+    }
 }
 
 #[tauri::command]
@@ -998,6 +1283,8 @@ fn schedule_detached_service_window(
     url: Url,
     extra_initialization_script: Option<String>,
     title: Option<String>,
+    size: Option<(f64, f64)>,
+    placement: Option<WindowPlacement>,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("piping-detached-window-open".to_string())
@@ -1005,9 +1292,17 @@ fn schedule_detached_service_window(
             std::thread::sleep(std::time::Duration::from_millis(
                 SERVICE_WINDOW_TRANSITION_DELAY_MS,
             ));
-            if let Err(error) =
-                open_detached_service_window(&app, url, extra_initialization_script, title)
-            {
+            if let Err(error) = open_detached_service_window(
+                &app,
+                url,
+                extra_initialization_script,
+                title,
+                size,
+                placement.clone(),
+            ) {
+                if let Some(placement) = placement {
+                    release_grid_reservation(&app, &placement.label);
+                }
                 eprintln!("failed to open detached Piping window: {error}");
             }
         })
@@ -1347,7 +1642,10 @@ fn http_variant_url(url: &Url) -> Result<String, ServiceUrlIssue> {
 
 fn normalize_detached_route_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if !trimmed.starts_with("/connections/detached/") {
+    let group = trimmed
+        .strip_prefix("/connections/detached-group?ids=")
+        .is_some_and(|ids| !ids.is_empty() && !ids.contains(['&', '#']));
+    if !trimmed.starts_with("/connections/detached/") && !group {
         return Err("detached window path must target a detached connection route".to_string());
     }
     if trimmed.starts_with("//") || trimmed.contains("://") {
@@ -1684,7 +1982,7 @@ fn open_main_window(app: &AppHandle, service_url: &str) -> Result<(), String> {
     let url = Url::parse(service_url)
         .map_err(|error| format!("failed to parse saved service URL: {error}"))?;
     if app.get_window(MAIN_WINDOW_LABEL).is_some() {
-        return open_detached_service_window(app, url, None, None);
+        return open_detached_service_window(app, url, None, None, None, None);
     }
     open_service_window(
         app,
@@ -1693,6 +1991,8 @@ fn open_main_window(app: &AppHandle, service_url: &str) -> Result<(), String> {
         None,
         "Piping".to_string(),
         false,
+        None,
+        None,
     )
 }
 
@@ -1701,9 +2001,14 @@ fn open_detached_service_window(
     url: Url,
     extra_initialization_script: Option<String>,
     title: Option<String>,
+    size: Option<(f64, f64)>,
+    placement: Option<WindowPlacement>,
 ) -> Result<(), String> {
     let index = DETACHED_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let window_label = format!("detached-{index}");
+    let window_label = placement
+        .as_ref()
+        .map(|value| value.label.clone())
+        .unwrap_or_else(|| format!("detached-{index}"));
     open_service_window(
         app,
         &window_label,
@@ -1711,6 +2016,8 @@ fn open_detached_service_window(
         extra_initialization_script,
         title.unwrap_or_else(|| "Piping".to_string()),
         true,
+        size,
+        placement,
     )
 }
 
@@ -1721,6 +2028,8 @@ fn open_service_window(
     extra_initialization_script: Option<String>,
     title: String,
     reveal_after_load: bool,
+    size: Option<(f64, f64)>,
+    placement: Option<WindowPlacement>,
 ) -> Result<(), String> {
     let popup_app = app.clone();
     let instance_url = url.clone();
@@ -1734,18 +2043,42 @@ fn open_service_window(
         Some(extra) => format!("{SERVICE_CHROME_SCRIPT}\n;{extra}"),
         None => SERVICE_CHROME_SCRIPT.to_string(),
     };
+    let navigation_app = app.clone();
+    let navigation_service = instance_url.clone();
+    let navigation_label = window_label.to_string();
     let builder = WebviewWindowBuilder::new(app, window_label, WebviewUrl::External(url))
         .data_directory(profile)
-        .disable_drag_drop_handler();
+        .disable_drag_drop_handler()
+        .on_navigation(move |requested| {
+            if !same_origin(&navigation_service, requested) {
+                port_forward::stop_window_forwards(&navigation_app, &navigation_label);
+            }
+            true
+        });
     #[cfg(target_os = "macos")]
     let builder = builder.data_store_identifier(service_profile_identifier(&instance_url));
     let builder = builder
         .icon(window_icon())
         .map_err(|error| format!("failed to set the window icon: {error}"))?;
+    let (width, height) = placement
+        .as_ref()
+        .map(|p| {
+            (
+                f64::from(p.rect.width) / p.scale,
+                f64::from(p.rect.height) / p.scale,
+            )
+        })
+        .or(size)
+        .unwrap_or((1280.0, 800.0));
+    let (min_width, min_height) = if placement.is_some() || size.is_some() {
+        (600.0, 400.0)
+    } else {
+        (960.0, 620.0)
+    };
     let window = builder
         .title(title)
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(960.0, 620.0)
+        .inner_size(width, height)
+        .min_inner_size(min_width, min_height)
         .resizable(true)
         .decorations(false)
         .visible(!reveal_after_load)
@@ -1798,7 +2131,7 @@ fn open_service_window(
             match validate_popup_url(&popup_origin, &requested_url) {
                 Ok(url) => {
                     if let Err(error) =
-                        schedule_detached_service_window(popup_app.clone(), url, None, None)
+                        schedule_detached_service_window(popup_app.clone(), url, None, None, None, None)
                     {
                         eprintln!("failed to schedule detached Piping popup: {error}");
                     }
@@ -1816,6 +2149,34 @@ fn open_service_window(
         })
         .build()
         .map_err(|error| format!("failed to create {window_label} webview window: {error}"))?;
+
+    let cleanup_app = app.clone();
+    let cleanup_label = window_label.to_string();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            port_forward::stop_window_forwards(&cleanup_app, &cleanup_label);
+        }
+    });
+    port_forward::register_service_window(app, window_label);
+
+    if let Some(placement) = placement {
+        if let Err(error) = window.set_position(tauri::PhysicalPosition::new(
+            placement.rect.x,
+            placement.rect.y,
+        )) {
+            if let Err(close_error) = window.close() {
+                eprintln!("failed to close unpositioned grid window: {close_error}");
+            }
+            return Err(format!("failed to position grid window: {error}"));
+        }
+        let reservation_app = app.clone();
+        let label = placement.label;
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                release_grid_reservation(&reservation_app, &label);
+            }
+        });
+    }
 
     app.state::<ServiceWindows>()
         .0
@@ -2162,7 +2523,9 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(ServiceWindows::default())
+        .manage(GridReservations::default())
         .manage(DownloadPaths::default())
+        .manage(port_forward::PortForwardManager::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -2182,7 +2545,11 @@ pub fn run() {
             show_app_menu,
             open_external_url,
             open_detached_window,
+            connection_monitors,
             open_app_uri,
+            port_forward::open_port_forward,
+            port_forward::close_port_forward,
+            port_forward::list_port_forwards,
         ])
         .setup(|app| {
             let app_handle = app.handle().clone();
@@ -2240,6 +2607,25 @@ fn configure_linux_webkit_runtime() {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn connection_window_size_checks_input_and_logical_work_area() {
+        let requested = super::ConnectionWindowSize {
+            width: 1280,
+            height: 800,
+        };
+        assert_eq!(
+            super::bounded_connection_window_size(requested, 2400, 1600, 2.0).unwrap(),
+            (1200.0, 800.0)
+        );
+        assert!(super::bounded_connection_window_size(requested, 1000, 700, 2.0).is_err());
+        assert!(super::bounded_connection_window_size(requested, 2400, 1600, f64::NAN).is_err());
+        let invalid = super::ConnectionWindowSize {
+            width: u32::MAX,
+            height: 800,
+        };
+        assert!(super::bounded_connection_window_size(invalid, 3840, 2160, 1.0).is_err());
+    }
+
     #[test]
     fn downloads_stay_in_downloads_and_do_not_replace_existing_files() {
         let root = tempfile::tempdir().unwrap();
@@ -2356,6 +2742,27 @@ mod tests {
     };
 
     use serde_json::json;
+
+    #[test]
+    fn detached_group_route_and_missing_monitor_fallback() {
+        assert!(
+            super::normalize_detached_route_path("/connections/detached-group?ids=a,b").is_ok()
+        );
+        assert!(
+            super::normalize_detached_route_path("/connections/detached-group?ids=a&other=b")
+                .is_err()
+        );
+        assert!(super::normalize_detached_route_path("/connections/detached-group?ids=").is_err());
+        let monitors = vec!["current".to_string(), "external".to_string()];
+        assert_eq!(
+            super::selected_monitor_index(&monitors, "external"),
+            Some(1)
+        );
+        assert_eq!(
+            super::selected_monitor_index(&monitors[..1], "external"),
+            None
+        );
+    }
 
     #[test]
     fn app_launcher_accepts_uris_and_local_commands() {

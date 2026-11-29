@@ -5,6 +5,7 @@ import { Sparkles } from "lucide-react";
 
 import { useApiMutation } from "@/shared/api/hooks";
 import type { ApiError } from "@/shared/api/client";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
@@ -76,7 +77,9 @@ const ExporterPresetApplyDialog = ({
   entities,
 }: ExporterPresetApplyDialogProps) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   const qc = useQueryClient();
+  const canCreate = can("CREATE", "MONITORING", "entry");
   const [draft, setDraft] = useState<DraftState>(EMPTY_DRAFT);
 
   const formKey = open ? "open" : "closed";
@@ -101,13 +104,16 @@ const ExporterPresetApplyDialog = ({
   );
 
   const applyMutation = useApiMutation({
-    mutationFn: (input: DraftState) =>
-      applyExporterPreset(input.exporterSlug, {
+    mutationFn: (input: DraftState) => {
+      // Re-check at submit: the launcher gate is not authority for an open dialog.
+      if (!can("CREATE", "MONITORING", "entry")) throw new Error("Permission removed");
+      return applyExporterPreset(input.exporterSlug, {
         query_source_id: input.querySourceId,
         scope_type: input.scopeType,
         scope_id: input.scopeType === "global" ? null : input.scopeId || null,
         create_scrape_assignment: input.createScrapeAssignment,
-      }),
+      });
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: METRIC_QUERIES_KEY });
       void qc.invalidateQueries({ queryKey: METRIC_SETS_KEY });
@@ -125,6 +131,7 @@ const ExporterPresetApplyDialog = ({
   });
 
   const canSubmit =
+    canCreate &&
     !!draft.exporterSlug &&
     !!draft.querySourceId &&
     (draft.scopeType === "global" || !!draft.scopeId) &&
@@ -163,11 +170,13 @@ const ExporterPresetApplyDialog = ({
             help={
               presetsQuery.isPending
                 ? t("loading", { defaultValue: "Loading…" })
-                : presets.length === 0
-                  ? t("observability.preset.exporterEmpty", {
-                      defaultValue: "No exporter catalog entries available.",
-                    })
-                  : undefined
+                : presetsQuery.isError
+                  ? t("observability.entityLoadFailed", { defaultValue: "Failed to load" })
+                  : presets.length === 0
+                    ? t("observability.preset.exporterEmpty", {
+                        defaultValue: "No exporter catalog entries available.",
+                      })
+                    : undefined
             }
           >
             <FormFieldControl><EntitySelect
@@ -250,6 +259,11 @@ const ExporterPresetApplyDialog = ({
             entities={entities}
           />
         </fieldset>
+        {!canCreate && (
+          <p role="alert" className="text-sm text-status-warning">
+            {t("accessDenied.title")}
+          </p>
+        )}
 
         <DialogFooter>
           <Button

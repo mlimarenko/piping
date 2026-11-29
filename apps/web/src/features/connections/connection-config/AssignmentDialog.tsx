@@ -4,7 +4,6 @@ import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { listResources } from "@/features/inventory/api";
-import type { ApiError } from "@/shared/api/client";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
@@ -112,8 +111,8 @@ const AssignmentDialog = ({
       onOpenChange(false);
       notify("success", t("connectionConfig.assignments.added"));
     },
-    onError: (err: ApiError) =>
-      notify("error", err.message || t("connectionConfig.assignments.addFailed")),
+    onError: () =>
+      notify("error", t("connectionConfig.assignments.addFailed")),
   });
 
   const editMutation = useApiMutation({
@@ -129,8 +128,8 @@ const AssignmentDialog = ({
       onOpenChange(false);
       notify("success", t("connectionConfig.assignments.updated"));
     },
-    onError: (err: ApiError) =>
-      notify("error", err.message || t("connectionConfig.assignments.addFailed")),
+    onError: () =>
+      notify("error", t("connectionConfig.assignments.updateFailed")),
   });
 
   const canSave = scopeType === "global" || !!scopeId;

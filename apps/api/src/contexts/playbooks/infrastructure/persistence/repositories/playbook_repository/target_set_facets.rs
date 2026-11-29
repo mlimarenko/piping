@@ -1,7 +1,7 @@
 use super::selector::push_target_selector_predicates;
 use super::sql_strings::TARGET_PREVIEW_BASE_SQL;
 use crate::contexts::playbooks::domain::{TargetSetFacet, TargetSetFacetKind, TargetSetFacetPage};
-use crate::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 

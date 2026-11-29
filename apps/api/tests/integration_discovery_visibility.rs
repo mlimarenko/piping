@@ -16,12 +16,12 @@ mod common;
 
 use std::collections::HashSet;
 
-use piping_backend::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::domain::{
     Action, Policy, PolicyEffect, ResourceType, VisibilityPredicate,
     compile_connection_target_visibility,
 };
-use piping_backend::contexts::inventory::domain::DiscoveryHostFilters;
-use piping_backend::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::domain::{DiscoveryHostFilters, DiscoveryVisibility};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     DiscoveryRepository, SqlxDiscoveryRepository,
 };
 use serde_json::{Value, json};
@@ -169,8 +169,9 @@ async fn listed_ids(
     filters: &DiscoveryHostFilters,
     visibility: Option<&VisibilityPredicate>,
 ) -> Result<HashSet<Uuid>, Box<dyn std::error::Error + Send + Sync>> {
+    let visibility = visibility.cloned().map(DiscoveryVisibility::hosts_only);
     Ok(repository
-        .list_discovery_hosts(filters, visibility)
+        .list_discovery_hosts(filters, visibility.as_ref())
         .await
         .map_err(|e| format!("list discovery hosts: {e}"))?
         .into_iter()

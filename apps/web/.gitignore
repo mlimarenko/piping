@@ -25,6 +25,7 @@ coverage
 *.sln
 *.sw?
 tests/e2e/.test-results/
+.storybook/.test-results/
 
 # Private source-map artifact (CI job only, never committed)
 sourcemaps

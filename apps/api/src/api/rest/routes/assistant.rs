@@ -18,7 +18,6 @@ use crate::api::permission_helpers::ensure_access_with_resource as ensure_access
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::assistant::application::assistant_service::CreateAssistantSessionInput;
 use crate::contexts::assistant::application::{
     AssistantBootstrapAccess, AssistantBootstrapConfig, AssistantCreateSessionResult,
@@ -28,12 +27,15 @@ use crate::contexts::assistant::application::{
 use crate::contexts::assistant::domain::{
     AssistantMessage, AssistantSession, AssistantSessionLifecycle, AssistantSessionStatus,
 };
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::secrets::application::consumer_type::assistant_instance_id;
-use crate::contexts::secrets::application::{ASSISTANT_INSTANCE_CONSUMER_TYPE, SecretStore};
-use crate::contexts::secrets::infrastructure::SecretRepository;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::consumer_type::assistant_instance_id;
+use piping_inventory_domain::secrets::application::{
+    ASSISTANT_INSTANCE_CONSUMER_TYPE, SecretStore,
+};
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 const SETTING_ENABLED: &str = "assistant.instance.enabled";
 const SETTING_PROVIDER: &str = "assistant.instance.provider";

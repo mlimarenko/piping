@@ -3,6 +3,7 @@ import * as SelectPrimitive from "@radix-ui/react-select";
 import { Check, ChevronDown, ChevronUp } from "lucide-react";
 
 import { cn } from "@/shared/lib/utils";
+import { CONTROL_HEIGHT } from "@/shared/ui-primitives/controlSize";
 
 const Select = SelectPrimitive.Root;
 
@@ -16,7 +17,8 @@ const SelectTrigger = React.forwardRef<
     ref={ref}
     data-slot="select-trigger"
     className={cn(
-      "control-surface flex h-9 w-full min-w-0 items-center justify-between gap-2 px-3 py-2 text-sm placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
+      "control-surface flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 text-sm placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
+      CONTROL_HEIGHT,
       className,
     )}
     {...props}

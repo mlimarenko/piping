@@ -25,6 +25,8 @@ export interface FormSelectProps<TValue extends string = string> {
   required?: boolean;
   help?: ReactNode;
   error?: ReactNode;
+  /** Label-row actions (help popovers, resets) rendered beside the label. */
+  labelAccessory?: ReactNode;
   disabled?: boolean;
   className?: string;
   labelClassName?: string;
@@ -46,6 +48,7 @@ const FormSelect = <TValue extends string = string>({
   required,
   help,
   error,
+  labelAccessory,
   disabled,
   className,
   labelClassName,
@@ -66,6 +69,7 @@ const FormSelect = <TValue extends string = string>({
       error={error}
       className={className}
       labelClassName={labelClassName}
+      labelAccessory={labelAccessory}
     >
       <Select
         value={value}

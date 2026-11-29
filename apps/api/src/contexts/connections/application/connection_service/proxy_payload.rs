@@ -1,4 +1,5 @@
 use super::*;
+use crate::contexts::connection_config::CREDENTIAL_SECRET_FIELDS;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -88,6 +89,8 @@ struct SshOptionsInput {
     /// `powershell` explicitly; nothing is inferred from a hostname.
     #[serde(skip_serializing_if = "Option::is_none")]
     shell: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openssh: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -191,11 +194,11 @@ use uuid::Uuid;
 
 use super::connconf_resolve::SecretLeafAttribution;
 use super::routing::resolve_proxy_host;
-use crate::contexts::secrets::application::{
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_event};
+use piping_inventory_domain::secrets::application::{
     CONNECTION_CONFIG_RECORD_CONSUMER_TYPE, CONNECTION_TARGET_SECRET_CONSUMER_TYPE,
 };
-use crate::contexts::shared::host_key_pins;
-use crate::observability::{EventFields, LogLevel, log_event};
+use piping_inventory_domain::shared::host_key_pins;
 
 pub(super) fn parse_secret_link_id(value: &str) -> Result<Option<Uuid>, AppError> {
     let trimmed = value.trim();
@@ -390,6 +393,220 @@ where
     Ok(payload)
 }
 
+/// Credential inputs for the prepared launch. Stored user credentials require
+/// proof for the target and actor; service principals use their own read gate.
+pub(super) struct ProxySecretResolution<'a> {
+    pub target_id: Uuid,
+    /// Owner of the personal credential set, not an authorization decision.
+    pub user_id: Option<Uuid>,
+    /// Actor authorized to export stored credentials. Never inferred from `user_id`.
+    pub authority_actor_id: Option<Uuid>,
+    pub protocol: &'a ConnectionProtocol,
+    pub host_config: Option<&'a Value>,
+    /// Match each UUID to its producing record and exact field binding.
+    pub connconf_secret_attributions: Option<&'a HashMap<Uuid, Vec<SecretLeafAttribution>>>,
+    /// Only an exact non-UUID literal counts as caller-supplied.
+    pub caller_overrides: Option<&'a Map<String, Value>>,
+    /// Only owned field secrets in this set qualify for the owner exemption.
+    pub owner_credential_set_id: Option<Uuid>,
+    pub access_control: Option<&'a dyn SecretVisibilityChecker>,
+    pub request_context: Option<&'a RequestContext>,
+    /// Which live target actions an internal caller must satisfy.
+    pub delegation: Option<StoredCredentialDelegation>,
+}
+
+fn non_empty_credential(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Every credential leaf the payload would fill, with its payload path: the
+/// top-level `credentials` object and every SSH `jump` hop.
+///
+/// A leaf is caller-supplied only when the caller passed that exact non-UUID
+/// literal in its own overrides. A UUID-shaped value can name a stored secret,
+/// so echoing one back never grants authority. A jump hop is always a stored
+/// connection-config record; the caller can reference it, never fill it.
+///
+/// A service-principal launch calls this with no caller overrides and no owner
+/// set, which returns every leaf: it accepts none of them without a bound,
+/// gated secret id.
+fn stored_credential_leaves<'a>(
+    payload: &'a Value,
+    caller_overrides: Option<&Map<String, Value>>,
+    owner_authorized_secret_ids: &HashSet<Uuid>,
+) -> Vec<(String, &'a str)> {
+    let caller_credentials = caller_overrides
+        .and_then(|overrides| overrides.get("credentials"))
+        .and_then(Value::as_object);
+    let mut leaves = Vec::new();
+    if let Some(credentials) = payload.get("credentials").and_then(Value::as_object) {
+        for field in CREDENTIAL_SECRET_FIELDS {
+            let Some(value) = non_empty_credential(credentials.get(field)) else {
+                continue;
+            };
+            let referenced_secret = Uuid::parse_str(value).ok();
+            if referenced_secret.is_some_and(|id| owner_authorized_secret_ids.contains(&id)) {
+                continue;
+            }
+            let caller_supplied_literal = referenced_secret.is_none()
+                && non_empty_credential(caller_credentials.and_then(|map| map.get(field)))
+                    == Some(value);
+            if !caller_supplied_literal {
+                leaves.push((format!("credentials.{field}"), value));
+            }
+        }
+    }
+    if let Some(Value::Array(hops)) = payload.get("jump") {
+        for (index, hop) in hops.iter().enumerate() {
+            let Some(credentials) = hop.get("credentials").and_then(Value::as_object) else {
+                continue;
+            };
+            for field in CREDENTIAL_SECRET_FIELDS {
+                if let Some(value) = non_empty_credential(credentials.get(field)) {
+                    leaves.push((format!("jump.{index}.credentials.{field}"), value));
+                }
+            }
+        }
+    }
+    leaves
+}
+
+/// The stored subset of `stored_credential_leaves`: leaves the server fills
+/// from its own storage rather than a literal the caller supplied.
+fn stored_credential_paths(
+    payload: &Value,
+    caller_overrides: Option<&Map<String, Value>>,
+    owner_authorized_secret_ids: &HashSet<Uuid>,
+) -> Vec<String> {
+    stored_credential_leaves(payload, caller_overrides, owner_authorized_secret_ids)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Build the attributed references a service-principal gate authorizes and
+/// reads: every requested id, in a stable order, with the bindings that admitted
+/// it. A reference with no binding is a provenance loss, so it denies.
+fn attributed_secret_references(
+    payload: &Value,
+    attributions: Option<&HashMap<Uuid, Vec<SecretLeafAttribution>>>,
+) -> Result<Vec<AttributedSecretReference>, AppError> {
+    let mut references = Vec::new();
+    for (path, value) in service_principal_credential_leaves(payload)? {
+        let secret_id = parse_secret_link_id(value)?.ok_or_else(|| {
+            AppError::Forbidden("Service principal credential is not a secret reference".into())
+        })?;
+        let mut sources = attributions
+            .and_then(|sources| sources.get(&secret_id))
+            .into_iter()
+            .flatten()
+            .filter(|source| source.payload_path == path);
+        let Some(source) = sources.next() else {
+            return Err(AppError::Forbidden(
+                "SSH credential requires an exact shared record field".into(),
+            ));
+        };
+        if sources.next().is_some() {
+            return Err(AppError::Forbidden(
+                "Ambiguous SSH credential source".into(),
+            ));
+        }
+        references.push(AttributedSecretReference {
+            secret_id,
+            payload_path: path,
+            record_id: source.record_id,
+            field_key: source.field_key.clone(),
+        });
+    }
+    Ok(references)
+}
+
+fn service_principal_credential_leaves(payload: &Value) -> Result<Vec<(String, &str)>, AppError> {
+    let mut leaves = Vec::new();
+    if payload
+        .get("credentials")
+        .is_some_and(|value| !value.is_null() && !value.is_object())
+    {
+        return Err(AppError::Forbidden("Invalid credentials".into()));
+    }
+    if payload
+        .get("jump")
+        .is_some_and(|value| !value.is_null() && !value.is_array())
+    {
+        return Err(AppError::Forbidden("Invalid jump route".into()));
+    }
+    if let Some(credentials) = payload.get("credentials").and_then(Value::as_object) {
+        for field in CREDENTIAL_SECRET_FIELDS {
+            if credentials
+                .get(field)
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+            {
+                return Err(AppError::Forbidden("Invalid credential leaf".into()));
+            }
+            if let Some(value) = non_empty_credential(credentials.get(field)) {
+                leaves.push((format!("credentials.{field}"), value));
+            }
+        }
+    }
+    if let Some(hops) = payload.get("jump").and_then(Value::as_array) {
+        for (index, hop) in hops.iter().enumerate() {
+            let credential = hop
+                .get("credentials")
+                .and_then(Value::as_object)
+                .and_then(|credentials| credentials.get("private_key"));
+            if credential.is_some_and(|value| !value.is_null() && !value.is_string()) {
+                return Err(AppError::Forbidden("Invalid jump credential leaf".into()));
+            }
+            if let Some(value) = non_empty_credential(credential) {
+                leaves.push((format!("jump.{index}.credentials.private_key"), value));
+            }
+        }
+    }
+    Ok(leaves)
+}
+
+fn replace_service_principal_leaves(
+    payload: &mut Value,
+    references: &[AttributedSecretReference],
+    values: &HashMap<Uuid, String>,
+) -> Result<(), AppError> {
+    for reference in references {
+        let pointer = format!("/{}", reference.payload_path.replace('.', "/"));
+        let leaf = payload
+            .pointer_mut(&pointer)
+            .ok_or_else(|| AppError::Forbidden("Credential leaf disappeared".into()))?;
+        let actual = leaf
+            .as_str()
+            .and_then(|value| parse_secret_link_id(value).ok().flatten());
+        if actual != Some(reference.secret_id) {
+            return Err(AppError::Forbidden("Credential leaf changed".into()));
+        }
+        let value = values
+            .get(&reference.secret_id)
+            .ok_or_else(|| AppError::Forbidden("Credential value unavailable".into()))?;
+        *leaf = Value::String(value.clone());
+    }
+    Ok(())
+}
+
+/// Deny stored credentials unless this launch carries authority for exactly this
+/// target and actor. The proof is minted by the connection service after a live
+/// target-scoped policy evaluation; there is no boolean path.
+fn ensure_stored_credentials_authorized(
+    target_id: Uuid,
+    user_id: Option<Uuid>,
+    stored_paths: &[String],
+    authority: Option<&StoredCredentialAuthority>,
+) -> Result<(), AppError> {
+    if stored_paths.is_empty() || authority.is_some_and(|proof| proof.covers(target_id, user_id)) {
+        return Ok(());
+    }
+    Err(stored_credential_denied(target_id, user_id, stored_paths))
+}
+
 impl<R, P, A, M, SR, SS> ConnectionService<R, P, A, M, SR, SS>
 where
     R: ConnectionRepository,
@@ -419,10 +636,7 @@ where
         Ok(())
     }
 
-    /// Fence connection-config-sourced secret UUIDs: a UUID is allowed ONLY when
-    /// the record that contributed that leaf path has a `connection_config:record`
-    /// binding whose field_key equals the leaf path and whose secret_id equals the
-    /// candidate. Never trusts a resolver UUID merely because it is UUID-shaped.
+    /// Admit only UUIDs bound to their producing connection-config record and field.
     async fn allowed_connconf_secret_ids(
         &self,
         attributions: &HashMap<Uuid, Vec<SecretLeafAttribution>>,
@@ -471,16 +685,18 @@ where
         Ok(allowed)
     }
 
-    /// Secret link ids referenced by any of `user_id`'s credential sets.
-    /// Unpaged: every set can carry a secret link that must stay resolvable.
-    async fn allowed_user_credential_set_secret_ids(
+    /// Secret link ids referenced by any of `user_id`'s credential sets, and the
+    /// ids of those sets. Unpaged: every set can carry a secret link that must
+    /// stay resolvable.
+    async fn allowed_user_credential_sets(
         &self,
         user_id: Option<Uuid>,
-    ) -> Result<HashSet<Uuid>, AppError> {
+    ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), AppError> {
+        let mut set_ids = HashSet::new();
         let mut allowed = HashSet::new();
         // A `None` credential user applies no personal overlay, so no set is scanned.
         let Some(user_id) = user_id else {
-            return Ok(allowed);
+            return Ok((set_ids, allowed));
         };
         for set in self
             .repository
@@ -497,6 +713,7 @@ where
             .await?
             .0
         {
+            set_ids.insert(set.id);
             for binding in self
                 .secret_repository
                 .list_usage_bindings_for_consumer(
@@ -508,7 +725,7 @@ where
                 allowed.insert(binding.secret_id);
             }
         }
-        Ok(allowed)
+        Ok((set_ids, allowed))
     }
 
     /// Add every UUID-like value under `piping.connections` in the host's
@@ -560,20 +777,32 @@ where
     /// (4) connection-config-sourced secrets, allowed ONLY when the record that
     /// actually contributed that leaf has a matching `secret_usage_binding`
     /// (consumer_type `connection_config:record`, field_key = the leaf path).
+    ///
+    /// Stored credentials are a separate authority from Connect/Execute: a
+    /// credential leaf the server fills from its own storage is materialized
+    /// only after the service mints a target-scoped proof (Secret on the
+    /// concrete target, or the named delegation set) for this target and actor.
+    /// Only a literal the caller supplied itself, or a secret bound by the
+    /// caller's own credential set, is exempt. The check runs before the
+    /// early return, so a stored plaintext credential is gated too.
     pub(super) async fn resolve_proxy_payload_secrets(
         &self,
-        target_id: Uuid,
-        user_id: Option<Uuid>,
         mut payload: Value,
-        host_config: Option<&Value>,
-        // Per-secret-UUID attribution from the connection-config resolver: each
-        // candidate UUID -> the `(record_id, field_key)` sources that produced
-        // it. A connconf-sourced UUID is allowed through the fence ONLY when one
-        // of its contributing records has a `connection_config:record` binding
-        // for that field_key pointing at the SAME secret id. This closes the
-        // confused-deputy hole where any resolver UUID was blanket-trusted.
-        connconf_secret_attributions: Option<&HashMap<Uuid, Vec<SecretLeafAttribution>>>,
+        input: ProxySecretResolution<'_>,
     ) -> Result<Value, AppError> {
+        let ProxySecretResolution {
+            target_id,
+            user_id,
+            authority_actor_id,
+            protocol,
+            host_config,
+            connconf_secret_attributions,
+            caller_overrides,
+            owner_credential_set_id,
+            access_control,
+            request_context,
+            delegation,
+        } = input;
         let mut allowed_secret_ids = HashSet::new();
         for binding in self
             .secret_repository
@@ -582,13 +811,8 @@ where
         {
             allowed_secret_ids.insert(binding.secret_id);
         }
-        // Connection-config-sourced secrets: a UUID leaf is allowed ONLY if the
-        // record that contributed THAT leaf path has a `connection_config:record`
-        // binding whose field_key == the leaf path AND whose secret_id == the
-        // UUID. We never trust a resolver UUID just because it is UUID-shaped or
-        // because some other record happens to bind it elsewhere.
         if let Some(attributions) = connconf_secret_attributions {
-            let allowed = self
+            let fence = self
                 .allowed_connconf_secret_ids(attributions, user_id, &payload)
                 .await?;
             if matches!(
@@ -608,7 +832,7 @@ where
                             .iter()
                             .any(|source| source.field_key == format!("credentials.{key}"))
                     });
-                    if is_record_reference && !allowed.contains(&id) {
+                    if is_record_reference && !fence.contains(&id) {
                         return Err(AppError::Validation(
                             "Connection credential reference is no longer bound to its source"
                                 .to_string(),
@@ -616,18 +840,101 @@ where
                     }
                 }
             }
-            allowed_secret_ids.extend(allowed);
+            allowed_secret_ids.extend(fence);
         }
         // Include secret links from user credential sets so selected-set launches resolve
         // private_key/password UUID links before proxy execution.
         // Unpaged: every set can carry a secret link that must stay resolvable.
-        allowed_secret_ids.extend(self.allowed_user_credential_set_secret_ids(user_id).await?);
+        let (owned_set_ids, personal_set_secret_ids) =
+            self.allowed_user_credential_sets(user_id).await?;
+        allowed_secret_ids.extend(personal_set_secret_ids);
         if let Some(config) = host_config {
             Self::collect_config_secret_ids(config, &mut allowed_secret_ids);
         }
 
+        // The selected personal set is the only owner-authorized credential
+        // source; its bindings belong to the launching user. Only a field secret
+        // bound to this exact set and owned by this user is exempt: a named or
+        // shared secret must never ride the owner exemption after it was bound
+        // (an older row would otherwise follow the shared rotation with no grant).
+        let owner_authorized_secret_ids = match (owner_credential_set_id, user_id) {
+            (Some(set_id), Some(actor_id)) if owned_set_ids.contains(&set_id) => {
+                let mut ids = HashSet::new();
+                for binding in self
+                    .secret_repository
+                    .list_usage_bindings_for_consumer(
+                        USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE,
+                        set_id,
+                    )
+                    .await?
+                {
+                    if binding.owner_scope_type
+                        != piping_inventory_domain::secrets::domain::user_connection_credentials::USER_CONNECTION_CREDENTIAL_OWNER_SCOPE_TYPE
+                        || binding.owner_scope_id != actor_id
+                    {
+                        continue;
+                    }
+                    let Some(variable) = self
+                        .secret_repository
+                        .get_variable_by_id(binding.secret_id)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    if variable.kind == piping_inventory_domain::secrets::domain::SECRET_KIND_FIELD
+                    {
+                        ids.insert(binding.secret_id);
+                    }
+                }
+                ids
+            }
+            _ => HashSet::new(),
+        };
         let mut secret_ids = HashSet::new();
         collect_secret_link_ids(&payload, &allowed_secret_ids, &mut secret_ids);
+
+        {
+            let stored_paths =
+                stored_credential_paths(&payload, caller_overrides, &owner_authorized_secret_ids);
+            if !stored_paths.is_empty() {
+                // Stored credentials are a separate authority from Connect/Execute.
+                // Mint the proof here, against the concrete target, so nothing can
+                // carry a decision in from outside.
+                let Some(actor_id) = authority_actor_id else {
+                    return Err(stored_credential_denied(target_id, None, &stored_paths));
+                };
+                let authority = match delegation {
+                    Some(kind) => {
+                        self.authorize_delegated_stored_credentials(
+                            target_id,
+                            protocol,
+                            actor_id,
+                            access_control,
+                            request_context,
+                            kind,
+                        )
+                        .await
+                    }
+                    None => {
+                        self.authorize_stored_credentials(
+                            target_id,
+                            protocol,
+                            actor_id,
+                            access_control,
+                            request_context,
+                        )
+                        .await
+                    }
+                }
+                .map_err(|_| stored_credential_denied(target_id, Some(actor_id), &stored_paths))?;
+                ensure_stored_credentials_authorized(
+                    target_id,
+                    authority_actor_id,
+                    &stored_paths,
+                    Some(&authority),
+                )?;
+            }
+        }
 
         let creds_before = payload.get("credentials").and_then(Value::as_object);
         let password_before = creds_before
@@ -671,10 +978,8 @@ where
         if secret_ids.is_empty() {
             return Ok(payload);
         }
-
-        let resolved_values = self.resolve_secret_values(secret_ids).await?;
-
-        replace_secret_link_values(&mut payload, &resolved_values);
+        let values = self.resolve_secret_values(secret_ids).await?;
+        replace_secret_link_values(&mut payload, &values);
 
         let creds_after = payload.get("credentials").and_then(Value::as_object);
         let password_after = creds_after
@@ -698,6 +1003,54 @@ where
                 ),
         );
 
+        Ok(payload)
+    }
+
+    /// Export shared SSH record credentials through the live gate, never the user store.
+    pub(super) async fn resolve_service_principal_proxy_payload_secrets(
+        &self,
+        mut payload: Value,
+        input: ProxySecretResolution<'_>,
+        authority: ServicePrincipalLaunchAuthority<'_>,
+        route: &LaunchRouteEvidence,
+    ) -> Result<Value, AppError> {
+        let target_id = input.target_id;
+        let principal = authority.principal;
+        if input.user_id.is_some()
+            || input.owner_credential_set_id.is_some()
+            || input.authority_actor_id.is_some()
+            || input.delegation.is_some()
+            || input.caller_overrides.is_some()
+        {
+            return Err(service_principal_secret_denied(
+                target_id,
+                principal,
+                "user_overlay",
+                &[],
+            ));
+        }
+        let references =
+            attributed_secret_references(&payload, input.connconf_secret_attributions)?;
+        let requested: HashSet<_> = references
+            .iter()
+            .map(|reference| reference.secret_id)
+            .collect();
+        let values = authority
+            .secret_gate
+            .read_secret_values(principal, target_id, input.protocol, route, &references)
+            .await
+            .map_err(|_| {
+                service_principal_secret_denied(target_id, principal, "gate_denied", &[])
+            })?;
+        if values.len() != requested.len() || !values.keys().all(|id| requested.contains(id)) {
+            return Err(service_principal_secret_denied(
+                target_id,
+                principal,
+                "incomplete_read",
+                &[],
+            ));
+        }
+        replace_service_principal_leaves(&mut payload, &references, &values)?;
         Ok(payload)
     }
 
@@ -906,7 +1259,9 @@ where
     ) -> Result<Map<String, Value>, AppError> {
         let allowed: &[&str] = match protocol {
             ConnectionProtocol::Ssh => &["username", "password", "private_key"],
-            ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => &["username", "password", "domain"],
+            ConnectionProtocol::Rdp | ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => {
+                &["username", "password", "domain"]
+            }
             ConnectionProtocol::Vnc => &["password"],
             ConnectionProtocol::App | ConnectionProtocol::Cctv => &[],
         };
@@ -966,7 +1321,7 @@ where
                 "enable_drive",
             ],
             ConnectionProtocol::Vnc => &["color_depth", "force_lossless"],
-            ConnectionProtocol::Ssh => &["shell"],
+            ConnectionProtocol::Ssh => &["shell", "openssh"],
             ConnectionProtocol::Winrm | ConnectionProtocol::Psrp => {
                 &["scheme", "transport", "ca_cert"]
             }
@@ -1020,7 +1375,8 @@ where
                     }
                 }
                 "shell" => {
-                    if let Some(value) = Self::parse_trimmed_string_value(&value, "options.shell")? {
+                    if let Some(value) = Self::parse_trimmed_string_value(&value, "options.shell")?
+                    {
                         if !matches!(value.as_str(), "sh" | "powershell" | "cmd") {
                             return Err(AppError::Validation(
                                 "options.shell must be sh, powershell or cmd".to_string(),
@@ -1028,6 +1384,15 @@ where
                         }
                         normalized.insert(key, Value::String(value));
                     }
+                }
+                "openssh" => {
+                    let map = piping_contracts::ssh_options::validate_openssh_value(&value)
+                        .map_err(|e| AppError::Validation(e.to_string()))?;
+                    let mut obj = Map::new();
+                    for (k, v) in map {
+                        obj.insert(k, Value::String(v));
+                    }
+                    normalized.insert(key, Value::Object(obj));
                 }
                 "scheme" => {
                     if let Some(value) = Self::parse_trimmed_string_value(&value, "options.scheme")?
@@ -1217,8 +1582,65 @@ mod tests {
     }
 
     #[test]
+    fn service_principal_replaces_only_attributed_credential_leaves() {
+        let id = Uuid::new_v4();
+        let mut payload = json!({
+            "host": id.to_string(),
+            "credentials": {"password": id.to_string(), "username": id.to_string()},
+            "options": {"shell": id.to_string()}
+        });
+        let source = SecretLeafAttribution {
+            record_id: Uuid::new_v4(),
+            field_key: "credentials.password".into(),
+            payload_path: "credentials.password".into(),
+        };
+        let attributions = [(id, vec![source])].into_iter().collect();
+        let references = attributed_secret_references(&payload, Some(&attributions)).unwrap();
+        let values = [(id, String::from("inert-fixture"))].into_iter().collect();
+        replace_service_principal_leaves(&mut payload, &references, &values).unwrap();
+        assert_eq!(payload["credentials"]["password"], "inert-fixture");
+        assert_eq!(payload["host"], id.to_string());
+        assert_eq!(payload["credentials"]["username"], id.to_string());
+        assert_eq!(payload["options"]["shell"], id.to_string());
+    }
+
+    #[test]
+    fn service_principal_rejects_wrong_field_and_unattributed_jump() {
+        let id = Uuid::new_v4();
+        let payload = json!({"credentials": {"password": id.to_string()}});
+        let main_record = Uuid::new_v4();
+        let main_key = SecretLeafAttribution {
+            record_id: main_record,
+            field_key: "credentials.private_key".into(),
+            payload_path: "credentials.private_key".into(),
+        };
+        let attributions = [(id, vec![main_key.clone()])].into_iter().collect();
+        assert!(attributed_secret_references(&payload, Some(&attributions)).is_err());
+
+        let jump = json!({"jump": [{"credentials": {"private_key": id.to_string()}}]});
+        assert!(attributed_secret_references(&jump, Some(&attributions)).is_err());
+        let hop_record = Uuid::new_v4();
+        let hop_key = SecretLeafAttribution {
+            record_id: hop_record,
+            field_key: "credentials.private_key".into(),
+            payload_path: "jump.0.credentials.private_key".into(),
+        };
+        let attributions = [(id, vec![main_key, hop_key])].into_iter().collect();
+        let matches = attributed_secret_references(&jump, Some(&attributions)).unwrap();
+        assert_eq!(matches[0].record_id, hop_record);
+        assert_eq!(matches[0].field_key, "credentials.private_key");
+        assert_eq!(matches[0].payload_path, "jump.0.credentials.private_key");
+    }
+
+    #[test]
+    fn service_principal_rejects_non_string_credential() {
+        let payload = json!({"credentials": {"passphrase": 42}});
+        assert!(attributed_secret_references(&payload, None).is_err());
+    }
+
+    #[test]
     fn inherited_target_secret_source_must_be_shared_or_owned_by_credential_user() {
-        use crate::contexts::connection_config::resolve_record_params;
+        use crate::contexts::connection_config::{ConnConfProtocol, resolve_record_params};
 
         let user = Uuid::new_v4();
         let foreign = Uuid::new_v4();
@@ -1310,6 +1732,174 @@ mod tests {
         assert_eq!(
             credentials.get("domain").and_then(Value::as_str),
             Some("GRAD")
+        );
+    }
+
+    fn ssh_payload(host: &str, port: u16, credentials: Value) -> Value {
+        json!({ "host": host, "port": port, "credentials": credentials })
+    }
+
+    /// A Connect-only actor that can also move a target's address must not make
+    /// the server export the password or key it stores for that target.
+    #[test]
+    fn stored_shared_credentials_require_secret_authority() {
+        let key = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let payload = ssh_payload(
+            "198.51.100.7",
+            2222,
+            json!({ "username": "operator", "private_key": key.to_string() }),
+        );
+        let paths = stored_credential_paths(&payload, None, &HashSet::new());
+        assert_eq!(paths, vec!["credentials.private_key".to_string()]);
+
+        let error = ensure_stored_credentials_authorized(target, Some(user), &paths, None)
+            .expect_err("stored key without a target-scoped proof must be denied");
+        assert!(matches!(&error, AppError::Forbidden(_)), "{error:?}");
+        let proof = StoredCredentialAuthority::test_only_proof(target, Some(user));
+        ensure_stored_credentials_authorized(target, Some(user), &paths, Some(&proof))
+            .expect("a proof minted for this target and actor permits stored credentials");
+        ensure_stored_credentials_authorized(
+            target,
+            Some(user),
+            &paths,
+            Some(&StoredCredentialAuthority::test_only_proof(
+                Uuid::new_v4(),
+                Some(user),
+            )),
+        )
+        .expect_err("a proof for another target must not transfer");
+        ensure_stored_credentials_authorized(
+            target,
+            Some(user),
+            &paths,
+            Some(&StoredCredentialAuthority::test_only_proof(
+                target,
+                Some(Uuid::new_v4()),
+            )),
+        )
+        .expect_err("a proof for another actor must not transfer");
+    }
+
+    /// A stored plaintext record password is stored material too: the gate runs
+    /// before the empty-secret-id early return.
+    #[test]
+    fn stored_plaintext_credentials_require_secret_authority() {
+        let payload = ssh_payload(
+            "198.51.100.7",
+            22,
+            json!({ "username": "operator", "password": "shared-record-literal" }),
+        );
+        assert_eq!(
+            stored_credential_paths(&payload, None, &HashSet::new()),
+            vec!["credentials.password".to_string()]
+        );
+    }
+
+    #[test]
+    fn caller_literal_credentials_need_no_secret_authority() {
+        let overrides = object(json!({
+            "credentials": { "username": "operator", "password": "inline-session-literal" }
+        }));
+        let payload = ssh_payload(
+            "198.51.100.7",
+            22,
+            json!({ "username": "operator", "password": "inline-session-literal" }),
+        );
+        assert!(
+            stored_credential_paths(&payload, Some(&overrides), &HashSet::new()).is_empty(),
+            "credentials supplied by this caller are not stored"
+        );
+    }
+
+    /// A UUID-shaped credential echoed by the client can name a stored secret,
+    /// so echoing it never grants authority.
+    #[test]
+    fn echoed_secret_reference_grants_no_authority() {
+        let secret = Uuid::new_v4();
+        let overrides = object(json!({ "credentials": { "password": secret.to_string() } }));
+        let payload = ssh_payload(
+            "198.51.100.7",
+            22,
+            json!({ "username": "operator", "password": secret.to_string() }),
+        );
+        assert_eq!(
+            stored_credential_paths(&payload, Some(&overrides), &HashSet::new()),
+            vec!["credentials.password".to_string()]
+        );
+    }
+
+    /// The launching user's own credential set is the only owner-authorized
+    /// source; another set's secret is still stored material for this launch.
+    #[test]
+    fn owner_credential_set_binding_is_the_only_owner_exemption() {
+        let owned = Uuid::new_v4();
+        let shared = Uuid::new_v4();
+        let owned_ids: HashSet<Uuid> = [owned].into_iter().collect();
+        let owned_payload = ssh_payload(
+            "198.51.100.7",
+            22,
+            json!({ "username": "operator", "password": owned.to_string() }),
+        );
+        assert!(stored_credential_paths(&owned_payload, None, &owned_ids).is_empty());
+        let shared_payload = ssh_payload(
+            "198.51.100.7",
+            22,
+            json!({ "username": "operator", "password": shared.to_string() }),
+        );
+        assert_eq!(
+            stored_credential_paths(&shared_payload, None, &owned_ids),
+            vec!["credentials.password".to_string()]
+        );
+    }
+
+    #[test]
+    fn jump_hop_keys_are_always_stored_credentials() {
+        let host_key = Uuid::new_v4();
+        let hop_key = Uuid::new_v4();
+        let payload = json!({
+            "host": "198.51.100.7",
+            "port": 2222,
+            "credentials": { "username": "operator", "private_key": host_key.to_string() },
+            "jump": [{
+                "host": "198.51.100.8",
+                "port": 2201,
+                "credentials": { "username": "bastion", "private_key": hop_key.to_string() }
+            }]
+        });
+        let paths = stored_credential_paths(&payload, None, &HashSet::new());
+        assert!(paths.contains(&"credentials.private_key".to_string()));
+        assert!(paths.contains(&"jump.0.credentials.private_key".to_string()));
+    }
+
+    /// Moving a target's address or picking a new port does not change the
+    /// authority a launch needs for stored credentials.
+    #[test]
+    fn endpoint_relocation_does_not_relax_stored_credential_authority() {
+        let key = Uuid::new_v4();
+        let pinned = ssh_payload(
+            "198.51.100.7",
+            2222,
+            json!({ "username": "operator", "private_key": key.to_string() }),
+        );
+        let relocated = ssh_payload(
+            "203.0.113.99",
+            65022,
+            json!({ "username": "operator", "private_key": key.to_string() }),
+        );
+        assert_eq!(
+            stored_credential_paths(&pinned, None, &HashSet::new()),
+            stored_credential_paths(&relocated, None, &HashSet::new())
+        );
+        assert!(
+            ensure_stored_credentials_authorized(
+                Uuid::new_v4(),
+                None,
+                &["credentials.private_key".to_string()],
+                None
+            )
+            .is_err()
         );
     }
 }

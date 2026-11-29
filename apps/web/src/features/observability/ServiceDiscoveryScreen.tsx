@@ -2,11 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Copy, Pencil, Plus, Radio, Trash2 } from "lucide-react";
+import { Copy, Link2, Pencil, Plus, Radio, Trash2 } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import RowActions from "@/shared/ui-shared/RowActions";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
@@ -21,9 +22,9 @@ import { createProfileAssignment, deleteProfileAssignment, listAllProfileAssignm
 import { PROFILE_ASSIGNMENTS_KEY, PROFILES_KEY, invalidateMonitoringProfileCaches } from "./keys";
 import ScopeFields from "./ScopeFields";
 import { useScopeEntities } from "./useScopeEntities";
-import { PROFILE_ASSIGNMENTS_BASE, profileListContext, observabilityEditHref, observabilityRecordHref } from "./observabilityRoutes";
+import { PROFILE_ASSIGNMENTS_BASE, profileListContext, observabilityEditHref, observabilityListHref, observabilityRecordHref } from "./observabilityRoutes";
 import { PROFILE_ASSIGNMENTS_TABLE_CONFIG } from "./tableConfig";
-import { MONITORING_SCOPE_I18N_KEY, type MonitoringScopeType } from "./scope";
+import { MONITORING_SCOPE_I18N_KEY, ipScopeIds, type MonitoringScopeType } from "./scope";
 import { sanitizeDataTableColumnFilters, sanitizeDataTableSortState } from "@/shared/ui-shared/tableState";
 
 interface AssignmentScopeDraft {
@@ -178,8 +179,13 @@ function CloneAssignmentDialog({ open, source, onOpenChange }: CloneAssignmentDi
     setScopeId("");
   }
 
+  // The dialog restates its source row's identity; only an IP address that row
+  // actually references is read for the label.
+  const ipSourceIds = useMemo(() => ipScopeIds(source ? [source] : []), [source]);
+
   const entities = useScopeEntities(t("observability.workflow.allTargets", { defaultValue: "All matching targets" }), {
     includeConnectionTargets: open && (scopeType === "connection_target" || source?.scope_type === "connection_target"),
+    ipAddressIds: ipSourceIds,
   });
 
   const sameScope = !!source && scopeType === source.scope_type &&
@@ -248,7 +254,11 @@ export default function ServiceDiscoveryScreen() {
   const [params, setParams] = useSearchParams();
   const pageSize = useTablePageSize();
   const query = useQuery({ queryKey: PROFILE_ASSIGNMENTS_KEY, queryFn: () => listAllProfileAssignments() });
-  const entities = useScopeEntities(t("observability.workflow.allTargets", { defaultValue: "All matching targets" }), { includeConnectionTargets: query.data?.some(row => row.scope_type === "connection_target") });
+  const assignments = useMemo(() => query.data ?? [], [query.data]);
+  // Only the IP addresses the listed rows reference are read; the same pass
+  // deduplicates them in the shared hook.
+  const ipAddressIds = useMemo(() => ipScopeIds(assignments), [assignments]);
+  const entities = useScopeEntities(t("observability.workflow.allTargets", { defaultValue: "All matching targets" }), { includeConnectionTargets: query.data?.some(row => row.scope_type === "connection_target"), ipAddressIds });
   const context = profileListContext(search);
   const href = (row: ProfileAssignment) => observabilityRecordHref(PROFILE_ASSIGNMENTS_BASE, row.id) + context;
   const sort = sanitizeDataTableSortState(params.get("sort") ? { key: params.get("sort")!, dir: params.get("order") === "desc" ? "desc" : "asc" } : null, PROFILE_ASSIGNMENTS_TABLE_CONFIG.sortKeys);
@@ -259,7 +269,6 @@ export default function ServiceDiscoveryScreen() {
     if (reset) next.delete("page");
     return next;
   }, { replace });
-  const assignments = useMemo(() => query.data ?? [], [query.data]);
   const value = (row: ProfileAssignment, key: string): string | number => {
     switch (key) {
       case "profile": return row.profile_name;
@@ -293,7 +302,7 @@ export default function ServiceDiscoveryScreen() {
   const searchInput = useRef<HTMLInputElement>(null);
   const mutation = useApiMutation({
     mutationFn: (id: string) => {
-      if (!can("DELETE", "MONITORING")) throw new Error("Permission removed");
+      if (!can("DELETE", "MONITORING", "entry")) throw new Error("Permission removed");
       return deleteProfileAssignment(id);
     },
     onSuccess: (_, id) => {
@@ -311,9 +320,9 @@ export default function ServiceDiscoveryScreen() {
       const destination = entities.resolveName(row.scope_type, row.scope_id);
       return <div className="min-w-0 whitespace-normal break-words">
         <Link aria-label={destination} className="flex min-w-0 flex-col underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring" to={href(row)}>
-          <span title={destination} className="order-1 line-clamp-2 font-medium text-primary sm:order-2 sm:line-clamp-none sm:text-xs sm:font-normal sm:text-muted-foreground">{destination}</span>
+          <TooltipText className="order-1 line-clamp-2 whitespace-normal font-medium text-primary sm:order-2 sm:line-clamp-none sm:text-xs sm:font-normal sm:text-muted-foreground">{destination}</TooltipText>
         </Link>
-        <span title={`${row.profile_name} (${row.profile_slug})`} className="line-clamp-1 text-xs text-muted-foreground sm:hidden">{row.profile_name}</span>
+        <Hint passive content={`${row.profile_name} (${row.profile_slug})`}><span tabIndex={0} className="line-clamp-1 text-xs text-muted-foreground sm:hidden">{row.profile_name}</span></Hint>
       </div>;
     } },
     { key: "profile", label: t("observability.sd.profile"), className: "hidden sm:table-cell", filterOptions: options("profile"), render: row => <div className="whitespace-normal break-words">{row.profile_name}<div className="text-xs text-muted-foreground">{row.profile_slug}</div></div> },
@@ -322,9 +331,9 @@ export default function ServiceDiscoveryScreen() {
     { key: "enabled", label: t("observability.sd.enabled"), filterOptions: options("enabled"), render: row => <><span className="sm:hidden" aria-label={t(row.enabled ? "enabled" : "disabled")}>{t(row.enabled ? "observability.on" : "observability.off")}</span><span className="hidden sm:inline">{t(row.enabled ? "enabled" : "disabled")}</span></> },
     { key: "actions", label: "", excludeFromSettings: true, render: row => <RowActions label={`${t("actions")}: ${row.profile_name}`} ref={node => { if (node) rowTriggers.current.set(row.id, node); else rowTriggers.current.delete(row.id); }}>
       <DropdownMenuItem asChild><Link to={href(row)}>{t("observability.workflow.details", { defaultValue: "Details" })}</Link></DropdownMenuItem>
-      {can("CREATE", "MONITORING") && <DropdownMenuItem onSelect={() => setCloning(row)}><Copy className="size-4" />{t("observability.sd.cloneAction")}</DropdownMenuItem>}
-      {can("UPDATE", "MONITORING") && <DropdownMenuItem asChild><Link to={observabilityEditHref(PROFILE_ASSIGNMENTS_BASE, row.id) + context}><Pencil className="size-4" />{t("edit")}</Link></DropdownMenuItem>}
-      {can("DELETE", "MONITORING") && <DropdownMenuItem variant="destructive" onSelect={() => { focus.current = rowTriggers.current.get(row.id) ?? null; mutation.reset(); setDeleting(row); }}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+      {can("CREATE", "MONITORING", "entry") && <DropdownMenuItem onSelect={() => setCloning(row)}><Copy className="size-4" />{t("observability.sd.cloneAction")}</DropdownMenuItem>}
+      {can("UPDATE", "MONITORING", "entry") && <DropdownMenuItem asChild><Link to={observabilityEditHref(PROFILE_ASSIGNMENTS_BASE, row.id) + context}><Pencil className="size-4" />{t("edit")}</Link></DropdownMenuItem>}
+      {can("DELETE", "MONITORING", "entry") && <DropdownMenuItem variant="destructive" onSelect={() => { focus.current = rowTriggers.current.get(row.id) ?? null; mutation.reset(); setDeleting(row); }}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
     </RowActions> },
   ];
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
@@ -341,14 +350,15 @@ export default function ServiceDiscoveryScreen() {
     <DataTable tableId="observability.profiles" columns={columns} data={rows.slice(page * pageSize.value, (page + 1) * pageSize.value)} getRowKey={row => row.id}
       toolbar={<>
         <SearchInput ref={searchInput} autoFocus={focusOnReturn} placeholder={t("search")} value={params.get("search") ?? ""} onValueChange={search => update({ search }, true, true)} />
-        {can("CREATE", "MONITORING") && <><Button asChild><Link to={`${PROFILE_ASSIGNMENTS_BASE}/new${context}`}><Plus className="size-4" />{t("observability.profiles.newAssignment")}</Link></Button><Button variant="outline" onClick={() => setCreating(true)}>{t("observability.sd.bulkCreateTitle")}</Button></>}
+        <Button variant="outline" asChild><Link to={observabilityListHref("external-targets")}><Link2 className="size-4" />{t("observability.externalTargets.openSection", { defaultValue: "External targets" })}</Link></Button>
+        {can("CREATE", "MONITORING", "entry") && <><Button asChild><Link to={`${PROFILE_ASSIGNMENTS_BASE}/new${context}`}><Plus className="size-4" />{t("observability.profiles.newAssignment")}</Link></Button><Button variant="outline" onClick={() => setCreating(true)}>{t("observability.sd.bulkCreateTitle")}</Button></>}
       </>}
       loading={query.isPending} error={query.isError ? t("observability.entityLoadFailed") : undefined} onRetry={() => query.refetch()}
       className="min-h-0 flex-1 max-sm:[&_table]:table-fixed max-sm:[&_th]:px-1 max-sm:[&_td]:px-1 max-sm:[&_th>div]:flex-wrap max-sm:[&_th_[data-column-sort-trigger]>span]:whitespace-normal max-sm:[&_th:first-child]:w-[64%] max-sm:[&_th:nth-last-child(2)]:w-[23%] max-sm:[&_th:last-child]:w-[13%]" sortState={sort} onSortChange={next => update({ sort: next?.key ?? null, order: next?.dir ?? null })}
       columnFilters={filters} onColumnFilterChange={(key, values) => update({ [key]: values.join(",") })}
       pagination={query.data ? { page, pageSize: pageSize.value, total: rows.length, onPageChange: next => update({ page: next ? String(next + 1) : null }, false), onPageSizeChange: next => { pageSize.setValue(next); update({ page: null }); } } : undefined}
       emptyState={<EmptyState icon={Radio} title={t("observability.sd.empty")} description={t("observability.sd.emptyHint")} />} />
-    <ConfirmDeleteDialog open={!!deleting} onOpenChange={open => { if (!open && !mutation.isPending) setDeleting(null); }} title={t("delete")} description={<>{deleting?.profile_name} ({deleting?.id}){mutation.isError && <span role="alert" className="block text-destructive">{t("observability.entityDeleteFailed")}</span>}</>} cancelLabel={t("cancel")} confirmLabel={t("delete")} cancelDisabled={mutation.isPending} onCloseAutoFocus={event => { event.preventDefault(); (focus.current?.isConnected ? focus.current : searchInput.current)?.focus(); }} confirmProps={{ disabled: mutation.isPending || !can("DELETE", "MONITORING"), "aria-busy": mutation.isPending, onClick: event => { event.preventDefault(); if (deleting && !mutation.isPending && can("DELETE", "MONITORING")) mutation.mutate(deleting.id); } }} />
+    <ConfirmDeleteDialog open={!!deleting} onOpenChange={open => { if (!open && !mutation.isPending) setDeleting(null); }} title={t("delete")} description={<>{deleting && t("observability.entityDeleteConfirm", { name: deleting.profile_name })}{mutation.isError && <span role="alert" className="block text-destructive">{t("observability.entityDeleteFailed")}</span>}</>} cancelLabel={t("cancel")} confirmLabel={t("delete")} cancelDisabled={mutation.isPending} onCloseAutoFocus={event => { event.preventDefault(); (focus.current?.isConnected ? focus.current : searchInput.current)?.focus(); }} confirmProps={{ disabled: mutation.isPending || !can("DELETE", "MONITORING", "entry"), "aria-busy": mutation.isPending, onClick: event => { event.preventDefault(); if (deleting && !mutation.isPending && can("DELETE", "MONITORING", "entry")) mutation.mutate(deleting.id); } }} />
     {mutation.isError && <p role="alert" className="text-destructive">{t("observability.entityDeleteFailed")}</p>}
     <BulkCreateAssignmentsDialog open={creating} onOpenChange={setCreating} />
     <CloneAssignmentDialog open={!!cloning} source={cloning} onOpenChange={open => { if (!open) setCloning(null); }} />

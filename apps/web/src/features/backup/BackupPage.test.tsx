@@ -6,6 +6,8 @@ import "@/shared/i18n";
 
 import BackupPage from "./BackupPage";
 import { AllPermissions } from "@/test/permissions";
+import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import type { PermissionsValue } from "@/shared/auth/permissionsContext";
 import type * as BackupApi from "@/features/backup/backup-api";
 import type {
   FullBackupArchive,
@@ -102,6 +104,35 @@ function renderPage() {
       </AllPermissions>
     </QueryClientProvider>,
   );
+}
+
+/** Entry-only capabilities, mirroring the server's exact UI entry decisions. */
+function entryPermissions(entries: string[]): PermissionsValue {
+  return {
+    roles: [],
+    userId: null,
+    scopeKey: "test:permissions",
+    isAdmin: false,
+    can: (action, resource, scope) =>
+      scope === "entry" && entries.includes(`${String(action)}:${String(resource)}`),
+    canAny: () => false,
+    hasRole: () => false,
+  };
+}
+
+function renderRestricted(initial: string[]) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const tree = (entries: string[]) => (
+    <QueryClientProvider client={client}>
+      <PermissionsContext.Provider value={entryPermissions(entries)}>
+        <BackupPage />
+      </PermissionsContext.Provider>
+    </QueryClientProvider>
+  );
+  const result = render(tree(initial));
+  return { ...result, rerenderWith: (entries: string[]) => result.rerender(tree(entries)) };
 }
 
 async function openRestorePreview(container: HTMLElement, onStage?: (stage: string) => void) {
@@ -217,5 +248,43 @@ describe("BackupPage", () => {
     await openingPreview;
     expect(apiMock.importFullBackup, "Preview must start after the archive read completes").toHaveBeenCalledTimes(1);
     expect(await screen.findByText("inventory_devices")).toBeInTheDocument();
+  });
+
+  it("offers export without secret inclusion or restore affordances to a READ-only BACKUP entry", () => {
+    renderRestricted(["READ:BACKUP"]);
+
+    expect(screen.getByRole("tab", { name: /^export$/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("tab", { name: /^restore$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /download backup/i })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /preview restore/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /include secrets/i })).toBeDisabled();
+  });
+
+  it("opens the restore workflow first for an UPDATE-only BACKUP entry", () => {
+    renderRestricted(["UPDATE:BACKUP"]);
+
+    expect(screen.getByRole("tab", { name: /^restore$/i })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("tab", { name: /^export$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /download backup/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /choose file/i })).toBeInTheDocument();
+  });
+
+  it("drops includeSecrets from the request when the secret right is revoked before submit", async () => {
+    apiMock.exportFullBackup.mockResolvedValue({ tableCount: 0, rowCount: 0 });
+    const { rerenderWith } = renderRestricted(["READ:BACKUP", "SECRET:SECRET_VARIABLE"]);
+
+    const secrets = screen.getByRole("checkbox", { name: /include secrets/i });
+    expect(secrets).toBeEnabled();
+    fireEvent.click(secrets);
+    expect(secrets).toBeChecked();
+
+    rerenderWith(["READ:BACKUP"]);
+    expect(screen.getByRole("checkbox", { name: /include secrets/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /download backup/i }));
+    await act(async () => { await Promise.resolve(); });
+    expect(apiMock.exportFullBackup.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ includeSecrets: false }),
+    );
   });
 });

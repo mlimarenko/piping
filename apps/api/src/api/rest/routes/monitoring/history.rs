@@ -19,21 +19,21 @@ use uuid::Uuid;
 
 use crate::api::middleware::error::handle_app_error;
 use crate::app::AppState;
-use crate::errors::AppError;
-use crate::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
 
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
 
-use crate::contexts::monitoring::application::{redacted_url, resolve_metric_query_source};
-use crate::contexts::monitoring::domain::{
+use piping_monitoring::application::{redacted_url, resolve_metric_query_source};
+use piping_monitoring::domain::{
     DiscoveryHost, LatestMetricSourceInfo, MonitoringMetricDescriptor, ResolvedMetricQuerySource,
     build_host_correlation_index, correlation_label_for_source, correlation_match_for_source,
     descriptor_source_type, is_list_capable_query, is_zabbix_source_type, render_host_metric_query,
     render_zabbix_host_selector,
 };
-use crate::contexts::monitoring::infrastructure::providers::{
+use piping_monitoring::infrastructure::providers::{
     metric_query_http_client, resolve_zabbix_item, zabbix_rpc,
 };
 
@@ -62,8 +62,13 @@ const ZABBIX_HISTORY_OVERSAMPLE_FACTOR: usize = 4;
 pub struct MetricHistoryQuery {
     /// Connection target UUID to query history for.
     pub target_id: Uuid,
-    /// Metric query string (from `monitoring/metrics`).
+    /// Metric query string (from `monitoring/metrics`). Required even with
+    /// `metric_query_id`: it must name the same descriptor as the persisted id.
     pub query: String,
+    /// Persistent metric identity. When present, history selects that assigned
+    /// descriptor exactly; an unknown id or a query text that names another
+    /// descriptor is rejected instead of falling back to text selection.
+    pub metric_query_id: Option<Uuid>,
     /// Start of the time range as a Unix timestamp (seconds, float).
     pub start: f64,
     /// End of the time range as a Unix timestamp (seconds, float).
@@ -145,9 +150,11 @@ pub(crate) fn parse_metric_history_query(
     let end = parse_optional_query_param::<f64>(&params, "end")?
         .ok_or_else(|| AppError::Validation("Query parameter `end` is required".to_string()))?;
     let step = parse_optional_query_param::<u64>(&params, "step")?;
+    let metric_query_id = parse_optional_query_param::<Uuid>(&params, "metric_query_id")?;
     Ok(MetricHistoryQuery {
         target_id,
         query,
+        metric_query_id,
         start,
         end,
         step,
@@ -501,6 +508,7 @@ async fn metric_history_service(
     state: &AppState,
     target_id: Uuid,
     metric_query: &str,
+    metric_query_id: Option<Uuid>,
     start: f64,
     end: f64,
     requested_step: Option<u64>,
@@ -537,8 +545,14 @@ async fn metric_history_service(
         .cloned()
         .collect();
 
+    let requested_queries = [metric_query.to_string()];
+    let requested_ids = metric_query_id.into_iter().collect::<Vec<_>>();
     let selected = match select_latest_metric_descriptors(
-        &[metric_query.to_string()],
+        MetricDescriptorSelection {
+            queries: &requested_queries,
+            metric_query_ids: &requested_ids,
+            require_selected_query_text: true,
+        },
         &all_descriptors,
         1,
         "No metrics configured for this host",
@@ -765,6 +779,7 @@ pub async fn metric_history_handler(
         &state,
         query.target_id,
         &query.query,
+        query.metric_query_id,
         query.start,
         query.end,
         query.step,

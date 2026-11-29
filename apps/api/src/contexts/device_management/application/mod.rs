@@ -24,7 +24,9 @@ pub use fleet::{
 };
 pub use registry::DeviceDriverRegistry;
 pub use remux::RemuxSource;
-pub use resolver::{DeviceResolveError, DeviceResolver, ResolvedDevice};
+pub use resolver::{
+    DeviceResolveError, DeviceResolver, DeviceStoredCredentialAuthority, ResolvedDevice,
+};
 pub use rtsp_clip::{ClipStream, RtspClipSource};
 pub use rtsp_live::{LiveStreamError, LiveStreamOptions, MjpegStream, RtspLiveSource};
 pub use rtsp_still::RtspStillSource;

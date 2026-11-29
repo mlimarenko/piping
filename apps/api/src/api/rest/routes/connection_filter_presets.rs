@@ -19,10 +19,10 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::connections::infrastructure::persistence::ConnectionFilterPreset;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 const FILTER_VALUE_MAX_BYTES: usize = 16 * 1024;
 const FILTER_STRING_MAX_CHARS: usize = 256;

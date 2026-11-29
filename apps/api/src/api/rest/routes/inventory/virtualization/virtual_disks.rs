@@ -1,7 +1,11 @@
-//! Virtual disks REST routes — full CRUD + bulk.
+//! Virtual disks REST routes — full CRUD + bulk through typed read scopes and
+//! the transaction-bound mutation port.
 //!
 //! Handlers never run SQL directly; all persistence goes through
-//! `VirtualDiskRepository` on `AppState`.
+//! `VirtualDiskRepository` on `AppState`. `virtualization.virtualdisk` is a
+//! registered coarse type, so the row predicate carries the identity and the
+//! discriminator only. `owner_name` is the stored `users_owner` name of the
+//! readable row, the accepted admin-owned-model label decision.
 
 use axum::{
     Extension, Json,
@@ -12,22 +16,28 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkVirtualDiskResult, NewVirtualDisk, UpdateVirtualDisk, VIRTUAL_DISK_COLUMNS,
     VirtualDiskFilter, VirtualDiskRecord, VirtualDiskRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
+
+const CONTENT_TYPE_VIRTUAL_DISK: &str = "virtualization.virtualdisk";
 
 /// Query parameters for virtual disk listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -70,6 +80,8 @@ pub struct VirtualDiskBulkCreatePayload {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct VirtualDiskResponse {
+    pub collected_presence:
+        Option<piping_inventory_domain::inventory::domain::collected_presence::CollectedPresence>,
     pub id: Uuid,
     pub custom_fields: Option<serde_json::Value>,
     pub virtual_machine_id: Uuid,
@@ -90,6 +102,7 @@ super::super::impl_inventory_custom_fields!(VirtualDiskResponse, "virtualization
 
 fn map_virtual_disk(record: VirtualDiskRecord) -> VirtualDiskResponse {
     VirtualDiskResponse {
+        collected_presence: record.collected_presence,
         id: record.id,
         custom_fields: None,
         virtual_machine_id: record.virtual_machine_id,
@@ -108,6 +121,22 @@ fn map_bulk_virtual_disk_result(result: BulkVirtualDiskResult) -> BulkVirtualDis
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one virtual-disk read. The class is coarse,
+/// so only the identity and the `virtualization.virtualdisk` discriminator are
+/// representable.
+fn virtual_disk_read_predicate(
+    policy_context: &crate::api::connection_target_visibility::InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(CONTENT_TYPE_VIRTUAL_DISK, &[])?)
+}
+
 /// List virtual disks.
 #[utoipa::path(
     get,
@@ -115,9 +144,10 @@ fn map_bulk_virtual_disk_result(result: BulkVirtualDiskResult) -> BulkVirtualDis
     tag = "inventory",
     params(VirtualDiskListQuery),
     responses(
-        (status = 200, description = "Virtual disks", body = InventoryListEnvelope<VirtualDiskResponse>),
+        (status = 200, description = "Virtual disks; requires read access to virtualization.virtualdisk rows. The owner_name value is the stored users_owner name of a readable row", body = InventoryListEnvelope<VirtualDiskResponse>),
         (status = "4XX", description = "Virtual disk list request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Virtual disk list failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_virtual_disks(
@@ -128,16 +158,14 @@ pub async fn list_virtual_disks(
     Query(query): Query<VirtualDiskListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match virtual_disk_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -159,10 +187,13 @@ pub async fn list_virtual_disks(
         Err(error) => return handle_app_error(error),
     };
     let filter = VirtualDiskFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         virtual_machine_id,
         owner_id,
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     match state
@@ -204,9 +235,9 @@ pub async fn list_virtual_disks(
     ),
     responses(
         (status = 200, description = "Virtual disk", body = VirtualDiskResponse),
-        (status = 404, description = "Virtual disk not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "4XX", description = "Virtual disk get request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Virtual disk get failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Virtual disk not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn get_virtual_disk(
@@ -217,21 +248,24 @@ pub async fn get_virtual_disk(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match virtual_disk_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.virtual_disks.get_by_id(id).await {
+    match state
+        .repositories
+        .virtual_disks
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(
                 &state,
@@ -255,6 +289,8 @@ pub async fn get_virtual_disk(
         (status = 201, description = "Virtual disk created", body = VirtualDiskResponse),
         (status = "4XX", description = "Virtual disk create request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Virtual disk create failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn create_virtual_disk(
@@ -265,16 +301,6 @@ pub async fn create_virtual_disk(
     EnvelopeJson(payload): EnvelopeJson<VirtualDiskCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -291,10 +317,17 @@ pub async fn create_virtual_disk(
         name,
         size: payload.size,
         description: payload.description,
-        owner_id: None,
     };
 
-    match state.repositories.virtual_disks.create(&new_disk).await {
+    match state
+        .repositories
+        .virtual_disks
+        .create(
+            &new_disk,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(record) => {
             super::super::masked_inventory_response(
                 &state,
@@ -318,9 +351,11 @@ pub async fn create_virtual_disk(
     request_body = VirtualDiskUpdatePayload,
     responses(
         (status = 200, description = "Virtual disk updated", body = VirtualDiskResponse),
-        (status = 404, description = "Virtual disk not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "4XX", description = "Virtual disk update request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Virtual disk update failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Virtual disk not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn update_virtual_disk(
@@ -332,16 +367,6 @@ pub async fn update_virtual_disk(
     EnvelopeJson(payload): EnvelopeJson<VirtualDiskUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -353,7 +378,16 @@ pub async fn update_virtual_disk(
         description: payload.description,
     };
 
-    match state.repositories.virtual_disks.update(id, &changes).await {
+    match state
+        .repositories
+        .virtual_disks
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(
                 &state,
@@ -389,21 +423,16 @@ pub async fn delete_virtual_disk(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.virtual_disks.delete(id).await {
+    match state
+        .repositories
+        .virtual_disks
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -419,6 +448,8 @@ pub async fn delete_virtual_disk(
         (status = 200, description = "Bulk virtual disk create result", body = BulkVirtualDiskResponse),
         (status = "4XX", description = "Bulk virtual disk create request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "Bulk virtual disk create failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn bulk_create_virtual_disks(
@@ -429,16 +460,6 @@ pub async fn bulk_create_virtual_disks(
     EnvelopeJson(payload): EnvelopeJson<VirtualDiskBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -460,11 +481,15 @@ pub async fn bulk_create_virtual_disks(
             name,
             size: p.size,
             description: p.description,
-            owner_id: None,
         });
     }
 
-    match state.repositories.virtual_disks.bulk_create(&items).await {
+    match state
+        .repositories
+        .virtual_disks
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => {
             let mut body = map_bulk_virtual_disk_result(result);
             match super::super::mask_inventory_projection_page(&state, &mut body.created).await {

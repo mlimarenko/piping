@@ -35,7 +35,7 @@ it.each([404, 500, "pending", "invalid", "denied"] as const)("keeps actual AppSh
   expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
   expect(within(header).getByRole("heading", { level: 1 })).not.toHaveTextContent(/loading/i);
   const actions = screen.getByRole("link", { name: "Back" });
-  expect(actions).toHaveAttribute("href", `/inventory/resources?entity=${state === "invalid" ? "" : "Owners"}`);
+  expect(actions).toHaveAttribute("href", state === "invalid" ? "/inventory/resources" : "/inventory/resources?entity=Owners");
   expect(screen.queryByRole("link", { name: "Edit" })).toBeNull();
   expect(screen.queryByRole("button", { name: /Save/ })).toBeNull();
   expect(screen.queryByText("private diagnostic")).toBeNull();

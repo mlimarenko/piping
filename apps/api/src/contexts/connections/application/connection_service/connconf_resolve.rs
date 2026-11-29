@@ -1,41 +1,37 @@
-//! Map resolved connection configuration to launch params and resolve SSH hop records.
-//!
-//! The connection-config resolver (`connection_config::resolve_effective_config`)
-//! produces a nested param tree whose top-level keys (`host`, `port`,
-//! `credentials`, `options`, `timeout_secs`, `jump`, `ui`) already match what the
-//! downstream `build_proxy_payload` consumes — EXCEPT:
-//!
-//! * `ui.*` is presentation-only and must be stripped before launch;
-//! * `jump` is a bastion chain that the SSH proxy consumes as a sibling field.
-//!
-//! Secret leaves are stored canonically as bare-UUID strings, the same shape the
-//! proxy payload and the secret-resolution fence already expect (a field is
-//! marked secret by a `secret_usage_binding` keyed by field path under the
-//! `connection_config:record` consumer, not by any inline marker). This module
-//! threads the resolver's per-leaf attribution (which record contributed each
-//! leaf, at which dotted field path) into the connect-time fence so each secret
-//! UUID can be checked against the binding of the record that ACTUALLY produced
-//! it — never blanket-trusted. Hop references are expanded through the record and
-//! binding repositories before the same secret fence handles their credentials.
+//! Resolve launch params and SSH hops while retaining each credential leaf's
+//! originating record and field for the `connection_config:record` binding check.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::*;
-use crate::contexts::connection_config::{
-    ConnConfScope, ConnConfSource, DeviceScopeIds, ResolvedRecordParams, resolve_record_params,
+use crate::contexts::connection_config::infrastructure::persistence::{
+    list_all_records_on, list_enabled_assignments_for_scopes_on, load_device_scope_ids_on,
 };
-use crate::contexts::secrets::application::CONNECTION_CONFIG_RECORD_CONSUMER_TYPE;
-use crate::contexts::secrets::domain::SecretUsageBinding;
-use crate::errors::AppError;
+use crate::contexts::connection_config::{
+    ConnConfProtocol, ConnConfScope, ConnConfSource, DeviceScopeIds, ResolveInput,
+    ResolvedRecordParams, resolve_launch_accounts, resolve_record_params,
+};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::CONNECTION_CONFIG_RECORD_CONSUMER_TYPE;
+use piping_inventory_domain::secrets::domain::SecretUsageBinding;
 
 /// Authorizes every record context before any SSH credential is retrieved.
 #[async_trait::async_trait]
 pub trait SshRecordDelegationAuthorizer: Send + Sync {
     /// Apply the caller's live delegation policy to all supplied record IDs.
     async fn authorize_records(&self, record_ids: &[Uuid]) -> Result<(), AppError>;
+
+    /// Materialize keys under the caller's authority, or leave user credentials
+    /// to the existing secret store path.
+    async fn materialize_record_keys(
+        &self,
+        records: &HashMap<Uuid, ConnConfRecord>,
+        keys: &[(Uuid, Uuid, String)],
+    ) -> Result<Option<Vec<String>>, AppError>;
 }
 
 /// Scope of the delegated SSH record's host-key projection.
@@ -53,6 +49,102 @@ struct PreparedRecordSsh {
     records: HashMap<Uuid, ConnConfRecord>,
     context_ids: Vec<Uuid>,
     native_endpoints: Vec<(String, u16)>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct LaunchAccountSelection {
+    pub(super) selected_entry_index: Option<usize>,
+    pub(super) allow_missing_selected_entry: bool,
+}
+
+/// The prepared shared account and records that shaped its SSH destination and hops.
+#[derive(Default)]
+pub struct LaunchRouteEvidence {
+    pub(super) selection: LaunchAccountSelection,
+    pub(super) account: Option<LaunchAccount>,
+    pub(crate) records: Vec<ConnConfRecord>,
+}
+
+fn connconf_protocol(protocol: &ConnectionProtocol) -> ConnConfProtocol {
+    match protocol {
+        ConnectionProtocol::Ssh => ConnConfProtocol::Ssh,
+        ConnectionProtocol::Rdp => ConnConfProtocol::Rdp,
+        ConnectionProtocol::Vnc => ConnConfProtocol::Vnc,
+        ConnectionProtocol::App => ConnConfProtocol::App,
+        ConnectionProtocol::Cctv => ConnConfProtocol::Cctv,
+        ConnectionProtocol::Winrm => ConnConfProtocol::Winrm,
+        ConnectionProtocol::Psrp => ConnConfProtocol::Psrp,
+    }
+}
+
+pub(super) fn shared_launch_accounts(
+    inputs: Option<&SharedLaunchInputs>,
+    protocol: &ConnectionProtocol,
+) -> Result<Vec<LaunchAccount>, AppError> {
+    let Some(inputs) = inputs else {
+        return Ok(Vec::new());
+    };
+    resolve_launch_accounts(&ResolveInput {
+        protocol: connconf_protocol(protocol),
+        device_scopes: &inputs.device_scopes,
+        assignments: &inputs.assignments,
+        records: &inputs.records,
+    })
+    .map_err(|error| AppError::Validation(error.to_string()))
+}
+
+pub(super) fn resolve_launch_transport(
+    inputs: Option<&SharedLaunchInputs>,
+) -> Result<(ConnectionProtocol, Vec<LaunchAccount>), AppError> {
+    let mut found = None;
+    for protocol in [
+        ConnectionProtocol::Ssh,
+        ConnectionProtocol::Winrm,
+        ConnectionProtocol::Psrp,
+    ] {
+        let accounts = shared_launch_accounts(inputs, &protocol)?;
+        if !accounts.is_empty() {
+            if found.is_some() {
+                return Err(AppError::Validation(
+                    "Target has more than one of SSH, WinRM and PSRP; keep exactly one transport record".into(),
+                ));
+            }
+            found = Some((protocol, accounts));
+        }
+    }
+    found.ok_or_else(|| {
+        AppError::Validation("Target has no SSH, WinRM or PSRP connection record".into())
+    })
+}
+
+pub(super) fn select_connect_launch_account(
+    accounts: &[LaunchAccount],
+    selection: LaunchAccountSelection,
+) -> Result<Option<&LaunchAccount>, AppError> {
+    if accounts.is_empty()
+        && selection.selected_entry_index.is_some()
+        && selection.allow_missing_selected_entry
+    {
+        return Ok(None);
+    }
+    super::select_launch_account(accounts, selection.selected_entry_index)
+}
+
+impl LaunchRouteEvidence {
+    /// Retain the applied route from the resolver's original input, not a later read.
+    pub(crate) fn capture_account(
+        &mut self,
+        account: &LaunchAccount,
+        records: &[ConnConfRecord],
+    ) -> Result<(), AppError> {
+        let by_id: HashMap<_, _> = records.iter().map(|record| (record.id, record)).collect();
+        for id in &account.route_record_ids {
+            let record = by_id.get(id).ok_or_else(route_changed)?;
+            self.records.push((**record).clone());
+        }
+        self.account = Some(account.clone());
+        Ok(())
+    }
 }
 
 /// Reject malformed routes before payload construction can discard them.
@@ -87,6 +179,10 @@ pub(super) fn validate_jump_shape(jump: &Value) -> Result<(), AppError> {
                 "SSH jump hops do not support password authentication".to_string(),
             ));
         }
+        if let Some(options) = hop.get("options") {
+            piping_contracts::ssh_options::validate_ssh_jump_options_value(options)
+                .map_err(|e| AppError::Validation(format!("Invalid SSH jump options: {e}")))?;
+        }
     }
     Ok(())
 }
@@ -115,6 +211,10 @@ pub(super) fn validate_resolved_jump_credentials(payload: &Value) -> Result<(), 
 
 fn invalid_hop() -> AppError {
     AppError::Validation("SSH jump record is unavailable or invalid".to_string())
+}
+
+fn route_changed() -> AppError {
+    AppError::Forbidden("Connection launch route changed before the credential read".to_string())
 }
 
 fn jump_key_is_bound(
@@ -211,6 +311,12 @@ fn resolve_direct_jump_record(
             result.insert(field.to_string(), value.clone());
         }
     }
+    if let Some(timeout) = params.get("timeout_secs") {
+        let value = serde_json::json!({"timeout": timeout});
+        let seconds = piping_contracts::connection_timeout::extract_connect_timeout_seconds(&value)
+            .map_err(|error| AppError::Validation(error.to_string()))?;
+        result.insert("timeout".to_string(), serde_json::json!(seconds));
+    }
     let credentials = params
         .get("credentials")
         .and_then(Value::as_object)
@@ -253,8 +359,17 @@ fn resolve_direct_jump_record(
             .ok_or_else(invalid_hop)?
             .record_id,
         field_key: "credentials.private_key".to_string(),
+        payload_path: "credentials.private_key".to_string(),
     };
     result.insert("credentials".to_string(), Value::Object(credentials));
+    if let Some(options) = params.get("options") {
+        let parsed = piping_contracts::ssh_options::validate_ssh_jump_options_value(options)
+            .map_err(|e| AppError::Validation(format!("Invalid SSH jump options: {e}")))?;
+        result.insert(
+            "options".to_string(),
+            serde_json::to_value(parsed).map_err(|e| AppError::Internal(e.to_string()))?,
+        );
+    }
     Ok((Value::Object(result), key_id, source))
 }
 
@@ -289,15 +404,16 @@ where
         )
         .await?;
         if matches!(purpose, SshRecordPurpose::NativeDefaults) {
-            let mut lines = crate::contexts::shared::host_key_pins::known_hosts_lines_from_payload(
-                &prepared.payload,
-            );
+            let mut lines =
+                piping_inventory_domain::shared::host_key_pins::known_hosts_lines_from_payload(
+                    &prepared.payload,
+                );
             for (host, port) in &prepared.native_endpoints {
                 let found = self.repository.resolve_host_key_lines(host, *port).await?;
                 let usable: Vec<_> = found
                     .into_iter()
                     .filter(|line| {
-                        crate::contexts::shared::host_key_pins::parse_known_hosts_line(line)
+                        piping_inventory_domain::shared::host_key_pins::parse_known_hosts_line(line)
                             .is_ok_and(|pin| {
                                 pin.host.eq_ignore_ascii_case(host) && pin.port == *port
                             })
@@ -312,12 +428,29 @@ where
             }
             proxy_payload::merge_known_hosts_lines_into_payload(&mut prepared.payload, lines);
         }
-        for (index, key, _) in prepared.keys {
-            let value = self
-                .secret_store
-                .get_secret(key)
-                .await
-                .map_err(|_| invalid_hop())?;
+        let keys: Vec<_> = prepared
+            .keys
+            .iter()
+            .map(|(_, key, source)| (*key, source.record_id, source.field_key.clone()))
+            .collect();
+        let materialized = authorizer
+            .materialize_record_keys(&prepared.records, &keys)
+            .await?;
+        if materialized
+            .as_ref()
+            .is_some_and(|values| values.len() != keys.len())
+        {
+            return Err(invalid_hop());
+        }
+        for (position, (index, key, _)) in prepared.keys.into_iter().enumerate() {
+            let value = if let Some(values) = &materialized {
+                values[position].clone()
+            } else {
+                self.secret_store
+                    .get_secret(key)
+                    .await
+                    .map_err(|_| invalid_hop())?
+            };
             let endpoint = match index {
                 None => &mut prepared.payload,
                 Some(index) => prepared
@@ -550,12 +683,13 @@ where
         Ok(records)
     }
 
-    /// Expand references once for all launch paths, before the existing secret fence.
+    /// Expand hop references before checking or substituting their credentials.
     pub(super) async fn resolve_jump_references(
         &self,
         payload: &mut Value,
         user_id: Option<Uuid>,
         attributions: &mut HashMap<Uuid, Vec<SecretLeafAttribution>>,
+        mut evidence: Option<&mut LaunchRouteEvidence>,
     ) -> Result<(), AppError> {
         let Some(jump) = payload.get_mut("jump") else {
             return Ok(());
@@ -569,7 +703,7 @@ where
             let id = Uuid::parse_str(raw_id).map_err(|_| invalid_hop())?;
             trusted_jump_reference(attributions, index, id)?;
             let records = self.load_authorized_ssh_record_chain(id, user_id).await?;
-            let (resolved, key_id, source) = resolve_loaded_jump_record(id, &records, user_id)?;
+            let (resolved, key_id, mut source) = resolve_loaded_jump_record(id, &records, user_id)?;
             let bindings = self
                 .secret_repository
                 .list_usage_bindings_for_consumer(
@@ -580,8 +714,12 @@ where
             if !jump_key_is_bound(&bindings, key_id, &source) {
                 return Err(invalid_hop());
             }
+            source.payload_path = format!("jump.{index}.{}", source.field_key);
             attributions.entry(key_id).or_default().push(source);
             *hop = resolved;
+            if let Some(evidence) = evidence.as_deref_mut() {
+                evidence.records.extend(records);
+            }
         }
         let mut endpoints = HashSet::new();
         for hop in hops.iter_mut() {
@@ -608,6 +746,60 @@ where
     }
 }
 
+/// Check selection and all prepared record revisions in the credential read snapshot.
+pub async fn ensure_ssh_launch_route_unchanged(
+    connection: &mut PgConnection,
+    target_id: Uuid,
+    evidence: &LaunchRouteEvidence,
+) -> Result<(), AppError> {
+    let scopes = load_device_scope_ids_on(&mut *connection, target_id)
+        .await?
+        .ok_or_else(route_changed)?;
+    let device_scopes = build_device_scopes(&scopes);
+    let assignments =
+        list_enabled_assignments_for_scopes_on(&mut *connection, &device_scopes).await?;
+    let records = list_all_records_on(&mut *connection).await?;
+    let inputs = SharedLaunchInputs {
+        device_scopes,
+        assignments,
+        records,
+    };
+    let (transport, accounts) =
+        resolve_launch_transport(Some(&inputs)).map_err(|_| route_changed())?;
+    let account = select_connect_launch_account(&accounts, evidence.selection)
+        .map_err(|_| route_changed())?
+        .ok_or_else(route_changed)?;
+    if transport != ConnectionProtocol::Ssh || evidence.account.as_ref() != Some(account) {
+        return Err(route_changed());
+    }
+
+    let captured: HashSet<_> = evidence.records.iter().map(|record| record.id).collect();
+    if account
+        .route_record_ids
+        .iter()
+        .any(|id| !captured.contains(id))
+    {
+        return Err(route_changed());
+    }
+    let by_id: HashMap<_, _> = inputs
+        .records
+        .iter()
+        .map(|record| (record.id, record))
+        .collect();
+    // Do not deduplicate revisions: two expansions could have read the same
+    // record before and after an edit.
+    if evidence.records.iter().any(|expected| {
+        expected.owner_user_id.is_some()
+            || !expected.enabled
+            || by_id
+                .get(&expected.id)
+                .is_none_or(|current| !same_record_revision(expected, current))
+    }) {
+        return Err(route_changed());
+    }
+    Ok(())
+}
+
 /// Translate a device/VM scope ancestry into the `(scope_type, scope_id)` pairs
 /// the resolver matches on, plus the implicit `global` scope. Mirrors the same
 /// mapping used by the `connection_config` REST route. Pure, no SQL.
@@ -615,15 +807,13 @@ pub(super) fn build_device_scopes(scopes: &DeviceScopeIds) -> Vec<(ConnConfScope
     scopes.to_scope_pairs()
 }
 
-/// The (record, dotted field path) that contributed a particular secret-UUID
-/// leaf, per the resolver's per-leaf attribution. The connect-time fence checks
-/// each candidate against the `secret_usage_binding(consumer_type=
-/// 'connection_config:record', consumer_id=record_id, field_key=field_key)` of
-/// the record that ACTUALLY produced it — never a blanket trust.
+/// Source field for the `connection_config:record` binding check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SecretLeafAttribution {
     pub record_id: Uuid,
     pub field_key: String,
+    /// The payload position may differ when a referenced hop is expanded.
+    pub payload_path: String,
 }
 
 /// Outcome of mapping a resolved connection-config param tree to launch params.
@@ -632,9 +822,7 @@ pub(super) struct MappedConnConfParams {
     /// (`host`/`port`/`credentials`/`options`/`timeout_secs`/`jump`). Secret
     /// leaves are canonical bare-UUID strings.
     pub fields: Map<String, Value>,
-    /// Per-secret-UUID attribution: each bare-UUID leaf maps to the set of
-    /// `(record_id, field_key)` sources that contributed it. The fence resolves
-    /// a UUID only if at least one of these records has a matching binding.
+    /// Each UUID can appear in several leaves with separate bindings.
     pub secret_attributions: HashMap<Uuid, Vec<SecretLeafAttribution>>,
 }
 
@@ -667,6 +855,7 @@ fn collect_secret_attributions(
                 let entry = SecretLeafAttribution {
                     record_id: source.record_id,
                     field_key: path.to_string(),
+                    payload_path: path.to_string(),
                 };
                 let bucket = out.entry(id).or_default();
                 if !bucket.contains(&entry) {
@@ -723,12 +912,7 @@ pub(super) fn map_effective_params(
     // The stripped `ui` subtree never reaches the proxy and must not contribute
     // resolvable secrets; drop any attributions whose only sources are ui leaves.
     secret_attributions.retain(|_, srcs| {
-        srcs.retain(|s| {
-            !(s.field_key == "ui"
-                || s.field_key.starts_with("ui.")
-                || s.field_key == "native_host_key_endpoints"
-                || s.field_key.starts_with("native_host_key_endpoints."))
-        });
+        srcs.retain(|s| is_proxy_param(&s.field_key));
         !srcs.is_empty()
     });
 
@@ -736,6 +920,13 @@ pub(super) fn map_effective_params(
         fields,
         secret_attributions,
     })
+}
+
+fn is_proxy_param(path: &str) -> bool {
+    !matches!(
+        path.split('.').next(),
+        Some("ui" | "native_host_key_endpoints")
+    )
 }
 
 #[cfg(test)]
@@ -1014,6 +1205,7 @@ mod tests {
             &vec![SecretLeafAttribution {
                 record_id: Uuid::from_u128(7),
                 field_key: "credentials.password".to_string(),
+                payload_path: "credentials.password".to_string(),
             }]
         );
     }

@@ -9,7 +9,9 @@ import "@/shared/i18n";
 import ScheduleEditorPage from "./ScheduleEditorPage";
 
 const api = vi.hoisted(() => ({ jobs: vi.fn(), list: vi.fn(), get: vi.fn(), update: vi.fn(), create: vi.fn(), preview: vi.fn() }));
-vi.mock("./api", () => ({ listJobTemplates: api.jobs, listPlaybookTargetSets: api.list, getSchedule: api.get, updatePlaybookSchedule: api.update, createPlaybookSchedule: api.create, previewPlaybookTargetSet: api.preview }));
+vi.mock("./api", () => ({ listJobTemplates: api.jobs, listPlaybookTargetSets: api.list, getSchedule: api.get, updatePlaybookSchedule: api.update, createPlaybookSchedule: api.create, previewPlaybookTargetSet: api.preview,
+  previewTargetSelector: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 50, truncated: false, connection_readiness: { checked_hosts: 0, ready_hosts: 0, unprepared_hosts: 0, denied_hosts: 0, failed_hosts: 0, complete: true } }),
+}));
 vi.mock("@/features/connections/api", () => ({ CONNECTION_TARGETS_QUERY_KEY: ["test", "connection-targets"], listConnectionTargets: vi.fn().mockResolvedValue({ items: [] }) }));
 
 const saved = { id: "existing", name: "Nightly", template_id: "job", owner_user_id: "delegator", targets: { kind: "dynamic", selector: { target_kind: ["custom"], source_kind: ["device"], custom: true } }, cron_expression: "0 3 * * *", timezone: "UTC", concurrency_policy: "skip_if_running", misfire_policy: "fire_once", enabled: true, metadata: {}, created_at: "", updated_at: "" };
@@ -17,7 +19,7 @@ const saved = { id: "existing", name: "Nightly", template_id: "job", owner_user_
 function mount(path: string, denyExecute = false) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = <MemoryRouter initialEntries={[path]}><Routes><Route path="/playbooks/schedules/new" element={<ScheduleEditorPage />} /><Route path="/playbooks/schedules/:id/edit" element={<ScheduleEditorPage />} /><Route path="*" element={<p>Returned</p>} /></Routes></MemoryRouter>;
-  const permissions = { roles: [], isAdmin: false, can: (action: string) => action !== "EXECUTE", canAny: () => false, hasRole: () => false };
+  const permissions = { roles: [], userId: null, scopeKey: "test:schedule", isAdmin: false, can: (action: string) => action !== "EXECUTE", canAny: () => false, hasRole: () => false };
   render(<QueryClientProvider client={client}>{denyExecute ? <PermissionsContext.Provider value={permissions}>{tree}</PermissionsContext.Provider> : <AllPermissions>{tree}</AllPermissions>}</QueryClientProvider>);
   return client;
 }

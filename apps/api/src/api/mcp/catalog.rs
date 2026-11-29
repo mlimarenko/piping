@@ -350,7 +350,7 @@ mod tests {
             "api_token".to_string(),
             None,
             "request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth {
+            piping_inventory_domain::shared::request_context::RequestAuth {
                 oidc_groups: Vec::new(),
                 api_token_scopes: vec![ApiTokenScopeContext {
                     action: "read".to_string(),
@@ -407,7 +407,7 @@ mod tests {
         assert!(
             !visible_scoped_rest_endpoints(&request_context)
                 .iter()
-                .any(|endpoint| endpoint.operation_id == CREATE_CONNECTION_SESSION_OPERATION_ID)
+                .any(|endpoint| is_connection_session_create_endpoint(endpoint))
         );
     }
 
@@ -443,7 +443,7 @@ mod tests {
         assert!(
             visible_scoped_rest_endpoints(&request_context)
                 .iter()
-                .any(|endpoint| endpoint.operation_id == CREATE_CONNECTION_SESSION_OPERATION_ID)
+                .any(|endpoint| is_connection_session_create_endpoint(endpoint))
         );
     }
 
@@ -539,24 +539,6 @@ mod tests {
                 .iter()
                 .all(|tool| tool.name != "piping.rest.delete_config_context_binding")
         );
-    }
-
-    #[test]
-    fn generic_rest_tool_requires_full_wildcard_control_plane_scope() {
-        let narrow_context = context("read", "inventory", "*");
-        assert!(!has_full_control_plane_scope(&narrow_context));
-        assert!(
-            visible_tools(&narrow_context)
-                .iter()
-                .all(|tool| tool.get("name").and_then(|value| value.as_str())
-                    != Some(GENERIC_REST_TOOL_NAME))
-        );
-
-        let full_context = full_context();
-        assert!(has_full_control_plane_scope(&full_context));
-        assert!(visible_tools(&full_context).iter().any(|tool| {
-            tool.get("name").and_then(|value| value.as_str()) == Some(GENERIC_REST_TOOL_NAME)
-        }));
     }
 
     #[test]

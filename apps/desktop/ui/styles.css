@@ -20,6 +20,16 @@
   --success: #22c55e;
 }
 
+.bootstrap-page [data-slot="tooltip-content"] {
+  --popover: 222 14% 17%;
+  --popover-foreground: 218 16% 92%;
+  --border: 222 12% 18%;
+}
+
+[data-desktop-control] {
+  display: contents;
+}
+
 * {
   box-sizing: border-box;
 }

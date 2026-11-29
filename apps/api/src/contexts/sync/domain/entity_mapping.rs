@@ -50,7 +50,9 @@ fn singular_model(resource: &str) -> &str {
 /// the model singular, so both spellings match one entity.
 #[must_use]
 pub fn model_matches_source_entity(source_entity: &str, model: &str) -> bool {
-    let entity = source_entity.strip_prefix("netbox.").unwrap_or(source_entity);
+    let entity = source_entity
+        .strip_prefix("netbox.")
+        .unwrap_or(source_entity);
     let (Some((entity_app, entity_resource)), Some((model_app, model_resource))) =
         (entity.split_once('.'), model.trim().split_once('.'))
     else {
@@ -73,8 +75,7 @@ pub fn live_entity_mapping<'a>(
     config: &'a MappingConfigDocument,
     model: &str,
 ) -> Option<(InventoryEntity, &'a EntityMapping)> {
-    let entity = InventoryEntity::all()
-        .find(|entity| model_matches_source_entity(entity.source_key(), model))?;
+    let entity = InventoryEntity::from_content_type_token(model)?;
     config
         .entity_mappings
         .iter()
@@ -98,7 +99,10 @@ mod tests {
             ("dcim.site-groups", "dcim.sitegroup"),
             ("tenancy.tenants", "tenancy.tenant"),
             ("ipam.ip-addresses", "ipam.ipaddress"),
-            ("virtualization.virtual-machines", "virtualization.virtualmachine"),
+            (
+                "virtualization.virtual-machines",
+                "virtualization.virtualmachine",
+            ),
         ] {
             assert!(
                 model_matches_source_entity(source_entity, model),
@@ -129,16 +133,19 @@ mod tests {
             ConflictMode, MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget,
         };
         let logical_id = Uuid::now_v7();
+        let source_domain_id = Uuid::now_v7();
         let document = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference: MappingRef::new(logical_id, 1),
             name: "live".into(),
             description: None,
-            source_provider_id: Uuid::now_v7(),
+            source_provider_id: source_domain_id,
+            source_domain_id,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Bidirectional,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: Utc::now(),
             retired_at: None,
@@ -155,5 +162,7 @@ mod tests {
         };
         let (mapped, _) = live_entity_mapping(&document, "dcim.site").expect("live mapping");
         assert_eq!(mapped, InventoryEntity::Site);
+        assert!(live_entity_mapping(&document, "dcim.sites").is_none());
+        assert!(live_entity_mapping(&document, "DCIM.Site").is_none());
     }
 }

@@ -2,8 +2,8 @@ mod registry_collection_operations;
 
 use std::collections::HashSet;
 
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories as repos;
-use piping_backend::contexts::shared::list_query::{FilterKind, ListColumn, SortSpec};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories as repos;
+use piping_inventory_domain::shared::list_query::{FilterKind, ListColumn, SortSpec};
 
 use self::registry_collection_operations::{
     NonHttpFilter, RegistryRoute, assert_registry_collection_operations,

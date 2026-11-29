@@ -30,6 +30,8 @@ import {
   updateUser,
 } from "@/features/access-control/api";
 import { listResources } from "@/features/inventory/api";
+import { ApiError } from "@/shared/api/client";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import type {
   CreateUserRequest,
   Grant,
@@ -152,7 +154,7 @@ export const resourceTypes = [
   "playbook_run",
   "playbook_schedule",
   "playbook_artifact",
-  "playbook_service_principal",
+  "service_principal",
   "playbook_execution_environment",
   "playbook_project",
   "playbook_job_template",
@@ -178,7 +180,60 @@ export const useAccessVocabulary = () =>
     staleTime: 5 * 60 * 1000,
   });
 
+/**
+ * One Inventory row type as the server advertises its policy facts.
+ *
+ * `typedActions` is the authoritative per-action gate: a type that adopted typed
+ * scoping for reads only lists `READ`, and the write path rejects any other
+ * action combined with its `object_type` discriminator. `constraintAttributeKeys`
+ * is the projection the type actually supplies (always including `object_type`
+ * for a typed type), so it also bounds per-type attribute authoring.
+ *
+ * Derived verbatim from the vocabulary's `inventory_types`; the frontend keeps
+ * no per-model capability table of its own.
+ */
+export interface InventoryTypeCapability {
+  /** Canonical `app_label.model` token used as `attributes.object_type`. */
+  objectType: string;
+  /** Coarse actions the type's public routes expose. */
+  actions: string[];
+  /** Actions whose enforcement site supplies the row attributes. */
+  typedActions: string[];
+  /** Whether typed authoring is advertised at all (a read-only type is still
+   *  `true` here — its `typedActions` carries only `READ`). */
+  typedScoping: boolean;
+  /** Attribute keys the typed projection supplies, including `object_type`. */
+  constraintAttributeKeys: string[];
+}
+
 const uid = () => Math.random().toString(36).slice(2, 8);
+
+/** The access-directory collections the provider loads and gates. */
+export type AccessCollectionKey = "users" | "groups" | "roles" | "policies" | "grants";
+
+/**
+ * Query state for one access-directory collection.
+ *
+ * `permitted` is the caller's server-owned entry decision; a collection that was
+ * never permitted is never fetched. `isDenied` is a real HTTP 403 from the
+ * enabled query — the server refusing a read the UI believed it had — and is
+ * kept apart from other failures so a denial renders the access-denied panel
+ * while a transient failure renders a retryable load error.
+ */
+export interface AccessCollectionState {
+  permitted: boolean;
+  isPending: boolean;
+  isError: boolean;
+  /** True when the failure is an authorization denial (HTTP 403). */
+  isDenied: boolean;
+  error?: unknown;
+  /** Re-run this collection's fetch. A no-op for a collection that may not be read. */
+  refetch: () => void;
+}
+
+/** An authorization denial, as opposed to a transient or server failure. */
+const isDenial = (error: unknown): boolean =>
+  error instanceof ApiError && error.status === 403;
 
 interface AccessDataContextType {
   users: UserRow[];
@@ -186,6 +241,10 @@ interface AccessDataContextType {
   roles: Role[];
   policies: Policy[];
   grants: Grant[];
+  /** Per-collection loading/denial/error state, consumed by
+   *  `AccessCollectionBoundary` so a section renders its own state instead of a
+   *  false empty table. */
+  collections: Record<AccessCollectionKey, AccessCollectionState>;
   availableSites: string[];
   availableTenants: string[];
   /** Every supported resource type (lowercased), vocabulary-driven with a
@@ -195,8 +254,19 @@ interface AccessDataContextType {
   allActions: string[];
   /** Per resource type (lowercased), the object-attribute keys a policy
    *  constraint may scope on. Empty array = not attribute-scopable. Empty map
-   *  until the vocabulary resolves. Consumed by the policy constraint builder. */
+   *  until the vocabulary resolves. Consumed by the policy constraint builder.
+   *  Inventory is governed per object type instead — see `inventoryTypes`; the
+   *  coarse `inventory` entry here is the resource-type union and is never
+   *  offered for authoring. */
   constraintAttributeKeys: Record<string, string[]>;
+  /** Inventory row types and the typed authoring each accepts, verbatim from
+   *  the vocabulary. Empty until it resolves *and* empty when the server
+   *  advertises none: the editor then offers no typed Inventory authoring
+   *  rather than inventing capabilities. */
+  inventoryTypes: InventoryTypeCapability[];
+  /** True while any *permitted* collection is still loading. A collection the
+   *  caller may not read is never fetched and never keeps the workspace
+   *  waiting. */
   isPending: boolean;
 
   // Users
@@ -301,6 +371,7 @@ export const useAccessLabels = () => {
 
 export const AccessDataProvider = ({ children }: { children: React.ReactNode }) => {
   const { t } = useTranslation();
+  const { can } = usePermissions();
   const qc = useQueryClient();
 
   const handleError = useCallback(
@@ -312,19 +383,64 @@ export const AccessDataProvider = ({ children }: { children: React.ReactNode }) 
     [t],
   );
 
+  // Access-directory collections are unfiltered: users, groups, roles, policies
+  // and role assignments each have their own non-filtered read guard, so the
+  // server-owned entry decision says whether the caller may load the list at
+  // all. Inventory Sites/Tenants are filtered server-side (the backend selects
+  // the visible rows), so any-object availability is the correct gate there.
+  const canReadUsers = can("READ", "USER", "entry");
+  const canReadGroups = can("READ", "GROUP", "entry");
+  const canReadRoles = can("READ", "ROLE", "entry");
+  const canReadPolicies = can("READ", "POLICY", "entry");
+  // A grant is a role assignment, guarded by the same READ ROLE decision.
+  const canReadGrants = canReadRoles;
+  const canReadInventory = can("READ", "INVENTORY");
+
+  const enabledCollections = [
+    canReadUsers,
+    canReadGroups,
+    canReadRoles,
+    canReadPolicies,
+    canReadGrants,
+    canReadInventory,
+    canReadInventory,
+  ];
+
   const queries = useQueries({
     queries: [
-      { queryKey: USERS_QUERY_KEY, queryFn: () => listAllUsers() },
-      { queryKey: ["access", "groups"], queryFn: () => listAllGroups() },
-      { queryKey: ["access", "roles"], queryFn: () => listAllRoles() },
-      { queryKey: ["access", "policies"], queryFn: () => listPolicies() },
-      { queryKey: ["access", "grants"], queryFn: () => listGrants() },
-      { queryKey: ["inventory", "resources", "Sites"], queryFn: () => listResources("Sites") },
-      { queryKey: ["inventory", "resources", "Tenants"], queryFn: () => listResources("Tenants") },
+      { queryKey: USERS_QUERY_KEY, queryFn: () => listAllUsers(), enabled: canReadUsers },
+      { queryKey: ["access", "groups"], queryFn: () => listAllGroups(), enabled: canReadGroups },
+      { queryKey: ["access", "roles"], queryFn: () => listAllRoles(), enabled: canReadRoles },
+      { queryKey: ["access", "policies"], queryFn: () => listPolicies(), enabled: canReadPolicies },
+      { queryKey: ["access", "grants"], queryFn: () => listGrants(), enabled: canReadGrants },
+      {
+        queryKey: ["inventory", "resources", "Sites"],
+        queryFn: () => listResources("Sites"),
+        enabled: canReadInventory,
+      },
+      {
+        queryKey: ["inventory", "resources", "Tenants"],
+        queryFn: () => listResources("Tenants"),
+        enabled: canReadInventory,
+      },
     ],
   });
 
   const [usersQ, groupsQ, rolesQ, policiesQ, grantsQ, sitesQ, tenantsQ] = queries;
+
+  const collectionState = (
+    permitted: boolean,
+    query: (typeof queries)[number] | undefined,
+  ): AccessCollectionState => ({
+    permitted,
+    isPending: permitted && Boolean(query?.isPending),
+    isError: permitted && Boolean(query?.isError),
+    isDenied: permitted && isDenial(query?.error),
+    error: permitted ? query?.error ?? undefined : undefined,
+    refetch: () => {
+      void query?.refetch();
+    },
+  });
   const usersData = usersQ?.data;
   const groupsData = groupsQ?.data;
   const rolesData = rolesQ?.data;
@@ -334,16 +450,57 @@ export const AccessDataProvider = ({ children }: { children: React.ReactNode }) 
   const tenantsData = tenantsQ?.data;
   // listAll* return the fully-paged arrays directly (not a Paginated envelope),
   // so the label + subject-picker caches resolve every entity, not just page 1.
-  const users: UserRow[] = useMemo(() => usersData ?? [], [usersData]);
-  const groups: Group[] = useMemo(() => groupsData ?? [], [groupsData]);
-  const roles: Role[] = useMemo(() => rolesData ?? [], [rolesData]);
-  const policies: Policy[] = useMemo(() => policiesData?.items ?? [], [policiesData]);
-  const grants: Grant[] = useMemo(() => grantsData?.items ?? [], [grantsData]);
-  const sitesLive = useMemo<{ name: string }[]>(() => (sitesData?.items ?? []), [sitesData]);
-  const tenantsLive = useMemo<{ name: string }[]>(() => (tenantsData?.items ?? []), [tenantsData]);
+  //
+  // Displayed data follows the same decision as the fetch, not just the query
+  // result: disabling a query leaves its cached rows in place, and a caller who
+  // lost the role must not keep seeing stale names in labels or pickers. A 403
+  // from the still-permitted query is the authoritative receipt for the same
+  // situation under stale session metadata, so that cache is masked too —
+  // without touching collections the caller may still read.
+  const users = useMemo<UserRow[]>(
+    () => (canReadUsers && !isDenial(usersQ?.error) ? usersData ?? [] : []),
+    [canReadUsers, usersQ?.error, usersData],
+  );
+  const groups = useMemo<Group[]>(
+    () => (canReadGroups && !isDenial(groupsQ?.error) ? groupsData ?? [] : []),
+    [canReadGroups, groupsQ?.error, groupsData],
+  );
+  const roles = useMemo<Role[]>(
+    () => (canReadRoles && !isDenial(rolesQ?.error) ? rolesData ?? [] : []),
+    [canReadRoles, rolesQ?.error, rolesData],
+  );
+  const policies = useMemo<Policy[]>(
+    () => (canReadPolicies && !isDenial(policiesQ?.error) ? policiesData?.items ?? [] : []),
+    [canReadPolicies, policiesQ?.error, policiesData],
+  );
+  const grants = useMemo<Grant[]>(
+    () => (canReadGrants && !isDenial(grantsQ?.error) ? grantsData?.items ?? [] : []),
+    [canReadGrants, grantsQ?.error, grantsData],
+  );
+  // Reference lists behind policy authoring have no table and no boundary; a
+  // denial there must not offer stale site/tenant names either.
+  const sitesLive = useMemo<{ name: string }[]>(
+    () => (canReadInventory && !isDenial(sitesQ?.error) ? sitesData?.items ?? [] : []),
+    [canReadInventory, sitesQ?.error, sitesData],
+  );
+  const tenantsLive = useMemo<{ name: string }[]>(
+    () => (canReadInventory && !isDenial(tenantsQ?.error) ? tenantsData?.items ?? [] : []),
+    [canReadInventory, tenantsQ?.error, tenantsData],
+  );
   const availableSitesLive = sitesLive.map((s) => s.name).filter(Boolean);
   const availableTenantsLive = tenantsLive.map((t) => t.name).filter(Boolean);
-  const isPending = queries.some((q) => q.isPending);
+  // A query that is disabled reports `isPending` for as long as it stays idle,
+  // so only the permitted collections may hold the workspace in a loading
+  // state.
+  const isPending = queries.some((q, index) => Boolean(enabledCollections[index]) && q.isPending);
+
+  const collections = {
+    users: collectionState(canReadUsers, usersQ),
+    groups: collectionState(canReadGroups, groupsQ),
+    roles: collectionState(canReadRoles, rolesQ),
+    policies: collectionState(canReadPolicies, policiesQ),
+    grants: collectionState(canReadGrants, grantsQ),
+  } satisfies Record<AccessCollectionKey, AccessCollectionState>;
 
   // Permission vocabulary → the resource-type + action catalogs the policy
   // editor and AccessCheck render. Resource types are lowercased to match the
@@ -374,6 +531,24 @@ export const AccessDataProvider = ({ children }: { children: React.ReactNode }) 
     }
     return map;
   }, [vocabulary]);
+  // Inventory row types and the typed authoring each currently enforces. No
+  // static fallback and no per-model table: a loading, failed or coarse-only
+  // response yields an empty list, so the editor cannot claim a capability the
+  // server did not advertise. The coarse Inventory resource type keeps working
+  // independently of this list.
+  const inventoryTypesLive = useMemo<InventoryTypeCapability[]>(
+    () =>
+      (vocabulary?.inventory_types ?? [])
+        .filter((entry) => Boolean(entry?.object_type))
+        .map((entry) => ({
+          objectType: entry.object_type,
+          actions: entry.actions ?? [],
+          typedActions: entry.typed_scoping_actions ?? [],
+          typedScoping: Boolean(entry.typed_scoping),
+          constraintAttributeKeys: entry.constraint_attribute_keys ?? [],
+        })),
+    [vocabulary],
+  );
 
   const invalidate = useCallback(
     (key: "users" | "groups" | "roles" | "policies" | "grants") =>
@@ -436,11 +611,13 @@ export const AccessDataProvider = ({ children }: { children: React.ReactNode }) 
       roles,
       policies,
       grants,
+      collections,
       availableSites: availableSitesLive,
       availableTenants: availableTenantsLive,
       resourceTypes: resourceTypesLive,
       allActions: allActionsLive,
       constraintAttributeKeys: constraintAttributeKeysLive,
+      inventoryTypes: inventoryTypesLive,
       isPending,
       uid,
 
@@ -506,11 +683,13 @@ export const AccessDataProvider = ({ children }: { children: React.ReactNode }) 
       roles,
       policies,
       grants,
+      collections,
       availableSitesLive,
       availableTenantsLive,
       resourceTypesLive,
       allActionsLive,
       constraintAttributeKeysLive,
+      inventoryTypesLive,
       isPending,
       userCreate,
       userUpdate,

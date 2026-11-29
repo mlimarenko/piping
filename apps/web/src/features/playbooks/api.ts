@@ -1,5 +1,5 @@
 import { ApiError, apiClient, unwrap } from "@/shared/api/client";
-import type { components } from "@/shared/api/schema.gen";
+import type { components, operations } from "@/shared/api/schema.gen";
 
 export type PlaybookAssignmentScopeKind = components["schemas"]["PlaybookAssignmentScopeKind"];
 export type PlaybookAssignment = components["schemas"]["PlaybookAssignment"];
@@ -15,9 +15,9 @@ export type CreateTargetSetRequest = components["schemas"]["CreateTargetSetReque
 export type PlaybookTargetSetPreview = components["schemas"]["PlaybookTargetSetPreview"];
 export type PlaybookTargetSelectorPreview = components["schemas"]["PlaybookTargetSelectorPreview"];
 
-export async function previewTargetSelector(selector: Record<string, unknown>, signal?: AbortSignal): Promise<PlaybookTargetSelectorPreview> {
+export async function previewTargetSelector(selector: Record<string, unknown>, signal?: AbortSignal, checkConnections = false): Promise<PlaybookTargetSelectorPreview> {
   return unwrap(await apiClient.POST("/api/v1/playbooks/target-sets/preview", {
-    body: { selector, limit: 50 }, signal,
+    body: { selector, limit: 50, ...(checkConnections ? { check_connections: true } : {}) }, signal,
   }));
 }
 export type TargetSetFacet = components["schemas"]["TargetSetFacet"];
@@ -70,6 +70,12 @@ export type ChangeProjectRevisionRequest = components["schemas"]["ChangeProjectR
 export type ForkProjectRequest = components["schemas"]["ForkProjectRequest"];
 export type SyncProjectRequest = components["schemas"]["SyncProjectRequest"];
 export type JobTemplate = components["schemas"]["JobTemplate"];
+
+export async function getBuiltinInventoryJob(): Promise<components["schemas"]["BuiltinJobLookup"]> {
+  return unwrap(await apiClient.GET("/api/v1/playbooks/catalog/{slug}", {
+    params: { path: { slug: "system-auto-update-inventory" } },
+  }));
+}
 export type RevisionSelection = components["schemas"]["RevisionSelection"];
 export type InventorySelection = components["schemas"]["InventorySelection"];
 export type LaunchOptions = components["schemas"]["LaunchOptions"];
@@ -90,27 +96,28 @@ export async function listPlaybookAssignments(
     scope_kind?: string;
     enabled?: string;
     quick_action_enabled?: string;
+    search?: string;
     limit?: number;
     offset?: number;
     sort?: string;
     order?: "asc" | "desc";
   } = {},
 ): Promise<ListPlaybookAssignmentsResponse> {
+  const query: NonNullable<operations["list_assignments"]["parameters"]["query"]> = {
+    job_template_id: params.job_template_id,
+    target_set_id: params.target_set_id,
+    scope_kind: params.scope_kind,
+    enabled: params.enabled,
+    quick_action_enabled: params.quick_action_enabled,
+    limit: params.limit ?? 100,
+    offset: params.offset ?? 0,
+    sort: params.sort,
+    order: params.order,
+  };
+  if (params.search) query.search = params.search;
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/assignments", {
-      params: {
-        query: {
-          job_template_id: params.job_template_id,
-          target_set_id: params.target_set_id,
-          scope_kind: params.scope_kind,
-          enabled: params.enabled,
-          quick_action_enabled: params.quick_action_enabled,
-          limit: params.limit ?? 100,
-          offset: params.offset ?? 0,
-          sort: params.sort,
-          order: params.order,
-        },
-      },
+      params: { query },
     }),
   );
 }
@@ -145,6 +152,23 @@ export async function deletePlaybookAssignment(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/playbooks/assignments/{id}", {
     params: { path: { id } },
   });
+}
+
+export type PlaybookServicePrincipalListItem = components["schemas"]["PlaybookServicePrincipalSummary"];
+export type ListPlaybookServicePrincipalsResponse = components["schemas"]["ListServicePrincipalsResponse"];
+
+export async function listPlaybookServicePrincipals(
+  params: NonNullable<operations["list_service_principals"]["parameters"]["query"]> = {},
+): Promise<ListPlaybookServicePrincipalsResponse> {
+  return unwrap(await apiClient.GET("/api/v1/playbooks/service-principals", {
+    params: {
+      query: {
+        search: params.search,
+        limit: params.limit ?? 100,
+        offset: params.offset ?? 0,
+      },
+    },
+  }));
 }
 
 export async function listPlaybookTargetSets(
@@ -208,10 +232,11 @@ export async function getTargetSet(id: string): Promise<PlaybookTargetSet> {
 export async function previewPlaybookTargetSet(
   id: string,
   limit = 50,
+  checkConnections = false,
 ): Promise<PlaybookTargetSetPreview> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/target-sets/{id}/preview", {
-      params: { path: { id }, query: { limit } },
+      params: { path: { id }, query: { limit, ...(checkConnections ? { check_connections: true } : {}) } },
     }),
   );
 }
@@ -260,30 +285,32 @@ export async function listPlaybookSchedules(
   params: {
     template_id?: string;
     enabled?: string;
+    search?: string;
     limit?: number;
     offset?: number;
   } = {},
 ): Promise<ListSchedulesResponse> {
+  const query: NonNullable<operations["list_schedules"]["parameters"]["query"]> = {
+    template_id: params.template_id,
+    enabled: params.enabled,
+    limit: params.limit ?? 100,
+    offset: params.offset ?? 0,
+  };
+  if (params.search) query.search = params.search;
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/schedules", {
-      params: {
-        query: {
-          template_id: params.template_id,
-          enabled: params.enabled,
-          limit: params.limit ?? 100,
-          offset: params.offset ?? 0,
-        },
-      },
+      params: { query },
     }),
   );
 }
 
 export async function listPlaybookRunEvents(
   runId: string,
-  params: { limit?: number; offset?: number } = {},
+  params: { limit?: number; offset?: number; signal?: AbortSignal } = {},
 ): Promise<ListPlaybookRunEventsResponse> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/runs/{run_id}/events", {
+      signal: params.signal,
       params: {
         path: { run_id: runId },
         query: { limit: params.limit ?? 200, offset: params.offset ?? 0 },
@@ -300,10 +327,12 @@ export async function listPlaybookRunGroupEvents(
     afterSequence?: number | null;
     limit?: number;
     offset?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<ListPlaybookRunEventsResponse> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/run-groups/{group_id}/events", {
+      signal: params.signal,
       params: {
         path: { group_id: groupId },
         query: {
@@ -365,11 +394,16 @@ export async function getSchedule(id: string): Promise<PlaybookSchedule> {
 }
 
 export async function listExecutionEnvironments(
-  params: { limit?: number; offset?: number } = {},
+  params: { search?: string; limit?: number; offset?: number } = {},
 ): Promise<ListExecutionEnvironmentsResponse> {
+  const query: NonNullable<operations["list_execution_environments"]["parameters"]["query"]> = {
+    limit: params.limit ?? 100,
+    offset: params.offset ?? 0,
+  };
+  if (params.search) query.search = params.search;
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/execution-environments", {
-      params: { query: { limit: params.limit ?? 100, offset: params.offset ?? 0 } },
+      params: { query },
     }),
   );
 }
@@ -453,11 +487,16 @@ export async function syncProject(id: string, body: SyncProjectRequest): Promise
 }
 
 export async function listJobTemplates(
-  params: { limit?: number; offset?: number } = {},
+  params: { search?: string; limit?: number; offset?: number } = {},
 ): Promise<ListJobTemplatesResponse> {
+  const query: NonNullable<operations["list_job_templates"]["parameters"]["query"]> = {
+    limit: params.limit ?? 100,
+    offset: params.offset ?? 0,
+  };
+  if (params.search) query.search = params.search;
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/job-templates", {
-      params: { query: { limit: params.limit ?? 100, offset: params.offset ?? 0 } },
+      params: { query },
     }),
   );
 }

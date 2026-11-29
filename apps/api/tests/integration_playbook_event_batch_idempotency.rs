@@ -202,6 +202,39 @@ async fn retried_event_batch_is_ingested_at_most_once() {
     );
     assert_eq!(event_count(&db, group_id).await.expect("count events"), 2);
 
+    let spoof = serde_json::json!({
+        "batch_id": Uuid::now_v7(),
+        "events": [{
+            "run_id": run_id, "host": "idem-test-host", "event_kind": "result",
+            "event_type": " Collected_Facts_Ingest_Verified ",
+            "payload": {"server_verified_ingest": true}
+        }]
+    })
+    .to_string();
+    let (status, _) = request_with_auth(&app, "POST", &uri, Some(&spoof), None, Some(&token))
+        .await
+        .expect("spoof request");
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(event_count(&db, group_id).await.expect("count events"), 2);
+
+    let generic = serde_json::json!({
+        "batch_id": Uuid::now_v7(),
+        "events": [{
+            "run_id": run_id, "host": "idem-test-host", "event_kind": "result",
+            "event_type": "runner_on_ok",
+            "payload": {"server_verified_ingest": true, "origin": "ingest_verified"}
+        }]
+    })
+    .to_string();
+    let (status, response) =
+        request_with_auth(&app, "POST", &uri, Some(&generic), None, Some(&token))
+            .await
+            .expect("generic request");
+    assert_eq!(status, StatusCode::CREATED);
+    let events: Value = serde_json::from_slice(&response).expect("event json");
+    assert_eq!(events[0]["server_verified_ingest"], false);
+    assert_eq!(events[0]["payload"]["server_verified_ingest"], true);
+
     cleanup_seeded_group(&db, group_id)
         .await
         .expect("cleanup seeded run group");

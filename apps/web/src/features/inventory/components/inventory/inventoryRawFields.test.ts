@@ -67,6 +67,14 @@ describe("curatedSnakeKeys", () => {
 describe("genericInspectorRows", () => {
   const rendered = curatedSnakeKeys("Sites", false);
 
+  it.each(["Devices", "Virtual Machines"] as const)("omits host context from %s details", (entity) => {
+    const raw = { local_context_data: { flag: true }, extra_note: "saved" };
+    const rows = genericInspectorRows(raw, curatedSnakeKeys(entity, true));
+    expect(rows.some(row => row.key === "local_context_data")).toBe(false);
+    expect(rows.some(row => row.key === "extra_note")).toBe(true);
+    expect(raw.local_context_data).toEqual({ flag: true });
+  });
+
   it("surfaces read-only fields the curated rows omit and dedups curated FK keys", () => {
     const rows = genericInspectorRows(
       {

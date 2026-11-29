@@ -9,6 +9,7 @@ import TopBar from "./TopBar";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import { PageChromeProvider } from "@/shared/ui-shared/pageChromeContext";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
+import { AllPermissions } from "@/test/permissions";
 
 const settings = vi.hoisted(() => ({ mode: "light", setTheme: vi.fn(), setLanguage: vi.fn() }));
 vi.mock("@/shared/settings", async original => ({
@@ -23,7 +24,7 @@ const renderTopBar = (onToggle = vi.fn(), path = "/inventory/resources") => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(["auth", "me"], { id: "test-user" });
   return render(<QueryClientProvider client={client}><ThemeProvider><MemoryRouter initialEntries={[path]}>
-    <PageChromeProvider navigationToken="route"><TopBar showMobileToggle onToggleMobileSidebar={onToggle} /><PageChrome title="Feature-owned title" /></PageChromeProvider>
+    <AllPermissions><PageChromeProvider navigationToken="route"><TopBar showMobileToggle onToggleMobileSidebar={onToggle} /><PageChrome title="Feature-owned title" /></PageChromeProvider></AllPermissions>
   </MemoryRouter></ThemeProvider></QueryClientProvider>);
 };
 describe("TopBar controls", () => {
@@ -35,10 +36,15 @@ describe("TopBar controls", () => {
   });
   it("groups global preferences behind the single user menu trigger", () => {
     renderTopBar();
-    expect(screen.getByRole("button", { name: "User menu" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button")).toHaveLength(2);
+    const userMenu = screen.getByRole("button", { name: "User menu" });
+    expect(userMenu).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Toggle sidebar" })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Search portal" })).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Language" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Toggle theme" })).toBeNull();
+    fireEvent.keyDown(userMenu, { key: "ArrowDown" });
+    expect(screen.getByRole("menuitem", { name: /^Language:/ })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /^Toggle theme:/ })).toBeInTheDocument();
   });
   it("opens mobile navigation from an accessible button", () => {
     const toggle = vi.fn();
@@ -52,10 +58,10 @@ it("owns the sole routed title and actions, retaining its title and blocking pag
   function View() {
     const [open, setOpen] = useState(false);
     const [client] = useState(() => new QueryClient());
-    return <QueryClientProvider client={client}><ThemeProvider><MemoryRouter><PageChromeProvider navigationToken="route"><TopBar showMobileToggle onToggleMobileSidebar={vi.fn()} />
+    return <QueryClientProvider client={client}><ThemeProvider><MemoryRouter><AllPermissions><PageChromeProvider navigationToken="route"><TopBar showMobileToggle onToggleMobileSidebar={vi.fn()} />
       <main id="main-content"><PageChrome title="Resources" actions={<button onClick={() => setOpen(true)}>Create resource</button>} />
         <div>Resource list</div><EntityEditorHost open={open} onOpenChange={setOpen} title="New resource" footer={<button data-editor-cancel onClick={() => setOpen(false)}>Cancel</button>}><input aria-label="Name" /></EntityEditorHost>
-      </main></PageChromeProvider></MemoryRouter></ThemeProvider></QueryClientProvider>;
+      </main></PageChromeProvider></AllPermissions></MemoryRouter></ThemeProvider></QueryClientProvider>;
   }
   render(<View />);
   const header = screen.getByRole("banner");

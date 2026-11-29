@@ -17,9 +17,25 @@ const mocks = vi.hoisted(() => ({
   updateGroup: vi.fn(), updateRole: vi.fn(),
 }));
 vi.mock("@/features/access-control/api", async original => ({ ...(await original<typeof AccessApi>()), ...mocks }));
+/** Dependent collections readable and loaded: row-menu behaviour is the subject. */
+const readyCollection = {
+  permitted: true,
+  isPending: false,
+  isError: false,
+  isDenied: false,
+  error: undefined,
+  refetch: () => {},
+};
+const readyCollections = {
+  users: readyCollection,
+  groups: readyCollection,
+  roles: readyCollection,
+  policies: readyCollection,
+  grants: readyCollection,
+};
 vi.mock("./AccessDataContext", async original => ({
   ...(await original<typeof AccessData>()),
-  useAccessData: () => ({ ...mocks, grants: [], policies: [], roles: [], users: [], groups: [] }),
+  useAccessData: () => ({ ...mocks, grants: [], policies: [], roles: [], users: [], groups: [], collections: readyCollections }),
   useAccessLabels: () => ({ role: (id: string) => ({ id, name: "Operators" }), subject: (id: string) => ({ id, name: "alice" }) }),
 }));
 vi.mock("@/shared/hooks/useTablePageSize", () => ({ useTablePageSize: () => ({ value: 25, setValue: vi.fn() }) }));
@@ -33,7 +49,7 @@ const cases = [
 function mount(Component: typeof AccessGroups, actions = ["READ", "UPDATE", "DELETE"]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(<MemoryRouter><QueryClientProvider client={client}><PermissionsContext.Provider value={{
-    roles: [], isAdmin: false, can: action => actions.includes(action), canAny: () => false, hasRole: () => false,
+    roles: [], isAdmin: false, can: action => actions.includes(action), canAny: () => false, hasRole: () => false, userId: null, scopeKey: `test:actions:${actions.join(",")}`,
   }}><Component /></PermissionsContext.Provider></QueryClientProvider></MemoryRouter>);
 }
 

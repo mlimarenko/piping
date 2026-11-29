@@ -1,22 +1,27 @@
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{HeaderValue, header},
+    middleware::map_response,
+    response::Response,
     routing::{delete, get, patch, post, put},
 };
 
 use crate::api::rest::routes::{
-    admin_access_control, admin_oidc, assistant, audit, auth, automation_secrets, cctv,
-    config_contexts, connection_config, connection_filter_presets, connection_targets, connections,
-    custom_fields, device_fleet, health, instance_branding, inventory, license,
-    local_inventory_targets, mapping_specs, monitoring, netbox_webhooks, openapi as openapi_route,
-    playbooks, provider_registry, providers, proxy_nodes, rum, secret_fields, secrets, settings,
-    setup_wizard, sources, sync_jobs, sync_pull_schedules, user_api_tokens, user_credential_sets,
-    user_password, webhook_subscriptions, websocket,
+    admin_access_control, admin_oidc, assistant, audit, auth, automation_secrets, bulk_operations,
+    cctv, config_contexts, config_templates, connection_config, connection_filter_presets,
+    connection_forward, connection_targets, connections, custom_fields, device_fleet, event_rules,
+    health, instance_branding, inventory, license, local_inventory_targets, mapping_specs,
+    monitoring, netbox_webhooks, object_activity, object_responsibility, openapi as openapi_route,
+    playbooks, provider_registry, providers, proxy_nodes, rum, search, secret_fields, secrets,
+    settings, setup_wizard, sources, sync_conflicts, sync_jobs, sync_pull_schedules,
+    user_api_tokens, user_credential_sets, user_password, webhook_subscriptions, websocket,
 };
 use crate::app::AppState;
-use crate::config::DEFAULT_PROXY_SSH_FILE_TRANSFER_MAX_UPLOAD_BYTES;
+use piping_inventory_domain::config::DEFAULT_PROXY_SSH_FILE_TRANSFER_MAX_UPLOAD_BYTES;
 
 pub const SSH_FILE_UPLOAD_MULTIPART_OVERHEAD_BYTES: usize = 8 * 1024 * 1024;
+pub const AUTH_REQUEST_BODY_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct RestRouteLimits {
@@ -40,6 +45,14 @@ impl Default for RestRouteLimits {
     }
 }
 
+/// The object-link answer is never reusable: access and live state can change.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// Builds the canonical REST API router with all endpoints.
 pub fn build_rest_router() -> Router<AppState> {
     build_rest_router_with_limits(RestRouteLimits::default())
@@ -47,15 +60,43 @@ pub fn build_rest_router() -> Router<AppState> {
 
 pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState> {
     Router::new()
+        .merge(core_routes())
+        .merge(monitoring_routes())
+        .merge(connection_config_routes())
+        .merge(device_media_routes())
+        .merge(auth_and_session_routes(limits))
+        .merge(admin_operation_routes())
+        .merge(playbook_routes())
+        .merge(configuration_routes())
+        .merge(inventory_tenancy_routes())
+        .merge(inventory_dcim_catalog_routes())
+        .merge(inventory_ipam_routes())
+        .merge(inventory_circuit_and_vpn_routes())
+        .merge(inventory_dcim_component_routes())
+        .merge(inventory_ipam_and_contact_routes())
+        .merge(provider_sync_routes())
+        .merge(websocket_routes())
+        .merge(access_control_routes())
+}
+
+/// Health, metrics, MCP, global search and RUM endpoints.
+fn core_routes() -> Router<AppState> {
+    Router::new()
         .route("/health", get(health::health_handler))
         .route("/metrics", get(monitoring::metrics_handler))
         .route("/api/v1/health", get(health::health_handler))
         .route("/api/v1/live", get(health::liveness_handler))
         .route("/api/v1/ready", get(health::readiness_handler))
         .route("/api/v1/mcp", post(crate::api::mcp::mcp_handler))
+        .route("/api/v1/search", get(search::search_query))
         .route("/api/v1/metrics", get(monitoring::metrics_handler))
         .route("/api/v1/rum/config", get(rum::config_handler))
         .route("/api/v1/rum/report", rum::route())
+}
+
+/// Monitoring discovery, metrics, exporters, profiles and Zabbix provisioning endpoints.
+fn monitoring_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/monitoring/sd",
             get(monitoring::service_discovery_handler),
@@ -79,6 +120,10 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         .route(
             "/api/v1/monitoring/host-labels",
             get(monitoring::host_labels_handler),
+        )
+        .route(
+            "/api/v1/monitoring/host-selections",
+            get(monitoring::host_metric_selections_handler),
         )
         .route(
             "/api/v1/monitoring/metrics",
@@ -132,6 +177,48 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             get(monitoring::target_profiles),
         )
         .route(
+            "/api/v1/monitoring/target-rules",
+            get(monitoring::list_target_rules).post(monitoring::create_target_rule),
+        )
+        .route(
+            "/api/v1/monitoring/target-rules/preview",
+            post(monitoring::preview_target_rule),
+        )
+        .route(
+            "/api/v1/monitoring/target-rules/{id}",
+            get(monitoring::get_target_rule)
+                .put(monitoring::update_target_rule)
+                .delete(monitoring::delete_target_rule),
+        )
+        .route(
+            "/api/v1/monitoring/static-target-groups",
+            get(monitoring::list_static_target_groups).post(monitoring::create_static_target_group),
+        )
+        .route(
+            "/api/v1/monitoring/static-target-groups/preview",
+            post(monitoring::preview_static_target_group),
+        )
+        .route(
+            "/api/v1/monitoring/static-target-groups/{id}",
+            get(monitoring::get_static_target_group)
+                .put(monitoring::update_static_target_group)
+                .delete(monitoring::delete_static_target_group),
+        )
+        .route(
+            "/api/v1/monitoring/access-profiles",
+            get(monitoring::list_access_profiles).post(monitoring::create_access_profile),
+        )
+        .route(
+            "/api/v1/monitoring/access-profiles/preview",
+            post(monitoring::preview_access_profile),
+        )
+        .route(
+            "/api/v1/monitoring/access-profiles/{id}",
+            get(monitoring::get_access_profile)
+                .put(monitoring::update_access_profile)
+                .delete(monitoring::delete_access_profile),
+        )
+        .route(
             "/api/v1/monitoring/query-sources",
             get(monitoring::list_query_sources).post(monitoring::create_query_source),
         )
@@ -176,6 +263,10 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             post(monitoring::test_metric_query),
         )
         .route(
+            "/api/v1/monitoring/metric-queries/zabbix-items",
+            post(monitoring::list_zabbix_metric_catalog),
+        )
+        .route(
             "/api/v1/monitoring/metric-queries/{id}",
             put(monitoring::update_metric_query).delete(monitoring::delete_metric_query),
         )
@@ -203,8 +294,7 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/monitoring/metric-sets/{id}/items/{item_id}",
-            put(monitoring::update_metric_set_item)
-                .delete(monitoring::delete_metric_set_item),
+            put(monitoring::update_metric_set_item).delete(monitoring::delete_metric_set_item),
         )
         .route(
             "/api/v1/monitoring/metric-set-assignments",
@@ -233,8 +323,67 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             post(monitoring::monitoring_quick_start),
         )
         .route(
+            "/api/v1/monitoring/zabbix/provisioning/policies",
+            get(monitoring::list_provisioning_policies)
+                .post(monitoring::create_provisioning_policy),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/policies/{id}",
+            put(monitoring::update_provisioning_policy)
+                .delete(monitoring::delete_provisioning_policy),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/policies/{id}/activate",
+            post(monitoring::activate_provisioning_policy),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/sources/{id}/writer-credential",
+            get(monitoring::get_writer_credential).put(monitoring::set_writer_credential),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/sources/{id}/catalog",
+            get(monitoring::get_provisioning_catalog),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/sources/{id}/catalog/refresh",
+            post(monitoring::refresh_provisioning_catalog),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/sources/{id}/preview",
+            get(monitoring::preview_provisioning),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/bindings",
+            get(monitoring::list_provisioning_bindings),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/bindings/adopt",
+            post(monitoring::adopt_provisioning_host),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/bindings/{id}/{action}",
+            post(monitoring::provision_binding_action),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/journal",
+            get(monitoring::list_provisioning_journal),
+        )
+        .route(
+            "/api/v1/monitoring/zabbix/provisioning/summary",
+            get(monitoring::provisioning_summary),
+        )
+}
+
+/// OpenAPI export, connection configuration and connection target endpoints.
+fn connection_config_routes() -> Router<AppState> {
+    Router::new()
+        .route(
             "/api/v1/openapi/piping.openapi.yaml",
             get(openapi_route::openapi_handler),
+        )
+        .route(
+            "/api/v1/connection-config/ssh-options",
+            get(connection_config::get_connconf_ssh_options_catalog),
         )
         .route(
             "/api/v1/connection-config/records",
@@ -287,6 +436,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/connections/targets/{id}/effective-config",
             get(connection_targets::get_connection_target_effective_config),
         )
+}
+
+/// CCTV and device fleet endpoints.
+fn device_media_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/cctv/{target_id}/capabilities",
             get(cctv::get_cctv_capabilities),
@@ -304,10 +458,7 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/cctv/{target_id}/playback",
             get(cctv::get_cctv_playback),
         )
-        .route(
-            "/api/v1/cctv/{target_id}/info",
-            get(cctv::get_device_info),
-        )
+        .route("/api/v1/cctv/{target_id}/info", get(cctv::get_device_info))
         .route(
             "/api/v1/device-fleet/{target_id}/users",
             get(cctv::get_device_users).put(cctv::update_device_users),
@@ -316,10 +467,7 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/cctv/{target_id}/authorities",
             get(cctv::get_device_authorities),
         )
-        .route(
-            "/api/v1/cctv/{target_id}/disk",
-            get(cctv::get_device_disk),
-        )
+        .route("/api/v1/cctv/{target_id}/disk", get(cctv::get_device_disk))
         .route(
             "/api/v1/cctv/{target_id}/recording",
             get(cctv::get_device_recording),
@@ -360,9 +508,16 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/device-fleet/users:delete",
             post(device_fleet::fleet_delete_users),
         )
+}
+
+/// Authentication, license, setup install and connection session endpoints.
+fn auth_and_session_routes(limits: RestRouteLimits) -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/auth/login",
-            get(auth::oidc_login_handler).post(auth::login_handler),
+            get(auth::oidc_login_handler)
+                .post(auth::login_handler)
+                .layer(DefaultBodyLimit::max(AUTH_REQUEST_BODY_MAX_BYTES)),
         )
         .route("/api/v1/auth/providers", get(auth::auth_providers_handler))
         .route(
@@ -457,6 +612,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             put(connection_filter_presets::update_connection_filter_preset)
                 .delete(connection_filter_presets::delete_connection_filter_preset),
         )
+}
+
+/// Proxy node, instance branding, audit, secret, user setting and assistant endpoints.
+fn admin_operation_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/admin/proxy-nodes",
             get(proxy_nodes::list_proxy_nodes).post(proxy_nodes::create_proxy_node),
@@ -498,6 +658,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         .route("/api/v1/audit/events", get(audit::list_audit_events))
         .route("/api/v1/audit/events/{id}", get(audit::get_audit_event))
         .route("/api/v1/audit/targets", get(audit::list_audit_targets))
+        .route("/api/v1/audit/actors", get(audit::list_audit_actors))
+        .route(
+            "/api/v1/audit/event-types",
+            get(audit::list_audit_event_types),
+        )
         .route(
             "/api/v1/secrets/{id}/value",
             put(secrets::set_secret_value).delete(secrets::delete_secret_value),
@@ -588,6 +753,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/assistant/sessions/{id}",
             patch(assistant::update_assistant_session).delete(assistant::archive_assistant_session),
         )
+}
+
+/// Playbook project, run, console, target set and schedule endpoints.
+fn playbook_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/playbooks/execution-environments",
             get(playbooks::list_execution_environments)
@@ -644,6 +814,18 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             post(playbooks::launch_job_template),
         )
         .route(
+            "/api/v1/playbooks/job-templates/{id}/launch-preview",
+            post(playbooks::preview_approved_job_template),
+        )
+        .route(
+            "/api/v1/playbooks/job-templates/{id}/launch-approved",
+            post(playbooks::launch_approved_job_template),
+        )
+        .route(
+            "/api/v1/playbooks/job-templates/{id}/run-groups/{group_id}/status",
+            get(playbooks::get_owned_run_status),
+        )
+        .route(
             "/api/v1/playbooks/catalog/{slug}",
             get(playbooks::get_builtin_job_template),
         )
@@ -670,6 +852,10 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             get(playbooks::preview_target_set),
         )
         .route(
+            "/api/v1/playbooks/service-principals",
+            get(playbooks::list_service_principals),
+        )
+        .route(
             "/api/v1/playbooks/assignments",
             get(playbooks::list_assignments).post(playbooks::create_assignment),
         )
@@ -693,14 +879,8 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .patch(playbooks::update_schedule)
                 .delete(playbooks::delete_schedule),
         )
-        .route(
-            "/api/v1/playbooks/runs",
-            get(playbooks::list_runs),
-        )
-        .route(
-            "/api/v1/playbooks/runs/{run_id}",
-            get(playbooks::get_run),
-        )
+        .route("/api/v1/playbooks/runs", get(playbooks::list_runs))
+        .route("/api/v1/playbooks/runs/{run_id}", get(playbooks::get_run))
         .route(
             "/api/v1/playbooks/run-groups",
             get(playbooks::list_run_groups),
@@ -749,6 +929,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/playbooks/run-groups/{group_id}/cancel",
             post(playbooks::cancel_run_group),
         )
+}
+
+/// Configuration contexts, custom fields, sync jobs, inventory templates and backup endpoints.
+fn configuration_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/config-contexts",
             get(config_contexts::list_config_contexts).post(config_contexts::create_config_context),
@@ -758,6 +943,238 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             get(config_contexts::get_config_context)
                 .put(config_contexts::update_config_context)
                 .delete(config_contexts::delete_config_context),
+        )
+        .route(
+            "/api/v1/config-context-profiles",
+            get(config_contexts::list_config_context_profiles)
+                .post(config_contexts::create_config_context_profile),
+        )
+        .route(
+            "/api/v1/config-context-profiles/{id}",
+            get(config_contexts::get_config_context_profile)
+                .patch(config_contexts::update_config_context_profile)
+                .delete(config_contexts::delete_config_context_profile),
+        )
+        .route(
+            "/api/v1/config-templates",
+            get(config_templates::list_config_templates)
+                .post(config_templates::create_config_template),
+        )
+        .route(
+            "/api/v1/config-templates/render-preview",
+            post(config_templates::preview_config_template),
+        )
+        .route(
+            "/api/v1/config-templates/{id}",
+            get(config_templates::get_config_template)
+                .patch(config_templates::update_config_template)
+                .delete(config_templates::delete_config_template),
+        )
+        .route(
+            "/api/v1/inventory/devices/{id}/rendered-config",
+            get(config_templates::render_device_config),
+        )
+        .route(
+            "/api/v1/inventory/virtual-machines/{id}/rendered-config",
+            get(config_templates::render_vm_config),
+        )
+        .route(
+            "/api/v1/export-templates",
+            get(config_templates::list_export_templates)
+                .post(config_templates::create_export_template),
+        )
+        .route(
+            "/api/v1/export-templates/{id}",
+            delete(config_templates::delete_export_template),
+        )
+        .route(
+            "/api/v1/export-templates/{id}/render",
+            post(config_templates::render_export_template),
+        )
+        .route(
+            "/api/v1/inventory/activity",
+            get(object_activity::get_object_activity),
+        )
+        .route(
+            "/api/v1/inventory/journal-entries",
+            post(object_activity::create_journal_entry),
+        )
+        .route(
+            "/api/v1/inventory/journal-entries/{id}",
+            patch(object_activity::update_journal_entry)
+                .delete(object_activity::delete_journal_entry),
+        )
+        .route(
+            "/api/v1/inventory/responsibility",
+            get(object_responsibility::get_object_responsibility),
+        )
+        .route(
+            "/api/v1/inventory/responsibility/owner",
+            patch(object_responsibility::set_object_owner),
+        )
+        .route(
+            "/api/v1/inventory/responsibility/contacts",
+            post(object_responsibility::add_object_contact),
+        )
+        .route(
+            "/api/v1/inventory/responsibility/contacts/{id}",
+            delete(object_responsibility::delete_object_contact),
+        )
+        .route(
+            "/api/v1/inventory/dns/views",
+            get(inventory::native::dns::list_dns_views)
+                .post(inventory::native::dns::create_dns_view),
+        )
+        .route(
+            "/api/v1/inventory/dns/views/{id}",
+            delete(inventory::native::dns::delete_dns_view),
+        )
+        .route(
+            "/api/v1/inventory/dns/zones",
+            get(inventory::native::dns::list_dns_zones)
+                .post(inventory::native::dns::create_dns_zone),
+        )
+        .route(
+            "/api/v1/inventory/dns/zones/{id}",
+            delete(inventory::native::dns::delete_dns_zone),
+        )
+        .route(
+            "/api/v1/inventory/dns/records",
+            get(inventory::native::dns::list_dns_records)
+                .post(inventory::native::dns::create_dns_record),
+        )
+        .route(
+            "/api/v1/inventory/dns/records/{id}",
+            delete(inventory::native::dns::delete_dns_record),
+        )
+        .route(
+            "/api/v1/inventory/dns/plan/preview",
+            post(inventory::native::dns::preview_dns_plan),
+        )
+        .route(
+            "/api/v1/inventory/dns/plan/apply",
+            post(inventory::native::dns::apply_dns_plan),
+        )
+        .route(
+            "/api/v1/inventory/dns/export",
+            get(inventory::native::dns::export_dns_model),
+        )
+        .route(
+            "/api/v1/inventory/dns/import/preview",
+            post(inventory::native::dns::preview_dns_import),
+        )
+        .route(
+            "/api/v1/inventory/dns/import/apply",
+            post(inventory::native::dns::apply_dns_import),
+        )
+        .route(
+            "/api/v1/inventory/data-sources",
+            get(inventory::native::data_sources::list_data_sources)
+                .post(inventory::native::data_sources::create_data_source),
+        )
+        .route(
+            "/api/v1/inventory/data-sources/{id}",
+            delete(inventory::native::data_sources::delete_data_source),
+        )
+        .route(
+            "/api/v1/inventory/data-sources/{id}/revisions",
+            get(inventory::native::data_sources::list_data_source_revisions),
+        )
+        .route(
+            "/api/v1/inventory/data-sources/{id}/sync",
+            post(inventory::native::data_sources::sync_data_source),
+        )
+        .route(
+            "/api/v1/inventory/data-sources/{id}/revisions/{rev_id}/cancel",
+            post(inventory::native::data_sources::cancel_data_source_revision),
+        )
+        .route(
+            "/api/v1/event-rules",
+            get(event_rules::list_event_rules).post(event_rules::create_event_rule),
+        )
+        .route(
+            "/api/v1/event-rules/dry-run",
+            post(event_rules::dry_run_event_rule),
+        )
+        .route(
+            "/api/v1/event-rules/deliveries",
+            get(event_rules::list_event_deliveries),
+        )
+        .route(
+            "/api/v1/event-rules/deliveries/{id}/retry",
+            post(event_rules::retry_event_delivery),
+        )
+        .route(
+            "/api/v1/event-rules/deliveries/{id}/cancel",
+            post(event_rules::cancel_event_delivery),
+        )
+        .route(
+            "/api/v1/inventory/bulk-mutations/capabilities",
+            get(bulk_operations::get_bulk_capabilities),
+        )
+        .route(
+            "/api/v1/inventory/bulk-mutations/patch",
+            post(bulk_operations::execute_typed_bulk_patch),
+        )
+        .route(
+            "/api/v1/inventory/bulk-mutations/operations/{id}",
+            get(bulk_operations::get_bulk_operation),
+        )
+        .route(
+            "/api/v1/inventory/bulk-mutations/operations/{id}/cancel",
+            post(bulk_operations::cancel_bulk_operation),
+        )
+        .route(
+            "/api/v1/inventory/imports/preflight",
+            post(bulk_operations::preflight_inventory_import),
+        )
+        .route(
+            "/api/v1/inventory/imports/plans/{id}",
+            get(bulk_operations::get_import_plan),
+        )
+        .route(
+            "/api/v1/inventory/imports/plans/{id}/apply",
+            post(bulk_operations::apply_import_plan),
+        )
+        .route(
+            "/api/v1/inventory/imports/receipts/{id}",
+            get(bulk_operations::get_import_receipt),
+        )
+        .route(
+            "/api/v1/inventory/imports/receipts/{id}/cancel",
+            post(bulk_operations::cancel_import_receipt),
+        )
+        .route(
+            "/api/v1/event-rules/{id}",
+            delete(event_rules::delete_event_rule),
+        )
+        .route(
+            "/api/v1/event-rules/{id}/native-job",
+            patch(event_rules::configure_native_job_rule),
+        )
+        .route(
+            "/api/v1/event-outbox",
+            get(event_rules::list_event_outbox),
+        )
+        .route(
+            "/api/v1/account/subscriptions",
+            get(event_rules::list_my_subscriptions).post(event_rules::create_my_subscription),
+        )
+        .route(
+            "/api/v1/account/subscriptions/{id}",
+            delete(event_rules::delete_my_subscription),
+        )
+        .route(
+            "/api/v1/account/notifications",
+            get(event_rules::list_my_notifications),
+        )
+        .route(
+            "/api/v1/account/notifications/read-all",
+            post(event_rules::mark_all_notifications_read),
+        )
+        .route(
+            "/api/v1/account/notifications/{id}/read",
+            post(event_rules::mark_notification_read),
         )
         .route(
             "/api/v1/config-context-bindings",
@@ -802,7 +1219,27 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             post(custom_fields::reveal_entity_custom_fields),
         )
         // Removed secret-binding CRUD is intentionally unavailable. Use `/api/v1/secret-fields` intents.
-        .route("/api/v1/sync/jobs", post(sync_jobs::create_sync_job))
+        .route(
+            "/api/v1/sync/conflicts",
+            get(sync_conflicts::list_conflicts),
+        )
+        .route(
+            "/api/v1/sync/conflicts/object-link",
+            get(sync_conflicts::get_conflict_object_link).layer(map_response(no_store)),
+        )
+        .route(
+            "/api/v1/sync/conflicts/{id}",
+            get(sync_conflicts::get_conflict),
+        )
+        .route(
+            "/api/v1/sync/conflicts/{id}/preview",
+            post(sync_conflicts::preview_conflict),
+        )
+        .route(
+            "/api/v1/sync/conflicts/{id}/decisions",
+            post(sync_conflicts::decide_conflict),
+        )
+        .route("/api/v1/sync/jobs", post(sync_jobs::create_sync_job).get(sync_jobs::list_sync_jobs))
         .route("/api/v1/sync/pull-schedules", get(sync_pull_schedules::list).post(sync_pull_schedules::create))
         .route("/api/v1/sync/pull-schedules/{id}", get(sync_pull_schedules::get).delete(sync_pull_schedules::cancel))
         .route("/api/v1/sync/jobs/latest", get(sync_jobs::get_latest_sync_job))
@@ -869,6 +1306,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/setup/wizard/reset",
             post(setup_wizard::reset_wizard),
         )
+}
+
+/// Inventory templates, layouts, tenancy, organization, wireless and owner endpoints.
+fn inventory_tenancy_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/templates/{id}/runs",
             get(inventory::list_inventory_template_runs)
@@ -899,6 +1341,50 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             get(inventory::get_user_layout)
                 .put(inventory::upsert_user_layout)
                 .delete(inventory::delete_user_layout),
+        )
+        .route(
+            "/api/v1/inventory/saved-filters",
+            get(inventory::list_saved_filters).post(inventory::create_saved_filter),
+        )
+        .route(
+            "/api/v1/inventory/saved-filters/validate",
+            post(inventory::validate_saved_filter),
+        )
+        .route(
+            "/api/v1/inventory/saved-filters/{id}",
+            get(inventory::get_saved_filter)
+                .put(inventory::update_saved_filter)
+                .delete(inventory::delete_saved_filter),
+        )
+        .route(
+            "/api/v1/inventory/bookmarks",
+            get(inventory::list_inventory_bookmarks).put(inventory::upsert_inventory_bookmark),
+        )
+        .route(
+            "/api/v1/inventory/bookmarks/{object_type}/{object_id}",
+            delete(inventory::delete_inventory_bookmark),
+        )
+        .route(
+            "/api/v1/inventory/custom-links",
+            get(inventory::list_custom_links).post(inventory::create_custom_link),
+        )
+        .route(
+            "/api/v1/inventory/custom-links/preview",
+            post(inventory::preview_custom_link),
+        )
+        .route(
+            "/api/v1/inventory/custom-links/{id}",
+            put(inventory::update_custom_link).delete(inventory::delete_custom_link),
+        )
+        .route(
+            "/api/v1/inventory/bgp-sessions",
+            get(inventory::list_bgp_sessions).post(inventory::create_bgp_session),
+        )
+        .route(
+            "/api/v1/inventory/bgp-sessions/{id}",
+            get(inventory::get_bgp_session)
+                .put(inventory::update_bgp_session)
+                .delete(inventory::delete_bgp_session),
         )
         .route(
             "/api/v1/inventory/resources/{entity_type}/bulk",
@@ -941,6 +1427,20 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         .route(
             "/api/v1/inventory/site_groups",
             get(inventory::list_site_groups).post(inventory::create_site_group),
+        )
+        .route(
+            "/api/v1/inventory/list-fields",
+            get(inventory::list_fields::list_inventory_fields),
+        )
+        .route(
+            "/api/v1/inventory/site_types",
+            get(inventory::list_site_types).post(inventory::create_site_type),
+        )
+        .route(
+            "/api/v1/inventory/site_types/{id}",
+            get(inventory::get_site_type)
+                .put(inventory::update_site_type)
+                .delete(inventory::delete_site_type),
         )
         .route(
             "/api/v1/inventory/site_groups/bulk",
@@ -998,21 +1498,83 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/inventory/cluster_groups",
             get(inventory::list_cluster_groups).post(inventory::create_cluster_group),
         )
-        .route("/api/v1/inventory/wireless_lan_groups", get(inventory::wireless::groups::list).post(inventory::wireless::groups::create))
-        .route("/api/v1/inventory/wireless_lan_groups/bulk", post(inventory::wireless::groups::bulk_create))
-        .route("/api/v1/inventory/wireless_lan_groups/{id}", get(inventory::wireless::groups::get).put(inventory::wireless::groups::update).patch(inventory::wireless::groups::patch).delete(inventory::wireless::groups::delete))
-        .route("/api/v1/inventory/wireless_lans", get(inventory::wireless::lans::list).post(inventory::wireless::lans::create))
-        .route("/api/v1/inventory/wireless_lans/bulk", post(inventory::wireless::lans::bulk_create))
-        .route("/api/v1/inventory/wireless_lans/{id}", get(inventory::wireless::lans::get).put(inventory::wireless::lans::update).patch(inventory::wireless::lans::patch).delete(inventory::wireless::lans::delete))
-        .route("/api/v1/inventory/wireless_links", get(inventory::wireless::links::list).post(inventory::wireless::links::create))
-        .route("/api/v1/inventory/wireless_links/bulk", post(inventory::wireless::links::bulk_create))
-        .route("/api/v1/inventory/wireless_links/{id}", get(inventory::wireless::links::get).put(inventory::wireless::links::update).patch(inventory::wireless::links::patch).delete(inventory::wireless::links::delete))
-        .route("/api/v1/inventory/owners", get(inventory::native::owners::list_owners).post(inventory::native::owners::create_owner))
-        .route("/api/v1/inventory/owners/bulk", post(inventory::native::owners::bulk_create_owners))
-        .route("/api/v1/inventory/owners/{id}", get(inventory::native::owners::get_owner).put(inventory::native::owners::update_owner).patch(inventory::native::owners::patch_owner).delete(inventory::native::owners::delete_owner))
-        .route("/api/v1/inventory/owner_groups", get(inventory::native::owner_groups::list_owner_groups).post(inventory::native::owner_groups::create_owner_group))
-        .route("/api/v1/inventory/owner_groups/bulk", post(inventory::native::owner_groups::bulk_create_owner_groups))
-        .route("/api/v1/inventory/owner_groups/{id}", get(inventory::native::owner_groups::get_owner_group).put(inventory::native::owner_groups::update_owner_group).patch(inventory::native::owner_groups::patch_owner_group).delete(inventory::native::owner_groups::delete_owner_group))
+        .route(
+            "/api/v1/inventory/wireless_lan_groups",
+            get(inventory::wireless::groups::list).post(inventory::wireless::groups::create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_lan_groups/bulk",
+            post(inventory::wireless::groups::bulk_create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_lan_groups/{id}",
+            get(inventory::wireless::groups::get)
+                .put(inventory::wireless::groups::update)
+                .patch(inventory::wireless::groups::patch)
+                .delete(inventory::wireless::groups::delete),
+        )
+        .route(
+            "/api/v1/inventory/wireless_lans",
+            get(inventory::wireless::lans::list).post(inventory::wireless::lans::create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_lans/bulk",
+            post(inventory::wireless::lans::bulk_create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_lans/{id}",
+            get(inventory::wireless::lans::get)
+                .put(inventory::wireless::lans::update)
+                .patch(inventory::wireless::lans::patch)
+                .delete(inventory::wireless::lans::delete),
+        )
+        .route(
+            "/api/v1/inventory/wireless_links",
+            get(inventory::wireless::links::list).post(inventory::wireless::links::create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_links/bulk",
+            post(inventory::wireless::links::bulk_create),
+        )
+        .route(
+            "/api/v1/inventory/wireless_links/{id}",
+            get(inventory::wireless::links::get)
+                .put(inventory::wireless::links::update)
+                .patch(inventory::wireless::links::patch)
+                .delete(inventory::wireless::links::delete),
+        )
+        .route(
+            "/api/v1/inventory/owners",
+            get(inventory::native::owners::list_owners)
+                .post(inventory::native::owners::create_owner),
+        )
+        .route(
+            "/api/v1/inventory/owners/bulk",
+            post(inventory::native::owners::bulk_create_owners),
+        )
+        .route(
+            "/api/v1/inventory/owners/{id}",
+            get(inventory::native::owners::get_owner)
+                .put(inventory::native::owners::update_owner)
+                .patch(inventory::native::owners::patch_owner)
+                .delete(inventory::native::owners::delete_owner),
+        )
+        .route(
+            "/api/v1/inventory/owner_groups",
+            get(inventory::native::owner_groups::list_owner_groups)
+                .post(inventory::native::owner_groups::create_owner_group),
+        )
+        .route(
+            "/api/v1/inventory/owner_groups/bulk",
+            post(inventory::native::owner_groups::bulk_create_owner_groups),
+        )
+        .route(
+            "/api/v1/inventory/owner_groups/{id}",
+            get(inventory::native::owner_groups::get_owner_group)
+                .put(inventory::native::owner_groups::update_owner_group)
+                .patch(inventory::native::owner_groups::patch_owner_group)
+                .delete(inventory::native::owner_groups::delete_owner_group),
+        )
         .route(
             "/api/v1/inventory/cluster_groups/bulk",
             post(inventory::bulk_create_cluster_groups),
@@ -1023,6 +1585,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .put(inventory::update_cluster_group)
                 .delete(inventory::delete_cluster_group),
         )
+}
+
+/// Inventory device catalog: roles, types, devices, virtualization, racks, cooling and component templates.
+fn inventory_dcim_catalog_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/device_roles",
             get(inventory::list_device_roles).post(inventory::create_device_role),
@@ -1151,45 +1718,193 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/inventory/module-bay-types",
             get(inventory::list_module_bay_types).post(inventory::create_module_bay_type),
         )
-        .route("/api/v1/inventory/cooling-sources", get(inventory::dcim::cooling::sources::list).post(inventory::dcim::cooling::sources::create))
-        .route("/api/v1/inventory/module-bay-templates",get(inventory::dcim::module_bay_templates::list_module_bay_templates).post(inventory::dcim::module_bay_templates::create_module_bay_template))
-        .route("/api/v1/inventory/module-bay-templates/{id}",get(inventory::dcim::module_bay_templates::get_module_bay_template).put(inventory::dcim::module_bay_templates::update_module_bay_template).delete(inventory::dcim::module_bay_templates::delete_module_bay_template))
-        .route("/api/v1/inventory/console-port-templates", get(inventory::dcim::component_templates::console_port_templates::list).post(inventory::dcim::component_templates::console_port_templates::create))
-        .route("/api/v1/inventory/console-port-templates/{id}", get(inventory::dcim::component_templates::console_port_templates::get).put(inventory::dcim::component_templates::console_port_templates::update).delete(inventory::dcim::component_templates::console_port_templates::delete))
-        .route("/api/v1/inventory/console-server-port-templates", get(inventory::dcim::component_templates::console_server_port_templates::list).post(inventory::dcim::component_templates::console_server_port_templates::create))
-        .route("/api/v1/inventory/console-server-port-templates/{id}", get(inventory::dcim::component_templates::console_server_port_templates::get).put(inventory::dcim::component_templates::console_server_port_templates::update).delete(inventory::dcim::component_templates::console_server_port_templates::delete))
-        .route("/api/v1/inventory/power-port-templates", get(inventory::dcim::component_templates::power_port_templates::list).post(inventory::dcim::component_templates::power_port_templates::create))
-        .route("/api/v1/inventory/power-port-templates/{id}", get(inventory::dcim::component_templates::power_port_templates::get).put(inventory::dcim::component_templates::power_port_templates::update).delete(inventory::dcim::component_templates::power_port_templates::delete))
-        .route("/api/v1/inventory/power-outlet-templates", get(inventory::dcim::component_templates::power_outlet_templates::list).post(inventory::dcim::component_templates::power_outlet_templates::create))
-        .route("/api/v1/inventory/power-outlet-templates/{id}", get(inventory::dcim::component_templates::power_outlet_templates::get).put(inventory::dcim::component_templates::power_outlet_templates::update).delete(inventory::dcim::component_templates::power_outlet_templates::delete))
-        .route("/api/v1/inventory/interface-templates", get(inventory::dcim::component_templates::interface_templates::list).post(inventory::dcim::component_templates::interface_templates::create))
-        .route("/api/v1/inventory/interface-templates/{id}", get(inventory::dcim::component_templates::interface_templates::get).put(inventory::dcim::component_templates::interface_templates::update).delete(inventory::dcim::component_templates::interface_templates::delete))
-        .route("/api/v1/inventory/front-port-templates", get(inventory::dcim::component_templates::front_port_templates::list).post(inventory::dcim::component_templates::front_port_templates::create))
-        .route("/api/v1/inventory/front-port-templates/{id}", get(inventory::dcim::component_templates::front_port_templates::get).put(inventory::dcim::component_templates::front_port_templates::update).delete(inventory::dcim::component_templates::front_port_templates::delete))
-        .route("/api/v1/inventory/rear-port-templates", get(inventory::dcim::component_templates::rear_port_templates::list).post(inventory::dcim::component_templates::rear_port_templates::create))
-        .route("/api/v1/inventory/rear-port-templates/{id}", get(inventory::dcim::component_templates::rear_port_templates::get).put(inventory::dcim::component_templates::rear_port_templates::update).delete(inventory::dcim::component_templates::rear_port_templates::delete))
-        .route("/api/v1/inventory/device-bay-templates", get(inventory::dcim::component_templates::device_bay_templates::list).post(inventory::dcim::component_templates::device_bay_templates::create))
-        .route("/api/v1/inventory/device-bay-templates/{id}", get(inventory::dcim::component_templates::device_bay_templates::get).put(inventory::dcim::component_templates::device_bay_templates::update).delete(inventory::dcim::component_templates::device_bay_templates::delete))
-        .route("/api/v1/inventory/inventory-item-templates", get(inventory::dcim::component_templates::inventory_item_templates::list).post(inventory::dcim::component_templates::inventory_item_templates::create))
-        .route("/api/v1/inventory/inventory-item-templates/{id}", get(inventory::dcim::component_templates::inventory_item_templates::get).put(inventory::dcim::component_templates::inventory_item_templates::update).delete(inventory::dcim::component_templates::inventory_item_templates::delete))
-        .route("/api/v1/inventory/cooling-sources/{id}", get(inventory::dcim::cooling::sources::get).put(inventory::dcim::cooling::sources::update).delete(inventory::dcim::cooling::sources::delete))
-        .route("/api/v1/inventory/cooling-feeds", get(inventory::dcim::cooling::feeds::list).post(inventory::dcim::cooling::feeds::create))
-        .route("/api/v1/inventory/cooling-feeds/{id}", get(inventory::dcim::cooling::feeds::get).put(inventory::dcim::cooling::feeds::update).delete(inventory::dcim::cooling::feeds::delete))
-        .route("/api/v1/inventory/cooling-intakes", get(inventory::dcim::cooling::intakes::list).post(inventory::dcim::cooling::intakes::create))
-        .route("/api/v1/inventory/cooling-intakes/{id}", get(inventory::dcim::cooling::intakes::get).put(inventory::dcim::cooling::intakes::update).delete(inventory::dcim::cooling::intakes::delete))
-        .route("/api/v1/inventory/cooling-outflows", get(inventory::dcim::cooling::outflows::list).post(inventory::dcim::cooling::outflows::create))
-        .route("/api/v1/inventory/cooling-outflows/{id}", get(inventory::dcim::cooling::outflows::get).put(inventory::dcim::cooling::outflows::update).delete(inventory::dcim::cooling::outflows::delete))
-        .route("/api/v1/inventory/cooling-intake-templates", get(inventory::dcim::cooling::intake_templates::list).post(inventory::dcim::cooling::intake_templates::create))
-        .route("/api/v1/inventory/cooling-intake-templates/{id}", get(inventory::dcim::cooling::intake_templates::get).put(inventory::dcim::cooling::intake_templates::update).delete(inventory::dcim::cooling::intake_templates::delete))
-        .route("/api/v1/inventory/cooling-outflow-templates", get(inventory::dcim::cooling::outflow_templates::list).post(inventory::dcim::cooling::outflow_templates::create))
-        .route("/api/v1/inventory/cooling-outflow-templates/{id}", get(inventory::dcim::cooling::outflow_templates::get).put(inventory::dcim::cooling::outflow_templates::update).delete(inventory::dcim::cooling::outflow_templates::delete))
+        .route(
+            "/api/v1/inventory/cooling-sources",
+            get(inventory::dcim::cooling::sources::list)
+                .post(inventory::dcim::cooling::sources::create),
+        )
+        .route(
+            "/api/v1/inventory/module-bay-templates",
+            get(inventory::dcim::module_bay_templates::list_module_bay_templates)
+                .post(inventory::dcim::module_bay_templates::create_module_bay_template),
+        )
+        .route(
+            "/api/v1/inventory/module-bay-templates/{id}",
+            get(inventory::dcim::module_bay_templates::get_module_bay_template)
+                .put(inventory::dcim::module_bay_templates::update_module_bay_template)
+                .delete(inventory::dcim::module_bay_templates::delete_module_bay_template),
+        )
+        .route(
+            "/api/v1/inventory/console-port-templates",
+            get(inventory::dcim::component_templates::console_port_templates::list)
+                .post(inventory::dcim::component_templates::console_port_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/console-port-templates/{id}",
+            get(inventory::dcim::component_templates::console_port_templates::get)
+                .put(inventory::dcim::component_templates::console_port_templates::update)
+                .delete(inventory::dcim::component_templates::console_port_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/console-server-port-templates",
+            get(inventory::dcim::component_templates::console_server_port_templates::list)
+                .post(inventory::dcim::component_templates::console_server_port_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/console-server-port-templates/{id}",
+            get(inventory::dcim::component_templates::console_server_port_templates::get)
+                .put(inventory::dcim::component_templates::console_server_port_templates::update)
+                .delete(
+                    inventory::dcim::component_templates::console_server_port_templates::delete,
+                ),
+        )
+        .route(
+            "/api/v1/inventory/power-port-templates",
+            get(inventory::dcim::component_templates::power_port_templates::list)
+                .post(inventory::dcim::component_templates::power_port_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/power-port-templates/{id}",
+            get(inventory::dcim::component_templates::power_port_templates::get)
+                .put(inventory::dcim::component_templates::power_port_templates::update)
+                .delete(inventory::dcim::component_templates::power_port_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/power-outlet-templates",
+            get(inventory::dcim::component_templates::power_outlet_templates::list)
+                .post(inventory::dcim::component_templates::power_outlet_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/power-outlet-templates/{id}",
+            get(inventory::dcim::component_templates::power_outlet_templates::get)
+                .put(inventory::dcim::component_templates::power_outlet_templates::update)
+                .delete(inventory::dcim::component_templates::power_outlet_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/interface-templates",
+            get(inventory::dcim::component_templates::interface_templates::list)
+                .post(inventory::dcim::component_templates::interface_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/interface-templates/{id}",
+            get(inventory::dcim::component_templates::interface_templates::get)
+                .put(inventory::dcim::component_templates::interface_templates::update)
+                .delete(inventory::dcim::component_templates::interface_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/front-port-templates",
+            get(inventory::dcim::component_templates::front_port_templates::list)
+                .post(inventory::dcim::component_templates::front_port_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/front-port-templates/{id}",
+            get(inventory::dcim::component_templates::front_port_templates::get)
+                .put(inventory::dcim::component_templates::front_port_templates::update)
+                .delete(inventory::dcim::component_templates::front_port_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/rear-port-templates",
+            get(inventory::dcim::component_templates::rear_port_templates::list)
+                .post(inventory::dcim::component_templates::rear_port_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/rear-port-templates/{id}",
+            get(inventory::dcim::component_templates::rear_port_templates::get)
+                .put(inventory::dcim::component_templates::rear_port_templates::update)
+                .delete(inventory::dcim::component_templates::rear_port_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/device-bay-templates",
+            get(inventory::dcim::component_templates::device_bay_templates::list)
+                .post(inventory::dcim::component_templates::device_bay_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/device-bay-templates/{id}",
+            get(inventory::dcim::component_templates::device_bay_templates::get)
+                .put(inventory::dcim::component_templates::device_bay_templates::update)
+                .delete(inventory::dcim::component_templates::device_bay_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/inventory-item-templates",
+            get(inventory::dcim::component_templates::inventory_item_templates::list)
+                .post(inventory::dcim::component_templates::inventory_item_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/inventory-item-templates/{id}",
+            get(inventory::dcim::component_templates::inventory_item_templates::get)
+                .put(inventory::dcim::component_templates::inventory_item_templates::update)
+                .delete(inventory::dcim::component_templates::inventory_item_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-sources/{id}",
+            get(inventory::dcim::cooling::sources::get)
+                .put(inventory::dcim::cooling::sources::update)
+                .delete(inventory::dcim::cooling::sources::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-feeds",
+            get(inventory::dcim::cooling::feeds::list)
+                .post(inventory::dcim::cooling::feeds::create),
+        )
+        .route(
+            "/api/v1/inventory/cooling-feeds/{id}",
+            get(inventory::dcim::cooling::feeds::get)
+                .put(inventory::dcim::cooling::feeds::update)
+                .delete(inventory::dcim::cooling::feeds::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-intakes",
+            get(inventory::dcim::cooling::intakes::list)
+                .post(inventory::dcim::cooling::intakes::create),
+        )
+        .route(
+            "/api/v1/inventory/cooling-intakes/{id}",
+            get(inventory::dcim::cooling::intakes::get)
+                .put(inventory::dcim::cooling::intakes::update)
+                .delete(inventory::dcim::cooling::intakes::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-outflows",
+            get(inventory::dcim::cooling::outflows::list)
+                .post(inventory::dcim::cooling::outflows::create),
+        )
+        .route(
+            "/api/v1/inventory/cooling-outflows/{id}",
+            get(inventory::dcim::cooling::outflows::get)
+                .put(inventory::dcim::cooling::outflows::update)
+                .delete(inventory::dcim::cooling::outflows::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-intake-templates",
+            get(inventory::dcim::cooling::intake_templates::list)
+                .post(inventory::dcim::cooling::intake_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/cooling-intake-templates/{id}",
+            get(inventory::dcim::cooling::intake_templates::get)
+                .put(inventory::dcim::cooling::intake_templates::update)
+                .delete(inventory::dcim::cooling::intake_templates::delete),
+        )
+        .route(
+            "/api/v1/inventory/cooling-outflow-templates",
+            get(inventory::dcim::cooling::outflow_templates::list)
+                .post(inventory::dcim::cooling::outflow_templates::create),
+        )
+        .route(
+            "/api/v1/inventory/cooling-outflow-templates/{id}",
+            get(inventory::dcim::cooling::outflow_templates::get)
+                .put(inventory::dcim::cooling::outflow_templates::update)
+                .delete(inventory::dcim::cooling::outflow_templates::delete),
+        )
         .route(
             "/api/v1/inventory/module-bay-types/bulk",
             post(inventory::bulk_create_module_bay_types),
         )
         .route(
             "/api/v1/inventory/module-bay-types/{id}",
-            get(inventory::get_module_bay_type).put(inventory::update_module_bay_type).delete(inventory::delete_module_bay_type),
+            get(inventory::get_module_bay_type)
+                .put(inventory::update_module_bay_type)
+                .delete(inventory::delete_module_bay_type),
         )
         .route(
             "/api/v1/inventory/rack-groups/bulk",
@@ -1257,6 +1972,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .put(inventory::update_rir)
                 .delete(inventory::delete_rir),
         )
+}
+
+/// Inventory IPAM objects, native dataflows and services, data-facing component ports.
+fn inventory_ipam_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/route_targets",
             get(inventory::list_route_targets).post(inventory::create_route_target),
@@ -1315,7 +2035,8 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/dataflows",
-            get(inventory::native::dataflows::list_dataflows).post(inventory::native::dataflows::create_dataflow),
+            get(inventory::native::dataflows::list_dataflows)
+                .post(inventory::native::dataflows::create_dataflow),
         )
         .route(
             "/api/v1/inventory/dataflows/firewall-policy",
@@ -1531,6 +2252,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .put(inventory::update_module_type)
                 .delete(inventory::delete_module_type),
         )
+}
+
+/// Inventory provider, circuit, VPN and VLAN translation endpoints.
+fn inventory_circuit_and_vpn_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/providers",
             get(inventory::list_providers).post(inventory::create_provider),
@@ -1792,10 +2518,14 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .put(inventory::update_provider_account)
                 .delete(inventory::delete_provider_account),
         )
+}
+
+/// Inventory circuit terminations, virtual circuits, power, rack reservations, FHRP and chassis components.
+fn inventory_dcim_component_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/circuit-terminations",
-            get(inventory::list_circuit_terminations)
-                .post(inventory::create_circuit_termination),
+            get(inventory::list_circuit_terminations).post(inventory::create_circuit_termination),
         )
         .route(
             "/api/v1/inventory/circuit-terminations/bulk",
@@ -1809,8 +2539,7 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/virtual-circuit-types",
-            get(inventory::list_virtual_circuit_types)
-                .post(inventory::create_virtual_circuit_type),
+            get(inventory::list_virtual_circuit_types).post(inventory::create_virtual_circuit_type),
         )
         .route(
             "/api/v1/inventory/virtual-circuit-types/bulk",
@@ -1921,7 +2650,9 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/fhrp-groups/{id}",
-            get(inventory::get_fhrp_group).put(inventory::update_fhrp_group).delete(inventory::delete_fhrp_group),
+            get(inventory::get_fhrp_group)
+                .put(inventory::update_fhrp_group)
+                .delete(inventory::delete_fhrp_group),
         )
         .route(
             "/api/v1/inventory/fhrp-groups/{id}/auth-key/reveal",
@@ -1929,7 +2660,8 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/fhrp-group-assignments",
-            get(inventory::list_fhrp_group_assignments).post(inventory::create_fhrp_group_assignment),
+            get(inventory::list_fhrp_group_assignments)
+                .post(inventory::create_fhrp_group_assignment),
         )
         .route(
             "/api/v1/inventory/fhrp-group-assignments/bulk",
@@ -1937,7 +2669,9 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/fhrp-group-assignments/{id}",
-            get(inventory::get_fhrp_group_assignment).put(inventory::update_fhrp_group_assignment).delete(inventory::delete_fhrp_group_assignment),
+            get(inventory::get_fhrp_group_assignment)
+                .put(inventory::update_fhrp_group_assignment)
+                .delete(inventory::delete_fhrp_group_assignment),
         )
         .route(
             "/api/v1/inventory/service-templates/bulk",
@@ -1951,8 +2685,7 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         )
         .route(
             "/api/v1/inventory/inventory-item-roles",
-            get(inventory::list_inventory_item_roles)
-                .post(inventory::create_inventory_item_role),
+            get(inventory::list_inventory_item_roles).post(inventory::create_inventory_item_role),
         )
         .route(
             "/api/v1/inventory/inventory-item-roles/bulk",
@@ -2056,6 +2789,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/inventory/rear-ports/bulk",
             post(inventory::bulk_create_rear_ports),
         )
+}
+
+/// Inventory ports, VRFs, VLANs, prefixes, cables, contacts, IP addresses and proxy assignment.
+fn inventory_ipam_and_contact_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/inventory/rear-ports/{id}",
             get(inventory::get_rear_port)
@@ -2262,6 +3000,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
                 .put(proxy_nodes::upsert_target_proxy_assignment)
                 .delete(proxy_nodes::clear_target_proxy_assignment),
         )
+}
+
+/// Provider, webhook and mapping sync endpoints.
+fn provider_sync_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/providers",
             get(sources::list_providers).post(sources::create_provider),
@@ -2292,6 +3035,11 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
         .route(
             "/api/v1/providers/{id}/status",
             get(sources::get_provider_status),
+        )
+        .route(
+            "/api/v1/providers/{id}/service-principal",
+            get(sources::get_provider_service_principal)
+                .patch(sources::update_provider_service_principal),
         )
         .route(
             "/api/v1/providers/{id}/outbox/replay",
@@ -2352,6 +3100,10 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             post(mapping_specs::preview_mapping_configuration),
         )
         .route(
+            "/api/v1/sync/mapping-configurations/{id}/selection-preview",
+            post(mapping_specs::bound_preview::preview_bound_selection),
+        )
+        .route(
             "/api/v1/sync/mapping-configurations",
             get(mapping_specs::list_sync_mapping_configurations)
                 .post(mapping_specs::create_sync_mapping_configuration),
@@ -2375,12 +3127,12 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             get(mapping_specs::list_sync_operators),
         )
         .route(
-            "/api/v1/providers/{id}/registry/resources",
-            get(provider_registry::list_registry_resources),
+            "/api/v1/providers/{id}/source-catalogue",
+            get(provider_registry::list_source_catalogue),
         )
         .route(
-            "/api/v1/providers/{id}/registry/resources/{resource_key}",
-            get(provider_registry::get_registry_resource_meta),
+            "/api/v1/providers/{id}/source-catalogue/{entity}",
+            get(provider_registry::get_source_catalogue_resource),
         )
         .route(
             "/api/v1/providers/{id}/registry/refresh",
@@ -2390,14 +3142,35 @@ pub fn build_rest_router_with_limits(limits: RestRouteLimits) -> Router<AppState
             "/api/v1/providers/{id}/registry/invalidate",
             post(provider_registry::invalidate_registry),
         )
+}
+
+/// WebSocket session and port-forward ticket endpoints.
+fn websocket_routes() -> Router<AppState> {
+    Router::new()
         .route("/api/v1/ws/ssh/{session_id}", get(websocket::ws_ssh))
+        .route(
+            "/api/v1/ws/ssh/{session_id}/forward",
+            get(connection_forward::ws_forward),
+        )
+        .route(
+            "/api/v1/connections/sessions/{id}/port-forward-ticket",
+            post(connection_forward::create_ticket),
+        )
         .route("/api/v1/ws/rdp/{session_id}", get(websocket::ws_rdp))
         .route("/api/v1/ws/vnc/{session_id}", get(websocket::ws_vnc))
-        .route("/api/v1/ws/observe/{session_id}", get(websocket::ws_observe))
+        .route(
+            "/api/v1/ws/observe/{session_id}",
+            get(websocket::ws_observe),
+        )
         .route(
             "/api/v1/ws/playbooks/runs/{run_id}",
             get(websocket::ws_playbook_run),
         )
+}
+
+/// Access control administration, evaluation and cache endpoints.
+fn access_control_routes() -> Router<AppState> {
+    Router::new()
         .route(
             "/api/v1/admin/access-control/users",
             get(admin_access_control::list_users).post(admin_access_control::create_user),

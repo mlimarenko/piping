@@ -6,8 +6,8 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-fn stored_audit_context(metadata: Value) -> piping_backend::contexts::audit::domain::AuditContext {
-    use piping_backend::contexts::audit::domain::AuditEvent;
+fn stored_audit_context(metadata: Value) -> piping_inventory_domain::audit::domain::AuditContext {
+    use piping_inventory_domain::audit::domain::AuditEvent;
     AuditEvent {
         id: Uuid::now_v7(),
         event_type: "test-read".into(),
@@ -136,7 +136,9 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     let response: Value = serde_json::from_slice(&body)?;
     let id = Uuid::parse_str(response["session"]["id"].as_str().ok_or("session id")?)?;
     assert_owner_credential_status(&app, id, &cookie, &password, StatusCode::OK).await?;
-    service.mark_session_active(id, actor, None).await?;
+    service
+        .mark_session_active(id, Some((actor, "user")), None)
+        .await?;
     let disabled_node = service.create_proxy_node(piping_backend::contexts::connections::application::connection_service::CreateProxyNodeInput {
         name: format!("disabled-route-{}", unique_suffix()), slug: format!("disabled-route-{}", unique_suffix()),
         base_url: format!("http://{address}"), enabled: false,
@@ -149,7 +151,7 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     assert!(
         matches!(
             service.disconnect_session(id, actor, None).await,
-            Err(piping_backend::errors::AppError::Validation(_))
+            Err(piping_inventory_domain::errors::AppError::Validation(_))
         ),
         "disabled route failure must propagate"
     );
@@ -200,17 +202,20 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
         let response: Value = serde_json::from_slice(&body)?;
         let id = Uuid::parse_str(response["session"]["id"].as_str().ok_or("session id")?)?;
         let result = match operation {
-            "fail" => service.mark_session_failed(id, actor, None, None).await,
+            "fail" => service.mark_session_failed(id, None, None, None).await,
             "mark-disconnected" => {
                 service
-                    .mark_session_disconnected(id, actor, None, None)
+                    .mark_session_disconnected(id, None, None, None)
                     .await
             }
             "disconnect" => service.disconnect_session(id, actor, None).await,
             _ => service.terminate_session(id, Some(actor), None).await,
         };
         assert!(
-            matches!(result, Err(piping_backend::errors::AppError::Database(_))),
+            matches!(
+                result,
+                Err(piping_inventory_domain::errors::AppError::Database(_))
+            ),
             "terminal status failure must propagate as a database error"
         );
         assert_eq!(
@@ -241,7 +246,7 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     assert_eq!(context.correlation.session_id, Some(id));
     assert_eq!(
         context.outcome,
-        piping_backend::contexts::audit::domain::AuditOutcome::Succeeded
+        piping_inventory_domain::audit::domain::AuditOutcome::Succeeded
     );
     assert_eq!(
         service.require_session(id).await?.status.as_str(),
@@ -278,13 +283,13 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     assert_eq!(context.correlation.session_id, Some(cleanup_id));
     assert_eq!(
         context.outcome,
-        piping_backend::contexts::audit::domain::AuditOutcome::Succeeded
+        piping_inventory_domain::audit::domain::AuditOutcome::Succeeded
     );
     assert_eq!(
         context.state,
         Some(
-            piping_backend::contexts::audit::domain::AuditLifecycleState::Session(
-                piping_backend::contexts::audit::domain::AuditSessionState::Terminated
+            piping_inventory_domain::audit::domain::AuditLifecycleState::Session(
+                piping_inventory_domain::audit::domain::AuditSessionState::Terminated
             )
         )
     );
@@ -331,7 +336,7 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     assert_eq!(context.correlation.session_id, Some(explicit_id));
     assert_eq!(
         context.outcome,
-        piping_backend::contexts::audit::domain::AuditOutcome::Succeeded
+        piping_inventory_domain::audit::domain::AuditOutcome::Succeeded
     );
     assert!(
         service.disconnect_session(id, actor, None).await.is_ok(),
@@ -346,14 +351,14 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
     );
     assert!(
         service
-            .mark_session_failed(id, actor, None, None)
+            .mark_session_failed(id, None, None, None)
             .await
             .is_ok(),
         "already-terminal failure is idempotent"
     );
     assert!(
         service
-            .mark_session_disconnected(id, actor, None, None)
+            .mark_session_disconnected(id, None, None, None)
             .await
             .is_ok(),
         "already-terminal mark-disconnected is idempotent"
@@ -377,10 +382,10 @@ async fn connection_session_credentials_failed_terminal_dependencies_preserve_re
         let response: Value = serde_json::from_slice(&body)?;
         let id = Uuid::parse_str(response["session"]["id"].as_str().ok_or("session id")?)?;
         let result = match operation {
-            "fail" => service.mark_session_failed(id, actor, None, None).await,
+            "fail" => service.mark_session_failed(id, None, None, None).await,
             "mark-disconnected" => {
                 service
-                    .mark_session_disconnected(id, actor, None, None)
+                    .mark_session_disconnected(id, None, None, None)
                     .await
             }
             "disconnect" => service.disconnect_session(id, actor, None).await,
@@ -916,8 +921,8 @@ async fn connection_session_credentials_preserve_ad_hoc_vnc_password()
     assert_eq!(status, StatusCode::OK);
     let original_policy: Value = serde_json::from_slice(&body)?;
     for action in [
-        piping_backend::contexts::access_control::domain::Action::Connect,
-        piping_backend::contexts::access_control::domain::Action::Secret,
+        piping_inventory_domain::access_control::domain::Action::Connect,
+        piping_inventory_domain::access_control::domain::Action::Secret,
     ] {
         let action = serde_json::to_value(action)?;
         let mut policy = original_policy.clone();
@@ -957,7 +962,7 @@ async fn connection_session_credentials_preserve_ad_hoc_vnc_password()
 
     let mut no_global_secret = original_policy.clone();
     let secret_variable = serde_json::to_value(
-        piping_backend::contexts::access_control::domain::ResourceType::SecretVariable,
+        piping_inventory_domain::access_control::domain::ResourceType::SecretVariable,
     )?;
     no_global_secret["resource_types"]
         .as_array_mut()
@@ -972,11 +977,23 @@ async fn connection_session_credentials_preserve_ad_hoc_vnc_password()
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let (status, _) = request(&app, "GET", &credential_uri, None, Some(&cookie)).await?;
+    let (status, body) = request(&app, "GET", &credential_uri, None, Some(&cookie)).await?;
+    // Secret on the concrete CONNECTION_TARGET is the stored-credential
+    // contract; the global SecretVariable resource is not what authorizes a
+    // session's own client credentials.
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
-        "global secret visibility must still be required when target grants remain"
+        StatusCode::OK,
+        "target-scoped Secret still authorizes the session's client credentials"
+    );
+    let disclosed: Value = serde_json::from_slice(&body)?;
+    assert!(
+        disclosed
+            .get("credentials")
+            .and_then(|credentials| credentials.get("password"))
+            .and_then(Value::as_str)
+            .is_some(),
+        "the preserved password must still be disclosed to its owner"
     );
     let (status, _) = request(
         &app,
@@ -1050,7 +1067,7 @@ async fn connection_session_credentials_preserve_ad_hoc_vnc_password()
         StatusCode::OK,
         "disconnect must not evict another session"
     );
-    use piping_backend::contexts::secrets::application::{
+    use piping_inventory_domain::secrets::application::{
         ApplySecretFieldIntentInput, SecretFieldIntent, SecretStore,
     };
     let borrowed_id = Uuid::parse_str(super::common::TEST_SECRET_ID)?;
@@ -1187,12 +1204,7 @@ async fn connection_session_credentials_preserve_ad_hoc_vnc_password()
             .is_some_and(|credentials| credentials.is_empty())
     );
     connection_service
-        .mark_session_failed(
-            Uuid::parse_str(empty_id)?,
-            Uuid::parse_str("00000000-0000-7000-8000-000000000001")?,
-            None,
-            None,
-        )
+        .mark_session_failed(Uuid::parse_str(empty_id)?, None, None, None)
         .await?;
     let (status, _) = request(&app, "GET", &empty_uri, None, Some(&cookie)).await?;
     assert_eq!(

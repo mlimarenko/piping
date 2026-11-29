@@ -17,7 +17,7 @@
 //! concrete entity/field enums are owned by `inventory_target_schema` on
 //! purpose, so the closed catalogue cannot drift from this port.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -29,11 +29,20 @@ use uuid::Uuid;
 use super::absence::AbsencePolicy;
 use super::entity_mapping::EntityMapping;
 use super::field_mapping::FieldMapping;
+use super::inbound_event::InboundWebhookEventStatus;
+use super::inventory_selection::{
+    CompiledPullSelection, PullSelection, SelectionDecision, SelectionOutcome,
+};
 use super::inventory_target_schema::{InventoryEntity, InventoryField};
 use super::mapping_configuration::{ConflictMode, MappingConfigurationStatus, MappingDirection};
+use super::source_catalogue::{
+    AccessGrant, CapabilityGrant, SourceCatalogue, SourceOperation, SourceReadOneRequest,
+    piping_policy_grant,
+};
 use super::sync_job::SyncJob;
-use crate::contexts::access_control::domain::Action;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::application::lock_policy_inputs_on_connection;
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::errors::AppError;
 
 // ---------------------------------------------------------------------------
 // Immutable mapping identity
@@ -157,7 +166,9 @@ impl MappingTarget {
 ///
 /// Always the `<app>.<resource>` shape; free-form paths and provider URLs are
 /// rejected.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(transparent)]
 pub struct SourceEntity(String);
 
@@ -202,18 +213,18 @@ impl fmt::Display for SourceEntity {
 
 /// Stable identity of one record inside the remote source.
 ///
-/// `source_provider_id` names the deterministic UUIDv5 namespace used by the
+/// `source_domain_id` names the deterministic UUIDv5 namespace used by the
 /// target binding table; `entity` + `external_id` are the provider-side key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceIdentity {
-    pub source_provider_id: Uuid,
+    pub source_domain_id: Uuid,
     pub entity: SourceEntity,
     pub external_id: String,
 }
 
 impl SourceIdentity {
     pub fn new(
-        source_provider_id: Uuid,
+        source_domain_id: Uuid,
         entity: SourceEntity,
         external_id: impl Into<String>,
     ) -> Result<Self, AppError> {
@@ -224,7 +235,7 @@ impl SourceIdentity {
             ));
         }
         Ok(Self {
-            source_provider_id,
+            source_domain_id,
             entity,
             external_id,
         })
@@ -304,6 +315,104 @@ impl SourceSnapshot {
     }
 }
 
+/// An evaluated selective pull. The filtered records do not carry the
+/// traversal proof: selection cannot turn an observation into evidence of absence.
+pub struct SelectedPullSnapshot {
+    snapshot: SourceSnapshot,
+    decisions: Vec<SelectionDecision>,
+    reference: MappingRef,
+    source_domain_id: Uuid,
+    mapping_digest: String,
+    source_evidence: Option<ConfiguredSourceEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PullSelectionStats {
+    pub included: u64,
+    pub excluded: u64,
+    pub unknown: u64,
+}
+
+impl SelectedPullSnapshot {
+    pub(crate) fn evaluate(
+        config: &MappingConfigDocument,
+        selection: &CompiledPullSelection,
+        snapshot: SourceSnapshot,
+        unavailable_fields: &BTreeMap<SourceEntity, BTreeSet<String>>,
+        mapped_fields: &BTreeMap<SourceEntity, BTreeSet<String>>,
+    ) -> Self {
+        let source_evidence = snapshot
+            .coverage
+            .as_ref()
+            .and_then(CompletedSourceCoverage::generation_binding)
+            .cloned();
+        let mut records = Vec::new();
+        let mut decisions = Vec::with_capacity(snapshot.records.len());
+        for mut record in snapshot.records {
+            let decision = match unavailable_fields.get(record.entity()) {
+                Some(fields) if fields.iter().any(|key| record.fields.contains_key(key)) => {
+                    let mut observed = record.clone();
+                    observed.fields.retain(|key, _| !fields.contains(key));
+                    selection.evaluate(&observed)
+                }
+                _ => selection.evaluate(&record),
+            };
+            if matches!(&decision.outcome, SelectionOutcome::Included) {
+                let allowed = mapped_fields.get(record.entity());
+                record
+                    .fields
+                    .retain(|key, _| allowed.is_some_and(|fields| fields.contains(key)));
+                records.push(record);
+            }
+            decisions.push(decision);
+        }
+        Self {
+            snapshot: SourceSnapshot::unsealed(records),
+            decisions,
+            reference: config.reference,
+            source_domain_id: config.source_domain_id,
+            mapping_digest: config.content_digest(),
+            source_evidence,
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> &SourceSnapshot {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub fn matches(&self, config: &MappingConfigDocument) -> bool {
+        config.selection.is_some()
+            && self.reference == config.reference
+            && self.source_domain_id == config.source_domain_id
+            && self.mapping_digest == config.content_digest()
+    }
+
+    #[must_use]
+    pub fn decisions(&self) -> &[SelectionDecision] {
+        &self.decisions
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> PullSelectionStats {
+        let mut stats = PullSelectionStats::default();
+        for decision in &self.decisions {
+            match &decision.outcome {
+                SelectionOutcome::Included => stats.included += 1,
+                SelectionOutcome::Excluded => stats.excluded += 1,
+                SelectionOutcome::Unknown => stats.unknown += 1,
+            }
+        }
+        stats
+    }
+
+    #[must_use]
+    pub(crate) fn source_evidence(&self) -> Option<&ConfiguredSourceEvidence> {
+        self.source_evidence.as_ref()
+    }
+}
+
 /// Credential-owner evidence attached by a configured source, not a permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredSourceEvidence(super::absence::ProviderGenerationBinding);
@@ -368,13 +477,13 @@ impl CompletedSourceCoverage {
         let extra_is_optional = mapped
             .difference(&covered)
             .all(|entity| optional_source_key(entity));
-        self.provider_id == config.source_provider_id
+        self.provider_id == config.source_domain_id
             && observed.is_subset(&mapped)
             && extra_is_optional
             && snapshot
                 .records
                 .iter()
-                .all(|r| r.identity.source_provider_id == self.provider_id)
+                .all(|r| r.identity.source_domain_id == self.provider_id)
             && records_digest(&snapshot.records).is_some_and(|digest| digest == self.records_digest)
     }
 
@@ -416,7 +525,7 @@ impl CompletedSourceCoverage {
             .ok_or_else(|| AppError::Validation("sync.source_generation_unattested".into()))?
             .binding();
         if binding.provider_id != config.source_provider_id
-            || self.provider_id != config.source_provider_id
+            || self.provider_id != config.source_domain_id
         {
             return Err(AppError::Validation(
                 "sync.source_generation_provider_mismatch".into(),
@@ -454,11 +563,105 @@ fn records_digest(records: &[SourceRecord]) -> Option<String> {
         .map(|bytes| super::inventory_export::digest(&bytes))
 }
 
+/// Pages and records the collector read for one canonical source entity.
+///
+/// A counted entity was read to exhaustion, so a zero here is a proven empty
+/// collection rather than a missing measurement. An entity the traversal did
+/// not read has no entry at all and must never be reported as zero records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct EntityTraversal {
+    /// Canonical `<app>.<resource>` key read in this traversal.
+    pub entity: SourceEntity,
+    /// Pages fetched for this entity, including the final empty or short one.
+    pub pages: u64,
+    /// Source records those pages carried, before any local commit rule.
+    pub records: u64,
+}
+
+/// Evidence that one manifest was read live, by this process.
+///
+/// It says what the traversal proved: which entities were read to exhaustion,
+/// which optional-namespace entities the source withheld, and how many pages and
+/// source records each read entity cost. It carries no clock measurement — the
+/// job row owns the observation time — and it is neither credential nor
+/// generation authority.
+///
+/// The receipt is serialized into the job's commit statistics and read back by
+/// the run coverage and census projections. `TraversalReceipt::live` is the
+/// only constructor and [`collect_snapshot`] is its only caller, so the offline
+/// transfer path — which applies a verified artifact without connecting — has no
+/// way to produce one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraversalReceipt {
+    /// Entities this traversal read to exhaustion.
+    traversed: Vec<SourceEntity>,
+    /// Optional-namespace entities the source deliberately did not expose.
+    withheld: Vec<SourceEntity>,
+    /// Counts for exactly the entities in `traversed`. Absent on receipts
+    /// persisted before the collector counted pages, and never guessed for a
+    /// traversal that did not measure them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    counts: Vec<EntityTraversal>,
+}
+
+impl TraversalReceipt {
+    pub(crate) fn live(
+        traversed: Vec<SourceEntity>,
+        withheld: Vec<SourceEntity>,
+        counts: Vec<EntityTraversal>,
+    ) -> Self {
+        Self {
+            traversed,
+            withheld,
+            counts,
+        }
+    }
+
+    /// Entities the collector read to exhaustion.
+    #[must_use]
+    pub fn traversed(&self) -> &[SourceEntity] {
+        &self.traversed
+    }
+
+    /// Optional-namespace entities the source withheld from this traversal.
+    #[must_use]
+    pub fn withheld(&self) -> &[SourceEntity] {
+        &self.withheld
+    }
+
+    /// Page and record counts for the traversed entities.
+    #[must_use]
+    pub fn counts(&self) -> &[EntityTraversal] {
+        &self.counts
+    }
+}
+
+/// Where one job's commit statistics came from.
+///
+/// Only [`CommitOrigin::LiveTraversal`] carries a [`TraversalReceipt`]. The
+/// offline transfer writes [`CommitOrigin::OfflineTransfer`] because it applies a
+/// pinned artifact to the local target and never connects to the source, so its
+/// statistics prove a commit but not a read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommitOrigin {
+    LiveTraversal { receipt: TraversalReceipt },
+    OfflineTransfer,
+}
+
+/// One collector traversal: its snapshot plus the receipt that proves it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectedSnapshot {
+    pub snapshot: SourceSnapshot,
+    pub receipt: TraversalReceipt,
+}
+
 /// Read a full source manifest. Only this collector mints traversal evidence.
 pub async fn collect_snapshot<Source: InventorySource>(
     source: &Source,
     entities: &[SourceEntity],
-) -> Result<SourceSnapshot, AppError> {
+    requested_fields: Option<&BTreeMap<SourceEntity, BTreeSet<String>>>,
+) -> Result<CollectedSnapshot, AppError> {
     let supported = source.supported_entities();
     let expected: HashSet<_> = supported.iter().collect();
     let requested: HashSet<_> = entities.iter().collect();
@@ -471,20 +674,52 @@ pub async fn collect_snapshot<Source: InventorySource>(
             "source manifest is incomplete or duplicated".into(),
         ));
     }
+    let capability_catalogue = match requested_fields {
+        Some(_) => Some((source.catalogue()?, source.credential_grant())),
+        None => None,
+    };
     let mut records = Vec::new();
     let mut identities = HashSet::new();
+    let mut counts = Vec::with_capacity(entities.len());
     for entity in entities {
+        if let (Some(fields), Some((catalogue, credential))) = (
+            requested_fields.and_then(|fields| fields.get(entity)),
+            capability_catalogue.as_ref(),
+        ) {
+            let resource = catalogue.resource(entity).ok_or_else(|| {
+                AppError::Validation(format!(
+                    "sync.source_catalogue:undeclared_resource:{}",
+                    entity.as_str()
+                ))
+            })?;
+            let rule = CapabilityGrant::new(
+                AccessGrant::known([SourceOperation::ReadOne, SourceOperation::ReadPage]),
+                AccessGrant::known(fields.iter().cloned()),
+            );
+            let capability = resource.effective_capability(
+                credential,
+                &rule,
+                &piping_policy_grant(&catalogue.resources),
+            )?;
+            capability
+                .ensure_request(SourceOperation::ReadPage, fields.iter().map(String::as_str))?;
+        }
         let mut cursor: Option<String> = None;
         let mut cursors = HashSet::new();
+        let mut pages: u64 = 0;
+        let mut records_read: u64 = 0;
         loop {
             let page = source.fetch_page(entity, cursor.as_deref()).await?;
+            pages += 1;
+            records_read += u64::try_from(page.records.len())
+                .map_err(|_| AppError::Validation("source page is larger than a u64".into()))?;
             for record in &page.records {
                 let identity = &record.identity;
                 if &identity.entity != entity
                     || identity.external_id.trim().is_empty()
                     || identity.external_id.len() > 256
                     || !identities.insert((
-                        identity.source_provider_id,
+                        identity.source_domain_id,
                         identity.entity.as_str().to_owned(),
                         identity.external_id.clone(),
                     ))
@@ -507,16 +742,24 @@ pub async fn collect_snapshot<Source: InventorySource>(
                 None => break,
             }
         }
+        counts.push(EntityTraversal {
+            entity: entity.clone(),
+            pages,
+            records: records_read,
+        });
     }
+    let withheld_entities = source.withheld_entities();
     let coverage = match source.source_provider_id() {
         Some(provider_id)
             if !provider_id.is_nil()
                 && records
                     .iter()
-                    .all(|r| r.identity.source_provider_id == provider_id) =>
+                    .all(|r| r.identity.source_domain_id == provider_id) =>
         {
-            let withheld = source.withheld_entities();
-            if withheld.iter().any(|entity| entities.contains(entity)) {
+            if withheld_entities
+                .iter()
+                .any(|entity| entities.contains(entity))
+            {
                 return Err(AppError::Validation(
                     "source manifest both traverses and withholds one entity".into(),
                 ));
@@ -526,7 +769,7 @@ pub async fn collect_snapshot<Source: InventorySource>(
             Some(CompletedSourceCoverage {
                 provider_id,
                 entities: entities.to_vec(),
-                withheld,
+                withheld: withheld_entities.clone(),
                 capability: source.capability_token().map(str::to_owned),
                 records_digest,
                 generation_binding: source.generation_binding(),
@@ -534,7 +777,10 @@ pub async fn collect_snapshot<Source: InventorySource>(
         }
         _ => None,
     };
-    Ok(SourceSnapshot { records, coverage })
+    Ok(CollectedSnapshot {
+        snapshot: SourceSnapshot { records, coverage },
+        receipt: TraversalReceipt::live(entities.to_vec(), withheld_entities, counts),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +854,7 @@ pub trait TypedInventoryBatch: Send + Sync {
 /// Only aggregate counts and foreign-key counts are recorded; never raw field
 /// values, provider bodies or credentials.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InventoryCommitStats {
     pub extracted: u64,
     /// Committed rows, counted after the transaction commits.
@@ -625,6 +872,10 @@ pub struct InventoryCommitStats {
     /// carried a configured generation. `None` for every other job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<crate::contexts::sync::domain::ReconciliationReport>,
+    /// Where these statistics came from. Absent on legacy rows and on the
+    /// single-record live paths, which commit no traversal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CommitOrigin>,
 }
 
 pub(crate) mod inventory_source_seal {
@@ -636,6 +887,35 @@ pub(crate) mod inventory_source_seal {
 pub trait InventorySource: inventory_source_seal::Sealed + Send + Sync {
     /// The canonical source entities this source exposes.
     fn supported_entities(&self) -> Vec<SourceEntity>;
+
+    /// Provider-neutral catalogue declared by this adapter.
+    ///
+    /// An adapter that does not declare its resources fails closed here; the
+    /// engine never guesses capability from a resource name.
+    fn catalogue(&self) -> Result<SourceCatalogue, AppError> {
+        Err(AppError::Validation(
+            "sync.source_catalogue:not_declared".into(),
+        ))
+    }
+
+    /// The credential layer this connection grants. The default grants nothing:
+    /// an adapter must declare its connection authority explicitly.
+    fn credential_grant(&self) -> CapabilityGrant {
+        CapabilityGrant::unknown()
+    }
+
+    /// Read one record by its opaque source id.
+    fn read_one(
+        &self,
+        request: &SourceReadOneRequest,
+    ) -> impl Future<Output = Result<Option<SourceRecord>, AppError>> + Send {
+        async move {
+            let _ = request;
+            Err(AppError::Validation(
+                "sync.source_read_one:not_declared".into(),
+            ))
+        }
+    }
 
     /// Provider identity of this source, when known. This is not credential authority.
     fn source_provider_id(&self) -> Option<Uuid> {
@@ -707,12 +987,17 @@ pub struct MappingConfigDocument {
     pub name: String,
     pub description: Option<String>,
     pub source_provider_id: Uuid,
+    /// Durable domain identity of the source transport. Resolved once with the
+    /// document so writers never infer identity from a URL or provider name.
+    pub source_domain_id: Uuid,
     pub target: MappingTarget,
     pub status: MappingConfigurationStatus,
     pub direction: MappingDirection,
     pub conflict_mode: ConflictMode,
     #[serde(default)]
     pub absence_policy: AbsencePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PullSelection>,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub retired_at: Option<DateTime<Utc>>,
@@ -756,6 +1041,14 @@ impl MappingConfigDocument {
             self.conflict_mode.as_str().to_string(),
             self.absence_policy.as_str().to_string(),
         ];
+        if let Some(selection) = &self.selection {
+            let selection = serde_json::to_string(selection)
+                .expect("typed pull selection is JSON serializable");
+            parts.push(format!(
+                "selection\u{1f}{}\u{1f}{selection}",
+                self.source_domain_id
+            ));
+        }
         let mut entities: Vec<&EntityMapping> = self
             .entity_mappings
             .iter()
@@ -802,6 +1095,7 @@ impl MappingConfigDocument {
 pub struct LocalInventoryResourceField {
     pub name: String,
     pub field_type: String,
+    // Omission of the mapping would prevent a native create.
     pub required: bool,
 }
 
@@ -813,6 +1107,62 @@ pub struct LocalInventoryResource {
     pub fields: Vec<LocalInventoryResourceField>,
 }
 
+/// A snapshot read in one transaction; it is not an acknowledgement.
+#[derive(Debug, Clone)]
+pub struct LiveProjection {
+    pub local_id: Uuid,
+    pub binding: Option<InventoryBinding>,
+    /// Native values exposed to authored reverse expressions.
+    pub local_values: BTreeMap<String, Value>,
+    /// Decision values retain a generic relation's type as well as its ID.
+    pub comparison_values: BTreeMap<String, Value>,
+    pub remote_values: BTreeMap<String, Value>,
+    pub field_fingerprints: BTreeMap<String, String>,
+    pub mapping_fingerprint: String,
+    pub local_generation: Option<i64>,
+    pub sync_revision: Option<i64>,
+}
+
+/// Remote values after the same checked forward preparation used by inventory
+/// writes. Keys and relation identities match the local live projection.
+#[derive(Debug, Clone)]
+pub struct RemoteLiveProjection {
+    pub identity: InventoryIdentity,
+    pub field_fingerprints: BTreeMap<String, String>,
+    pub values: BTreeMap<String, Value>,
+    pub modified_at: Option<DateTime<Utc>>,
+}
+
+/// Outcome of one inbound live write attempt: a record apply or a remote delete.
+///
+/// A hold is a durable, administrator-visible conflict. Nothing but the conflict
+/// observation and its revision fence was written, so a caller must not report
+/// the provider record as applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveApplyOutcome {
+    /// The journal already holds a terminal state for this event (another
+    /// handler committed it first). The transaction is rolled back and the
+    /// caller reports that stored state instead of retrying the effect.
+    Terminal(InboundWebhookEventStatus),
+    /// The local write, or the guarded delete, committed.
+    Applied,
+    /// The remote identity has no local binding; there is nothing to do.
+    Absent,
+    /// The approved conflict policy held the record.
+    Held { conflict_id: Uuid },
+}
+
+/// The durable inbound-event acknowledgement committed by the same transaction as
+/// the native effect it reports. The event id alone never authorises anything:
+/// the owner scopes it by provider and by the event's current `accepted` state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveEventAck {
+    pub event_id: Uuid,
+    /// The transport that received the event. The ack is scoped to it even when
+    /// several transports share the durable domain.
+    pub source_id: Uuid,
+}
+
 /// Local inventory catalogue and identity owner, implemented by the target.
 /// Resource routes use its schema view; mutation consumers share its bindings
 /// instead of deriving identity from mutable provider fields.
@@ -820,6 +1170,15 @@ pub trait LocalInventoryCatalogView: Send + Sync {
     fn resources(&self) -> Vec<LocalInventoryResource>;
 
     fn resource(&self, source_entity: &SourceEntity) -> Option<LocalInventoryResource>;
+
+    /// Observe a remote record for conflict decisions without returning a batch
+    /// that could be committed or weakening the snapshot/live-write gates.
+    fn project_remote_record(
+        &self,
+        config: &MappingConfigDocument,
+        record: &SourceRecord,
+        expected: &InventoryIdentity,
+    ) -> Result<RemoteLiveProjection, AppError>;
 
     fn binding_for_local(
         &self,
@@ -830,33 +1189,44 @@ pub trait LocalInventoryCatalogView: Send + Sync {
     /// Apply one authoritative remote record that already arrived through the
     /// provider's live event stream.
     ///
-    /// The record is planned and committed through the same batch owner as a
-    /// pull, but as a batch of exactly this record: nothing absent from the
-    /// batch is withdrawn. A real `sync_job` row records the write.
+    /// A bound record is decided field by field through the shared live decision
+    /// owner: only selected local fields are written, a policy hold persists a
+    /// durable conflict instead of overwriting local values, and confirmed
+    /// fields acknowledge their baseline in the same transaction. An unbound
+    /// record is created through the shared live preparation and batch writer,
+    /// which also records the created baselines. The journal row for `ack`
+    /// must belong to the provider and advance from accepted in the same
+    /// transaction, or the inventory effect is rolled back.
     fn apply_live_record<'a>(
         &'a self,
         config: &'a MappingConfigDocument,
         record: &'a SourceRecord,
+        remote_schema: &'a crate::integrations::netbox::registry::NetboxResourceDescriptor,
         authorisation: Arc<dyn InventoryCommitAuthorisation>,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>>;
+        ack: LiveEventAck,
+    ) -> futures_util::future::BoxFuture<'a, Result<LiveApplyOutcome, AppError>>;
 
     /// Delete the local row bound to `identity` under the inventory delete
     /// guard, and its binding, in one transaction.
     ///
-    /// Returns `false` when no binding exists. Dependent local rows block the
-    /// delete; this operation never cascades.
+    /// Local values are compared with their synchronized baselines first. A
+    /// local divergence, or a missing baseline/state, holds the deletion as an
+    /// unresolved conflict and mutates nothing. Only an unchanged local row
+    /// performs the guarded delete; dependent local rows still block it and this
+    /// operation never cascades.
     fn delete_live_record<'a>(
         &'a self,
         config: &'a MappingConfigDocument,
         identity: &'a InventoryIdentity,
         authorisation: Arc<dyn InventoryCommitAuthorisation>,
-    ) -> futures_util::future::BoxFuture<'a, Result<bool, AppError>>;
+        ack: LiveEventAck,
+    ) -> futures_util::future::BoxFuture<'a, Result<LiveApplyOutcome, AppError>>;
 }
 
-/// The immutable provider-qualified identity used by every inventory sync path.
+/// The immutable domain-qualified identity used by every inventory sync path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryIdentity {
-    pub provider_id: Uuid,
+    pub domain_id: Uuid,
     pub entity: InventoryEntity,
     pub external_id: String,
 }
@@ -883,7 +1253,7 @@ impl InventoryIdentity {
     pub fn local_id(&self) -> Uuid {
         let namespace = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
-            format!("piping.inventory.sync/provider/{}", self.provider_id).as_bytes(),
+            format!("piping.inventory.sync/provider/{}", self.domain_id).as_bytes(),
         );
         Uuid::new_v5(
             &namespace,
@@ -899,12 +1269,12 @@ impl InventoryIdentity {
 
     /// NetBox ids are positive integers, never URLs, names or local UUIDs.
     pub fn netbox(
-        provider_id: Uuid,
+        domain_id: Uuid,
         entity: InventoryEntity,
         value: &Value,
     ) -> Result<Self, AppError> {
         Ok(Self {
-            provider_id,
+            domain_id,
             entity,
             external_id: normalize_netbox_id(value)?,
         })
@@ -923,6 +1293,17 @@ pub enum OutboundBindingChange {
     Remove(InventoryBinding),
 }
 
+/// The admitted service principal a scheduled source pull commits under.
+///
+/// Only the pull orchestration can build it, and only from the
+/// `InventorySource` principal it admitted. A payload, a schedule occurrence
+/// record or a lease never becomes the recorded actor, and a user or token
+/// principal, a manual pull and a live write can never name one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePullActor {
+    pub service_principal_id: Uuid,
+}
+
 /// A prepared commit: the running job plus the batch to write in one
 /// transaction with the job's terminal state.
 ///
@@ -930,7 +1311,19 @@ pub enum OutboundBindingChange {
 pub struct CommitPull<B> {
     pub job: SyncJob,
     pub batch: B,
+    /// The collector receipt for the traversal this batch came from.
+    ///
+    /// `None` for a commit that is not a full live traversal, such as the
+    /// single-record live path. Such a job never claims complete coverage.
+    pub traversal: Option<TraversalReceipt>,
     pub authorisation: Arc<dyn InventoryCommitAuthorisation>,
+    /// The source principal whose completion the writer records.
+    ///
+    /// `None` writes no completion receipt: a manual user pull, the live
+    /// record paths and the transfer apply keep their existing behaviour. A
+    /// recorded receipt commits or rolls back with the batch and the job's
+    /// terminal state, never on its own.
+    pub completion_actor: Option<SourcePullActor>,
 }
 
 /// Authority that must still hold when inventory writes become durable and when
@@ -953,20 +1346,30 @@ pub struct CommitPull<B> {
 /// name a request principal (a provider lease, for example) refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InventoryCommitOperation {
+    Update,
     Delete,
 }
 
 pub trait InventoryCommitAuthorisation: Send + Sync {
     fn ensure_owned(&self) -> futures_util::future::BoxFuture<'_, Result<(), AppError>>;
 
-    /// Check a destructive operation independently of its number of candidates.
+    /// Order the final permission checks and commit against policy edits, including new denies.
+    /// An authority backed by a user, PAT or service principal must also lock its identity inputs.
+    fn lock_commit_inputs<'a>(
+        &'a self,
+        connection: &'a mut sqlx::PgConnection,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(lock_policy_inputs_on_connection(connection))
+    }
+
+    /// Check an operation independently of its object decisions.
     fn ensure_operation_access(
         &self,
         _operation: InventoryCommitOperation,
     ) -> futures_util::future::BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async {
             Err(AppError::Forbidden(
-                "Destructive operation not authorised".into(),
+                "Inventory operation not authorised".into(),
             ))
         })
     }
@@ -1013,6 +1416,18 @@ pub trait LocalInventoryTarget: Send + Sync {
         snapshot: &SourceSnapshot,
     ) -> Result<Self::Batch, AppError>;
 
+    fn prepare_selected_pull(
+        &self,
+        config: &MappingConfigDocument,
+        input: &SelectedPullSnapshot,
+    ) -> Result<Self::Batch, AppError>;
+
+    /// Pin the plan built by the target's pre-write planner without writing rows.
+    fn preview_selected_pull(
+        &self,
+        batch: &mut Self::Batch,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
+
     /// Commit the batch and the job's terminal state in one transaction.
     fn commit_pull(
         &self,
@@ -1024,16 +1439,16 @@ pub trait LocalInventoryTarget: Send + Sync {
 // Supported-job gate
 // ---------------------------------------------------------------------------
 
-/// Who authorises a local write: a full snapshot job or one live record.
-///
-/// The two scopes differ only in the mapping shape they accept. Both write the
-/// same closed schema through the same batch owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The extent of a prepared inventory observation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SyncScope {
     /// A pull job that reads every enabled entity of the source.
+    #[default]
     Snapshot,
     /// One record delivered by the provider's live event stream.
     LiveRecord,
+    /// The subset of one live record selected by reconciliation.
+    ReconciledFields,
 }
 
 /// The only supported job shape: write from a provider into the local
@@ -1060,14 +1475,16 @@ impl TargetSyncRequest {
     pub fn ensure_supported_for(&self, scope: SyncScope) -> Result<(), AppError> {
         let direction_supported = match scope {
             SyncScope::Snapshot => self.direction == MappingDirection::Pull,
-            SyncScope::LiveRecord => self.direction == MappingDirection::Bidirectional,
+            SyncScope::LiveRecord | SyncScope::ReconciledFields => {
+                self.direction == MappingDirection::Bidirectional
+            }
         };
         if !direction_supported {
             return Err(AppError::Validation(match scope {
                 SyncScope::Snapshot => {
                     "only pull sync into the local inventory is supported".to_string()
                 }
-                SyncScope::LiveRecord => {
+                SyncScope::LiveRecord | SyncScope::ReconciledFields => {
                     "only bidirectional mappings authorise a live record write".to_string()
                 }
             }));
@@ -1077,9 +1494,9 @@ impl TargetSyncRequest {
                 "only the local inventory target is supported".to_string(),
             ));
         }
-        if self.conflict_mode != ConflictMode::NetboxWins {
+        if self.conflict_mode != ConflictMode::SourceWins {
             return Err(AppError::Validation(
-                "only netbox_wins conflict mode is supported".to_string(),
+                "only source_wins conflict mode is supported".to_string(),
             ));
         }
         Ok(())
@@ -1144,13 +1561,16 @@ mod tests {
             evidence: evidence.clone(),
             fail: false,
         };
-        let snapshot = collect_snapshot(&source, &entities)
+        let collected = collect_snapshot(&source, &entities, None)
             .await
             .expect("complete");
+        let snapshot = &collected.snapshot;
         assert_eq!(
             snapshot.coverage.as_ref().unwrap().generation_binding(),
             Some(&evidence)
         );
+        assert_eq!(collected.receipt.traversed(), entities.as_slice());
+        assert!(collected.receipt.withheld().is_empty());
         let now = chrono::Utc::now();
         let reference = MappingRef::new(Uuid::from_u128(9), 1);
         let mut config = MappingConfigDocument {
@@ -1158,11 +1578,13 @@ mod tests {
             name: "test".into(),
             description: None,
             source_provider_id: Uuid::from_u128(7),
+            source_domain_id: Uuid::from_u128(7),
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             absence_policy: AbsencePolicy::DeleteSourceOwned,
+            selection: None,
             created_by: None,
             created_at: now,
             retired_at: None,
@@ -1178,24 +1600,22 @@ mod tests {
             field_mappings: vec![],
         };
         let coverage = snapshot.coverage.as_ref().expect("coverage");
-        let original = coverage.capture(&config, &snapshot).expect("generation");
+        let original = coverage.capture(&config, snapshot).expect("generation");
         config.absence_policy = AbsencePolicy::RetainAndReport;
         assert_ne!(
             original,
-            coverage
-                .capture(&config, &snapshot)
-                .expect("changed policy")
+            coverage.capture(&config, snapshot).expect("changed policy")
         );
         config.status = MappingConfigurationStatus::Retired;
-        assert!(coverage.capture(&config, &snapshot).is_err());
+        assert!(coverage.capture(&config, snapshot).is_err());
         config.status = MappingConfigurationStatus::Active;
         config.entity_mappings[0].source_entity = "dcim.regions".into();
-        assert!(coverage.capture(&config, &snapshot).is_err());
+        assert!(coverage.capture(&config, snapshot).is_err());
         let failed = GenerationSource {
             evidence,
             fail: true,
         };
-        assert!(collect_snapshot(&failed, &entities).await.is_err());
+        assert!(collect_snapshot(&failed, &entities, None).await.is_err());
     }
 
     #[test]
@@ -1367,7 +1787,7 @@ mod tests {
             source_provider_id,
             target: MappingTarget::LocalInventory,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
         };
         assert!(local.ensure_supported().is_ok());
 
@@ -1381,8 +1801,8 @@ mod tests {
         };
         assert!(provider_target.ensure_supported().is_err());
 
-        let mut piping_wins = local;
-        piping_wins.conflict_mode = ConflictMode::PipingWins;
-        assert!(piping_wins.ensure_supported().is_err());
+        let mut target_wins = local;
+        target_wins.conflict_mode = ConflictMode::TargetWins;
+        assert!(target_wins.ensure_supported().is_err());
     }
 }

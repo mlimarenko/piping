@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
-use piping_backend::contexts::inventory::application::FullBackupSelection;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::inventory::application::FullBackupSelection;
 use redis::AsyncCommands;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -176,6 +176,21 @@ async fn successful_backup_routes_audit_and_bump_cache_generation() -> Result<()
     let exported_before = audit_count(&db, "admin.backup.exported").await?;
     let restored_before = audit_count(&db, "admin.backup.restored").await?;
 
+    let name = format!("restore-provenance-{}", unique_suffix());
+    let tenant_body = json!({"name": name, "slug": name, "description": "archived"}).to_string();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/inventory/tenants",
+        Some(&tenant_body),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let tenant: Value = serde_json::from_slice(&body)?;
+    let tenant_id: Uuid = serde_json::from_value(tenant["id"].clone())?;
+    let tenant_path = format!("/api/v1/inventory/tenants/{tenant_id}");
+
     let export_body = json!({
         "includeSecrets": false,
         "selection": { "tables": ["tenancy_tenant"] }
@@ -189,6 +204,18 @@ async fn successful_backup_routes_audit_and_bump_cache_generation() -> Result<()
         audit_count(&db, "admin.backup.exported").await?,
         exported_before + 1
     );
+
+    let update_body =
+        json!({"name": name, "slug": name, "description": "changed after export"}).to_string();
+    let (status, body) =
+        request(&app, "PUT", &tenant_path, Some(&update_body), Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let captures_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sync_captured_change WHERE local_id = $1")
+            .bind(tenant_id)
+            .fetch_one(&db)
+            .await?;
+    assert!(captures_before > 0, "native writes must be captured");
 
     let mut redis = build_test_redis().await?;
     let generation_before = redis
@@ -206,6 +233,21 @@ async fn successful_backup_routes_audit_and_bump_cache_generation() -> Result<()
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let summary: Value = serde_json::from_slice(&body)?;
     assert_eq!(summary["applied"], true);
+    let description: String =
+        sqlx::query_scalar("SELECT description FROM tenancy_tenant WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(description, "archived");
+    let captures_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sync_captured_change WHERE local_id = $1")
+            .bind(tenant_id)
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(
+        captures_after, captures_before,
+        "restore must not publish a native inventory change"
+    );
     assert_eq!(
         audit_count(&db, "admin.backup.restored").await?,
         restored_before + 1
@@ -218,5 +260,7 @@ async fn successful_backup_routes_audit_and_bump_cache_generation() -> Result<()
         generation_after > generation_before,
         "applied import did not invalidate host-config cache"
     );
+    let (status, _) = request(&app, "DELETE", &tenant_path, None, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     Ok(())
 }

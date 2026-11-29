@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::contexts::licensing::application::service::{LicenseActivateResult, LicensingService};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct LicenseActivationService {

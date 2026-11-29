@@ -38,6 +38,10 @@ import {
 } from "@/features/inventory/components/map/mapStyleLanguage";
 import type { MapLayerId } from "@/features/inventory/components/map/mapLayers";
 import { cn } from "@/shared/lib/utils";
+import { Compass, Minus, Plus } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
+import { Hint } from "@/shared/ui-shared/Hint";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 
 interface DetailedMapProps {
   points: CustomMapPoint[];
@@ -199,6 +203,7 @@ const DetailedMap = ({
   const pointsRef = useRef(points);
   const [scale, setScale] = useState(() => 512 * 2 ** config.initialZoom);
   const [revealedIds, setRevealedIds] = useState<string[]>([]);
+  const [hoveredPoint, setHoveredPoint] = useState<{ label: string; x: number; y: number } | null>(null);
   const focusRef = useRef({ focusId, focusKey });
   const lastFocusRef = useRef<{ id: string; key: unknown } | null>(null);
 
@@ -319,8 +324,9 @@ const DetailedMap = ({
           failBeforeLoad("Map load timeout");
         }, config.loadTimeoutMs);
 
-        activeMap.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), "top-right");
-        activeMap.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+        activeMap.addControl(new maplibregl.AttributionControl({ compact: false }), "bottom-right");
+        // Noncompact attribution keeps a hidden summary with a redundant native title.
+        host.querySelector("summary.maplibregl-ctrl-attrib-button")?.removeAttribute("title");
 
         activeMap.on("error", (event) => {
           const error: unknown = event.error;
@@ -501,14 +507,14 @@ const DetailedMap = ({
             if (properties && typeof properties === "object" && "label" in properties && "count" in properties) {
               const { label, count } = properties;
               if (typeof label === "string" && typeof count === "number" && Number.isFinite(count)) {
-                canvas.title = count > 0 ? `${label}: ${count}` : label;
+                 setHoveredPoint({ label: count > 0 ? `${label}: ${count}` : label, x: event.point.x, y: event.point.y });
               }
             }
           });
           activeMap.on("mouseleave", OBJECT_CIRCLE_LAYER_ID, () => {
             const canvas = activeMap.getCanvas();
             canvas.style.cursor = "";
-            canvas.title = "";
+             setHoveredPoint(null);
           });
           activeMap.on("click", (event: MapMouseEvent) => {
             if (event.defaultPrevented) return;
@@ -572,6 +578,15 @@ const DetailedMap = ({
   return (
     <div className={cn("relative h-full w-full overflow-hidden bg-[#0d1117]", className)}>
       <div ref={hostRef} tabIndex={-1} className="h-full w-full" />
+      <div className="absolute right-2 top-2 flex flex-col gap-1">
+        <Hint content={t("inventory.map.zoomIn")}><Button variant="outline" size="icon" aria-label={t("inventory.map.zoomIn")} onClick={() => mapRef.current?.zoomIn()}><Plus /></Button></Hint>
+        <Hint content={t("inventory.map.zoomOut")}><Button variant="outline" size="icon" aria-label={t("inventory.map.zoomOut")} onClick={() => mapRef.current?.zoomOut()}><Minus /></Button></Hint>
+        <Hint content={t("inventory.map.resetNorth")}><Button variant="outline" size="icon" aria-label={t("inventory.map.resetNorth")} onClick={() => mapRef.current?.resetNorth()}><Compass /></Button></Hint>
+      </div>
+      <TooltipProvider><Tooltip open={hoveredPoint !== null} onOpenChange={(open) => { if (!open) setHoveredPoint(null); }}>
+        <TooltipTrigger asChild><span aria-hidden="true" className="pointer-events-none absolute size-px" style={{ left: hoveredPoint?.x ?? 0, top: hoveredPoint?.y ?? 0 }} /></TooltipTrigger>
+        {hoveredPoint && <TooltipContent side="top">{hoveredPoint.label}</TooltipContent>}
+      </Tooltip></TooltipProvider>
       {onSelect && <div>{groups.map(group => {
         const label = group.members.length > 1 ? t("inventory.map.clusterCount", { count: group.members.length, defaultValue: "{{count}} locations" }) : group.point.label ?? group.point.id;
         const count = featureCollection.features.find(feature => feature.properties.id === group.point.id)?.properties.count;

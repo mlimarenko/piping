@@ -6,13 +6,12 @@
     <title>Piping</title>
     <link rel="icon" href="./favicon.svg" />
     <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./dist/desktop-controls.css" />
   </head>
   <body class="bootstrap-page">
     <header class="app-topbar">
       <div class="topbar-brand">
-        <button class="logo-menu-trigger" type="button" data-menu-trigger data-i18n-title="app.menu" aria-haspopup="menu" aria-expanded="false">
-          <img class="topbar-logo" src="./favicon.svg" alt="" />
-        </button>
+        <span data-desktop-control="menu"></span>
         <div class="topbar-drag topbar-title-area" data-window-drag data-tauri-drag-region="deep">
           <span class="topbar-title">Piping</span>
           <span class="topbar-context" data-i18n="app.desktop"></span>
@@ -20,15 +19,9 @@
       </div>
       <div class="topbar-fill" data-window-drag data-tauri-drag-region="deep"></div>
       <div class="window-controls">
-        <button class="window-control" type="button" data-window-action="minimize" data-i18n-title="window.minimize" aria-label="Minimize">
-          <span aria-hidden="true">-</span>
-        </button>
-        <button class="window-control" type="button" data-window-action="toggle-maximize" data-i18n-title="window.maximize" aria-label="Maximize">
-          <span aria-hidden="true">□</span>
-        </button>
-        <button class="window-control window-control-close" type="button" data-window-action="close" data-i18n-title="window.close" aria-label="Close">
-          <span aria-hidden="true">×</span>
-        </button>
+        <span data-desktop-control="minimize"></span>
+        <span data-desktop-control="toggle-maximize"></span>
+        <span data-desktop-control="close"></span>
       </div>
     </header>
     <div class="resize-handles" aria-hidden="true">
@@ -79,6 +72,7 @@
         </footer>
       </section>
     </main>
+    <script src="./dist/desktop-controls.js"></script>
     <script type="module" src="./main.js"></script>
   </body>
 </html>

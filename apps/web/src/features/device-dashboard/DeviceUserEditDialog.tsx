@@ -16,7 +16,7 @@ import {
 } from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import {
   updateDeviceUsers,
   type DeviceUserUpdate,
@@ -118,10 +118,7 @@ const DeviceUserEditDialog = ({
             }}
           >
             <fieldset disabled={pendingWrites > 0} inert={pendingWrites > 0 ? true : undefined} className="space-y-3">
-            <div className="space-y-1">
-              <FieldLabel htmlFor="device-user-edit-password">
-                {t("deviceDashboard.userPassword", "Password")}
-              </FieldLabel>
+            <FormField label={t("deviceDashboard.userPassword", "Password")} htmlFor="device-user-edit-password">
               <Input
                 id="device-user-edit-password"
                 type="password"
@@ -133,11 +130,8 @@ const DeviceUserEditDialog = ({
                   setFormError("");
                 }}
               />
-            </div>
-            <div className="space-y-1">
-              <FieldLabel htmlFor="device-user-edit-group">
-                {t("deviceDashboard.userGroup", "Group")}
-              </FieldLabel>
+            </FormField>
+            <FormField label={t("deviceDashboard.userGroup", "Group")} htmlFor="device-user-edit-group">
               <Input
                 id="device-user-edit-group"
                 value={group}
@@ -147,9 +141,8 @@ const DeviceUserEditDialog = ({
                   setFormError("");
                 }}
               />
-            </div>
-            <div className="space-y-1">
-              <FieldLabel>{t("deviceDashboard.userAuthorities", "Authorities")}</FieldLabel>
+            </FormField>
+            <FormField group label={t("deviceDashboard.userAuthorities", "Authorities")}>
               <MultiSelect
                 disabled={pendingWrites > 0}
                 items={[...new Set([...authorityOptions, ...authorities])].map((authority) => ({
@@ -166,7 +159,7 @@ const DeviceUserEditDialog = ({
                 placeholder={t("deviceDashboard.selectAuthorities", "Select authorities")}
                 searchPlaceholder={t("deviceDashboard.searchAuthorities", "Search authorities")}
               />
-            </div>
+            </FormField>
             {formError && (
               <p role="alert" className="text-xs text-status-negative">
                 {formError}

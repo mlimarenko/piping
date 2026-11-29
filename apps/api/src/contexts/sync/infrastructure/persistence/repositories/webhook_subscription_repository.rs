@@ -2,10 +2,11 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
-use crate::contexts::shared::list_query::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::search::domain::push_label_rank_order_by;
+use piping_inventory_domain::shared::list_query::{
     ListColumn, SortSpec, WhereState, push_order_by, push_string_in,
 };
-use crate::errors::AppError;
 
 pub const WEBHOOK_SUBSCRIPTION_COLUMNS: &[ListColumn] = &[
     ListColumn::sortable("name", "name", "webhooks.fields.name"),
@@ -99,6 +100,18 @@ pub struct UpdateWebhookFired {
     pub last_status: i32,
     pub last_error: Option<String>,
     pub last_fired_at: DateTime<Utc>,
+}
+
+/// Approved search projection of a webhook subscription.
+///
+/// Deliberately narrow: the delivery target, the signing secret, the conditions
+/// document and the last provider error have no field here, so no later change
+/// can leak them into a match or a snippet by accident.
+#[derive(Debug, Clone)]
+pub struct WebhookSubscriptionSearchRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub event_types: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -207,6 +220,52 @@ impl SqlxWebhookSubscriptionRepository {
         let mut builder = QueryBuilder::<Postgres>::new("SELECT 1 FROM webhook_subscriptions");
         Self::push_filter(&mut builder, filter);
         builder.sql().as_str().to_owned()
+    }
+
+    /// Identity projection of one webhook subscription for portal search.
+    ///
+    /// Only approved metadata leaves this repository for search. `target_url`,
+    /// `secret`, `conditions` and `last_error` are never selected, matched,
+    /// ranked or used as a snippet: the query predicate reads `name` and
+    /// `event_types` alone.
+    pub async fn search_identity(
+        &self,
+        whole_query: &str,
+        terms: &[String],
+        limit: i64,
+    ) -> Result<(Vec<WebhookSubscriptionSearchRecord>, i64), AppError> {
+        if terms.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let mut count_builder =
+            QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM webhook_subscriptions");
+        push_identity_search(&mut count_builder, terms);
+        let total: i64 = count_builder
+            .build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await?;
+
+        let mut builder = QueryBuilder::<Postgres>::new(
+            "SELECT id, name, event_types FROM webhook_subscriptions",
+        );
+        push_identity_search(&mut builder, terms);
+        push_label_rank_order_by(&mut builder, "name", "id", whole_query);
+        builder.push(" LIMIT ");
+        builder.push_bind(limit);
+
+        let rows = builder.build().fetch_all(&self.pool).await?;
+        let items = rows
+            .iter()
+            .map(|row| {
+                Ok(WebhookSubscriptionSearchRecord {
+                    id: row.try_get("id")?,
+                    name: row.try_get("name")?,
+                    event_types: row.try_get("event_types")?,
+                })
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        Ok((items, total))
     }
 
     pub async fn get(&self, id: Uuid) -> Result<Option<WebhookSubscription>, AppError> {
@@ -351,6 +410,28 @@ impl SqlxWebhookSubscriptionRepository {
         .await?;
         Ok(())
     }
+}
+
+/// Approved webhook identity predicate: `name` and `event_types` only.
+///
+/// The predicate is shared by the page query and its count so `total` cannot
+/// drift from the rows, and it never names `target_url` or `last_error` even
+/// though the list filter does — the list search is a different surface with a
+/// different purpose.
+fn push_identity_search(builder: &mut QueryBuilder<Postgres>, terms: &[String]) {
+    builder.push(" WHERE (");
+    for (index, term) in terms.iter().enumerate() {
+        if index > 0 {
+            builder.push(" AND ");
+        }
+        let pattern = format!("%{term}%");
+        builder.push("(name ILIKE ");
+        builder.push_bind(pattern.clone());
+        builder.push(" OR array_to_string(event_types, ',') ILIKE ");
+        builder.push_bind(pattern);
+        builder.push(")");
+    }
+    builder.push(")");
 }
 
 fn map_row(row: &sqlx::postgres::PgRow) -> Result<WebhookSubscription, AppError> {

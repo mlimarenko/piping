@@ -11,6 +11,24 @@ export type NormalizedHealthState =
   | "failed"
   | "unknown";
 
+/**
+ * Reason codes the backend sets only after it has ended the session itself.
+ * A finished session keeps answering with one of these, so an open view has
+ * nothing left to poll for.
+ */
+const TERMINAL_SESSION_REASON_CODES: ReadonlySet<string> = new Set([
+  "session_disconnected",
+  "session_terminated",
+  "session_failed",
+]);
+
+export function isTerminalHealthSnapshot(
+  health: Pick<ConnectionSessionHealth, "reason_code"> | undefined,
+): boolean {
+  const reasonCode = health?.reason_code;
+  return typeof reasonCode === "string" && TERMINAL_SESSION_REASON_CODES.has(reasonCode);
+}
+
 export interface HealthViewModel {
   health: ConnectionSessionHealth;
   state: NormalizedHealthState;

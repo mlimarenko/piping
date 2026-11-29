@@ -5,7 +5,7 @@
 
   function close({ restoreFocus = false } = {}) {
     if (!active) return;
-    const { panel, trigger, listeners, observer, title } = active;
+    const { panel, trigger, listeners, observer } = active;
     active = null;
     listeners.abort();
     observer.disconnect();
@@ -13,8 +13,6 @@
     trigger.setAttribute("aria-expanded", "false");
     trigger.setAttribute("data-open", "false");
     trigger.removeAttribute("aria-controls");
-    if (title === null) trigger.removeAttribute("title");
-    else trigger.setAttribute("title", title);
     if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true });
   }
 
@@ -87,7 +85,7 @@
     panel.id = "piping-desktop-menu-panel";
     panel.className = "piping-desktop-menu-panel";
     panel.setAttribute("role", "menu");
-    panel.setAttribute("aria-label", trigger.getAttribute("aria-label") || trigger.title);
+    panel.setAttribute("aria-label", trigger.getAttribute("aria-label") || "");
     const divider = () => {
       const node = document.createElement("div");
       node.className = "piping-desktop-menu-divider";
@@ -124,8 +122,7 @@
     const observer = new MutationObserver(() => {
       if (!trigger.isConnected || !panel.isConnected) close();
     });
-    active = { panel, trigger, listeners, observer, title: trigger.getAttribute("title") };
-    trigger.removeAttribute("title");
+    active = { panel, trigger, listeners, observer };
     trigger.setAttribute("aria-expanded", "true");
     trigger.setAttribute("data-open", "true");
     trigger.setAttribute("aria-controls", panel.id);

@@ -85,7 +85,7 @@ const MetricHistoryChart = ({ targetId, metric }: MetricHistoryChartProps) => {
   const preset = RANGE_PRESETS.find((entry) => entry.id === presetId) ?? DEFAULT_PRESET;
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
 
-  const history = useMetricHistory(targetId, metric.query, {
+  const history = useMetricHistory(targetId, metric, {
     rangeSeconds: preset.rangeSeconds,
     step: preset.step,
     enabled: true,
@@ -211,6 +211,9 @@ function syntheticLatest(metric: MonitoringMetricDescriptor, value: number): Lat
     value: value.toString(),
     value_type: metric.value_type ?? null,
     unit: metric.unit ?? null,
+    // This formatting-only item receives a value, not the point's source clock.
+    observed_at: null,
+    expires_at: null,
   };
 }
 

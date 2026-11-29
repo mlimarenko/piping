@@ -1,3 +1,4 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { Activity, Copy, ExternalLink, Link2Off, Power } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
@@ -161,45 +162,42 @@ const SessionDetailPanel = ({ session, onDisconnect, onTerminate, onObserve, obs
             label={t("activeConnections.details.sessionId")}
             value={<span className="font-mono text-[11px]">{session.id.slice(0, 8)}…</span>}
             action={
-              <Button
+              <Hint content={t("activeConnections.copySessionId")}><Button
                 variant="ghost"
                 size="icon"
-                className="h-6 w-6"
-                title={t("activeConnections.copySessionId")} aria-label={t("activeConnections.copySessionId")}
+                className="h-6 w-6" aria-label={t("activeConnections.copySessionId")}
                 onClick={() => copy(session.id, t("activeConnections.copySessionId"))}
               >
                 <Copy className="h-3 w-3" />
-              </Button>
+              </Button></Hint>
             }
           />
           <Row
             label={t("activeConnections.details.hostId")}
             value={<span className="font-mono text-[11px]">{session.hostId.slice(0, 8)}…</span>}
             action={
-              <Button
+              <Hint content={t("activeConnections.copyHostId")}><Button
                 variant="ghost"
                 size="icon"
-                className="h-6 w-6"
-                title={t("activeConnections.copyHostId")} aria-label={t("activeConnections.copyHostId")}
+                className="h-6 w-6" aria-label={t("activeConnections.copyHostId")}
                 onClick={() => copy(session.hostId, t("activeConnections.copyHostId"))}
               >
                 <Copy className="h-3 w-3" />
-              </Button>
+              </Button></Hint>
             }
           />
           <Row
             label={t("activeConnections.details.userId")}
             value={<span className="font-mono text-[11px]">{session.userId.slice(0, 8)}…</span>}
             action={
-              <Button
+              <Hint content={t("activeConnections.copyUserId")}><Button
                 variant="ghost"
                 size="icon"
-                className="h-6 w-6"
-                title={t("activeConnections.copyUserId")} aria-label={t("activeConnections.copyUserId")}
+                className="h-6 w-6" aria-label={t("activeConnections.copyUserId")}
                 onClick={() => copy(session.userId, t("activeConnections.copyUserId"))}
               >
                 <Copy className="h-3 w-3" />
-              </Button>
+              </Button></Hint>
             }
           />
         </dl>

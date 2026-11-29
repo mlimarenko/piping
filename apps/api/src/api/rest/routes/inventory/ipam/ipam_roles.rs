@@ -2,7 +2,10 @@
 //!
 //! The shared prefix/VLAN role (distinct from DCIM device roles). Handlers never
 //! run SQL directly; all persistence goes through `IpamRoleRepository` on
-//! `AppState`.
+//! `AppState`. Reads are scoped by the caller's typed Inventory row predicate,
+//! and every mutation is decided by the canonical authorizer inside the
+//! repository's write transaction — no coarse Inventory preflight stands in for
+//! a per-object decision.
 
 use axum::{
     Extension, Json,
@@ -13,23 +16,31 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::derive_slug;
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkCreateResult, IPAM_ROLE_COLUMNS, IpamRoleRecord, IpamRoleRepository, NewIpamRole,
-    UpdateIpamRole,
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::derive_slug;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::ipam::ipam_role_repository::{
+    IPAM_ROLE_COLUMNS, IPAM_ROLE_CONTENT_TYPE, IpamRoleListParams,
 };
-use crate::contexts::shared::list_query::SortSpec;
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    BulkCreateResult, IpamRoleRecord, IpamRoleRepository, NewIpamRole, UpdateIpamRole,
+};
+use piping_inventory_domain::shared::list_query::SortSpec;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_required_string, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_required_string, parse_uuid};
 
 /// Query parameters for IPAM role listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -110,6 +121,35 @@ fn resolve_slug(slug: Option<String>, name: &str) -> String {
         .unwrap_or_else(|| derive_slug(name))
 }
 
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry rather than restated here. `ipam.role` derives a coarse
+/// public policy row and declares no attribute keys today; deriving keeps a
+/// future typed key from being silently dropped from the read predicate.
+fn declared_facets(token: &str) -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(token)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// The typed Inventory row scope of one IPAM-role read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn ipam_role_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let facets = declared_facets(IPAM_ROLE_CONTENT_TYPE);
+    match resolve_typed_inventory_read_decision(state, context, IPAM_ROLE_CONTENT_TYPE, &facets)
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
 /// List IPAM roles.
 #[utoipa::path(
     get,
@@ -130,16 +170,10 @@ pub async fn list_ipam_roles(
     Query(query): Query<IpamRoleListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match ipam_role_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
@@ -154,12 +188,15 @@ pub async fn list_ipam_roles(
     match state
         .repositories
         .ipam_roles
-        .list(
-            query.limit,
-            query.offset,
-            crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        .list(IpamRoleListParams {
+            limit: query.limit,
+            offset: query.offset,
+            search: piping_inventory_domain::shared::list_query::search_pattern(
+                query.search.as_deref(),
+            ),
             sort,
-        )
+            visibility: visibility.as_ref(),
+        })
         .await
     {
         Ok((records, total)) => {
@@ -202,21 +239,20 @@ pub async fn get_ipam_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match ipam_role_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.ipam_roles.get_by_id(id).await {
+    match state
+        .repositories
+        .ipam_roles
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_ipam_role(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("IPAM role not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -243,16 +279,6 @@ pub async fn create_ipam_role(
     EnvelopeJson(payload): EnvelopeJson<IpamRoleCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -269,7 +295,13 @@ pub async fn create_ipam_role(
         owner_id: None,
     };
 
-    match state.repositories.ipam_roles.create(&new_role).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .ipam_roles
+        .create(&new_role, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_ipam_role(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -300,16 +332,6 @@ pub async fn update_ipam_role(
     EnvelopeJson(payload): EnvelopeJson<IpamRoleUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -322,7 +344,13 @@ pub async fn update_ipam_role(
         description: payload.description,
     };
 
-    match state.repositories.ipam_roles.update(id, &changes).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .ipam_roles
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_ipam_role(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("IPAM role not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -351,23 +379,16 @@ pub async fn delete_ipam_role(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.ipam_roles.delete(id).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state.repositories.ipam_roles.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -391,16 +412,6 @@ pub async fn bulk_create_ipam_roles(
     EnvelopeJson(payload): EnvelopeJson<IpamRoleBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -421,7 +432,13 @@ pub async fn bulk_create_ipam_roles(
         });
     }
 
-    match state.repositories.ipam_roles.bulk_create(&items).await {
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .ipam_roles
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_ipam_role_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

@@ -1,8 +1,8 @@
 use super::*;
 use serde_json::{Value, json};
 
-use piping_backend::contexts::secrets::application::SecretStore;
-use piping_backend::contexts::secrets::infrastructure::{
+use piping_inventory_domain::secrets::application::SecretStore;
+use piping_inventory_domain::secrets::infrastructure::{
     DbSecretStore, SecretRepository, SqlxSecretRepository,
 };
 

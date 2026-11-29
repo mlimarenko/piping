@@ -15,9 +15,11 @@ pub const RUNTIME_GENERATION_METADATA_KEY: &str = "_runtime_generation";
 pub fn pin_runtime_generation(
     metadata: &mut Value,
     generation: Uuid,
-) -> Result<(), crate::errors::AppError> {
+) -> Result<(), piping_inventory_domain::errors::AppError> {
     let map = metadata.as_object_mut().ok_or_else(|| {
-        crate::errors::AppError::Validation("session_metadata must be an object".to_string())
+        piping_inventory_domain::errors::AppError::Validation(
+            "session_metadata must be an object".to_string(),
+        )
     })?;
     map.insert(
         RUNTIME_GENERATION_METADATA_KEY.to_string(),
@@ -38,6 +40,16 @@ impl ConnectionSession {
         self.runtime_generation()
             .zip(generation.and_then(|value| Uuid::parse_str(value).ok()))
             .is_some_and(|(pinned, actual)| pinned == actual)
+    }
+
+    /// Whether the proxy can still report live evidence for this session.
+    ///
+    /// A released connection answers every later metrics poll with "not found",
+    /// so probing a session that already ended can only produce failed external
+    /// calls. Terminal state is read from the persisted row, never inferred from
+    /// proxy output.
+    pub fn runtime_probe_applies(&self) -> bool {
+        self.proxy_id.is_some() && self.ended_at.is_none() && !self.status.is_terminal()
     }
 }
 

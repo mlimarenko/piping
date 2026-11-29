@@ -42,47 +42,6 @@ describe("collector config", () => {
     expect(artifact.yaml).toContain("# Scope: device db-01");
   });
 
-  it("keeps blackbox probes on their own job, path and module", () => {
-    const artifact = buildDirectConfig([
-      target({ target: "10.0.0.5:9100" }),
-      target({
-        assignmentId: "a2",
-        exporterSlug: "blackbox",
-        job: "blackbox-icmp",
-        target: "10.0.0.5:9115",
-        labels: {
-          __scheme__: "http",
-          __metrics_path__: "/probe",
-          piping_job: "blackbox-icmp",
-          module: "icmp",
-          piping_target_address: "10.0.0.5",
-        },
-      }),
-    ]);
-    const config = parse(artifact.yaml) as {
-      scrape_configs: {
-        job_name: string;
-        metrics_path?: string;
-        params?: { module: string[] };
-        static_configs: { targets: string[]; labels?: Record<string, string> }[];
-      }[];
-    };
-
-    const blackbox = config.scrape_configs.find((job) => job.job_name === "blackbox-icmp");
-    expect(blackbox?.metrics_path).toBe("/probe");
-    expect(blackbox?.params).toEqual({ module: ["icmp"] });
-    const blackboxStatics = blackbox?.static_configs ?? [];
-    expect(blackboxStatics[0]?.targets).toEqual(["10.0.0.5:9115"]);
-    expect(blackboxStatics[0]?.labels).toMatchObject({
-      module: "icmp",
-      piping_job: "blackbox-icmp",
-    });
-
-    const node = config.scrape_configs.find((job) => job.job_name === "node");
-    expect(node?.metrics_path).toBeUndefined();
-    expect(node?.params).toBeUndefined();
-  });
-
   it("carries a non-default scheme onto the generated job", () => {
     const artifact = buildDirectConfig([
       target({
@@ -133,5 +92,63 @@ describe("collector config", () => {
     expect(parse(buildCollectorArtifact("direct", collectorUrl, []).yaml)).toMatchObject({
       scrape_configs: [],
     });
+  });
+
+  it("generates valid mTLS gateway YAML with external TLS file refs and multi-exporter __metrics_path__ relabeling (PIP-259)", () => {
+    const artifact = buildCollectorArtifact("mtls_gateway", collectorUrl, [], "OPS-515");
+    const parsed = parse(artifact.yaml) as {
+      scrape_configs: Array<{
+        job_name: string;
+        scheme: string;
+        tls_config: Record<string, string>;
+        relabel_configs: Array<Record<string, unknown>>;
+      }>;
+    };
+    expect(parsed.scrape_configs).toHaveLength(1);
+    const job = parsed.scrape_configs[0];
+    expect(job).toBeDefined();
+    if (!job) return;
+    expect(job.job_name).toBe("piping-mtls-gateway");
+    expect(job.scheme).toBe("https");
+    expect(job.tls_config).toEqual({
+      ca_file: "/etc/prometheus/tls/ca.crt",
+      cert_file: "/etc/prometheus/tls/client.crt",
+      key_file: "/etc/prometheus/tls/client.key",
+    });
+    expect(job.relabel_configs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          source_labels: ["piping_job"],
+          target_label: "__metrics_path__",
+          replacement: "/$1/metrics",
+        }),
+      ]),
+    );
+    expect(artifact.yaml).not.toMatch(/BEGIN PRIVATE KEY|password|secret_value/i);
+  });
+
+  it("generates valid blackbox probe YAML with __param_target and __param_module relabeling (PIP-259)", () => {
+    const artifact = buildCollectorArtifact("blackbox", collectorUrl, []);
+    const parsed = parse(artifact.yaml) as {
+      scrape_configs: Array<{
+        job_name: string;
+        metrics_path: string;
+        relabel_configs: Array<Record<string, unknown>>;
+      }>;
+    };
+    const bb = parsed.scrape_configs[0];
+    expect(bb).toBeDefined();
+    if (!bb) return;
+    expect(bb.job_name).toBe("piping-blackbox");
+    expect(bb.metrics_path).toBe("/probe");
+    expect(bb.relabel_configs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ source_labels: ["__address__"], target_label: "__param_target" }),
+        expect.objectContaining({
+          source_labels: ["piping_blackbox_module"],
+          target_label: "__param_module",
+        }),
+      ]),
+    );
   });
 });

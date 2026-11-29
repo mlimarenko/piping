@@ -16,7 +16,8 @@ import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
-import DataflowCatalogNav, { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import DataflowCatalogNav from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES, dataflowCatalogEditPath } from "./dataflowCatalogRoutes";
 import CatalogDetailSheet, { type CatalogDetailNames, type CatalogSelection } from "./CatalogDetailSheet";
 import { inventoryErrorMessage } from "./inventoryErrors";
 import { inventoryResourceOptionsQuery } from "./resourceOptions";
@@ -24,7 +25,6 @@ import { deleteDataflowGroup, listApplications, listDataflowGroups } from "./dat
 import type { DataflowGroup } from "./dataflowCatalog-api";
 
 const GROUP_NEW_PATH = `${DATAFLOW_CATALOG_ROUTES.groups}/new`;
-const groupEditPath = (id: string) => `${DATAFLOW_CATALOG_ROUTES.groups}/${id}/edit`;
 /** `parent=root` selects root groups; any other value is an exact parent id. */
 const ROOT_PARENT = "root";
 
@@ -147,7 +147,7 @@ export default function DataflowGroupsPage() {
   };
 
   const renderActions = (group: DataflowGroup) => canUpdate || canDelete ? <RowActions label={`${t("actions")}: ${group.name}`} {...triggerProps(group.id)}>
-    {canUpdate && <DropdownMenuItem asChild><Link to={groupEditPath(group.id)}>{t("edit")}</Link></DropdownMenuItem>}
+    {canUpdate && <DropdownMenuItem asChild><Link to={dataflowCatalogEditPath("groups", group.id)}>{t("edit")}</Link></DropdownMenuItem>}
     {canDelete && <>
       {canUpdate && <DropdownMenuSeparator />}
       <DropdownMenuItem variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTarget(group); }}>{t("delete")}</DropdownMenuItem>
@@ -223,7 +223,7 @@ export default function DataflowGroupsPage() {
     <CatalogDetailSheet
       selection={selection}
       names={detailNames}
-      editPath={selectedRow ? groupEditPath(selectedRow.group.id) : null}
+      editPath={selectedRow ? dataflowCatalogEditPath("groups", selectedRow.group.id) : null}
       canEdit={canUpdate}
       canDelete={canDelete}
       deletePending={remove.isPending}

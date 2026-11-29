@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::contexts::sync::domain::{Provider, SyncJob};
 use crate::contexts::sync::infrastructure::{ProviderRepository, SyncJobRepository};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 pub struct SyncQueryService<PRepo, JRepo>
 where

@@ -31,6 +31,7 @@ import {
   getHealthTopology,
   getWorstHealthLeg,
   isMeasuredLatency,
+  isTerminalHealthSnapshot,
   normalizeHealthState,
   projectHealthSnapshot,
   withClientBackendLatency,
@@ -111,7 +112,10 @@ function SessionHealthBar({
       );
     },
     enabled: enabled && Boolean(sessionId),
-    refetchInterval: enabled ? HEALTH_POLL_INTERVAL_MS : false,
+    // A finished session can only repeat its terminal answer, so stop polling
+    // instead of asking the backend forever.
+    refetchInterval: (query) =>
+      enabled && !isTerminalHealthSnapshot(query.state.data) ? HEALTH_POLL_INTERVAL_MS : false,
     staleTime: HEALTH_POLL_INTERVAL_MS,
     retry: 1,
   });
@@ -238,7 +242,6 @@ function SessionHealthBarView({
             className,
           )}
           aria-label={`${diagnosis}. ${topologyLabel}`}
-          title={diagnosis}
           data-testid="session-health-bar"
         >
           <div
@@ -337,7 +340,6 @@ function HealthTopologyMap({
       className={cn("flex min-w-0 shrink-0 items-center gap-1.5", className)}
       role="img"
       aria-label={ariaLabel}
-      title={ariaLabel}
     >
       {nodeIds.map((nodeId, index) => (
         <Fragment key={nodeId}>
@@ -345,7 +347,6 @@ function HealthTopologyMap({
           {index < edges.length ? (
             <HealthRouteEdge
               edge={edges[index]!}
-              proxyNodeName={proxyNodeName}
               stateOverride={stateOverride}
             />
           ) : null}
@@ -371,7 +372,6 @@ function HealthRouteNode({
   return (
     <span
       className="flex min-w-0 shrink-0 items-center gap-1 text-muted-foreground/80"
-      title={label}
       aria-hidden="true"
     >
       <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -390,22 +390,16 @@ function HealthRouteNode({
 
 function HealthRouteEdge({
   edge,
-  proxyNodeName,
   stateOverride,
 }: {
   edge: HealthTopologyEdge;
-  proxyNodeName?: string;
   stateOverride?: NormalizedHealthState;
 }) {
-  const { t } = useTranslation();
   const state = stateOverride ?? normalizeHealthState(edge.leg?.state);
-  const segment = getLegLabel(t, edge.id, proxyNodeName);
-  const stateLabel = t(`connections.health.states.${state}`);
 
   return (
     <span
       className="flex w-6 shrink-0 items-center sm:w-8"
-      title={`${segment}: ${stateLabel}`}
       aria-hidden="true"
     >
       <span className={cn("h-0.5 w-full rounded-full", STATE_DOT[state])} />

@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   CircleHelp,
@@ -17,26 +16,27 @@ import {
   type LatestMetricItem,
   type MonitoringMetricDescriptor,
 } from "@/features/observability/api";
-import { Button } from "@/shared/ui-primitives/button";
+import { InspectorAction, InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import HostMetricOverrideDrawer from "./HostMetricOverrideDrawer";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import {
   summarizeHostObservability,
-  type HostObservabilityState,
   type HostObservabilitySummary,
 } from "@/features/observability/hostObservabilitySummary";
 import {
   filterMetricsWithResolvedSources,
   groupMetricsByCategory,
+  mergeMetricSampleSeries,
   metricHasValue,
   metricKey,
-  parseMetricNumericValue,
-  rawMetricValue,
+  metricRequestKey,
+  metricValueSummary,
 } from "@/features/observability/metricHelpers";
 import MetricWidgetCard, {
   type MetricSparklinePoint,
 } from "@/features/observability/MetricWidgetCard";
 import { useMetricHistory } from "@/features/observability/useMetricHistory";
+import { useMonitoringDisplayPolicy } from "@/features/observability/monitoringDisplayPolicy";
 import { cn } from "@/shared/lib/utils";
 import { INSPECTOR_LATEST_KEY, INSPECTOR_PREVIEW_KEY } from "./keys";
 
@@ -145,25 +145,16 @@ function useCategoryCollapseState(kind: HostKind | undefined): {
 
 const EMPTY_METRICS: MonitoringMetricDescriptor[] = [];
 const METRIC_REFRESH_MS = 5_000;
-const MAX_SPARKLINE_SAMPLES = 60;
 // Recent window backfilled from the history API for sparkline cards so the
 // trend line is populated immediately on open, before the 5s live poll has
 // accumulated enough samples on its own.
 const SPARKLINE_HISTORY_RANGE_SECONDS = 60 * 60;
 const SPARKLINE_HISTORY_STEP_SECONDS = 60;
 
-// Summary bar tone is intentionally quiet to harmonize with the surrounding
-// inspector sections (Информация / Детали / Контекст конфигурации): no tinted
-// background or coloured border — status is carried only by the icon glyph
-// (CheckCircle2 / AlertTriangle / CircleHelp) and a tiny matching colour on it.
-const SUMMARY_TONE: Record<
-  HostObservabilityState,
-  { iconClassName: string }
-> = {
-  normal: { iconClassName: "text-status-positive" },
-  warning: { iconClassName: "text-status-warning" },
-  critical: { iconClassName: "text-status-negative" },
-  unknown: { iconClassName: "text-muted-foreground" },
+const SUMMARY_TONE = {
+  warning: "text-status-warning",
+  critical: "text-status-negative",
+  unknown: "text-muted-foreground",
 };
 
 interface MetricSampleSnapshot {
@@ -176,59 +167,10 @@ interface MetricSampleStore {
   ingest: (input: {
     scopeKey: string;
     items: LatestMetricItem[];
-    sampledAt: number;
     metrics: MonitoringMetricDescriptor[];
   }) => void;
   reset: (scopeKey: string) => void;
   subscribe: (listener: () => void) => () => void;
-}
-
-function updateMetricSampleSeries({
-  previous,
-  items,
-  sampledAt,
-  metrics,
-}: {
-  previous: Record<string, MetricSparklinePoint[]>;
-  items: LatestMetricItem[];
-  sampledAt: number;
-  metrics: MonitoringMetricDescriptor[];
-}): Record<string, MetricSparklinePoint[]> {
-  if (items.length === 0) return previous;
-
-  const itemsByQuery = new Map<string, LatestMetricItem>();
-  for (const item of items) {
-    itemsByQuery.set(item.query, item);
-  }
-
-  const next = { ...previous };
-  const activeKeys = new Set<string>();
-  let changed = false;
-
-  for (const metric of metrics) {
-    const key = metricKey(metric);
-    activeKeys.add(key);
-    const item = itemsByQuery.get(metric.query);
-    if (!metricHasValue(item)) continue;
-    const numeric = item ? parseMetricNumericValue(rawMetricValue(item)) : null;
-    if (numeric === null) continue;
-
-    const existing = next[key] ?? [];
-    if (existing.at(-1)?.timestamp === sampledAt) continue;
-    next[key] = [...existing, { timestamp: sampledAt, value: numeric }].slice(
-      -MAX_SPARKLINE_SAMPLES,
-    );
-    changed = true;
-  }
-
-  for (const key of Object.keys(next)) {
-    if (!activeKeys.has(key)) {
-      delete next[key];
-      changed = true;
-    }
-  }
-
-  return changed ? next : previous;
 }
 
 function createMetricSampleStore(): MetricSampleStore {
@@ -240,13 +182,13 @@ function createMetricSampleStore(): MetricSampleStore {
 
   return {
     getSnapshot: () => snapshot,
-    ingest: ({ scopeKey, items, sampledAt, metrics }) => {
+    ingest: ({ scopeKey, items, metrics }) => {
       const previousSeries = snapshot.scopeKey === scopeKey ? snapshot.series : {};
-      const series = updateMetricSampleSeries({
+      const series = mergeMetricSampleSeries({
         previous: previousSeries,
         items,
-        sampledAt,
         metrics,
+        now: Date.now(),
       });
       if (snapshot.scopeKey === scopeKey && series === snapshot.series) return;
       snapshot = { scopeKey, series };
@@ -266,62 +208,30 @@ function createMetricSampleStore(): MetricSampleStore {
   };
 }
 
-function summaryDetailKey(summary: HostObservabilitySummary): string {
-  if (summary.critical > 0) return "observability.summary.criticalCount";
-  if (summary.warning > 0) return "observability.summary.warningCount";
-  if (summary.unknown > 0) return "observability.summary.unknownCount";
-  return "observability.summary.okCount";
-}
-
-function SummaryIcon({
-  state,
-  className,
-}: {
-  state: HostObservabilityState;
-  className?: string;
-}) {
-  if (state === "normal") return <CheckCircle2 className={className} />;
-  if (state === "unknown") return <CircleHelp className={className} />;
-  return <AlertTriangle className={className} />;
-}
-
 function HostObservabilitySummaryBar({
   summary,
 }: {
   summary: HostObservabilitySummary;
 }) {
   const { t } = useTranslation();
-  const isStaleNormal = summary.stale && summary.state === "normal";
-  const toneState = isStaleNormal ? "warning" : summary.state;
-  const tone = SUMMARY_TONE[toneState];
-  const titleKey = isStaleNormal
-    ? "observability.summary.states.stale"
-    : `observability.summary.states.${summary.state}`;
-  let count = summary.ok;
-  if (summary.critical > 0) {
-    count = summary.critical;
-  } else if (summary.warning > 0) {
-    count = summary.warning;
-  } else if (summary.unknown > 0) {
-    count = summary.unknown;
-  }
+  const { state, stale, total } = summary;
+  if (state === "normal" && !stale) return null;
+
+  const tone = SUMMARY_TONE[state === "normal" ? "warning" : state];
+  const Icon = state === "unknown" ? CircleHelp : AlertTriangle;
+  const staleLabel = t("observability.summary.states.stale");
+  const message = state === "normal"
+    ? staleLabel
+    : t(`observability.summary.${state}Count`, { count: summary[state], total });
 
   return (
-    <div className="flex min-h-7 items-center justify-between gap-2 px-2.5 py-1 text-xs">
+    <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1 text-xs">
       <div className="flex min-w-0 items-center gap-2">
-        <SummaryIcon
-          state={toneState}
-          className={cn("h-3 w-3 shrink-0", tone.iconClassName)}
-        />
-        <span className="shrink-0 font-medium text-foreground">{t(titleKey)}</span>
-        <span className="truncate text-muted-foreground">
-          {t(summaryDetailKey(summary), { count, total: summary.total })}
-        </span>
+        <Icon aria-hidden className={cn("h-3 w-3 shrink-0", tone)} />
+        <span className="font-medium text-foreground">{message}</span>
       </div>
-      {summary.stale && (
-        <span className="shrink-0 text-xs uppercase tracking-wide text-muted-foreground">
-          {t("observability.summary.staleBadge")}
-        </span>
+      {stale && state !== "normal" && (
+        <span className="text-muted-foreground">{staleLabel}</span>
       )}
     </div>
   );
@@ -359,7 +269,7 @@ function MetricCardWithHistory({
 }) {
   const { t } = useTranslation();
   const isSparkline = metricIsSparkline(metric);
-  const history = useMetricHistory(hostId, metric.query, {
+  const history = useMetricHistory(hostId, metric, {
     rangeSeconds: SPARKLINE_HISTORY_RANGE_SECONDS,
     step: SPARKLINE_HISTORY_STEP_SECONDS,
     enabled: historyEnabled && isSparkline,
@@ -376,20 +286,18 @@ function MetricCardWithHistory({
       sparklineLabel={sparklineLabel}
       variant="row"
       rowAction={
-        onEditOverride ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-5 w-5"
-            onClick={onEditOverride}
-            aria-label={t("observability.hostOverride.editAction", {
-              defaultValue: "Override metric for this host",
-            })}
-          >
-            <Pencil className="h-3 w-3" />
-          </Button>
-        ) : null
+        <span className="flex items-center">
+          {metricHasValue(latest) && latest && (
+            <InspectorCopyButton label={metric.label || metric.name} value={metricValueSummary(latest, metric)} />
+          )}
+          {onEditOverride && (
+            <InspectorAction
+              onClick={onEditOverride}
+              label={t("observability.hostOverride.editAction")}>
+              <Pencil aria-hidden />
+            </InspectorAction>
+          )}
+        </span>
       }
     />
   );
@@ -405,6 +313,7 @@ const HostMetricsPreviewSection = ({
   const { t } = useTranslation();
   const { can } = usePermissions();
   const { isCollapsed, toggle } = useCategoryCollapseState(kind);
+  const displayPolicy = useMonitoringDisplayPolicy();
   const sampleStore = useMemo(() => createMetricSampleStore(), []);
   const sampleSnapshot = useSyncExternalStore(
     sampleStore.subscribe,
@@ -430,17 +339,13 @@ const HostMetricsPreviewSection = ({
     [inspectorMetrics, metricSources],
   );
   const hasInspectorMetrics = resolvedInspectorMetrics.length > 0;
-  const latestQueries = useMemo(
-    () => resolvedInspectorMetrics.map((metric) => metric.query).filter(Boolean),
-    [resolvedInspectorMetrics],
-  );
-  const latestQueryKey = latestQueries.join("\n");
-  const canResolveLatestSource = hasMetricDescriptors && hasInspectorMetrics && latestQueries.length > 0;
+  const latestQueryKey = JSON.stringify(resolvedInspectorMetrics.map(metricRequestKey));
+  const canResolveLatestSource = hasMetricDescriptors && hasInspectorMetrics;
   const sampleScopeKey = `${host.id}\n${latestQueryKey}`;
 
   const latestQuery = useQuery({
     queryKey: [...INSPECTOR_LATEST_KEY, host.id, latestQueryKey],
-    queryFn: ({ signal }) => getLatestMetrics(latestQueries, host.id, signal),
+    queryFn: ({ signal }) => getLatestMetrics(resolvedInspectorMetrics, host.id, signal),
     enabled: enabled && visible && canResolveLatestSource,
     refetchInterval: enabled && visible && canResolveLatestSource ? METRIC_REFRESH_MS : false,
     refetchIntervalInBackground: false,
@@ -472,7 +377,7 @@ const HostMetricsPreviewSection = ({
       return;
     }
     if (latestQuery.data?.configured === true) {
-      onConfiguredMetricsChange((latestQuery.data.items ?? []).length > 0);
+      onConfiguredMetricsChange(true);
       return;
     }
     if (latestQuery.data?.configured === false || latestQuery.isError) {
@@ -490,10 +395,10 @@ const HostMetricsPreviewSection = ({
     visible,
   ]);
 
-  const latestByQuery = useMemo(() => {
+  const latestByMetric = useMemo(() => {
     const map = new Map<string, LatestMetricItem>();
     for (const item of latestQuery.data?.items ?? []) {
-      map.set(item.query, item);
+      map.set(metricKey(item), item);
     }
     return map;
   }, [latestQuery.data?.items]);
@@ -506,12 +411,10 @@ const HostMetricsPreviewSection = ({
     sampleStore.ingest({
       scopeKey: sampleScopeKey,
       items: latestQuery.data?.items ?? [],
-      sampledAt: latestQuery.dataUpdatedAt || Date.now(),
       metrics: resolvedInspectorMetrics,
     });
   }, [
     latestQuery.data?.items,
-    latestQuery.dataUpdatedAt,
     resolvedInspectorMetrics,
     sampleScopeKey,
     sampleStore,
@@ -567,10 +470,14 @@ const HostMetricsPreviewSection = ({
     );
   }
 
-  const visibleMetrics = resolvedInspectorMetrics.filter((metric) => latestByQuery.has(metric.query));
+  const visibleMetrics = displayPolicy.presentation === "availability" || displayPolicy.showNoData
+    ? resolvedInspectorMetrics
+    : resolvedInspectorMetrics.filter((metric) =>
+      metricHasValue(latestByMetric.get(metricKey(metric))),
+    );
   const summary = summarizeHostObservability(
     resolvedInspectorMetrics,
-    latestByQuery,
+    latestByMetric,
     hasStaleLatestError,
   );
 
@@ -585,12 +492,12 @@ const HostMetricsPreviewSection = ({
 
   const renderMetricRow = (metric: MonitoringMetricDescriptor) => {
     const key = metricKey(metric);
-    const overridable = Boolean(metric.metric_query_id) && (can("CREATE", "MONITORING") || can("UPDATE", "MONITORING") || can("DELETE", "MONITORING"));
+    const overridable = Boolean(metric.metric_query_id) && (can("CREATE", "MONITORING", "entry") || can("UPDATE", "MONITORING", "entry") || can("DELETE", "MONITORING", "entry"));
     return (
       <MetricCardWithHistory
         key={key}
         metric={metric}
-        latest={latestByQuery.get(metric.query)}
+        latest={latestByMetric.get(key)}
         loading={latestQuery.isPending}
         stale={hasStaleLatestError}
         sampleSeries={sampleSeriesByMetric[key]}
@@ -616,7 +523,7 @@ const HostMetricsPreviewSection = ({
                 <button
                   type="button"
                   id={headerId}
-                  className="flex w-full items-center gap-1.5 rounded-sm px-2 py-1 text-xs font-medium uppercase tracking-wide text-muted-foreground transition-colors hover:bg-muted focus-visible:bg-muted focus-visible:outline-none"
+                  className="flex min-h-8 w-full items-center gap-1.5 rounded-sm py-1 pr-2 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                   aria-expanded={!collapsed}
                   aria-controls={panelId}
                   onClick={() => toggle(group.key)}
@@ -627,7 +534,7 @@ const HostMetricsPreviewSection = ({
                     <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
                   )}
                   <span className="truncate">{group.title}</span>
-                  <span className="ml-auto rounded-full bg-muted px-1.5 text-xs font-normal text-muted-foreground">
+                  <span aria-hidden="true" className="ml-auto rounded-full bg-muted px-1.5 text-xs font-normal text-muted-foreground">
                     {group.metrics.length}
                   </span>
                 </button>
@@ -636,7 +543,7 @@ const HostMetricsPreviewSection = ({
                     id={panelId}
                     role="region"
                     aria-labelledby={headerId}
-                    className="space-y-0.5"
+                    className="ml-2 space-y-0.5 border-l border-border pl-2"
                   >
                     {group.metrics.map(renderMetricRow)}
                   </div>

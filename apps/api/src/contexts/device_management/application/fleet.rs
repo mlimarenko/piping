@@ -266,11 +266,12 @@ mod tests {
         DeviceResolveError, DeviceResolver, ResolvedDevice,
     };
     use crate::contexts::device_management::application::write::PreviewAction;
-    use crate::contexts::device_management::domain::{DeviceFamily, Secret};
+    use crate::contexts::device_management::domain::Secret;
     use crate::contexts::device_management::infrastructure::transport::{
         DeviceEndpoint, DeviceStream, DeviceTransport,
     };
     use crate::contexts::device_management::protocol::dvrip as codec;
+    use piping_inventory_domain::device_family::DeviceFamily;
 
     /// How a fake resolver should map one target id.
     #[derive(Clone)]

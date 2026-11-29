@@ -22,16 +22,70 @@ vi.mock("@/shared/api/client", async (importOriginal) => {
   };
 });
 
-import { ApiError } from "@/shared/api/client";
 import {
-  getLocalInventoryResource,
+  effectiveFieldRoots,
+  getSampleRecord,
+  getSourceCatalogue,
+  isFieldPermitted,
+  isReadable,
   listLocalInventoryResources,
   listMappingConfigurations,
+  previewBoundSelection,
+  sourceFieldRoot,
+  updateMappingConfiguration,
 } from "./sync-mapping-api";
 import { isRunnableMappingConfiguration } from "./sync-mapping-api";
 
 beforeEach(() => {
   Object.values(apiMocks).forEach((mock) => mock.mockReset());
+});
+
+it("passes the provider record, not its HTTP envelope, to the mapping editor", async () => {
+  const record = { name: "Router A", status: null };
+  apiMocks.GET.mockResolvedValue({ data: { model: "dcim.devices", record } });
+  expect(await getSampleRecord("provider-1", "dcim.devices")).toEqual(record);
+});
+
+it.each([
+  { model: "dcim.sites", record: { name: "Foreign sample" } },
+  { model: "dcim.devices", record: null },
+  { model: "dcim.devices", record: [] },
+])("does not evaluate a different model or a malformed record", async sample => {
+  apiMocks.GET.mockResolvedValue({ data: sample });
+  await expect(getSampleRecord("provider-1", "dcim.devices")).rejects.toThrow();
+});
+
+it("requests bound selection by exact saved version and page, without a draft body", async () => {
+  const id = "11111111-1111-4111-8111-111111111111:2";
+  const page = {
+    scope: "visible_bound_virtual_machines", mapping_version: id,
+    limit: 25, offset: 50, total: 54, items: [],
+  };
+  const { signal } = new AbortController();
+  apiMocks.POST.mockResolvedValue({ data: page });
+
+  expect(await previewBoundSelection(id, { limit: 25, offset: 50 }, signal)).toBe(page);
+  expect(apiMocks.POST).toHaveBeenCalledExactlyOnceWith(
+    "/api/v1/sync/mapping-configurations/{id}/selection-preview",
+    {
+      params: { path: { id }, query: { limit: 25, offset: 50 } },
+      cache: "no-store", signal, fetch: expect.any(Function),
+    },
+  );
+  expect(apiMocks.GET).not.toHaveBeenCalled();
+});
+
+it("does not write a null selector when saving an unrelated mapping change", async () => {
+  const id = "11111111-1111-4111-8111-111111111111:2";
+  apiMocks.PATCH.mockResolvedValue({
+    data: { id, name: "Renamed", selection: { filters: {} }, entity_mappings: [] },
+  });
+  const saved = await updateMappingConfiguration(id, { name: "Renamed" });
+  expect(saved.has_selection).toBe(true);
+  expect(saved).not.toHaveProperty("selection");
+  expect(apiMocks.PATCH).toHaveBeenCalledExactlyOnceWith("/api/v1/sync/mapping-configurations/{id}", {
+    params: { path: { id } }, body: { name: "Renamed" },
+  });
 });
 
 describe("listMappingConfigurations", () => {
@@ -139,7 +193,7 @@ describe("isRunnableMappingConfiguration", () => {
   const runnable = {
     status: "active" as const,
     direction: "pull" as const,
-    conflict_mode: "netbox_wins" as const,
+    conflict_mode: "source_wins" as const,
     target: { kind: "local_inventory" as const },
   };
 
@@ -156,10 +210,10 @@ describe("isRunnableMappingConfiguration", () => {
     ).toBe(false);
   });
 
-  it("rejects a draft version, a push direction and a non-NetBox-wins mode", () => {
+  it("rejects a draft version, a push direction and a non-source-wins mode", () => {
     expect(isRunnableMappingConfiguration({ ...runnable, status: "draft" })).toBe(false);
     expect(isRunnableMappingConfiguration({ ...runnable, direction: "push" })).toBe(false);
-    expect(isRunnableMappingConfiguration({ ...runnable, conflict_mode: "piping_wins" })).toBe(false);
+    expect(isRunnableMappingConfiguration({ ...runnable, conflict_mode: "target_wins" })).toBe(false);
   });
 });
 
@@ -200,11 +254,76 @@ describe("local inventory target catalogue", () => {
     ]);
   });
 
-  it("returns null for an unknown catalogue entity instead of throwing", async () => {
-    apiMocks.GET.mockResolvedValue({
-      error: new ApiError({ status: 404, message: "Unknown entity" }),
-    });
+});
 
-    await expect(getLocalInventoryResource("nope.nope")).resolves.toBeNull();
+describe("provider source catalogue", () => {
+  const cataloguePayload = {
+    catalogue: {
+      coverage: "partial",
+      resources: [
+        {
+          entity: "dcim.cables",
+          event_model: null,
+          operations: ["read_page", "create"],
+          unmapped_operations: ["trace"],
+          fields: [
+            { name: "label", value: { kind: "scalar", scalar: "text" }, required: true, nullable: false, read_only: false, unit: null, description: "" },
+            { name: "custom_secret", value: { kind: "scalar", scalar: "text" }, required: false, nullable: true, read_only: true, unit: null, description: "" },
+          ],
+        },
+      ],
+    },
+    capabilities: [{ entity: "dcim.cables", operations: ["read_page"], fields: ["label"] }],
+    rule_applied: false,
+  };
+
+  it("reads metadata and the effective capability for the requested direction", async () => {
+    apiMocks.GET.mockResolvedValue({ data: cataloguePayload });
+
+    const catalogue = await getSourceCatalogue("provider-1", "push");
+
+    expect(apiMocks.GET).toHaveBeenCalledWith("/api/v1/providers/{id}/source-catalogue", {
+      params: { path: { id: "provider-1" }, query: { direction: "push" } },
+    });
+    expect(catalogue.coverage).toBe("partial");
+    expect(catalogue.resources[0]?.unmappedOperations).toEqual(["trace"]);
+    // declared operations stay evidence, the grant comes from capabilities
+    expect(catalogue.resources[0]?.operations).toEqual(["read_page", "create"]);
+    expect(isReadable(catalogue, "dcim.cables")).toBe(true);
+    expect(effectiveFieldRoots(catalogue, "dcim.cables")).toEqual(["label"]);
+  });
+
+  it("authorises a nested path by its granted root only", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        ...cataloguePayload,
+        capabilities: [{ entity: "dcim.cables", operations: ["read_page"], fields: ["primary_ip4"] }],
+      },
+    });
+    const catalogue = await getSourceCatalogue("provider-1");
+
+    expect(sourceFieldRoot("primary_ip4.address")).toBe("primary_ip4");
+    expect(sourceFieldRoot("interfaces[0].name")).toBe("interfaces");
+    expect(isFieldPermitted(catalogue, "dcim.cables", "primary_ip4.address")).toBe(true);
+    expect(isFieldPermitted(catalogue, "dcim.cables", "custom_secret")).toBe(false);
+    expect(isFieldPermitted(catalogue, "dcim.cables", "primary_ip4_extra")).toBe(false);
+  });
+
+  it.each([
+    { operations: [] },
+    { operations: ["create"] },
+    { operations: ["update"] },
+  ])("does not turn field grants without read operations into read permission: $operations", async ({ operations }) => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        ...cataloguePayload,
+        capabilities: [{ entity: "dcim.cables", operations, fields: ["label"] }],
+      },
+    });
+    const catalogue = await getSourceCatalogue("provider-1");
+
+    expect(isReadable(catalogue, "dcim.cables")).toBe(false);
+    expect(effectiveFieldRoots(catalogue, "dcim.cables")).toEqual([]);
+    expect(isFieldPermitted(catalogue, "dcim.cables", "label")).toBe(false);
   });
 });

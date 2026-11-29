@@ -11,7 +11,7 @@ import { jobTemplateReturnFlowDraft } from "./jobTemplateModel";
 import { readTargetSetReturnFlow, startTargetSetReturnFlow, TARGET_SET_RETURN_LABELS, updateTargetSetReturnFlowTarget } from "./targetSetReturnFlow";
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), update: vi.fn(), create: vi.fn(), revision: vi.fn(), preview: vi.fn() }));
-vi.mock("./api", () => ({ listProjects: api.list, listPlaybookTargetSets: api.list, listExecutionEnvironments: api.list, getJobTemplate: api.get, updateJobTemplate: api.update, createJobTemplate: api.create, getProjectRevision: api.revision, previewPlaybookTargetSet: api.preview }));
+vi.mock("./api", () => ({ listProjects: api.list, listPlaybookTargetSets: api.list, listExecutionEnvironments: api.list, getJobTemplate: api.get, updateJobTemplate: api.update, createJobTemplate: api.create, getProjectRevision: api.revision, previewPlaybookTargetSet: api.preview, getBuiltinInventoryJob: vi.fn().mockResolvedValue({ available: false, template_id: null, slug: "system-auto-update-inventory" }) }));
 vi.mock("@/features/automation-secrets/api", () => ({ AUTOMATION_SECRETS_QUERY_KEY: ["automation-secrets"], listAutomationSecrets: vi.fn().mockResolvedValue([]) }));
 
 const projectId = "11111111-1111-4111-8111-111111111111";

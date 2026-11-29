@@ -12,26 +12,30 @@ use uuid::Uuid;
 use piping_backend::contexts::sync::domain::inventory_preflight::FindingCode;
 use piping_backend::contexts::sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InventoryEntity, MappingConfigDocument,
-    MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget, SourceEntity,
-    SourceIdentity, SourceRecord, SourceSnapshot,
+    MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget, Provider,
+    ProviderType, SourceEntity, SourceIdentity, SourceRecord, SourceSnapshot,
 };
 use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::{
     LocalInventoryCatalog, assess_preparation,
 };
+use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 fn configuration() -> MappingConfigDocument {
+    let provider_id = Uuid::now_v7();
     MappingConfigDocument {
         absence_policy: Default::default(),
+        selection: None,
         reference: MappingRef::new(Uuid::now_v7(), 1),
         name: "synthetic".into(),
         description: None,
-        source_provider_id: Uuid::now_v7(),
+        source_provider_id: provider_id,
+        source_domain_id: provider_id,
         target: MappingTarget::LocalInventory,
         status: MappingConfigurationStatus::Active,
         direction: MappingDirection::Pull,
-        conflict_mode: ConflictMode::NetboxWins,
+        conflict_mode: ConflictMode::SourceWins,
         created_by: None,
         created_at: Utc::now(),
         retired_at: None,
@@ -99,8 +103,16 @@ async fn select_only_role_plans_success_and_conflict_without_changing_values_or_
         .bind(&slug)
         .execute(&admin)
         .await?;
-    sqlx::query("INSERT INTO sync_provider(id, name, provider_type, config, is_enabled) VALUES ($1,$2,'netbox','{}'::jsonb,false)")
-        .bind(provider_id).bind(&slug).execute(&admin).await?;
+    SqlxProviderRepository::new(admin.clone())
+        .create(Provider {
+            id: provider_id,
+            domain_id: provider_id,
+            name: slug.clone(),
+            provider_type: ProviderType::Netbox,
+            config: json!({}),
+            is_enabled: false,
+        })
+        .await?;
     sqlx::query("INSERT INTO custom_field(id,name) VALUES ($1,$2)")
         .bind(field_id)
         .bind(&field_name)
@@ -114,7 +126,7 @@ async fn select_only_role_plans_success_and_conflict_without_changing_values_or_
             field_id,
         ),
     ] {
-        sqlx::query("INSERT INTO sync_inventory_binding(source_provider_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
+        sqlx::query("INSERT INTO sync_inventory_binding(domain_id,source_entity,external_id,target_entity,local_id) VALUES ($1,$2,'1',$3,$4)")
             .bind(provider_id).bind(source).bind(target).bind(id).execute(&admin).await?;
     }
 

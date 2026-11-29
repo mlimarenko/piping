@@ -11,23 +11,27 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_typed_inventory_read_decision,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::manufacturer_repository::MANUFACTURER_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::platform_repository::PLATFORM_CONTENT_TYPE;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkCreateResult, NewPlatform, PLATFORM_COLUMNS, PlatformListItem, PlatformRecord,
     PlatformRepository, SortSpec, UpdatePlatform, parse_csv_uuids,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -128,6 +132,37 @@ fn map_bulk_platform_result(result: BulkCreateResult<PlatformRecord>) -> BulkPla
     }
 }
 
+/// The typed Inventory row scope of one platform read. No applicable read grant
+/// is refused like the native collections; a hidden row reads as missing.
+async fn platform_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, PLATFORM_CONTENT_TYPE, &[]).await? {
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// The caller's typed Manufacturer row scope for the hydrated label. A caller
+/// with no Manufacturer read grant still sees the Platform row, but never its
+/// manufacturer name.
+async fn manufacturer_label_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match resolve_typed_inventory_read_decision(state, context, MANUFACTURER_CONTENT_TYPE, &[])
+        .await?
+    {
+        InventoryReadVisibility::NoGrant => Ok(Some(VisibilityPredicate::Never)),
+        InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
 /// List platforms.
 #[utoipa::path(
     get,
@@ -148,16 +183,15 @@ pub async fn list_platforms(
     Query(query): Query<PlatformListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match platform_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let manufacturer_visibility =
+        match manufacturer_label_visibility(&state, &request_context).await {
+            Ok(value) => value,
+            Err(error) => return handle_app_error(error),
+        };
 
     let manufacturer_id = match parse_csv_uuids(query.manufacturer_id.as_deref(), "manufacturer_id")
     {
@@ -184,6 +218,8 @@ pub async fn list_platforms(
             sort,
             query.limit,
             query.offset,
+            visibility.as_ref(),
+            manufacturer_visibility.as_ref(),
         )
         .await
     {
@@ -228,21 +264,20 @@ pub async fn get_platform(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let visibility = match platform_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
     };
-    match state.repositories.platforms.get_by_id(id).await {
+    match state
+        .repositories
+        .platforms
+        .get_by_id(id, visibility.as_ref())
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_platform(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Platform not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -269,16 +304,6 @@ pub async fn create_platform(
     EnvelopeJson(payload): EnvelopeJson<PlatformCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(v) => v,
@@ -302,7 +327,16 @@ pub async fn create_platform(
         description: payload.description,
     };
 
-    match state.repositories.platforms.create(&new_platform).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .platforms
+        .create(&new_platform, &mut access)
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_platform(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -333,16 +367,6 @@ pub async fn update_platform(
     EnvelopeJson(payload): EnvelopeJson<PlatformUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
@@ -360,7 +384,16 @@ pub async fn update_platform(
         description: payload.description,
     };
 
-    match state.repositories.platforms.update(id, &changes).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .platforms
+        .update(id, &changes, &mut access)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_platform(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Platform not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -390,23 +423,19 @@ pub async fn delete_platform(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
     };
-    match state.repositories.platforms.delete(id).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state.repositories.platforms.delete(id, &mut access).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -430,16 +459,6 @@ pub async fn bulk_create_platforms(
     EnvelopeJson(payload): EnvelopeJson<PlatformBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -471,7 +490,16 @@ pub async fn bulk_create_platforms(
         });
     }
 
-    match state.repositories.platforms.bulk_create(&items).await {
+    let mut access = crate::api::rest::routes::inventory::mutation_access::MutationAccess::new(
+        &state,
+        &request_context,
+    );
+    match state
+        .repositories
+        .platforms
+        .bulk_create(&items, &mut access)
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_platform_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

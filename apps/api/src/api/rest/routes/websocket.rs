@@ -11,7 +11,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::HeaderMap,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -29,30 +29,30 @@ use crate::api::connections_helpers::{ConnectionServiceType, build_connection_se
 use crate::api::middleware::auth::{AuthContext, reauthenticate_observer};
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::rest::envelope_extractors::{Path, Query};
+use crate::api::rest::envelope_extractors::{Path, Query, account_session_allowed};
 use crate::api::rest::request_context::{RequestContextExtractor, build_request_context};
 use crate::app::AppState;
-use crate::config::effective_proxy_base_url;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::{
-    AuditContext, AuditCorrelation, AuditDecision, AuditEmitter, AuditEmitterKind, AuditEvent,
-    AuditLifecycleState, AuditOutcome, AuditTransportState,
-};
 use crate::contexts::connections::domain::{
     ConnectionProtocol, ConnectionSession, ConnectionStatus,
 };
 use crate::contexts::playbooks::application::RunStreamFrame;
 use crate::contexts::playbooks::domain::PlaybookRun;
-use crate::errors::AppError;
 use crate::integrations::proxy::{
     build_proxy_ws_url, create_proxy_observer_ws_token, create_proxy_ws_token,
-};
-use crate::observability::{
-    EventFields, instrument_span, log_connection_event, log_error_event, operation_span,
 };
 use crate::proxy::{
     OBSERVER_LEASE_EXPIRED_CLOSE_CODE, RdpDisplayParams, WS_REASON_CONCURRENT_ATTACH_REJECTED,
     WS_REASON_OBSERVER_LEASE_EXPIRED, is_concurrent_attach_refusal, is_observer_lease_expiry_close,
+};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::{
+    AuditContext, AuditCorrelation, AuditDecision, AuditEmitter, AuditEmitterKind, AuditEvent,
+    AuditLifecycleState, AuditOutcome, AuditTransportState,
+};
+use piping_inventory_domain::config::effective_proxy_base_url;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{
+    EventFields, instrument_span, log_connection_event, log_error_event, operation_span,
 };
 
 const SESSION_TOUCH_THROTTLE_MS: i64 = 1_000;
@@ -77,7 +77,11 @@ pub async fn ws_ssh(
     Extension(request_id): Extension<RequestId>,
     auth_context: Option<Extension<AuthContext>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Response {
+    let request_context = build_request_context(&request_id, auth_context, &headers);
+    if let Some(denied) = deny_ws_origin(&state, &headers, &request_context) {
+        return denied;
+    }
     handle_ws_upgrade(
         state,
         WsUpgradeRequest {
@@ -88,7 +92,8 @@ pub async fn ws_ssh(
             rdp_display_params: None,
         },
         ws,
-        build_request_context(&request_id, auth_context, &headers),
+        request_context,
+        headers,
     )
     .await
 }
@@ -99,11 +104,15 @@ pub async fn ws_rdp(
     Query(display_query): Query<RdpWsDisplayQuery>,
     ws: WebSocketUpgrade,
     RequestContextExtractor(request_context): RequestContextExtractor,
+    headers: HeaderMap,
 ) -> Response {
     let display_params = match normalize_rdp_ws_display_query(display_query) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Some(denied) = deny_ws_origin(&state, &headers, &request_context) {
+        return denied;
+    }
     handle_ws_upgrade(
         state,
         WsUpgradeRequest {
@@ -115,9 +124,9 @@ pub async fn ws_rdp(
         },
         ws,
         request_context,
+        headers,
     )
     .await
-    .into_response()
 }
 
 pub async fn ws_vnc(
@@ -127,7 +136,11 @@ pub async fn ws_vnc(
     Extension(request_id): Extension<RequestId>,
     auth_context: Option<Extension<AuthContext>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Response {
+    let request_context = build_request_context(&request_id, auth_context, &headers);
+    if let Some(denied) = deny_ws_origin(&state, &headers, &request_context) {
+        return denied;
+    }
     handle_ws_upgrade(
         state,
         WsUpgradeRequest {
@@ -138,7 +151,8 @@ pub async fn ws_vnc(
             rdp_display_params: None,
         },
         ws,
-        build_request_context(&request_id, auth_context, &headers),
+        request_context,
+        headers,
     )
     .await
 }
@@ -164,7 +178,7 @@ pub async fn ws_observe(
     headers: HeaderMap,
 ) -> Response {
     let initial = build_request_context(&request_id, auth_context, &headers);
-    if !observer_origin_allowed(
+    if !ws_origin_allowed(
         &headers,
         &state.settings.server.cors_allowed_origins,
         initial.auth_method == "api_token",
@@ -184,15 +198,7 @@ pub async fn ws_observe(
         .await;
         return handle_app_error(AppError::Forbidden("Observation origin denied".to_string()));
     }
-    let mut evidence = HeaderMap::new();
-    for name in [
-        axum::http::header::AUTHORIZATION,
-        axum::http::header::COOKIE,
-    ] {
-        for value in headers.get_all(&name).iter() {
-            evidence.append(name.clone(), value.clone());
-        }
-    }
+    let evidence = ws_credential_evidence(&headers);
     let checked = tokio::time::timeout(
         std::time::Duration::from_secs(OBSERVER_CHECK_TIMEOUT_SECONDS),
         authorize_observer(&state, session_id, &evidence, &request_id, &initial, None),
@@ -286,10 +292,21 @@ pub async fn ws_observe(
         )
         .await;
     })
-    .into_response()
 }
 
-fn observer_origin_allowed(headers: &HeaderMap, allowed: &[String], bearer: bool) -> bool {
+/// One origin contract for every browser-facing websocket upgrade.
+///
+/// A request that carries an `Origin` header must be a single canonical
+/// `http(s)` origin. A configured allow-list (`server.cors_allowed_origins`) is
+/// then the only authority: `Host` / `X-Forwarded-*` come from the request and
+/// never widen a configured set. An instance with no allow-list (the documented
+/// development default) accepts its own derived origin instead, so same-origin
+/// deployments work without extra configuration.
+///
+/// A request without `Origin` cannot be a cross-site page, so it is admitted
+/// only with a bearer credential, which a browser cannot attach ambiently.
+/// That keeps native API clients working without opening a cross-site socket.
+fn ws_origin_allowed(headers: &HeaderMap, allowed: &[String], bearer: bool) -> bool {
     use axum::http::header::ORIGIN;
     let origins = headers.get_all(ORIGIN);
     let mut values = origins.iter();
@@ -311,21 +328,56 @@ fn observer_origin_allowed(headers: &HeaderMap, allowed: &[String], bearer: bool
     {
         return false;
     }
-    if allowed
-        .iter()
-        .any(|entry| entry.trim().trim_end_matches('/') == origin)
-    {
-        return true;
+    if !allowed.is_empty() {
+        return allowed
+            .iter()
+            .any(|entry| entry.trim().trim_end_matches('/') == origin);
     }
-    crate::config::public_base_url_from_headers(headers)
+    piping_inventory_domain::config::public_base_url_from_headers(headers)
         .and_then(|base| url::Url::parse(&base).ok())
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .is_some_and(|url| url.origin().ascii_serialization() == origin)
 }
 
+/// Upgrade-time denial for a browser-facing websocket whose origin does not
+/// satisfy [`ws_origin_allowed`]. Returns the response to send instead of the
+/// upgrade; persistence is not consulted, so a database outage cannot turn a
+/// cross-site upgrade into an admitted one.
+fn deny_ws_origin(
+    state: &AppState,
+    headers: &HeaderMap,
+    request_context: &piping_inventory_domain::shared::request_context::RequestContext,
+) -> Option<Response> {
+    if ws_origin_allowed(
+        headers,
+        &state.settings.server.cors_allowed_origins,
+        request_context.auth_method == "api_token",
+    ) {
+        return None;
+    }
+    Some(handle_app_error(AppError::Forbidden(
+        "Websocket origin denied".to_string(),
+    )))
+}
+
+/// Credential headers retained in memory for periodic re-authentication. They
+/// are never logged and never stored beyond the live socket.
+fn ws_credential_evidence(headers: &HeaderMap) -> HeaderMap {
+    let mut evidence = HeaderMap::new();
+    for name in [
+        axum::http::header::AUTHORIZATION,
+        axum::http::header::COOKIE,
+    ] {
+        for value in headers.get_all(&name).iter() {
+            evidence.append(name.clone(), value.clone());
+        }
+    }
+    evidence
+}
+
 pub(crate) async fn authorize_observe_policy(
     state: &AppState,
-    context: &crate::contexts::shared::request_context::RequestContext,
+    context: &piping_inventory_domain::shared::request_context::RequestContext,
     session: &ConnectionSession,
 ) -> Result<(), AppError> {
     context.require_authenticated_user_id()?;
@@ -381,7 +433,7 @@ async fn authorize_observer(
     session_id: Uuid,
     evidence: &HeaderMap,
     request_id: &RequestId,
-    initial: &crate::contexts::shared::request_context::RequestContext,
+    initial: &piping_inventory_domain::shared::request_context::RequestContext,
     expected_generation: Option<Uuid>,
 ) -> Result<(ConnectionSession, Uuid, Uuid), &'static str> {
     let auth = reauthenticate_observer(state, evidence)
@@ -391,7 +443,7 @@ async fn authorize_observer(
         .user_id
         .ok_or("authentication_invalid_or_unavailable")?;
     if initial.user_id != Some(actor)
-        || initial.auth_method != auth.auth_method
+        || !ws_same_credential_kind(&initial.auth_method, &auth.auth_method)
         || initial.api_token_id != auth.api_token_id
     {
         return Err("identity_changed");
@@ -553,7 +605,7 @@ async fn relay_observer(
     generation: Uuid,
     evidence: &HeaderMap,
     request_id: &RequestId,
-    initial: &crate::contexts::shared::request_context::RequestContext,
+    initial: &piping_inventory_domain::shared::request_context::RequestContext,
 ) -> &'static str {
     let Some(proxy_id) = session.proxy_id else {
         return "runtime_unavailable";
@@ -813,8 +865,11 @@ pub async fn ws_playbook_run(
     Extension(request_id): Extension<RequestId>,
     auth_context: Option<Extension<AuthContext>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Response {
     let request_context = build_request_context(&request_id, auth_context, &headers);
+    if let Some(denied) = deny_ws_origin(&state, &headers, &request_context) {
+        return denied;
+    }
     let correlation_id = request_context.correlation_id.clone();
     let run = match authorize_playbook_run_stream(&state, run_id, &request_context).await {
         Ok(run) => run,
@@ -835,7 +890,7 @@ pub async fn ws_playbook_run(
 async fn authorize_playbook_run_stream(
     state: &AppState,
     run_id: Uuid,
-    request_context: &crate::contexts::shared::request_context::RequestContext,
+    request_context: &piping_inventory_domain::shared::request_context::RequestContext,
 ) -> Result<PlaybookRun, AppError> {
     // Same auth surface as `authorize_websocket`: a missing user id means the
     // session cookie did not resolve to an authenticated user.
@@ -1092,8 +1147,9 @@ async fn handle_ws_upgrade(
     state: AppState,
     request: WsUpgradeRequest,
     ws: WebSocketUpgrade,
-    request_context: crate::contexts::shared::request_context::RequestContext,
-) -> impl IntoResponse {
+    request_context: piping_inventory_domain::shared::request_context::RequestContext,
+    headers: HeaderMap,
+) -> Response {
     let WsUpgradeRequest {
         session_id,
         expected_protocol,
@@ -1106,6 +1162,8 @@ async fn handle_ws_upgrade(
             Ok(values) => values,
             Err(error) => return handle_app_error(error),
         };
+    let evidence = ws_credential_evidence(&headers);
+    let identity = WsOperatorIdentity::from_request_context(user_id, &request_context);
 
     with_subprotocols(ws, &session.protocol).on_upgrade(move |socket| {
         handle_ws(
@@ -1114,9 +1172,13 @@ async fn handle_ws_upgrade(
                 state,
                 session,
                 user_id,
+                actor_kind: request_context.audit_actor_kind(),
                 protocol_label,
                 proxy_path,
                 correlation_id: request_context.correlation_id,
+                request_ip: request_context.request_ip,
+                identity,
+                evidence,
                 rdp_display_params,
             },
         )
@@ -1127,9 +1189,18 @@ struct WsConnectionContext {
     state: AppState,
     session: ConnectionSession,
     user_id: Uuid,
+    /// Authentication channel of the admitted request (`user`/`api_token`), the
+    /// only channel a websocket event may name. Never derived from the session
+    /// owner or from stored credentials.
+    actor_kind: &'static str,
     protocol_label: &'static str,
     proxy_path: &'static str,
     correlation_id: String,
+    request_ip: Option<String>,
+    /// Principal admitted at upgrade; re-checked for the life of the leg.
+    identity: WsOperatorIdentity,
+    /// Upgrade-time credential headers, in memory only, for re-authentication.
+    evidence: HeaderMap,
     rdp_display_params: Option<RdpDisplayParams>,
 }
 
@@ -1151,6 +1222,10 @@ fn with_subprotocols(ws: WebSocketUpgrade, protocol: &ConnectionProtocol) -> Web
 /// session non-terminal so a re-attach within the grace window succeeds.
 const PROXY_REASON_DETACHED_ALIVE: &str = "detached_alive";
 const WS_CONTROL_DETACH_MESSAGE: &str = "__piping_ws__:{\"type\":\"detach\"}";
+/// Close reason sent to a client whose leg lost its authorization.
+const WS_REASON_AUTHORIZATION_REVOKED: &str = "authorization_revoked";
+/// Policy close code for a revoked operator leg (WebSocket RFC 6455 §7.4.1).
+const WS_AUTHORIZATION_REVOKED_CLOSE_CODE: u16 = 1008;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WsDisconnectReason {
@@ -1163,6 +1238,11 @@ enum WsDisconnectReason {
     /// observer, generation and upstream keep running, so the DB session must
     /// stay active and must not gain a terminal-disconnect audit.
     ConcurrentAttachRejected,
+    /// Periodic re-authentication found the leg's credential, session, owner or
+    /// target `Connect` policy no longer authorizes it. Leg-scoped like a refused
+    /// attach: the remote session, generation and re-attach rules of an
+    /// authorized owner stay exactly as they are.
+    AuthorizationRevoked,
     ProxyClosed,
     ProxyInternalError,
     ProxyPolicyViolation,
@@ -1177,6 +1257,7 @@ impl WsDisconnectReason {
             Self::ClientClosed => "client_closed",
             Self::DetachedAlive => "detached_alive",
             Self::ConcurrentAttachRejected => WS_REASON_CONCURRENT_ATTACH_REJECTED,
+            Self::AuthorizationRevoked => WS_REASON_AUTHORIZATION_REVOKED,
             Self::ProxyClosed => "proxy_closed",
             Self::ProxyInternalError => "proxy_internal_error",
             Self::ProxyPolicyViolation => "proxy_policy_violation",
@@ -1198,6 +1279,9 @@ impl WsDisconnectReason {
             // operator still owns the connection, so the session and its
             // relay state stay exactly as they are.
             | Self::ConcurrentAttachRejected
+            // A revoked leg is a local authorization end, not a remote session
+            // end: the proxy-owned PTY keeps its own terminal lifecycle.
+            | Self::AuthorizationRevoked
             // A raw proxy-leg transport failure (receiver errored without a clean
             // Close frame). When the client link drops, the whole bridge can RST
             // and the select! may surface the proxy leg's reset before the client
@@ -1218,6 +1302,7 @@ impl WsDisconnectReason {
             }
             Self::ProxyPolicyViolation => AuditOutcome::Denied,
             Self::ConcurrentAttachRejected => AuditOutcome::Denied,
+            Self::AuthorizationRevoked => AuditOutcome::Denied,
             Self::ProxyInternalError
             | Self::ProxyTryAgainLater
             | Self::ClientBridgeError
@@ -1266,7 +1351,7 @@ async fn authorize_websocket(
     state: &AppState,
     session_id: Uuid,
     expected_protocol: ConnectionProtocol,
-    request_context: &crate::contexts::shared::request_context::RequestContext,
+    request_context: &piping_inventory_domain::shared::request_context::RequestContext,
 ) -> Result<(ConnectionSession, Uuid), AppError> {
     let user_id = request_context
         .user_id
@@ -1295,7 +1380,136 @@ async fn authorize_websocket(
         ));
     }
 
+    // Session ownership is not authority to attach with a different PAT ceiling
+    // or after Connect was revoked. Refuse before 101 and before a proxy leg
+    // exists; the periodic check only covers changes after this admission.
+    authorize_operator_target(state, request_context, &session).await?;
+
     Ok((session, user_id))
+}
+
+/// The credential identity an operator leg was admitted with. A live leg must
+/// keep matching it: a swapped user, credential kind or personal API token is a
+/// different principal and must not inherit the open channel.
+struct WsOperatorIdentity {
+    user_id: Uuid,
+    auth_method: String,
+    api_token_id: Option<String>,
+}
+
+impl WsOperatorIdentity {
+    fn from_request_context(
+        user_id: Uuid,
+        request_context: &piping_inventory_domain::shared::request_context::RequestContext,
+    ) -> Self {
+        Self {
+            user_id,
+            auth_method: request_context.auth_method.clone(),
+            api_token_id: request_context.api_token_id.clone(),
+        }
+    }
+}
+
+/// The live leg keeps the exact principal and credential kind it was admitted
+/// with. A re-authentication that resolves to another user, another credential
+/// kind or a different (or missing) personal API token is an identity change.
+fn ws_identity_matches(identity: &WsOperatorIdentity, auth: &AuthContext) -> bool {
+    auth.user_id == Some(identity.user_id)
+        && ws_same_credential_kind(&identity.auth_method, &auth.auth_method)
+        && auth.api_token_id == identity.api_token_id
+}
+
+/// Whether two re-authentications name the same credential kind.
+///
+/// `session` and `oidc` are one account-session cookie: the middleware labels it
+/// `oidc` only while the Redis entry holding the session's OIDC metadata exists
+/// and `session` once that entry is gone — a cache lifetime the login path caps
+/// at the ordinary session TTL for remembered sessions, and which Redis eviction
+/// shortens on its own. Ending a valid leg on that label change would revoke a
+/// healthy operator or observer for a cache eviction, so both labels name the
+/// same kind. Every other pair must match exactly, and the caller still compares
+/// the user id and the personal API token, so a token or another session kind
+/// can never inherit an open channel.
+fn ws_same_credential_kind(admitted: &str, current: &str) -> bool {
+    admitted == current || (account_session_allowed(admitted) && account_session_allowed(current))
+}
+
+/// Re-apply the canonical authorization for one live operator leg.
+///
+/// Reuses `reauthenticate_observer` — the same path the observer leg runs — so
+/// an expired/revoked session, a disabled user or a revoked personal API token
+/// ends the leg, and re-applies the target `Connect` policy that the
+/// session-open path enforced, so a role or policy change closes it too.
+/// `None` means the leg is still authorized.
+async fn revalidate_operator_leg(
+    state: &AppState,
+    session: &ConnectionSession,
+    identity: &WsOperatorIdentity,
+    evidence: &HeaderMap,
+    correlation_id: &str,
+    request_ip: Option<&str>,
+) -> Option<&'static str> {
+    let auth = match tokio::time::timeout(
+        std::time::Duration::from_secs(OBSERVER_CHECK_TIMEOUT_SECONDS),
+        reauthenticate_observer(state, evidence),
+    )
+    .await
+    {
+        Ok(Ok(auth)) => auth,
+        Ok(Err(_)) => return Some("authentication_invalid_or_unavailable"),
+        Err(_) => return Some("reauthentication_timeout"),
+    };
+    if !ws_identity_matches(identity, &auth) {
+        return Some("identity_changed");
+    }
+    let current = match state.services.connection.require_session(session.id).await {
+        Ok(current) => current,
+        Err(_) => return Some("session_unavailable"),
+    };
+    if current.ended_at.is_some() || current.status.is_terminal() {
+        return Some("session_ended");
+    }
+    if current.user_id != identity.user_id || current.protocol != session.protocol {
+        return Some("session_identity_changed");
+    }
+    let mut context = build_request_context(
+        &RequestId(correlation_id.to_string()),
+        Some(Extension(auth)),
+        evidence,
+    );
+    context.request_ip = request_ip.map(str::to_string);
+    match authorize_operator_target(state, &context, &current).await {
+        Ok(()) => None,
+        Err(_) => Some("policy_denied_or_unavailable"),
+    }
+}
+
+/// The target `Connect` check shared by admission and live-leg revalidation.
+async fn authorize_operator_target(
+    state: &AppState,
+    context: &piping_inventory_domain::shared::request_context::RequestContext,
+    session: &ConnectionSession,
+) -> Result<(), AppError> {
+    context.require_authenticated_user_id()?;
+    let facets = crate::api::connection_authz_attributes::resolve_connection_target_facets(
+        state,
+        session.target_id,
+    )
+    .await?
+    .ok_or_else(|| AppError::Forbidden("Target unavailable".to_string()))?;
+    let attributes = crate::api::connection_authz_attributes::connection_target_authz_attributes(
+        &facets,
+        Some(session.protocol.as_str()),
+    );
+    crate::api::access_control_helpers::build_policy_evaluation_service(state)
+        .ensure_access_with_attributes(
+            context,
+            Action::Connect,
+            ResourceType::ConnectionTarget,
+            Some(&format!("connection_target:{}", session.target_id)),
+            Some(attributes),
+        )
+        .await
 }
 
 async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
@@ -1303,9 +1517,13 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
         state,
         session,
         user_id,
+        actor_kind,
         protocol_label,
         proxy_path,
         correlation_id,
+        request_ip,
+        identity,
+        evidence,
         rdp_display_params,
     } = context;
     let span = operation_span(
@@ -1333,6 +1551,7 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
             state: &state,
             session: &session,
             user_id,
+            actor_kind,
             correlation_id: &correlation_id,
             connection_service: connection_service.as_ref(),
         };
@@ -1352,7 +1571,11 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
         state.session_relay_health.mark_connecting(session.id).await;
 
         if let Err(error) = connection_service
-            .mark_session_active(session.id, user_id, Some(&correlation_id))
+            .mark_session_active(
+                session.id,
+                Some((user_id, actor_kind)),
+                Some(&correlation_id),
+            )
             .await
         {
             log_ws_failure(
@@ -1367,6 +1590,7 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
         if let Err(error) = record_ws_audit_event(
             &state,
             &session,
+            Some((user_id, actor_kind)),
             "connection.session.websocket.connected",
             Some(AuditTransportState::Connected),
             AuditOutcome::Succeeded,
@@ -1396,9 +1620,53 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
             touch_gate: &touch_gate,
         };
 
-        let disconnect_reason = tokio::select! {
-            result = relay_client_to_proxy(&relay, &mut client_receiver, &mut proxy_sender) => {
-                match result {
+        let disconnect_reason = {
+            // Re-authenticate the live leg on the same cadence as an observer
+            // leg: a revoked session, disabled user, revoked token or revoked
+            // target policy closes the channel instead of inheriting the
+            // upgrade-time decision for the socket's whole life. The cadence
+            // lives in one long-lived future, and the leg driver below polls
+            // both relay directions from creation to teardown, so a tick can
+            // neither rebuild a direction nor cancel a frame that is still in
+            // flight.
+            let revalidation = async {
+                let period = std::time::Duration::from_secs(OBSERVER_REVALIDATE_SECONDS);
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                loop {
+                    interval.tick().await;
+                    if let Some(reason) = revalidate_operator_leg(
+                        &state,
+                        &session,
+                        &identity,
+                        &evidence,
+                        &correlation_id,
+                        request_ip.as_deref(),
+                    )
+                    .await
+                    {
+                        return reason;
+                    }
+                }
+            };
+            let leg_end = drive_operator_leg(
+                relay_client_to_proxy(&relay, &mut client_receiver, &mut proxy_sender),
+                relay_proxy_to_client(&relay, &mut proxy_receiver, &mut client_sender),
+                revalidation,
+            )
+            .await;
+            match leg_end {
+                OperatorLegEnd::AuthorizationRevoked(reason) => {
+                    log_ws_revalidation_denied(
+                        &session,
+                        user_id,
+                        protocol_label,
+                        reason,
+                        &correlation_id,
+                    );
+                    WsDisconnectReason::AuthorizationRevoked
+                }
+                OperatorLegEnd::Client(result) => match result {
                     Ok(reason) => reason,
                     Err(error) => {
                         log_ws_failure(
@@ -1410,10 +1678,8 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
                         );
                         WsDisconnectReason::ClientBridgeError
                     }
-                }
-            }
-            result = relay_proxy_to_client(&relay, &mut proxy_receiver, &mut client_sender) => {
-                match result {
+                },
+                OperatorLegEnd::Proxy(result) => match result {
                     Ok(reason) => reason,
                     Err(error) => {
                         log_ws_failure(
@@ -1425,9 +1691,19 @@ async fn handle_ws(socket: WebSocket, context: WsConnectionContext) {
                         );
                         WsDisconnectReason::ProxyBridgeError
                     }
-                }
+                },
             }
         };
+        if disconnect_reason == WsDisconnectReason::AuthorizationRevoked {
+            // Tell the client why the channel ended; the socket is closed either
+            // way, so a bounded send failure only ends this leg.
+            let _ = client_sender
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: WS_AUTHORIZATION_REVOKED_CLOSE_CODE,
+                    reason: WS_REASON_AUTHORIZATION_REVOKED.into(),
+                })))
+                .await;
+        }
 
         finalize_ws_disconnect(&setup_failure, disconnect_reason, protocol_label).await;
     })
@@ -1451,6 +1727,8 @@ struct WsSetupFailure<'a> {
     state: &'a AppState,
     session: &'a ConnectionSession,
     user_id: Uuid,
+    /// Authentication channel of the admitted request whose setup is running.
+    actor_kind: &'static str,
     correlation_id: &'a str,
     connection_service: &'a ConnectionServiceType,
 }
@@ -1474,6 +1752,7 @@ impl WsSetupFailure<'_> {
             && let Err(error) = record_ws_audit_event(
                 self.state,
                 self.session,
+                Some((self.user_id, self.actor_kind)),
                 "connection.session.websocket.failed",
                 Some(AuditTransportState::Failed),
                 AuditOutcome::Failed,
@@ -1494,7 +1773,7 @@ impl WsSetupFailure<'_> {
             .connection_service
             .mark_session_failed(
                 self.session.id,
-                self.user_id,
+                None,
                 Some(self.correlation_id),
                 Some(reason),
             )
@@ -1637,6 +1916,75 @@ async fn open_proxy_connection(
     }
 }
 
+/// Why one admitted operator leg ended: a revoked authorization, or whichever
+/// relay direction finished or failed. The caller keeps the exact stage for its
+/// failure log.
+enum OperatorLegEnd {
+    AuthorizationRevoked(&'static str),
+    Client(Result<WsDisconnectReason, AppError>),
+    Proxy(Result<WsDisconnectReason, AppError>),
+}
+
+/// Drive one admitted operator leg to its end.
+///
+/// Both relay directions and the revalidation future are moved in once and
+/// polled here for the leg's whole life; the select ends the leg on the first
+/// of a revoked authorization, a finished direction or a failed direction.
+/// Polling instead of rebuilding is what keeps a pending frame — and the single
+/// SSH detach frame of a half-closed client leg — intact across validation
+/// ticks. All three futures are dropped when this returns, so the caller's
+/// borrowed socket halves are free again for the closing frames.
+async fn drive_operator_leg<C, P, R>(
+    client_to_proxy: C,
+    proxy_to_client: P,
+    revalidation: R,
+) -> OperatorLegEnd
+where
+    C: Future<Output = Result<WsDisconnectReason, AppError>>,
+    P: Future<Output = Result<WsDisconnectReason, AppError>>,
+    R: Future<Output = &'static str>,
+{
+    tokio::pin!(client_to_proxy);
+    tokio::pin!(proxy_to_client);
+    tokio::pin!(revalidation);
+    tokio::select! {
+        // A revoked leg keeps priority over a direction that is ready in the
+        // same pass, as it had before the driver existed.
+        biased;
+        reason = &mut revalidation => OperatorLegEnd::AuthorizationRevoked(reason),
+        result = &mut client_to_proxy => OperatorLegEnd::Client(result),
+        result = &mut proxy_to_client => OperatorLegEnd::Proxy(result),
+    }
+}
+
+/// Send the one SSH detach control frame for a half-closed client leg and park:
+/// the proxy owns the PTY and keeps it alive, so this direction must not end the
+/// leg. `cause` is the client-side transport error that forced the detach.
+///
+/// The leg driver creates this future once and re-polls it for the leg's whole
+/// life, so the detach is exactly one frame per leg: a revalidation tick resumes
+/// the parked future instead of re-running the send.
+async fn park_detached_ssh_leg<S>(
+    proxy_sender: &mut S,
+    cause: Option<String>,
+) -> Result<WsDisconnectReason, AppError>
+where
+    S: futures_util::Sink<ProxyMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    proxy_sender
+        .send(ProxyMessage::Text(WS_CONTROL_DETACH_MESSAGE.into()))
+        .await
+        .map_err(|error| match cause {
+            Some(cause) => AppError::External(format!(
+                "Proxy websocket detach failed after client receive error: {}; {}",
+                error, cause
+            )),
+            None => AppError::External(format!("Proxy websocket detach failed: {}", error)),
+        })?;
+    pending().await
+}
+
 /// Client -> proxy leg. Returns the reason the leg ended.
 async fn relay_client_to_proxy(
     relay: &WsRelay<'_>,
@@ -1648,16 +1996,7 @@ async fn relay_client_to_proxy(
             Ok(message) => message,
             Err(error) => {
                 if relay.protocol_label == "ssh" {
-                    proxy_sender
-                        .send(ProxyMessage::Text(WS_CONTROL_DETACH_MESSAGE.into()))
-                        .await
-                        .map_err(|send_error| {
-                            AppError::External(format!(
-                                "Proxy websocket detach failed after client receive error: {}; {}",
-                                send_error, error
-                            ))
-                        })?;
-                    return pending().await;
+                    return park_detached_ssh_leg(proxy_sender, Some(error.to_string())).await;
                 }
                 return Err(AppError::External(format!(
                     "Client websocket receive failed: {}",
@@ -1671,13 +2010,7 @@ async fn relay_client_to_proxy(
     }
 
     if relay.protocol_label == "ssh" {
-        proxy_sender
-            .send(ProxyMessage::Text(WS_CONTROL_DETACH_MESSAGE.into()))
-            .await
-            .map_err(|error| {
-                AppError::External(format!("Proxy websocket detach failed: {}", error))
-            })?;
-        return pending().await;
+        return park_detached_ssh_leg(proxy_sender, None).await;
     }
     Ok(WsDisconnectReason::ClientClosed)
 }
@@ -1721,13 +2054,8 @@ async fn handle_client_to_proxy_message(
         }
         Message::Close(_) => {
             if relay.protocol_label == "ssh" {
-                proxy_sender
-                    .send(ProxyMessage::Text(WS_CONTROL_DETACH_MESSAGE.into()))
-                    .await
-                    .map_err(|error| {
-                        AppError::External(format!("Proxy websocket detach failed: {}", error))
-                    })?;
-                return pending().await;
+                let _ = park_detached_ssh_leg(proxy_sender, None).await?;
+                return Ok(None);
             }
             let _ = proxy_sender.send(ProxyMessage::Close(None)).await;
             return Ok(Some(WsDisconnectReason::ClientClosed));
@@ -1880,6 +2208,7 @@ async fn audit_attach_denied(
     if let Err(error) = record_ws_audit_event(
         failure.state,
         failure.session,
+        Some((failure.user_id, failure.actor_kind)),
         "connection.session.websocket.attach_denied",
         None,
         reason.audit_outcome(),
@@ -1923,9 +2252,13 @@ async fn finalize_ws_disconnect(
         return;
     }
     if disconnect_reason.preserves_session() {
+        // A transport end is a network/client/proxy outcome or an access revoke,
+        // not a known operator action: the event keeps `system` attribution even
+        // though the session owner is known and stays in the metadata.
         if let Err(error) = record_ws_audit_event(
             failure.state,
             failure.session,
+            None,
             "connection.session.websocket.disconnected",
             Some(AuditTransportState::Detached),
             disconnect_reason.audit_outcome(),
@@ -1961,6 +2294,7 @@ async fn finalize_ws_disconnect(
     if let Err(error) = record_ws_audit_event(
         failure.state,
         failure.session,
+        None,
         "connection.session.websocket.disconnected",
         Some(AuditTransportState::Disconnected),
         disconnect_reason.audit_outcome(),
@@ -1981,7 +2315,7 @@ async fn finalize_ws_disconnect(
         .connection_service
         .mark_session_disconnected(
             failure.session.id,
-            failure.user_id,
+            None,
             Some(failure.correlation_id),
             Some(disconnect_reason.as_str()),
         )
@@ -2067,6 +2401,7 @@ fn append_rdp_proxy_display_query(
 async fn record_ws_audit_event(
     state: &AppState,
     session: &ConnectionSession,
+    actor: Option<(Uuid, &str)>,
     event_type: &str,
     transport: Option<AuditTransportState>,
     outcome: AuditOutcome,
@@ -2077,13 +2412,20 @@ async fn record_ws_audit_event(
         .services
         .audit
         .record_event(build_ws_audit_event(
-            session, event_type, transport, outcome, reason, request_id,
+            session, actor, event_type, transport, outcome, reason, request_id,
         )?)
         .await
 }
 
+/// Build one websocket lifecycle event.
+///
+/// `actor` is the authenticated request principal and channel of the action that
+/// actually caused the event, or `None` when the cause is a network/proxy end, an
+/// access revoke or another automated transition: the session owner then remains
+/// only the `session_owner_id` context value and is never promoted to actor.
 fn build_ws_audit_event(
     session: &ConnectionSession,
+    actor: Option<(Uuid, &str)>,
     event_type: &str,
     transport: Option<AuditTransportState>,
     outcome: AuditOutcome,
@@ -2093,8 +2435,8 @@ fn build_ws_audit_event(
     AuditEvent {
         id: Uuid::now_v7(),
         event_type: event_type.to_string(),
-        actor_id: None,
-        actor_kind: "system".to_string(),
+        actor_id: actor.map(|(id, _)| id),
+        actor_kind: actor.map_or("system", |(_, kind)| kind).to_string(),
         target_type: Some("connection_session".to_string()),
         target_id: Some(session.id),
         metadata: json!({
@@ -2169,26 +2511,44 @@ fn log_ws_lifecycle_event(
     });
 }
 
+/// Record the exact re-authentication cause that ended a live operator leg.
+fn log_ws_revalidation_denied(
+    session: &ConnectionSession,
+    user_id: Uuid,
+    protocol_label: &str,
+    reason: &str,
+    correlation_id: &str,
+) {
+    log_connection_event(log_connection_event::Input {
+        event: "websocket.bridge.authorization_revoked",
+        session_id: Some(session.id.to_string()),
+        host_id: Some(session.target_id.to_string()),
+        user_id: Some(user_id.to_string()),
+        protocol: Some(protocol_label.to_string()),
+        status: Some(reason.to_string()),
+        correlation_id: Some(correlation_id.to_string()),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         RdpWsDisplayQuery, WsDisconnectReason, append_rdp_proxy_display_query,
         map_proxy_close_reason, normalize_rdp_ws_display_query,
     };
-    use crate::contexts::audit::domain::{
+    use crate::contexts::connections::domain::ConnectionSession;
+    use crate::proxy::RdpDisplayParams;
+    use piping_inventory_domain::audit::domain::{
         AuditDecision, AuditEmitterKind, AuditEvent, AuditLifecycleState, AuditOutcome,
         AuditTransportState,
     };
-    use crate::proxy::RdpDisplayParams;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-    #[test]
-    fn websocket_transport_audit_does_not_attribute_network_end_to_owner() {
+    fn active_session(owner: uuid::Uuid) -> ConnectionSession {
         use crate::contexts::connections::domain::{
-            ConnectionProtocol, ConnectionSession, ConnectionStatus, RoutingSource,
+            ConnectionProtocol, ConnectionStatus, RoutingSource,
         };
-        let owner = uuid::Uuid::now_v7();
-        let session = ConnectionSession {
+        ConnectionSession {
             id: uuid::Uuid::now_v7(),
             target_id: uuid::Uuid::now_v7(),
             user_id: owner,
@@ -2202,10 +2562,17 @@ mod tests {
             session_metadata: serde_json::json!({}),
             started_at: chrono::Utc::now(),
             ended_at: None,
-        };
+        }
+    }
+
+    #[test]
+    fn websocket_transport_audit_does_not_attribute_network_end_to_owner() {
+        let owner = uuid::Uuid::now_v7();
+        let session = active_session(owner);
         let request_id = uuid::Uuid::now_v7();
         let event = super::build_ws_audit_event(
             &session,
+            None,
             "connection.session.websocket.disconnected",
             Some(AuditTransportState::Detached),
             WsDisconnectReason::ClientClosed.audit_outcome(),
@@ -2239,6 +2606,7 @@ mod tests {
 
         let refused = super::build_ws_audit_event(
             &session,
+            None,
             "connection.session.websocket.attach_denied",
             None,
             AuditOutcome::Denied,
@@ -2248,6 +2616,36 @@ mod tests {
         .expect("typed attach refusal");
         assert_eq!(refused.audit_context().outcome, AuditOutcome::Denied);
         assert_eq!(refused.audit_context().state, None);
+    }
+
+    /// The positive control for the same builder: an action whose authenticated
+    /// requester is actually known records that principal and its channel, while
+    /// the session owner stays a separate context value.
+    #[test]
+    fn websocket_attach_denied_keeps_the_authenticated_request_actor() {
+        let owner = uuid::Uuid::now_v7();
+        let requester = uuid::Uuid::now_v7();
+        assert_ne!(owner, requester);
+        let session = super::tests::active_session(owner);
+        let request_id = uuid::Uuid::now_v7();
+        let event = super::build_ws_audit_event(
+            &session,
+            Some((requester, "api_token")),
+            "connection.session.websocket.attach_denied",
+            None,
+            AuditOutcome::Denied,
+            Some(super::WS_REASON_CONCURRENT_ATTACH_REJECTED),
+            &request_id.to_string(),
+        )
+        .expect("typed attach refusal");
+        assert_eq!(event.actor_id, Some(requester));
+        assert_eq!(event.actor_kind, "api_token");
+        assert_eq!(event.target_id, Some(session.id));
+        assert_eq!(event.metadata["session_owner_id"], owner.to_string());
+        let restored: AuditEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        assert_eq!(restored.actor_id, Some(requester));
+        assert_eq!(restored.actor_kind, "api_token");
     }
 
     #[test]
@@ -2406,7 +2804,7 @@ mod tests {
     }
 
     #[test]
-    fn observer_cookie_origin_must_match_public_origin_or_allowlist() {
+    fn websocket_origin_contract_rejects_cross_site_and_non_canonical_origins() {
         use axum::http::{HeaderMap, HeaderValue, header};
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_static("session=existing"));
@@ -2416,21 +2814,183 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("https://attacker.example"),
         );
-        assert!(!super::observer_origin_allowed(&headers, &[], false));
+        assert!(!super::ws_origin_allowed(&headers, &[], false));
         headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
-        assert!(!super::observer_origin_allowed(&headers, &[], false));
+        assert!(!super::ws_origin_allowed(&headers, &[], false));
+        // Non-canonical serializations (trailing slash, uppercase host) are not
+        // the same origin even when they resolve to it.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.test/"),
+        );
+        assert!(!super::ws_origin_allowed(&headers, &[], false));
         headers.insert(
             header::ORIGIN,
             HeaderValue::from_static("https://app.example.test"),
         );
-        assert!(super::observer_origin_allowed(&headers, &[], false));
+        assert!(super::ws_origin_allowed(&headers, &[], false));
+        // A second Origin header is ambiguous and never admitted.
+        headers.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.test"),
+        );
+        assert!(!super::ws_origin_allowed(&headers, &[], false));
         headers.remove(header::ORIGIN);
-        assert!(!super::observer_origin_allowed(&headers, &[], false));
+        assert!(!super::ws_origin_allowed(&headers, &[], false));
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer pat_test"),
         );
-        assert!(super::observer_origin_allowed(&headers, &[], true));
+        assert!(super::ws_origin_allowed(&headers, &[], true));
+    }
+
+    #[test]
+    fn configured_origin_allowlist_outranks_the_request_host() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let allowed = vec!["https://app.example.test".to_string()];
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("evil.example.test"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        // The configured origin is admitted even though the request's own host
+        // differs: the allow-list is the authority.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://app.example.test"),
+        );
+        assert!(super::ws_origin_allowed(&headers, &allowed, false));
+        // An origin that only matches the client-supplied Host is not admitted
+        // once an allow-list is configured.
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.test"),
+        );
+        assert!(!super::ws_origin_allowed(&headers, &allowed, false));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://other.example.test"),
+        );
+        assert!(!super::ws_origin_allowed(&headers, &allowed, false));
+    }
+
+    #[test]
+    fn operator_identity_keeps_the_admitted_principal_and_token_kind() {
+        use crate::api::middleware::auth::AuthContext;
+        let user = uuid::Uuid::now_v7();
+        let identity = super::WsOperatorIdentity {
+            user_id: user,
+            auth_method: "api_token".to_string(),
+            api_token_id: Some("token-1".to_string()),
+        };
+        let base = AuthContext {
+            user_id: Some(user),
+            auth_method: "api_token".to_string(),
+            oidc_groups: Vec::new(),
+            api_token_id: Some("token-1".to_string()),
+            api_token_scopes: Vec::new(),
+            api_token_scope_resource_override: None,
+            playbook_job_binding: None,
+        };
+        assert!(super::ws_identity_matches(&identity, &base));
+        // A revoked/rotated token re-authenticates as a different credential.
+        assert!(!super::ws_identity_matches(
+            &identity,
+            &AuthContext {
+                api_token_id: None,
+                ..base.clone()
+            }
+        ));
+        assert!(!super::ws_identity_matches(
+            &identity,
+            &AuthContext {
+                api_token_id: Some("token-2".to_string()),
+                ..base.clone()
+            }
+        ));
+        // A different auth method or user is a different principal.
+        assert!(!super::ws_identity_matches(
+            &identity,
+            &AuthContext {
+                auth_method: "session".to_string(),
+                ..base.clone()
+            }
+        ));
+        assert!(!super::ws_identity_matches(
+            &identity,
+            &AuthContext {
+                user_id: Some(uuid::Uuid::now_v7()),
+                ..base.clone()
+            }
+        ));
+    }
+
+    #[test]
+    fn oidc_metadata_expiry_keeps_the_admitted_account_session() {
+        use crate::api::middleware::auth::AuthContext;
+        let user = uuid::Uuid::now_v7();
+        let admitted = super::WsOperatorIdentity {
+            user_id: user,
+            auth_method: "oidc".to_string(),
+            api_token_id: None,
+        };
+        let reauthenticated = AuthContext {
+            user_id: Some(user),
+            auth_method: "session".to_string(),
+            oidc_groups: Vec::new(),
+            api_token_id: None,
+            api_token_scopes: Vec::new(),
+            api_token_scope_resource_override: None,
+            playbook_job_binding: None,
+        };
+        // The login path caps the cached OIDC metadata at the ordinary session
+        // TTL, and Redis eviction shortens it further, so the same valid account
+        // session cookie re-authenticates as `session` instead of `oidc`.
+        // Revoking the live leg for that cache lifetime would be a false
+        // disconnect.
+        assert!(super::ws_identity_matches(&admitted, &reauthenticated));
+        assert!(super::ws_identity_matches(
+            &super::WsOperatorIdentity {
+                user_id: user,
+                auth_method: "session".to_string(),
+                api_token_id: None,
+            },
+            &AuthContext {
+                auth_method: "oidc".to_string(),
+                ..reauthenticated.clone()
+            }
+        ));
+        // Only the account-session label may vary. A token is another
+        // credential kind, and another user is another principal.
+        assert!(!super::ws_identity_matches(
+            &super::WsOperatorIdentity {
+                user_id: user,
+                auth_method: "api_token".to_string(),
+                api_token_id: Some("token-1".to_string()),
+            },
+            &reauthenticated
+        ));
+        assert!(!super::ws_identity_matches(
+            &admitted,
+            &AuthContext {
+                user_id: Some(uuid::Uuid::now_v7()),
+                ..reauthenticated.clone()
+            }
+        ));
+        assert!(!super::ws_identity_matches(
+            &admitted,
+            &AuthContext {
+                auth_method: "playbook_job_token".to_string(),
+                ..reauthenticated
+            }
+        ));
+    }
+
+    #[test]
+    fn revoked_leg_close_is_leg_scoped_and_policy_coded() {
+        let reason = WsDisconnectReason::AuthorizationRevoked;
+        assert!(reason.preserves_session());
+        assert_eq!(reason.as_str(), super::WS_REASON_AUTHORIZATION_REVOKED);
+        assert_eq!(reason.audit_outcome(), AuditOutcome::Denied);
+        assert_eq!(super::WS_AUTHORIZATION_REVOKED_CLOSE_CODE, 1008);
     }
 
     #[test]
@@ -2555,6 +3115,120 @@ mod tests {
                 dpi: Some(96),
             })
         );
+    }
+
+    /// A proxy sink that records every forwarded frame. The leg driver tests
+    /// count frames, so this sink is ready immediately and never flushes late.
+    #[derive(Default)]
+    struct RecordingProxySink {
+        frames: Vec<super::ProxyMessage>,
+    }
+
+    impl futures_util::Sink<super::ProxyMessage> for RecordingProxySink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: super::ProxyMessage,
+        ) -> Result<(), Self::Error> {
+            self.frames.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Revalidation double: `ticks` scheduler turns pass without a denial, then
+    /// the reason `revalidate_operator_leg` reports for a revoked target policy.
+    async fn revalidate_after(ticks: usize) -> &'static str {
+        for _ in 0..ticks {
+            tokio::task::yield_now().await;
+        }
+        "policy_denied_or_unavailable"
+    }
+
+    /// A relay direction that never finishes, standing in for a live socket leg.
+    async fn unchanged_session_leg()
+    -> Result<super::WsDisconnectReason, piping_inventory_domain::errors::AppError> {
+        std::future::pending().await
+    }
+
+    #[tokio::test]
+    async fn operator_leg_delivers_a_frame_that_straddles_validation_ticks() {
+        let mut sink = RecordingProxySink::default();
+        let end = {
+            // The frame needs three scheduler turns, so validation turns run
+            // while it is still in flight. A driver that rebuilt the direction
+            // on each tick would restart the send and never write the frame.
+            let client_leg = async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                }
+                futures_util::SinkExt::send(
+                    &mut sink,
+                    super::ProxyMessage::Text("keystroke".into()),
+                )
+                .await
+                .expect("the recording sink accepts every frame");
+                Ok::<_, piping_inventory_domain::errors::AppError>(
+                    super::WsDisconnectReason::ClientClosed,
+                )
+            };
+            super::drive_operator_leg(client_leg, unchanged_session_leg(), revalidate_after(5))
+                .await
+        };
+
+        assert_eq!(
+            sink.frames,
+            vec![super::ProxyMessage::Text("keystroke".into())],
+            "the frame in flight across a validation tick is delivered exactly once"
+        );
+        assert!(matches!(
+            end,
+            super::OperatorLegEnd::Client(Ok(super::WsDisconnectReason::ClientClosed))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ssh_half_close_detaches_once_and_revocation_ends_the_leg() {
+        let mut sink = RecordingProxySink::default();
+        let end = {
+            let client_leg = super::park_detached_ssh_leg(&mut sink, None);
+            super::drive_operator_leg(client_leg, unchanged_session_leg(), revalidate_after(3))
+                .await
+        };
+
+        match sink.frames.as_slice() {
+            [super::ProxyMessage::Text(text)] => {
+                assert_eq!(text.as_str(), super::WS_CONTROL_DETACH_MESSAGE)
+            }
+            other => panic!(
+                "a half-closed SSH leg sends exactly one detach frame across validation ticks, got {other:?}"
+            ),
+        }
+        assert!(matches!(
+            end,
+            super::OperatorLegEnd::AuthorizationRevoked("policy_denied_or_unavailable")
+        ));
     }
 
     #[test]

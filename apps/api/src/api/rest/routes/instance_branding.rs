@@ -2,21 +2,19 @@
 //!
 //! `GET` is public so login and first-paint shells can render the same
 //! org-wide app name, logo, favicon, and palette without producing auth noise.
-//! `PUT` is admin-only and gated exactly like the OIDC settings
-//! mutation (`ResourceType::Keycloak` + `Action::Update`), the established
-//! instance-wide settings gate. All SQL lives behind
+//! `PUT` is admin-only and gated on the dedicated `Branding` resource type with
+//! the `branding` identity, the same guard
+//! [`crate::api::ui_capabilities`] consults. All SQL lives behind
 //! `SqlxInstanceBrandingRepository`; this module only parses, gates, delegates,
 //! and shapes JSON.
 
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::permission_helpers::ensure_branding_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::config::domain::{InstanceBranding, InstanceBrandingUpdate};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
 use axum::{
     Extension, Json,
     extract::State,
@@ -24,6 +22,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
+use piping_inventory_domain::access_control::domain::Action;
+use piping_inventory_domain::errors::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -102,7 +102,7 @@ pub async fn update_instance_branding(
     EnvelopeJson(payload): EnvelopeJson<BrandingPayload>,
 ) -> Response {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(&state, &request_context, Action::Update).await {
+    if let Err(error) = ensure_branding_access(&state, &request_context, Action::Update).await {
         return handle_app_error(error);
     }
 
@@ -120,19 +120,4 @@ pub async fn update_instance_branding(
         Ok(branding) => Json(BrandingResponse::from(branding)).into_response(),
         Err(error) => handle_app_error(error),
     }
-}
-
-async fn ensure_access(
-    state: &AppState,
-    request_context: &RequestContext,
-    action: Action,
-) -> Result<(), AppError> {
-    crate::api::permission_helpers::ensure_access_with_resource(
-        state,
-        request_context,
-        action,
-        ResourceType::Branding,
-        Some("branding"),
-    )
-    .await
 }

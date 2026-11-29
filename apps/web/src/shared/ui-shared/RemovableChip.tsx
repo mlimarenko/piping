@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { X } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
+import { Hint, TooltipText } from "./Hint";
 
 export interface RemovableChipProps {
   label: ReactNode;
@@ -40,11 +41,12 @@ const RemovableChip = ({
       "surface-chip inline-flex max-w-full items-center gap-1 rounded-md px-2 py-1 text-xs font-medium",
       className,
     )}
-    title={title}
   >
     {icon ? <span className="shrink-0">{icon}</span> : null}
     {sublabel ? <span className="shrink-0 text-xs text-muted-foreground">{sublabel}:</span> : null}
-    <span className={cn("min-w-0 max-w-48 truncate", mono && "font-mono", labelClassName)}>{label}</span>
+    {title ? <Hint passive content={title}><span tabIndex={0} className={cn("min-w-0 max-w-48 truncate", mono && "font-mono", labelClassName)}>{label}</span></Hint>
+      : typeof label === "string" ? <TooltipText className={cn("max-w-48", mono && "font-mono", labelClassName)}>{label}</TooltipText>
+        : <span className={cn("min-w-0 max-w-48 truncate", mono && "font-mono", labelClassName)}>{label}</span>}
     {onRemove ? (
       <button
         type="button"

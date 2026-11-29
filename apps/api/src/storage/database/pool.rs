@@ -1,8 +1,8 @@
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::time::Duration;
 
-use crate::config::DatabaseConfig;
-use crate::errors::AppError;
+use piping_inventory_domain::config::DatabaseConfig;
+use piping_inventory_domain::errors::AppError;
 
 /// Builds a PostgreSQL connection pool with configured limits and timeouts.
 ///

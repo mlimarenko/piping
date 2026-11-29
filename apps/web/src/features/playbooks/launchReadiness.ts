@@ -1,5 +1,13 @@
 import type { AutomationSecret } from "@/features/automation-secrets/api";
-import type { PlaybookTargetPreviewItem, PlaybookTargetSetPreview } from "./api";
+import type { PlaybookTargetPreviewItem, PlaybookTargetSetPreview, PlaybookTargetSelectorPreview } from "./api";
+
+/** A sampled or failed check never confirms the complete selection. */
+export function connectionsReady(preview: PlaybookTargetSelectorPreview | undefined): boolean {
+  const readiness = preview?.connection_readiness;
+  return Boolean(preview && preview.total > 0 && readiness?.complete
+    && readiness.checked_hosts === preview.total && readiness.ready_hosts === preview.total
+    && readiness.unprepared_hosts === 0 && readiness.denied_hosts === 0 && readiness.failed_hosts === 0);
+}
 
 /**
  * One launch composition is previewed and checked up to this many hosts.

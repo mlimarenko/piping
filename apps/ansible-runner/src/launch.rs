@@ -154,27 +154,8 @@ pub(crate) fn validate(job: &RunnerJobRequest) -> Result<()> {
             .all(|token| !token.is_empty()),
         "empty sandbox run token"
     );
-    ensure!(
-        !launch.image.is_empty()
-            && !launch.image.contains('@')
-            && !launch
-                .image
-                .bytes()
-                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
-        "invalid image repository"
-    );
-    ensure!(
-        !launch.image.rsplit('/').next().unwrap_or("").contains(':'),
-        "image must not carry a mutable tag"
-    );
-    let digest = launch.image_digest.strip_prefix("sha256:").unwrap_or("");
-    ensure!(
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "invalid image digest"
-    );
+    piping_contracts::execution_image::validate_resolved_image(&launch.image, &launch.image_digest)
+        .map_err(anyhow::Error::msg)?;
     for (key, value) in launch.env.iter().chain(&launch.secrets) {
         ensure!(
             !key.is_empty()
@@ -199,13 +180,19 @@ pub(crate) fn validate(job: &RunnerJobRequest) -> Result<()> {
             .all(|key| !launch.secrets.contains_key(key)),
         "environment and secrets overlap"
     );
-    ensure!(
-        !launch.env.contains_key("PIPING_API_URL")
-            && !launch.env.contains_key("PIPING_RUN_TOKENS_FILE")
-            && !launch.secrets.contains_key("PIPING_API_URL")
-            && !launch.secrets.contains_key("PIPING_RUN_TOKENS_FILE"),
-        "sandbox token delivery owns PIPING_API_URL and PIPING_RUN_TOKENS_FILE"
-    );
+    for name in [
+        "PIPING_API_URL",
+        "PIPING_RUN_TOKENS_FILE",
+        "PIPING_RUN_GROUP_ID",
+    ]
+    .into_iter()
+    .chain(crate::sandbox::TRUST_ENV)
+    {
+        ensure!(
+            !launch.env.contains_key(name) && !launch.secrets.contains_key(name),
+            "sandbox runtime context owns {name}"
+        );
+    }
     arguments(job)?;
     Ok(())
 }
@@ -379,6 +366,7 @@ pub(crate) fn prepare(
         "PIPING_RUN_TOKENS_FILE".into(),
         "/job/controller/run_tokens.json".into(),
     );
+    env.insert("PIPING_RUN_GROUP_ID".into(), job.run_group_id.to_string());
     env.entry("PATH".into())
         .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".into());
     env.entry("LANG".into()).or_insert_with(|| "C.UTF-8".into());
@@ -456,7 +444,7 @@ mod tests {
                 entries,
             },
             launch: ResolvedLaunch {
-                image: "example/ansible".into(),
+                image: "docker.io/example/ansible".into(),
                 image_digest: format!("sha256:{}", "a".repeat(64)),
                 workdir: ".".into(),
                 playbook_paths: vec!["site.yml".into()],
@@ -780,18 +768,51 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_token_delivery_owns_its_environment_names() -> Result<()> {
-        let mut job = native_job(&[])?;
-        job.launch
-            .env
-            .insert("PIPING_API_URL".into(), "https://attacker.test".into());
-        assert!(validate(&job).is_err());
-        job.launch.env.clear();
-        job.launch.secrets.insert(
-            "PIPING_RUN_TOKENS_FILE".into(),
-            "/job/controller/other.json".into(),
+    fn sandbox_runtime_context_owns_its_environment_names() -> Result<()> {
+        for name in [
+            "PIPING_API_URL",
+            "PIPING_RUN_TOKENS_FILE",
+            "PIPING_RUN_GROUP_ID",
+        ]
+        .into_iter()
+        .chain(crate::sandbox::TRUST_ENV)
+        {
+            let mut job = native_job(&[])?;
+            job.launch.env.insert(name.into(), "attacker".into());
+            assert!(
+                validate(&job).is_err(),
+                "launch env must not supply the reserved {name}"
+            );
+            let mut job = native_job(&[])?;
+            job.launch
+                .secrets
+                .insert(name.into(), "/job/controller/x".into());
+            assert!(
+                validate(&job).is_err(),
+                "a secret reference must not supply the reserved {name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_run_group_reaches_the_sandbox_environment() -> Result<()> {
+        let run_id = Uuid::from_u128(0x78);
+        let group_id = Uuid::from_u128(0x4242);
+        let mut job = job_with_sandbox_run(run_id, "pjt_sandbox_token")?;
+        job.run_group_id = group_id;
+        let root = tempfile::tempdir()?;
+        let prepared = prepare(&job, root.path(), fixture_limits())?;
+
+        assert_eq!(
+            prepared
+                .spec
+                .env
+                .get("PIPING_RUN_GROUP_ID")
+                .map(String::as_str),
+            Some(group_id.to_string().as_str()),
+            "the whole-dispatch identity comes from the accepted job, not a launch value"
         );
-        assert!(validate(&job).is_err());
         Ok(())
     }
 }

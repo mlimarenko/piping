@@ -3,6 +3,7 @@ import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import type { DataTableFilterOption } from "@/shared/ui-shared/DataTable";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
 import { useAccessTableControls, type AccessTableControls } from "@/features/access-control/useAccessTableControls";
 import type { AccessFilterContext, AccessTableConfig } from "@/features/access-control/tableConfig";
 import type { AccessListQuery } from "@/features/access-control/api";
@@ -46,7 +47,9 @@ export interface AccessListTable<T> {
  *
  * Search is debounced through `shared/hooks/useDebouncedValue` (no hand-rolled
  * timer), and the page resets as the search value changes so typing produces one
- * request instead of one per keystroke.
+ * request instead of one per keystroke. A GlobalSearch hit seeds the same local
+ * input from the canonical `?search=` parameter; typing stays local, so the
+ * other query parameters are never rewritten.
  */
 export function useAccessListTable<T>(args: AccessListTableArgs<T>): AccessListTable<T> {
   const { config, queryKeyPrefix, listFn, fkOptions, filterContext } = args;
@@ -54,6 +57,11 @@ export function useAccessListTable<T>(args: AccessListTableArgs<T>): AccessListT
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebouncedValue(search);
+
+  useSearchSeed((term) => {
+    setSearch(term);
+    setPage(0);
+  });
 
   const controls = useAccessTableControls(config, {
     onReset: () => setPage(0),

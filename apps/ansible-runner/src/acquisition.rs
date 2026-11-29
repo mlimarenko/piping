@@ -75,24 +75,11 @@ pub(crate) fn validate(request: &AcquireProjectRequest) -> Result<()> {
         !request.reference.starts_with('-') && !request.reference.chars().any(char::is_control),
         "invalid Git reference"
     );
-    ensure!(
-        !request.image.is_empty()
-            && !request.image.contains('@')
-            && !request
-                .image
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            && !request.image.rsplit('/').next().unwrap_or("").contains(':'),
-        "invalid acquisition image"
-    );
-    let digest = request.image_digest.strip_prefix("sha256:").unwrap_or("");
-    ensure!(
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "acquisition image must be digest pinned"
-    );
+    piping_contracts::execution_image::validate_resolved_image(
+        &request.image,
+        &request.image_digest,
+    )
+    .map_err(anyhow::Error::msg)?;
     match &request.auth {
         AcquireAuth::Anonymous => ensure!(
             url.scheme() == "https",
@@ -197,10 +184,7 @@ pub(crate) fn prepare_request(
             let common_args = rendered.host_vars["ansible_ssh_common_args"]
                 .as_str()
                 .context("missing acquisition SSH arguments")?;
-            let wrapper = format!(
-                "#!/bin/sh\nexec /usr/bin/ssh {} \"$@\"\n",
-                common_args
-            );
+            let wrapper = format!("#!/bin/sh\nexec /usr/bin/ssh {} \"$@\"\n", common_args);
             private_file(&controller.join("ssh"), wrapper.as_bytes(), 0o700)?;
         }
     }
@@ -354,10 +338,10 @@ mod tests {
                 connection: json!({
                     "host":"example.test", "port":222,
                     "credentials":{"username":"user", "private_key":"synthetic-key"},
-                    "known_hosts_lines":["synthetic-pin"]
+                    "known_hosts_lines":["[example.test]:222 ssh-ed25519 synthetic-pin"]
                 }),
             },
-            image: "example/image".into(),
+            image: "docker.io/example/image".into(),
             image_digest: format!("sha256:{}", "a".repeat(64)),
         }
     }
@@ -434,6 +418,10 @@ mod tests {
             connection["jump"] = json!([{
                 "host":"jump.test", "credentials":{"username":"jumpuser", "private_key":"jump-key"}
             }]);
+            connection["known_hosts_lines"]
+                .as_array_mut()
+                .expect("prepared SSH pins")
+                .push(json!("jump.test ssh-ed25519 synthetic-hop-pin"));
         }
         let mut https = request();
         https.url = "https://example.test/repo.git".into();

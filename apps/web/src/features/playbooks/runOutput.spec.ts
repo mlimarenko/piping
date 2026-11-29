@@ -26,6 +26,7 @@ function event(partial: Partial<PlaybookRunEvent>): PlaybookRunEvent {
     event_type: partial.event_type ?? "log",
     message: partial.message ?? null,
     payload: partial.payload ?? {},
+    server_verified_ingest: partial.server_verified_ingest ?? false,
     created_at: partial.created_at ?? "2026-07-06T00:00:00Z",
   };
 }

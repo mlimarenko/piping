@@ -1,13 +1,34 @@
 import { describe, expect, it } from "vitest";
 import type { ConnectionTarget } from "@/shared/api/types";
-import { DEFAULT_TREE_CONFIG } from "./treeConfig";
-import { resolveTreeGroup } from "./treeGroups";
+import { DEFAULT_TREE_CONFIG } from "@/shared/settings/treeConfig";
+import { buildGroups, resolveTreeGroup } from "./treeGroups";
 
 const config = { ...DEFAULT_TREE_CONFIG, mode: "custom" as const, order: ["region", "site"] as const };
 const treeConfig = { ...config, order: [...config.order] };
 const host = (id: string, region: string, site: string, siteId: string): ConnectionTarget => ({
   id: id as ConnectionTarget["id"], name: id, targetKind: "device", region, site,
   siteId: siteId as ConnectionTarget["siteId"],
+});
+
+describe("buildGroups", () => {
+  it("preserves server order for sibling groups and their hosts", () => {
+    const hosts = [host("1", "West", "Zeta", "z"), host("2", "West", "Alpha", "a"), host("3", "West", "Zeta", "z"), host("4", "East", "Beta", "b")];
+    const groups = buildGroups(hosts, ["region", "site"], true);
+    expect(groups.map((group) => group.label)).toEqual(["West", "East"]);
+    expect(groups[0]?.children.map((group) => group.label)).toEqual(["Zeta", "Alpha"]);
+    expect(groups[0]?.children[0]?.hosts.map((item) => item.id)).toEqual(["1", "3"]);
+  });
+
+  it("keeps naturally ordered sites and category-ranked roles from the server", () => {
+    const hosts: ConnectionTarget[] = [
+      { ...host("switch", "North", "site2", "site-2"), role: "Switch" },
+      { ...host("router", "North", "site2", "site-2"), role: "Router" },
+      { ...host("last", "North", "site10", "site-10"), role: "Router" },
+    ];
+    const groups = buildGroups(hosts, ["site", "role"], true);
+    expect(groups.map((group) => group.label)).toEqual(["site2", "site10"]);
+    expect(groups[0]?.children.map((group) => group.label)).toEqual(["Switch", "Router"]);
+  });
 });
 
 describe("resolveTreeGroup", () => {

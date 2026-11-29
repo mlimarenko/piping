@@ -13,14 +13,16 @@ use crate::{
         rest::request_context::build_request_context,
     },
     app::AppState,
-    contexts::{
-        access_control::domain::{Action, ResourceType},
-        inventory::infrastructure::persistence::{
-            CollectedFactsIngestRequest, CollectedFactsIngestResponse,
-        },
-    },
-    errors::AppError,
 };
+use piping_inventory_domain::{
+    access_control::domain::{Action, ResourceType},
+    errors::AppError,
+    inventory::infrastructure::persistence::{
+        CollectedFactsIngestRequest, CollectedFactsIngestResponse,
+    },
+};
+
+use crate::contexts::playbooks::infrastructure::persistence::repositories::playbook_repository::ingest_collected_facts_with_receipt;
 
 use super::super::ensure_access;
 
@@ -43,12 +45,11 @@ pub async fn ingest_collected_facts(
     headers: HeaderMap,
     EnvelopeJson(payload): EnvelopeJson<CollectedFactsIngestRequest>,
 ) -> impl IntoResponse {
-    let job_token_id = playbook_job_token_id(Some(&auth_context));
-    if job_token_id.is_none() {
+    let Some(job_token_id) = playbook_job_token_id(Some(&auth_context)) else {
         return handle_app_error(AppError::Forbidden(
             "Collected facts ingestion requires a playbook job token".to_string(),
         ));
-    }
+    };
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
 
     for action in [Action::Create, Action::Update] {
@@ -59,11 +60,13 @@ pub async fn ingest_collected_facts(
         }
     }
 
-    match state
-        .repositories
-        .collected_facts
-        .ingest(job_token_id, payload)
-        .await
+    match ingest_collected_facts_with_receipt(
+        &state.repositories.collected_facts,
+        &state.db_pool,
+        job_token_id,
+        payload,
+    )
+    .await
     {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(error) => handle_app_error(error),

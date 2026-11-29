@@ -16,7 +16,7 @@ export function sessionResumeRetryDelayMs(attempt: number): number {
  * backend proxy guards a connection against concurrent attach and releases the
  * lock asynchronously on socket drop (see `proxy/ws.rs` `ActiveBridgeGuard`), so
  * a relinquish-first detach can briefly race the old in-panel WS still holding
- * the lock. We re-resume for a fresh token a few times before giving up.
+ * the lock. We re-resume for a fresh session handle a few times before giving up.
  */
 export const SESSION_ATTACH_RACE_MAX_RETRIES = 4;
 

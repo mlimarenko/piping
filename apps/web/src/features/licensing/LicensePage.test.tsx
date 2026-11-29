@@ -3,7 +3,8 @@ import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { buildPermissions, PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import type { Capability, CurrentUser } from "@/features/auth/api";
 import LicensePage from "./LicensePage";
 import i18n from "@/shared/i18n";
 
@@ -11,11 +12,27 @@ const api = vi.hoisted(() => ({ getLicense: vi.fn(), getLicenseHealth: vi.fn(), 
 vi.mock("./api", () => api);
 vi.mock("@/shared/lib/notifications", () => ({ notify: vi.fn() }));
 const license = { status: "active", version: "1", seats: { used: 1, total: 10 } };
-function renderPage(update = true) {
+
+const readLicense: Capability = { action: "READ", resourceType: "LICENSE" };
+const updateLicense: Capability = { action: "UPDATE", resourceType: "LICENSE" };
+
+/** Authoritative server decisions: `capabilities` are object grants, `uiCapabilities` are entry. */
+function permissions(capabilities: Capability[], entry: Capability[]): PermissionsValue {
+  const user: CurrentUser = {
+    id: "license-viewer", username: "license-viewer", email: "viewer@example.test",
+    roles: [], capabilities, uiCapabilities: entry,
+  };
+  return buildPermissions(user);
+}
+
+function renderWith(perms: PermissionsValue) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={{
-    roles: [], isAdmin: false, can: action => action === "READ" || update, canAny: () => false, hasRole: () => false,
-  }}><LicensePage /></PermissionsContext.Provider></QueryClientProvider>);
+  return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={perms}><LicensePage /></PermissionsContext.Provider></QueryClientProvider>);
+}
+
+function renderPage(update = true) {
+  const grants = update ? [readLicense, updateLicense] : [readLicense];
+  return renderWith(permissions(grants, grants));
 }
 describe("LicensePage", () => {
   beforeEach(() => { vi.clearAllMocks(); api.getLicense.mockResolvedValue(license); api.getLicenseHealth.mockResolvedValue({ reasonCode: "OK" }); });
@@ -112,6 +129,25 @@ describe("LicensePage", () => {
     renderPage();
     await screen.findByText("1 / 10");
     expect(api.refreshLicense).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: /^refresh$/i }));
+    await waitFor(() => expect(api.refreshLicense).toHaveBeenCalledTimes(1));
+    expect(api.activateLicense).not.toHaveBeenCalled();
+  });
+
+  it("does not treat any-object UPDATE as the instance entry decision", async () => {
+    renderWith(permissions([readLicense, updateLicense], [readLicense]));
+    await screen.findByText("1 / 10");
+    expect(screen.queryByRole("button", { name: /^refresh$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^more seats$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(api.activateLicense).not.toHaveBeenCalled();
+    expect(api.refreshLicense).not.toHaveBeenCalled();
+  });
+
+  it("offers refresh when the exact entry UPDATE decision is granted", async () => {
+    api.refreshLicense.mockResolvedValue(license);
+    renderWith(permissions([readLicense], [readLicense, updateLicense]));
+    await screen.findByText("1 / 10");
     fireEvent.click(screen.getByRole("button", { name: /^refresh$/i }));
     await waitFor(() => expect(api.refreshLicense).toHaveBeenCalledTimes(1));
     expect(api.activateLicense).not.toHaveBeenCalled();

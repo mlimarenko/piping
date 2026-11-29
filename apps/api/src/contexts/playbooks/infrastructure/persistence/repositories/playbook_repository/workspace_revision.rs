@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 
 use crate::contexts::playbooks::domain::{
     InventorySelection, JobTemplate, Project, ProjectAuth, ProjectEntry, ProjectEntryContent,
-    ProjectRevision, ProjectSource, RevisionChange,
+    ProjectRevision, ProjectSource, RevisionChange, RevisionSelection, validate_current_templates,
 };
-use crate::contexts::secrets::application::JOB_TEMPLATE_RUNTIME_ENV_CONSUMER_TYPE;
-use crate::errors::{AppError, classify_sqlx_error_owned};
 use piping_contracts::playbook_runner::{
     SnapshotContent, SnapshotEntry, snapshot_tree_sha256, validate_snapshot_entries,
 };
+use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::secrets::application::JOB_TEMPLATE_RUNTIME_ENV_CONSUMER_TYPE;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -62,6 +62,7 @@ pub(super) fn project_from_row(row: &sqlx::postgres::PgRow) -> Result<Project, A
 pub(super) fn template_from_row(row: &sqlx::postgres::PgRow) -> Result<JobTemplate, AppError> {
     Ok(JobTemplate {
         id: row.try_get("id").map_err(classify_sqlx_error_owned)?,
+        enabled: row.try_get("enabled").map_err(classify_sqlx_error_owned)?,
         name: row.try_get("name").map_err(classify_sqlx_error_owned)?,
         project_id: row
             .try_get("project_id")
@@ -104,18 +105,77 @@ async fn lock_managed_reference_tx(
     Ok(())
 }
 
+/// Hold the project row for the duration of a template write. A Git revision
+/// promotion locks the same row exclusively, so a template cannot be validated
+/// against one current revision and then stored after another one became
+/// current. Fails closed when the project is gone.
+async fn lock_project_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("SELECT id FROM playbook_project WHERE id = $1 FOR SHARE")
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?
+        .ok_or_else(|| AppError::Validation("project not found".into()))?;
+    Ok(())
+}
+
+/// Entries of the revision the project currently selects.
+async fn current_entries_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+) -> Result<Vec<ProjectEntry>, AppError> {
+    let entries: Option<serde_json::Value> = sqlx::query_scalar(
+        r#"
+        SELECT revision.entries
+        FROM playbook_project AS project
+        JOIN playbook_project_revision AS revision
+          ON revision.project_id = project.id
+         AND revision.revision_id = project.current_revision_id
+        WHERE project.id = $1
+        "#,
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    match entries {
+        Some(entries) => Ok(serde_json::from_value(entries)?),
+        None => Err(AppError::Validation(
+            "Project has no current revision".into(),
+        )),
+    }
+}
+
+/// Validate a template's parameters against the revision it will read at
+/// launch, inside the transaction that stores it.
+async fn validate_template_revision_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    template: &JobTemplate,
+) -> Result<(), AppError> {
+    if !matches!(template.revision, RevisionSelection::Current) {
+        return Ok(());
+    }
+    let entries = current_entries_tx(tx, template.project_id).await?;
+    validate_current_templates(std::slice::from_ref(template), &entries)
+}
+
 pub(super) async fn create_template(
     pool: &PgPool,
     record: super::CreateJobTemplateRecord,
 ) -> Result<JobTemplate, AppError> {
     let item = record.template;
     let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    lock_project_tx(&mut tx, item.project_id).await?;
+    validate_template_revision_tx(&mut tx, &item).await?;
     lock_managed_reference_tx(&mut tx, &item.inventory).await?;
-    let row = sqlx::query("INSERT INTO playbook_job_template (id,name,project_id,workdir,playbook_paths,revision_selection,inventory,vars_schema,options,execution_environment_id,created_by_user_id,updated_by_user_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11) RETURNING *")
+    let row = sqlx::query("INSERT INTO playbook_job_template (id,name,project_id,workdir,playbook_paths,revision_selection,inventory,vars_schema,options,execution_environment_id,created_by_user_id,updated_by_user_id,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11,$12) RETURNING *")
         .bind(item.id).bind(item.name).bind(item.project_id).bind(item.workdir).bind(item.playbook_paths)
         .bind(serde_json::to_value(item.revision)?).bind(serde_json::to_value(item.inventory)?).bind(serde_json::to_value(&item.vars_schema)?)
         .bind(serde_json::to_value(&item.options)?)
-        .bind(item.execution_environment_id).bind(record.user_id).fetch_one(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
+        .bind(item.execution_environment_id).bind(record.user_id).bind(item.enabled).fetch_one(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
     reconcile_template_secret_usage_tx(&mut tx, item.id, &item.options.secret_refs).await?;
     let template = template_from_row(&row)?;
     tx.commit().await.map_err(classify_sqlx_error_owned)?;
@@ -126,15 +186,18 @@ pub(super) async fn update_template(
     pool: &PgPool,
     id: Uuid,
     record: super::CreateJobTemplateRecord,
+    enabled: Option<bool>,
 ) -> Result<Option<JobTemplate>, AppError> {
     let item = record.template;
     let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    lock_project_tx(&mut tx, item.project_id).await?;
+    validate_template_revision_tx(&mut tx, &item).await?;
     lock_managed_reference_tx(&mut tx, &item.inventory).await?;
-    let row = sqlx::query("UPDATE playbook_job_template SET name=$2,project_id=$3,workdir=$4,playbook_paths=$5,revision_selection=$6,inventory=$7,vars_schema=$8,options=$9,execution_environment_id=$10,updated_by_user_id=$11,updated_at=now() WHERE id=$1 RETURNING *")
+    let row = sqlx::query("UPDATE playbook_job_template SET name=$2,project_id=$3,workdir=$4,playbook_paths=$5,revision_selection=$6,inventory=$7,vars_schema=$8,options=$9,execution_environment_id=$10,updated_by_user_id=$11,enabled=COALESCE($12,enabled),updated_at=now() WHERE id=$1 RETURNING *")
         .bind(id).bind(item.name).bind(item.project_id).bind(item.workdir).bind(item.playbook_paths)
         .bind(serde_json::to_value(item.revision)?).bind(serde_json::to_value(item.inventory)?).bind(serde_json::to_value(&item.vars_schema)?)
         .bind(serde_json::to_value(&item.options)?)
-        .bind(item.execution_environment_id).bind(record.user_id).fetch_optional(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
+        .bind(item.execution_environment_id).bind(record.user_id).bind(enabled).fetch_optional(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
     let template = row.as_ref().map(template_from_row).transpose()?;
     if template.is_some() {
         reconcile_template_secret_usage_tx(&mut tx, id, &item.options.secret_refs).await?;
@@ -528,6 +591,20 @@ pub(super) async fn import(
             "only Git projects can import revisions".into(),
         ));
     }
+    // The project row is locked, so the jobs that would read this revision as
+    // current cannot change while it is validated. An incompatible candidate
+    // aborts the whole promotion: the previous revision stays current and no
+    // pinned job is rewritten.
+    let rows = sqlx::query("SELECT * FROM playbook_job_template WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    let templates = rows
+        .iter()
+        .map(template_from_row)
+        .collect::<Result<Vec<_>, AppError>>()?;
+    validate_current_templates(&templates, &entries)?;
     let id = Uuid::now_v7();
     let created_at = sqlx::query_scalar("INSERT INTO playbook_project_revision (revision_id, project_id, tree_sha256, source_commit_oid, created_by, entries) VALUES ($1,$2,$3,$4,$5,$6) RETURNING created_at")
         .bind(id).bind(project_id).bind(&hash).bind(&source_commit_oid).bind(created_by).bind(serde_json::to_value(&entries)?).fetch_one(&mut *tx).await.map_err(classify_sqlx_error_owned)?;

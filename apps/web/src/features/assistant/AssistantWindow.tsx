@@ -28,6 +28,7 @@ import { useAssistant } from "./assistantContext";
 import type { AssistantMessage } from "./api";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { cn } from "@/shared/lib/utils";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { ScrollArea } from "@/shared/ui-primitives/scroll-area";
@@ -276,6 +277,7 @@ export function AssistantWindow() {
                   <Button variant="ghost" size="sm"
                     key={session.id}
                     type="button"
+                    aria-label={session.title}
                     className={cn(
                       "h-auto min-h-9 max-w-44 shrink-0 flex-col items-start gap-0 rounded-md border px-3 py-2 text-left text-sm transition-colors",
                       assistant.selectedSessionId === session.id
@@ -284,7 +286,7 @@ export function AssistantWindow() {
                     )}
                     onClick={() => assistant.selectSession(session.id)}
                   >
-                    <span className="block w-full min-w-0 truncate font-medium" title={session.title}>{session.title}</span>
+                    <TooltipText className="block w-full font-medium">{session.title}</TooltipText>
                     <span className="block w-full min-w-0 truncate text-xs opacity-70">
                       {session.message_count} · {session.status}
                     </span>

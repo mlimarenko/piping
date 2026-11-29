@@ -1,6 +1,6 @@
 //! Integration test target.
 
-use piping_backend::observability::{
+use piping_inventory_domain::observability::{
     EventFields, LogLevel, NoiseOverflowMode, NoisePolicy, simulate_noise_budget,
 };
 

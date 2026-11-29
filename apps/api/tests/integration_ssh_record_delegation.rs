@@ -1,19 +1,20 @@
-//! Record-only SSH delegation against the real persistence boundary.
+//! SSH record validation and delegation against real persistence.
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use piping_backend::contexts::connection_config::domain::ConnConfRecord;
 use piping_backend::contexts::connections::application::ConnectionService;
 use piping_backend::contexts::connections::application::connection_service::{
     ConnectionServiceDeps, SshRecordDelegationAuthorizer, SshRecordPurpose,
 };
 use piping_backend::contexts::connections::infrastructure::ConnectionRepository;
-use piping_backend::contexts::secrets::application::SecretStore;
-use piping_backend::errors::AppError;
 use piping_backend::integrations::proxy::{HttpProxyClient, ProxyCredential};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::SecretStore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -70,9 +71,89 @@ impl SshRecordDelegationAuthorizer for Authorizer {
         }
         Ok(())
     }
+
+    async fn materialize_record_keys(
+        &self,
+        _: &HashMap<Uuid, ConnConfRecord>,
+        _: &[(Uuid, Uuid, String)],
+    ) -> Result<Option<Vec<String>>, AppError> {
+        Ok(None)
+    }
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+#[ignore = "requires the explicitly isolated PostgreSQL/Redis test stack"]
+async fn params_only_record_updates_validate_the_persisted_ssh_protocol() -> TestResult {
+    use axum::http::StatusCode;
+
+    let state = common::build_test_app_state().await?;
+    let app = piping_backend::app::build_router(state.clone());
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("admin login")?;
+    let id = Uuid::now_v7();
+    record(&state.db_pool, id, None, json!({"host":"127.0.0.1"})).await?;
+    let uri = format!("/api/v1/connection-config/records/{id}");
+    let params = json!({
+        "host":"127.0.0.1",
+        "timeout_secs":7,
+        "options":{"openssh":{"Compression":"yes","ServerAliveInterval":"9"}},
+        "native_host_key_endpoints":[{"host":"127.0.0.1","port":22}]
+    });
+    let (status, _) = common::request(
+        &app,
+        "PUT",
+        &uri,
+        Some(&json!({"params":params}).to_string()),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "params-only updates must use the stored SSH protocol"
+    );
+    let saved: Value = sqlx::query_scalar("SELECT params FROM connconf_record WHERE id=$1")
+        .bind(id)
+        .fetch_one(&state.db_pool)
+        .await?;
+    assert_eq!(saved, params);
+
+    for invalid in [
+        json!({"params":{"timeout_secs":0}}),
+        json!({"params":{"jump":[{"host":"127.0.0.1"}]}}),
+        json!({"params":{"options":{"openssh":{"LocalCommand":"touch forbidden"}}}}),
+        json!({"protocol":"rdp","params":params}),
+    ] {
+        let (status, _) =
+            common::request(&app, "PUT", &uri, Some(&invalid.to_string()), Some(&cookie)).await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "invalid SSH params cannot bypass update validation"
+        );
+        let (saved_protocol, saved): (String, Value) =
+            sqlx::query_as("SELECT protocol::text, params FROM connconf_record WHERE id=$1")
+                .bind(id)
+                .fetch_one(&state.db_pool)
+                .await?;
+        assert_eq!(
+            saved_protocol, "ssh",
+            "a rejected update must preserve the protocol"
+        );
+        assert_eq!(
+            saved, params,
+            "a rejected update must preserve stored params"
+        );
+    }
+    Ok(())
+}
 
 async fn record(pool: &PgPool, id: Uuid, base: Option<Uuid>, params: Value) -> TestResult {
     sqlx::query("INSERT INTO connconf_record (id, name, description, protocol, base_record_id, enabled, params) VALUES ($1,$2,'','ssh',$3,true,$4)")
@@ -114,7 +195,16 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
     record(pool, base, None, base_params.clone()).await?;
     record(pool, hop1, None, json!({"host":"192.0.2.11","port":2201,"credentials":{"username":"hop-one","private_key":key1.to_string()}})).await?;
     record(pool, hop2, None, json!({"host":"192.0.2.12","port":2202,"credentials":{"username":"hop-two","private_key":key2.to_string()}})).await?;
-    let root_params = json!({"host":"192.0.2.10","port":2222,"credentials":{"username":"root-user"},"jump":[{"connconf_record_id":hop1.to_string()},{"connconf_record_id":hop2.to_string()}], "native_host_key_endpoints":[{"host":"inventory.example.test","port":2203}]});
+    let hop_options = json!({"openssh":{"Compression":"yes","ServerAliveInterval":"19"}});
+    sqlx::query("UPDATE connconf_record SET params=jsonb_set(params,'{options}',$1) || '{\"timeout_secs\":7}'::jsonb WHERE id=$2")
+        .bind(&hop_options).bind(hop1).execute(pool).await?;
+    let root_params = json!({
+        "host":"192.0.2.10", "port":2222,
+        "credentials":{"username":"root-user"},
+        "jump":[{"connconf_record_id":hop1.to_string()},{"connconf_record_id":hop2.to_string()}],
+        "native_host_key_endpoints":[{"host":"inventory.example.test","port":2203}],
+        "options":{"openssh":{"Compression":"no","ServerAliveInterval":"11"}}
+    });
     record(pool, root, Some(base), root_params.clone()).await?;
     for (record, key) in [(base, key0), (hop1, key1), (hop2, key2)] {
         binding(pool, record, key).await?;
@@ -241,6 +331,9 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
     let payload = service
         .resolve_delegated_ssh_record(root, None, SshRecordPurpose::NativeDefaults, &auth)
         .await?;
+    assert_eq!(payload["options"], root_params["options"]);
+    assert_eq!(payload["jump"][0]["options"], hop_options);
+    assert_eq!(payload["jump"][0]["timeout"], 7.0);
     assert_eq!(*store.0.lock().unwrap(), vec![key0, key1, key2]);
     for (endpoint, host, port, user, key) in [
         (&payload, "192.0.2.10", 2222, "root-user", key0),

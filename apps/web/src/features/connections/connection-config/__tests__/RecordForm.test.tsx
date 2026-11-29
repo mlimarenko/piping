@@ -79,7 +79,7 @@ describe("RecordForm — cctv protocol", () => {
 it("shows jump controls only for SSH and removes the chain when switching protocol", () => {
   const onChange = vi.fn();
   renderForm(makeDraft({ params: { jump: [{ connconf_record_id: "hop" }] } }), onChange);
-  expect(screen.getByText("SSH jump chain")).toBeInTheDocument();
+  expect(screen.getByText("SSH jump hosts")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("combobox", { name: "Protocol" }));
   fireEvent.click(screen.getByRole("option", { name: "RDP" }));
   expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ protocol: "rdp", params: expect.not.objectContaining({ jump: expect.anything() }) }));

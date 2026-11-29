@@ -1,6 +1,5 @@
 import createClient, { type Middleware } from "openapi-fetch";
 import type { paths } from "./schema.gen";
-import { captureException } from "@/shared/lib/observability";
 import { trackApiFailure } from "@/shared/lib/telemetry";
 
 // ── Config ───────────────────────────────────────────────
@@ -91,37 +90,51 @@ function withTraceparent(request: Request, apiOrigin: string): Request {
   return request;
 }
 
+type SessionReplay = "replay" | "no-replay";
+
 /** Shared auth decision for fetch and progress-reporting XHR uploads. */
-export async function sendWithSession(request: Request, send: (attempt: Request) => Promise<Response>): Promise<Response> {
-  const response = await recoverSession(request, send);
+export async function sendWithSession(
+  request: Request,
+  send: (attempt: Request) => Promise<Response>,
+  replay: SessionReplay = "replay",
+): Promise<Response> {
+  let response: Response;
+  try {
+    response = await recoverSession(request, send, replay);
+  } catch (error) {
+    reportRequestFailure(request, error);
+    throw error;
+  }
   reportServerFailure(request, response);
   return response;
 }
 
 /**
- * Report a backend failure to the error tracker. 4xx is an expected answer to
- * user input; a 5xx means the service failed, and nobody would see it from the
- * browser otherwise. The path and the request id identify the call — the query
- * string may carry a token and never leaves the tab.
+ * Report a backend failure to telemetry. 4xx is an expected answer to user
+ * input; a 5xx means the service failed. The path is reduced to one allowed
+ * route segment before it leaves this module — the query string may carry a
+ * token and never travels.
  */
 function reportServerFailure(request: Request, response: Response): void {
   if (response.status < 500) return;
-  const path = new URL(request.url).pathname;
-  trackApiFailure(path, response.status);
-  const requestId = response.headers.get("X-Request-Id");
-  const tags: Record<string, string> = { source: "api", status: String(response.status) };
-  if (requestId) tags.traceId = requestId;
-  captureException(new Error(`API ${response.status} ${request.method} ${path}`), {
-    tags,
-    extras: {
-      method: request.method,
-      path,
-      traceparent: request.headers.get("traceparent") ?? undefined,
-    },
-  });
+  trackApiFailure(new URL(request.url).pathname, response.status);
 }
 
-async function recoverSession(request: Request, send: (attempt: Request) => Promise<Response>): Promise<Response> {
+/** Cancellations are not outages; a deadline still means no response arrived in time. */
+function reportRequestFailure(request: Request, error: unknown): void {
+  const name = error instanceof Error || error instanceof DOMException ? error.name : undefined;
+  if (name === "AbortError") return;
+  if (name !== "TimeoutError" && request.signal.aborted && Object.is(request.signal.reason, error)) return;
+  const status = error instanceof ApiError ? error.status : 0;
+  if (status !== 0 && status < 500) return;
+  trackApiFailure(new URL(request.url).pathname, status);
+}
+
+async function recoverSession(
+  request: Request,
+  send: (attempt: Request) => Promise<Response>,
+  replay: SessionReplay,
+): Promise<Response> {
   const path = new URL(request.url).pathname;
   const apiOrigin = new URL(API_BASE_URL || window.location.origin, window.location.origin).origin;
   withTraceparent(request, apiOrigin);
@@ -129,11 +142,11 @@ async function recoverSession(request: Request, send: (attempt: Request) => Prom
     && !["/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/providers", "/api/v1/auth/session-refresh"].includes(path)
     && !request.headers.has("Authorization");
   // Clone before the first send consumes a POST/PUT/multipart body.
-  const retry = protectedRequest ? request.clone() : undefined;
+  const retry = protectedRequest && replay === "replay" ? request.clone() : undefined;
   const generation = sessionGeneration;
   let response = await send(request);
   if (response.ok && (path === "/api/v1/auth/login" || path === "/api/v1/auth/me")) expiryNotified = false;
-  if (!retry || (response.status !== 401 && response.status !== 403)) return response;
+  if (!protectedRequest || (response.status !== 401 && response.status !== 403)) return response;
 
   if (response.status === 403) {
     // Some route guards answer anonymous requests with 403. Check authentication
@@ -145,6 +158,8 @@ async function recoverSession(request: Request, send: (attempt: Request) => Prom
     if (probe.status !== 401 && generation === sessionGeneration) return response;
   }
   if (generation === sessionGeneration && !await refreshSession(new URL(request.url).origin)) return response;
+  // Recover the session without replaying an observation under a later cookie.
+  if (!retry) return response;
   // The retry is a new operation in the same trace: give it its own parent span id.
   retry.headers.delete("traceparent");
   response = await send(withTraceparent(retry, apiOrigin));
@@ -204,14 +219,6 @@ const requestIdMiddleware: Middleware = {
       request.headers.set("X-Request-Id", makeRequestId());
     }
     return request;
-  },
-  async onResponse({ response }) {
-    const requestId = response.headers.get("X-Request-Id");
-    if (requestId) {
-      const obs = await import("@/shared/lib/observability");
-      obs.tagRequestId(requestId);
-    }
-    return response;
   },
 };
 

@@ -4,7 +4,7 @@ import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Route } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
-import { RequireCapability } from "@/shared/auth/permissions";
+import { AccessDenied, RequireCapability } from "@/shared/auth/permissions";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import PageState from "@/shared/ui-shared/PageState";
@@ -31,7 +31,7 @@ import {
 } from "@/features/connections/proxies-api";
 import type { ProxyNode, ProxyNodeAssignment } from "@/shared/api/types";
 import type { components } from "@/shared/api/schema.gen";
-import type { ApiError } from "@/shared/api/client";
+import { ApiError } from "@/shared/api/client";
 import { PROXY_NODE_NEW_ROUTE, proxyCollectionHref } from "./proxyRecordRoutes";
 
 type UpdateProxyNodeAssignmentRequest = components["schemas"]["UpdateProxyNodeAssignmentRequest"];
@@ -274,6 +274,9 @@ export default function ProxyAssignmentEditor() {
     </EntityEditorPage>
   );
 
+  if ([assignmentsQuery.error, proxyOptionsQuery.error].some(error => error instanceof ApiError && error.status === 403)) {
+    return renderEditorState(<AccessDenied visible={false} />);
+  }
   if (assignmentsQuery.isPending || proxyOptionsQuery.isPending) {
     return renderEditorState(<PageState kind="loading" title={t("loading")} />);
   }
@@ -290,7 +293,7 @@ export default function ProxyAssignmentEditor() {
       description={t("proxyNodes.noAssignmentsNeedNode")}
       actionLabel={t("proxyNodes.addNode")} onAction={() => { void navigate(PROXY_NODE_NEW_ROUTE); }} />);
   }
-  return <RequireCapability check={p => p.can(id ? "UPDATE" : "CREATE", "PROXY_NODE")}>
+  return <RequireCapability check={p => p.can(id ? "UPDATE" : "CREATE", "PROXY_NODE", "entry")}>
     <AssignmentEditor key={id ?? "create"} assignment={assignment} proxyOptions={proxyOptions} optionsByScope={optionsByScope} />
   </RequireCapability>;
 }

@@ -19,7 +19,7 @@ const selectTab = (tab: HTMLElement) => fireEvent.mouseDown(tab, { button: 0, ct
 function renderEditor(path: string, writable: boolean) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(<QueryClientProvider client={client}>
-    <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: action => action === "READ" || writable, canAny: () => writable, hasRole: () => false }}>
+    <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: action => action === "READ" || writable, canAny: () => writable, hasRole: () => false }}>
       <TooltipProvider><MemoryRouter initialEntries={[path]}><Routes>
         <Route path="/inventory/templates/new" element={<TemplateEditorPage />} />
         <Route path="/inventory/templates/:id/edit" element={<TemplateEditorPage />} />

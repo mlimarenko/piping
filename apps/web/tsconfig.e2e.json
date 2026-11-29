@@ -32,5 +32,5 @@
   // The specs import table configs straight out of `src/`, so those modules are
   // pulled in and checked here as well — deliberately: a rename in src that the
   // suite still references must fail this project, not only at runtime.
-  "include": ["tests/e2e", "playwright.config.ts"]
+  "include": ["tests/e2e", "playwright.config.ts", ".storybook/playwright.config.ts", ".storybook/tests"]
 }

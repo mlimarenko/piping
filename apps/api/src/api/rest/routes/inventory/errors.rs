@@ -2,9 +2,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::rest::error_mapping::client_safe_message;
-use crate::contexts::inventory::domain::content_type::{self};
-use crate::contexts::inventory::infrastructure::persistence::lookup_content_type_id;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type::{self};
+use piping_inventory_domain::inventory::infrastructure::persistence::lookup_content_type_id;
 
 use super::types::BulkCreateError;
 

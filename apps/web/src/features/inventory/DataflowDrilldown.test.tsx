@@ -43,4 +43,19 @@ describe("localized dataflow drilldown search", () => {
     fireEvent.change(search, { target: { value: "ICMP flow" } });
     expect(screen.getByText("ICMP flow")).toBeInTheDocument();
   });
+  it("bounds long flow lists and highlights the inspected flow", () => {
+    const flows = Array.from({ length: 11 }, (_, index) => ({ ...base, id: `flow-${index}`, name: `Flow ${index}` }));
+    render(<DataflowDrilldown flows={flows} selectedId="flow-9" onInspect={vi.fn()} />);
+    expect(screen.getAllByRole("button", { name: /^Inspect / })).toHaveLength(8);
+    expect(screen.getByText(`${flows.length} of ${flows.length} flows`)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const selected = screen.getByRole("button", { name: "Inspect Flow 9" });
+    expect(selected).toHaveAttribute("aria-current", "true");
+    expect(screen.queryByRole("button", { name: "Inspect Flow 0" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Inspect Flow 10" })).not.toHaveAttribute("aria-current");
+  });
+  it("names the selected object or edge in the heading", () => {
+    render(<DataflowDrilldown flows={[base]} scope="Hub → Peer" onInspect={vi.fn()} />);
+    expect(screen.getByRole("heading", { name: "Flows for Hub → Peer" })).toBeInTheDocument();
+  });
 });

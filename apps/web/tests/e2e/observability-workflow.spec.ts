@@ -2,7 +2,7 @@ import { captureLayoutThemes, expect, expectRoutedPage, test } from "./fixtures"
 import { mkdir, writeFile } from "node:fs/promises";
 
 const proof = process.env.PWA155_PROOF_DIR;
-const base = "/api/v1/monitoring/exporter-assignments";
+const base = "/api/v1/monitoring/profile-assignments";
 interface RepairWindow extends Window {
   __pwa155Repair: {
     failReads: boolean;
@@ -18,9 +18,9 @@ async function repairReceipt(name: string, data: unknown) {
   await writeFile(`${proof}/${name}.json`, JSON.stringify(data, null, 2));
 }
 const record = {
-  id: "synthetic-assignment-155", name: "Synthetic edge metrics", exporter_id: "exp-node-0000-0000-0000-000000000001",
-  exporter_name: "Node Exporter", exporter_slug: "node", scope_type: "connection_target", scope_id: "synthetic-target-155",
-  enabled: true, weight: 100, job: null, target: null, port: null, scheme: null, metrics_path: null, labels: { fixture: "PWA-155" },
+  id: "synthetic-assignment-155", profile_id: "profile-node",
+  profile_name: "Node Exporter — Linux servers", profile_slug: "node", scope_type: "connection_target", scope_id: "synthetic-target-155",
+  enabled: true, weight: 100, target: null as string | null,
   created_at: "2026-10-16T00:00:00Z", updated_at: "2026-10-16T00:00:00Z",
 };
 
@@ -38,11 +38,11 @@ test.beforeEach(async ({ page }, info) => {
     (window as unknown as RepairWindow).__pwa155Repair = controls;
     let settingsReads = 0;
     let settingsGroups: Record<string, unknown> = { contacts: true, description: false, hardware: false, identifiers: false, location: false, network: false, role: false, status: false, tenant: false, device_statuses: ["active", "planned"], site_statuses: ["active"] };
-    const longRows = Array.from({ length: 62 }, (_, index) => ({ ...record, id: `${record.id}-${index}`, name: `A very long assignment name — Synthetic regional infrastructure Linux telemetry collection policy ${String(index).padStart(2, "0")}`, exporter_name: "Synthetic exceptionally long exporter profile for infrastructure telemetry", scope_id: `synthetic-target-${index}`, enabled: index % 2 === 0 }));
+    const longRows = Array.from({ length: 62 }, (_, index) => ({ ...record, id: `${record.id}-${index}`, profile_name: "Synthetic exceptionally long exporter profile for infrastructure telemetry", scope_id: `synthetic-target-${index}`, enabled: index % 2 === 0 }));
     window.fetch = async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
-      if (scenario.includes("repair editor") && request.method === "GET" && (url.pathname === base || url.pathname === "/api/v1/monitoring/exporters")) {
+      if (scenario.includes("repair editor") && request.method === "GET" && (url.pathname === base || url.pathname === "/api/v1/monitoring/profiles")) {
         controls.events.push(`GET ${url.pathname} ${controls.failReads ? 503 : 200}`);
         if (controls.failReads) return Response.json({ message: "synthetic background read failed" }, { status: 503 });
       }
@@ -68,7 +68,8 @@ test.beforeEach(async ({ page }, info) => {
       if (url.pathname === "/api/v1/auth/me" && scenario.includes("READ-only")) {
         const response = await original(request);
         const user = await response.json();
-        return Response.json({ ...user, roles: [], capabilities: user.capabilities.filter((capability: { action: string }) => capability.action === "READ") });
+        const readOnly = user.capabilities.filter((capability: { action: string }) => capability.action === "READ");
+        return Response.json({ ...user, roles: [], capabilities: readOnly, ui_capabilities: readOnly });
       }
       if (url.pathname === base && request.method === "GET" && scenario.includes("state loading")) return new Promise<Response>(() => {});
       if (url.pathname === base && request.method === "GET" && scenario.includes("state error")) return Response.json({ message: "synthetic unavailable" }, { status: 500 });
@@ -95,28 +96,29 @@ for (const viewport of [
   test(`collection, routed detail/editor, collector and settings at ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize(viewport);
     const main = page.locator("#main-content");
-    const assignment = main.getByRole("link", { name: record.name });
+    const assignment = main.getByRole("link", { name: "Synthetic edge gateway" });
     await expect(assignment).toBeVisible();
-    await expect(main.getByText(/Synthetic edge gateway/)).toBeVisible();
+    await expect(main.locator(":visible", { hasText: "Node Exporter — Linux servers" }).first()).toBeVisible();
     await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await captureLayoutThemes(page, proof, `assignments-${viewport.name}`);
     await assignment.click();
-    await expect(page).toHaveURL(new RegExp(`/exporter-assignments/${record.id}`));
-    await expect(main.getByText(record.id, { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/profile-assignments/${record.id}`));
+    await expect(main.getByText(/Synthetic edge gateway/)).toBeVisible();
     await captureLayoutThemes(page, proof, `detail-${viewport.name}`);
     await page.getByRole("button", { name: /^edit|^редактировать/i }).click();
-    const name = main.getByRole("textbox", { name: /assignment name|название назначения/i });
-    await expect(name).toHaveValue(record.name);
-    await name.fill("Synthetic draft retained");
+    const targetInput = main.getByRole("textbox", { name: /target override|переопределение цели/i });
+    await expect(targetInput).toHaveValue("");
+    await targetInput.fill("synthetic-draft-target:9100");
     await captureLayoutThemes(page, proof, `editor-${viewport.name}`);
     await main.getByRole("button", { name: /^cancel|^отмена/i }).click();
     const dirty = page.getByRole("alertdialog");
     await expect(dirty).toBeVisible();
     await captureLayoutThemes(page, proof, `dirty-cancel-${viewport.name}`);
     await dirty.getByRole("button", { name: /continue editing|продолжить редактирование/i }).click();
-    await expect(name).toHaveValue("Synthetic draft retained");
+    await expect(targetInput).toHaveValue("synthetic-draft-target:9100");
+    await main.getByRole("checkbox", { name: /reviewed the targets|проверил цели/i }).click();
     await main.getByRole("button", { name: /^save|^сохранить/i }).click();
-    await expect(page.getByRole("heading", { name: "Synthetic draft retained" })).toBeVisible();
+    await expect(main.getByText("synthetic-draft-target:9100", { exact: true })).toBeVisible();
     await main.getByRole("link", { name: /^back|^назад/i }).click();
     await main.getByRole("link", { name: /connect collector|подключение коллектора/i }).click();
     const load = main.getByRole("button", { name: /load sample|загрузить пример/i });
@@ -128,7 +130,7 @@ for (const viewport of [
     await main.getByRole("link", { name: /discovery settings|настройки выдачи/i }).click();
     await expect(main.getByRole("textbox", { name: /device statuses|статусы устройств/i })).toBeVisible();
     await captureLayoutThemes(page, proof, `settings-${viewport.name}`);
-    await main.getByRole("link", { name: /inspector metrics|метрики в инспекторе/i }).click();
+    await main.getByRole("link", { name: /metric display|инспектор|метрики/i }).click();
     await expect(main.getByRole("tab", { name: /profiles|профили/i })).toBeVisible();
     await captureLayoutThemes(page, proof, `inspector-${viewport.name}`);
     const dimensions = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }));
@@ -141,12 +143,13 @@ for (const state of ["empty", "loading", "error", "lookup-denied", "READ-only"])
     await page.setViewportSize({ width: 390, height: 844 });
     const main = page.locator("#main-content");
     if (state === "empty") await expect(main.getByText("No exporter assignments")).toBeVisible();
-    else if (state === "loading") await expect(main.getByRole("status")).toBeVisible();
+    else if (state === "loading") await expect(main.locator("table tbody tr")).toHaveCount(5);
     else if (state === "error") await expect(main.getByRole("button", { name: "Retry" })).toBeVisible();
-    else {
-      await expect(main.getByRole("link", { name: record.name })).toBeVisible();
-      if (state === "lookup-denied") await expect(main.getByText(/Name unavailable.*synthetic-target-155/)).toBeVisible();
-      if (state === "READ-only") await expect(main.getByRole("link", { name: "Add assignment" })).toHaveCount(0);
+    else if (state === "lookup-denied") {
+      await expect(main.getByRole("link", { name: "Name unavailable" })).toBeVisible();
+    } else {
+      await expect(main.getByRole("link", { name: "Synthetic edge gateway" })).toBeVisible();
+      if (state === "READ-only") await expect(main.getByRole("link", { name: "New profile assignment" })).toHaveCount(0);
     }
     await captureLayoutThemes(page, proof, `collection-${state}-mobile390`);
   });
@@ -181,7 +184,7 @@ test("collector preview retry and settings save recovery keep their visible draf
 test("state loading routed record pages retain readable exits", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   for (const suffix of ["", "/edit"]) {
-    await page.goto(`/observability/exporter-assignments/${record.id}${suffix}`);
+    await page.goto(`/observability/profile-assignments/${record.id}${suffix}`);
     await expect(page.locator("#main-content").getByRole("status")).toBeVisible();
     await expect(page.getByRole("link", { name: "Back" }).or(page.getByRole("button", { name: "Back" }))).toBeVisible();
     await captureLayoutThemes(page, proof, `record-${suffix ? "editor" : "detail"}-loading-mobile390`);
@@ -190,7 +193,7 @@ test("state loading routed record pages retain readable exits", async ({ page })
 
 test("repair populated mobile keeps long assignment rows compact and destinations immediately readable", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const table = page.locator('[data-table-id="observability.exporters"]');
+  const table = page.locator('[data-table-id="observability.profiles"]');
   await expect(table.getByText(/Synthetic gateway 00/)).toBeVisible();
   const firstRow = table.locator("tbody tr").first();
   const destination = firstRow.getByText(/Synthetic gateway 00/);
@@ -214,7 +217,7 @@ test("repair populated mobile keeps long assignment rows compact and destination
   await page.keyboard.press("Escape");
   for (const width of [1440, 1920]) {
     await page.setViewportSize({ width, height: 900 });
-    await expect(table.getByRole("columnheader", { name: /Exporter profile/ })).toBeVisible();
+    await expect(table.getByRole("columnheader", { name: /Monitoring profile/ })).toBeVisible();
     await captureLayoutThemes(page, proof, `repair-populated62-desktop${width}`);
   }
 });
@@ -222,10 +225,10 @@ test("repair populated mobile keeps long assignment rows compact and destination
 test("repair editor preserves exact dirty draft through reconnect error and retry", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", error => errors.push(error.message));
-  await page.getByRole("link", { name: record.name }).click();
+  await page.getByRole("link", { name: "Synthetic edge gateway" }).click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const name = page.getByRole("textbox", { name: /Assignment name/ });
-  await name.fill("  Synthetic retained after reconnect  ");
+  const targetInput = page.getByRole("textbox", { name: "Target override", exact: true });
+  await targetInput.fill("  Synthetic retained after reconnect  ");
   await page.clock.install();
   await page.clock.fastForward(61_000);
   await page.evaluate(() => { (window as unknown as RepairWindow).__pwa155Repair.failReads = true; window.dispatchEvent(new Event("offline")); });
@@ -233,14 +236,14 @@ test("repair editor preserves exact dirty draft through reconnect error and retr
   await page.clock.fastForward(10_000);
   const retry = page.getByRole("button", { name: "Retry", exact: true });
   await expect(retry).toBeVisible();
-  await expect(name).toHaveValue("  Synthetic retained after reconnect  ");
+  await expect(targetInput).toHaveValue("  Synthetic retained after reconnect  ");
   await retry.scrollIntoViewIfNeeded();
   await captureLayoutThemes(page, proof, "repair-editor-background-error");
   await page.evaluate(() => { (window as unknown as RepairWindow).__pwa155Repair.failReads = false; });
   await retry.click();
   await expect(retry).toHaveCount(0);
-  await expect(name).toHaveValue("  Synthetic retained after reconnect  ");
-  const retainedDraft = await name.inputValue();
+  await expect(targetInput).toHaveValue("  Synthetic retained after reconnect  ");
+  const retainedDraft = await targetInput.inputValue();
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByRole("alertdialog")).toBeVisible();
   expect(errors).toEqual([]);
@@ -249,7 +252,7 @@ test("repair editor preserves exact dirty draft through reconnect error and retr
 
 test("repair populated Russian mobile keeps two destinations and their actions visible", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const table = page.locator('[data-table-id="observability.exporters"]');
+  const table = page.locator('[data-table-id="observability.profiles"]');
   const first = table.locator("tbody tr").nth(0);
   const second = table.locator("tbody tr").nth(1);
   await expect(first.getByText(/Synthetic gateway 00/)).toBeInViewport();

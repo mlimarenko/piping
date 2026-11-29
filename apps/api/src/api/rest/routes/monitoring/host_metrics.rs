@@ -15,13 +15,13 @@ use uuid::Uuid;
 
 use crate::api::middleware::error::handle_app_error;
 use crate::app::AppState;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
 
-use crate::contexts::monitoring::domain::MonitoringMetricDescriptor;
+use piping_monitoring::domain::MonitoringMetricDescriptor;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Deliverable A: host metrics discovery

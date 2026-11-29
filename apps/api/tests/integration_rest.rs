@@ -32,7 +32,7 @@ use common::{
     TOKEN_SCOPE_CHECK_PATH, build_test_app_state, build_test_db_pool, login_and_get_cookie,
     request, request_with_auth, unique_suffix,
 };
-use piping_backend::contexts::secrets::application::SecretStore;
+use piping_inventory_domain::secrets::application::SecretStore;
 use uuid::Uuid;
 
 const REST_TEST_NETBOX_BASE_URL: &str = "http://127.0.0.1:8000";
@@ -91,10 +91,18 @@ mod inventory_template_tests;
 mod monitoring_discovery_tests;
 #[path = "integration_rest/monitoring_exporters_tests.rs"]
 mod monitoring_exporters_tests;
+#[path = "integration_rest/monitoring_host_selections_tests.rs"]
+mod monitoring_host_selections_tests;
+#[path = "integration_rest/monitoring_preview_coverage_tests.rs"]
+mod monitoring_preview_coverage_tests;
 #[path = "integration_rest/monitoring_profiles_tests.rs"]
 mod monitoring_profiles_tests;
 #[path = "integration_rest/monitoring_sources_tests.rs"]
 mod monitoring_sources_tests;
+#[path = "integration_rest/monitoring_target_rules_tests.rs"]
+mod monitoring_target_rules_tests;
+#[path = "integration_rest/monitoring_static_targets_tests.rs"]
+mod monitoring_static_targets_tests;
 #[path = "integration_rest/playbook_batch_authorization_runtime_tests.rs"]
 mod playbook_batch_authorization_runtime_tests;
 #[path = "integration_rest/playbook_callback_authorization_tests.rs"]

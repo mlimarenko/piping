@@ -141,6 +141,7 @@ export function jobTemplateRequest(form: JobTemplateForm): CreateJobTemplateRequ
   const sources = stringArrayOrNull(form.inventory)!;
   return {
     name: form.name.trim(), project_id: form.projectId, workdir: form.workingDirectory,
+    enabled: form.enabled,
     playbook_paths: paths,
     revision: form.revisionPolicy === "fixed" ? { kind: "fixed", revision_id: form.revision } : { kind: "current" },
     inventory: form.inventoryMode === "managed" ? { kind: "managed", target_set_id: form.targetSetId } : { kind: "native", sources, ssh_record_id: form.sshRecordId.trim() || null },
@@ -162,7 +163,7 @@ export function validateJobDraft(form: JobTemplateForm): JobDraftError[] {
 }
 
 export function jobTemplateForm(job: JobTemplate): JobTemplateForm {
-  return { ...emptyJobTemplateForm(), name: job.name, projectId: job.project_id,
+  return { ...emptyJobTemplateForm(), name: job.name, enabled: job.enabled, projectId: job.project_id,
     playbookPath: formatStringArray(job.playbook_paths), revisionPolicy: job.revision.kind,
     revision: job.revision.kind === "fixed" ? job.revision.revision_id : "",
     workingDirectory: job.workdir, inventoryMode: job.inventory.kind,
@@ -186,6 +187,7 @@ export function jobCommandPreview(form: JobTemplateForm): string {
 
 const jobTemplateFormSchema = z.object({
   name: z.string(),
+  enabled: z.boolean(),
   projectId: z.string(),
   playbookPath: z.string(),
   revisionPolicy: z.string(),

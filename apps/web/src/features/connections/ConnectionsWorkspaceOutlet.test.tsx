@@ -53,7 +53,7 @@ describe("authenticated connections workspace lifetime", () => {
       const [allowed, setAllowed] = useState(true);
       const navigate = useNavigate();
       const visible = useLocation().pathname === "/connections";
-      return <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action, resource) => action !== "READ" || resource !== "CONNECTION_TARGET" || allowed, canAny: () => true, hasRole: () => false }}>
+      return <PermissionsContext.Provider value={{ roles: [], isAdmin: false, can: (action, resource) => action !== "READ" || resource !== "CONNECTION_TARGET" || allowed, canAny: () => true, hasRole: () => false, userId: null, scopeKey: `test:connections-target:${allowed}` }}>
         <button onClick={() => void navigate("/inventory/resources")}>Inventory</button><button onClick={() => void navigate("/connections")}>Connections</button>
         <button onClick={() => setAllowed(false)}>Revoke connections</button><ConnectionsWorkspaceOutlet />
         {!visible && <PageChrome title="Inventory" actions={<button>Create inventory</button>} />}

@@ -192,11 +192,16 @@ inventory read and requires the collection-wide `read × inventory` grant above.
 The component-template callbacks add object-level decisions; they do not replace
 that batch-level requirement. Both checks fail closed.
 
-Authorization is not a one-time gate. `apply` passes the writer a composite
-`InventoryCommitAuthorisation`: every `ensure_owned` call, including the writer's
-final boundary, first checks the provider lease and then re-validates the current
-token and re-evaluates the same permissions. A token that expires or is revoked
-mid-run cannot commit.
+Authorization is not a one-time gate. `apply` gives the writer a
+`PrincipalCommitAuthorisation` that composes two independent things: the
+provider lease, which contributes liveness only, and the principal authority,
+which re-reads the operator's PAT identity, its current scopes and the policy
+grants from the database on every commit boundary. The requirement is the
+pinned scope, evaluated by the same authority that admitted the run and that
+serves pulls and inbound events. A token that expires, is revoked, loses a scope
+or loses a collection grant mid-run cannot commit. The transfer writes rows and
+never removes one, so this boundary authorises no DELETE even where a grant
+would.
 
 Business owners and owner groups are inventory data, not access-control users.
 They are authorized by the same collection grant as any other inventory row and
@@ -234,7 +239,7 @@ durable receipt of this exact run, then live evidence. Consequences:
 - a `busy` or `in_progress` run writes nothing; `uncertain` is resolved through
   the same run id.
 
-`ProviderLease::run` may drop the work future while `transaction.commit()` is in
+`DomainLease::run` may drop the work future while `transaction.commit()` is in
 flight, for example when lease renewal fails. Such a failure is never stamped as
 a rollback and never overwrites a completed job: the application re-reads the
 durable run fence and returns `committed_recovered` when a receipt exists, and

@@ -1,7 +1,10 @@
 import { useState, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
+import { ApiError } from "@/shared/api/client";
+import { AccessDenied } from "@/shared/auth/permissions";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import DataTable, { type DataTableSortState, type DataTableFilterOption } from "@/shared/ui-shared/DataTable";
 import {
   sanitizeDataTableColumnFilters,
@@ -16,8 +19,6 @@ import type { EntityOption } from "@/shared/ui-shared/EntitySelect";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import {
-  CalendarDays,
-  Database,
   Eye,
   RotateCcw,
   ScrollText,
@@ -27,39 +28,30 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/shared/ui-primitives/dialog";
 import { cn } from "@/shared/lib/utils";
 import { getAuditLog, listAuditLogs } from "@/features/audit/api";
-import { AuditObjectMultiPicker } from "@/features/audit/components/AuditObjectMultiPicker";
+import {
+  AuditActorFilterMenu,
+  AuditEventTypeFilterMenu,
+  AuditTargetFilterMenu,
+  AuditTimeFilterMenu,
+} from "@/features/audit/components/AuditColumnFilterMenus";
 import { AuditMetadata } from "@/features/audit/components/AuditMetadata";
 import { AUDIT_CHANNELS, auditChannelIcon } from "@/features/audit/channels";
 import { formatAuditTimestamp, formatAuditTimestampUtc } from "@/features/audit/lib/auditTime";
+import { eventKey } from "@/features/audit/lib/auditKeys";
+import { recordedName, UUID_PATTERN } from "@/features/audit/lib/auditLabels";
+import { humanizeAuditAction, resolveAuditAction } from "@/features/audit/lib/auditActions";
 import {
   AUDIT_TABLE_CONFIG,
-  AUDIT_FILTER_DIMENSION_BY_COLUMN,
   AUDIT_SORTABLE_COLUMN_KEYS,
   auditSortParamForColumn,
   buildAuditFilterParams,
 } from "@/features/audit/tableConfig";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
-import type { AuditEntry, AuditLookupOption, AuditObjectRef } from "@/shared/api/types";
+import type { AuditActorOption, AuditEntry, AuditLookupOption, AuditObjectRef } from "@/shared/api/types";
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 const EMPTY_AUDIT_ENTRIES: AuditEntry[] = [];
-
-const AUDIT_EVENT_FILTERS = [
-  "connection.session.created", "connection.session.activated", "connection.session.websocket.connected",
-  "connection.session.disconnected", "connection.session.terminated", "connection.session.failed",
-  "mcp.tool.invoked", "access_control.user_api_token.created", "access_control.user_api_token.revoked",
-  "playbook.created", "playbook.version.created", "playbook.updated", "playbook.deleted",
-  "playbook.target_set.created", "playbook.assignment.created", "playbook.run_group.queued",
-  "playbook.artifact.created", "playbook.run_event.appended", "playbook.run.completed", "secrets.resolve",
-  "inventory.custom_fields.reveal", "inventory.fhrp_group.auth_key.reveal",
-  "timeline.signin_completed", "timeline.signin_rejected", "timeline.signup_completed",
-  "timeline.signup_rejected", "timeline.activation_completed", "timeline.activation_rejected",
-  "inventory.tenant.created", "inventory.tenant.updated", "inventory.tenant.deleted",
-  "connection.session.websocket.disconnected", "connection.session.websocket.failed",
-  "connection.session.websocket.attach_denied", "connection.session.observe.started",
-  "connection.session.observe.stopped", "connection.session.observe.denied", "mcp.resource.read",
-] as const;
 
 const AUDIT_TARGET_TYPE_FILTERS = [
   { value: "organization", key: "organization" },
@@ -100,35 +92,20 @@ const AUDIT_DATE_PRESETS = [
 type FilterChip = {
   key: string;
   label: string;
+  /** Extra technical context (IDs, raw codes) kept out of the primary label. */
+  detail?: string;
   onClear: () => void;
 };
 
 const FILTER_CONTROL_CLASS = "h-9 text-sm";
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LIFECYCLE_STATES: Record<string, string[]> = {
   session: ["pending", "active", "disconnected", "terminated", "failed"],
   transport: ["connected", "disconnected", "detached", "failed"],
   automation: ["queued", "leased", "dispatching", "running", "succeeded", "failed", "canceled", "timed_out", "unreported"],
 };
 
-function eventKey(eventType: string): string {
-  return eventType.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
-}
-
-function humanizeEventType(eventType: string): string {
-  return eventType
-    .split(/[._-]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
 function objectLabel(ref: AuditObjectRef | undefined, fallback: string): string {
   return ref?.label || fallback;
-}
-
-function recordedName(...labels: (string | null | undefined)[]): string | undefined {
-  return labels.find((label): label is string => typeof label === "string" && !!label.trim() && !UUID_PATTERN.test(label.trim()));
 }
 
 function actorLabel(entry: AuditEntry, t: Translate): string {
@@ -150,7 +127,7 @@ function kindLabel(t: Translate, kind?: string): string {
 
 function actorKindLabel(t: Translate, kind?: string): string {
   if (!kind) return "";
-  return t(`auditLog.actorKinds.${eventKey(kind)}`, { defaultValue: humanizeEventType(kind) });
+  return t(`auditLog.actorKinds.${eventKey(kind)}`, { defaultValue: humanizeAuditAction(kind) });
 }
 
 function lifecycleLabel(t: Translate, state: { domain: string; value: string }): string {
@@ -161,12 +138,6 @@ function lifecycleLabel(t: Translate, state: { domain: string; value: string }):
 
 function knownLabel(t: Translate, group: "decisions" | "emitters", value: string, known: readonly string[]): string {
   return known.includes(value) ? t(`auditLog.${group}.${value}`) : t(`auditLog.unknown${group === "decisions" ? "Decision" : "Emitter"}`);
-}
-
-function formatAuditAction(entry: Pick<AuditEntry, "action">, t: Translate): string {
-  return t(`auditLog.events.${eventKey(entry.action)}.action`, {
-    defaultValue: entry.action,
-  });
 }
 
 function formatAuditResult(entry: AuditEntry, t: Translate): string {
@@ -209,9 +180,9 @@ function DetailRow({ label, value, title }: { label: string; value?: string; tit
   return (
     <div className="grid grid-cols-1 gap-1 sm:grid-cols-[8.5rem_minmax(0,1fr)] sm:gap-3">
       <span className="text-xs text-muted-foreground">{label}</span>
-      <span className="min-w-0 [overflow-wrap:anywhere] text-sm sm:text-right font-mono text-foreground" title={title ?? value}>
-        {value}
-      </span>
+      {title && title !== value
+        ? <Hint passive content={title}><span tabIndex={0} className="min-w-0 [overflow-wrap:anywhere] text-sm sm:text-right font-mono text-foreground">{value}</span></Hint>
+        : <span className="min-w-0 [overflow-wrap:anywhere] text-sm sm:text-right font-mono text-foreground">{value}</span>}
     </div>
   );
 }
@@ -221,16 +192,17 @@ const AuditLog = () => {
   const [page, setPage] = useState(0);
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
   const [search, setSearch] = useState("");
-  const [actorId, setActorId] = useState("");
+  // The chosen initiator keeps its lookup label for chips and details; the
+  // filter value itself is the recorded UUID in `columnFilters.actor`.
+  const [actorSelection, setActorSelection] = useState<AuditActorOption | null>(null);
   const [targetFilters, setTargetFilters] = useState<AuditLookupOption[]>([]);
   // Channel (`actor_kind`) multiselect — the headline dimension separating
   // interactive UI / MCP / API tokens / runner / service principals / system.
   const [channels, setChannels] = useState<string[]>([]);
-  // Canonical multi-value store for the three IN-filter dimensions
-  // (event_type / target_type / outcome), keyed by the table column key
-  // (`action` / `target` / `outcome`). The toolbar MultiSelects below are views
-  // over these arrays, and the DataTable funnel menu is another editor of the
-  // same store — one state, one query param, no double-apply.
+  // Canonical store for the `IN` filter dimensions, keyed by the table column
+  // key (`actor` / `action` / `target` / `outcome`). Every editor — the column
+  // funnel, the toolbar presets and the active-filter chips — reads and writes
+  // this one state, so no dimension can be applied twice.
   const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>({});
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
   const [from, setFrom] = useState("");
@@ -257,66 +229,63 @@ const AuditLog = () => {
 
   const debouncedSearch = useDebouncedValue(search);
 
-  // The three IN-filter arrays, read from the canonical `columnFilters` store.
-  // Memoized so the `?? []` default is a stable reference across renders (these
-  // feed several useMemo dep arrays).
+  // One query mapping for every column-owned `IN` dimension. The arrays below
+  // are views over that mapping, so chips, badges and the request cannot drift.
+  const auditColumnFilterParams = useMemo(
+    () => buildAuditFilterParams(sanitizedColumnFilters),
+    [sanitizedColumnFilters],
+  );
+  const actorIds = useMemo(
+    () => auditColumnFilterParams.actorIds ?? [],
+    [auditColumnFilterParams.actorIds],
+  );
   const eventTypes = useMemo(
-    () => sanitizedColumnFilters.action ?? [],
-    [sanitizedColumnFilters.action],
+    () => auditColumnFilterParams.eventTypes ?? [],
+    [auditColumnFilterParams.eventTypes],
   );
   const targetTypes = useMemo(
-    () => sanitizedColumnFilters.target ?? [],
-    [sanitizedColumnFilters.target],
+    () => auditColumnFilterParams.targetTypes ?? [],
+    [auditColumnFilterParams.targetTypes],
   );
   const results = useMemo(
-    () => sanitizedColumnFilters.outcome ?? [],
-    [sanitizedColumnFilters.outcome],
+    () => auditColumnFilterParams.outcomes ?? [],
+    [auditColumnFilterParams.outcomes],
   );
-  // The target picker scopes its lookup by a single target type. With exactly
-  // one target type selected it scopes; with 0 or 2+ it searches all types. A
-  // user may then pick a target whose type is not in the set → zero rows (the
-  // backend ANDs target_type and target_id); that is the user's choice.
+  // The target lookup scopes by a single target type. With exactly one target
+  // type selected it scopes; with 0 or 2+ it searches all types. A user may then
+  // pick a target whose type is not in the set → zero rows (the backend ANDs
+  // target_type and target_id); that is the user's choice.
   const targetTypeForPicker = targetTypes.length === 1 ? targetTypes[0] : undefined;
 
-  const actorIds = useMemo(() => UUID_PATTERN.test(actorId) ? [actorId] : [], [actorId]);
   const targetIds = useMemo(() => targetFilters.map((option) => option.id), [targetFilters]);
 
   const auditFilters = useMemo(() => ({
     query: debouncedSearch.trim() || undefined,
-    eventTypes,
     actorKinds: channels,
-    actorIds,
-    targetTypes,
     targetIds,
-    outcomes: results,
     stateDomain: stateDomain || undefined,
     stateValue: stateValue.trim() || undefined,
     ...(correlation && UUID_PATTERN.test(correlation.value) ? { [correlation.key]: correlation.value } : {}),
     from: toIsoDateTime(from),
     to: toIsoDateTime(to),
-  }), [actorIds, channels, correlation, debouncedSearch, eventTypes, from, results, stateDomain, stateValue, targetIds, targetTypes, to]);
+  }), [channels, correlation, debouncedSearch, from, stateDomain, stateValue, targetIds, to]);
 
   // Empty arrays must NOT count as active (Boolean([]) is true); check length
   // for the array dims and Boolean for the scalars explicitly.
   const hasActiveFilters =
+    actorIds.length > 0 ||
     eventTypes.length > 0 ||
     channels.length > 0 ||
-    Boolean(actorId) ||
     targetTypes.length > 0 ||
     targetIds.length > 0 ||
     results.length > 0 ||
     Boolean(auditFilters.query) ||
     Boolean(stateDomain || stateValue || correlation) ||
-    Boolean(auditFilters.from) ||
-    Boolean(auditFilters.to);
+    Boolean(from) ||
+    Boolean(to);
   const advancedFilterCount = [
-    targetTypes.length > 0,
-    targetIds.length > 0,
-    results.length > 0,
     Boolean(stateDomain || stateValue),
     Boolean(correlation),
-    Boolean(from),
-    Boolean(to),
   ].filter(Boolean).length;
 
   const activeFilterChips = useMemo<FilterChip[]>(() => {
@@ -339,27 +308,32 @@ const AuditLog = () => {
         onClear: () => { setChannels([]); setPage(0); },
       });
     }
-    if (actorId) {
+    if (actorIds.length > 0) {
+      const name = actorSelection
+        ? recordedName(actorSelection.label) ?? t("auditLog.actorNameMissing")
+        : t("auditLog.actorNameMissing");
       chips.push({
         key: "actor",
-        label: `${t("auditLog.actor")}: ${actorId}`,
-        onClear: () => { setActorId(""); setPage(0); },
+        label: `${t("auditLog.actor")}: ${name}`,
+        detail: `${t("auditLog.actor")}: ${name} · ${actorIds.join(", ")}`,
+        onClear: () => { setActorSelection(null); setColumnFilter("actor", []); },
       });
     }
     if (eventTypes.length > 0) {
       const labels = eventTypes
-        .map((value) => {
-           return formatAuditAction({ action: value }, t);
-        })
+        .map((value) => resolveAuditAction(value, t, (key) => i18n.exists(key)).label)
         .join(", ");
       chips.push({
         key: "eventType",
         label: `${t("auditLog.action")}: ${labels}`,
+        detail: `${t("auditLog.action")}: ${eventTypes.join(", ")}`,
         onClear: () => { setColumnFilter("action", []); },
       });
     }
     if (targetFilters.length > 0) {
-      const labels = targetFilters.map((option) => option.label).join(", ");
+      const labels = targetFilters
+        .map((option) => recordedName(option.label) ?? t("auditLog.targetNameMissing"))
+        .join(", ");
       chips.push({
         key: "target",
         label: `${t("auditLog.target")}: ${labels}`,
@@ -401,15 +375,11 @@ const AuditLog = () => {
       });
     }
     return chips;
-  }, [actorId, channels, correlation, eventTypes, from, results, search, stateDomain, stateValue, t, targetFilters, targetTypes, to]);
+  }, [actorIds, actorSelection, channels, correlation, eventTypes, from, i18n, results, search, stateDomain, stateValue, t, targetFilters, targetTypes, to]);
 
   // Column key -> backend sort key happens only here, at query-build time;
   // `sortState.key` stays the column key so the table's sort indicator matches.
   const sortKey = auditSortParamForColumn(sanitizedSortState?.key);
-  const auditColumnFilterParams = useMemo(
-    () => buildAuditFilterParams(sanitizedColumnFilters),
-    [sanitizedColumnFilters],
-  );
   const auditQuery = useQuery({
     queryKey: ["audit", {
       ...auditFilters,
@@ -447,14 +417,30 @@ const AuditLog = () => {
     setPage(0);
   };
 
-  // Canonical writer for the three IN-filter dimensions. Drives the funnel menu,
-  // the toolbar MultiSelects, and the active-filter chips through one store.
+  // Canonical writer for the `IN` filter dimensions. Drives the column funnels,
+  // the toolbar presets and the active-filter chips through one store.
   // Changing `target` (target type) also clears any picked targets — they were
   // scoped to the previous target-type set.
   const setColumnFilter = (key: string, values: string[]) => {
     setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
     if (key === "target") setTargetFilters([]);
     setPage(0);
+  };
+
+  const selectActor = (next: AuditActorOption | null) => {
+    setActorSelection(next);
+    setColumnFilter("actor", next ? [next.id] : []);
+  };
+
+  const clearDateRange = () => {
+    setFrom("");
+    setTo("");
+    setPage(0);
+  };
+
+  const clearTargetFilters = () => {
+    setTargetFilters([]);
+    setColumnFilter("target", []);
   };
 
   const applyDatePreset = (hours: number) => {
@@ -465,7 +451,7 @@ const AuditLog = () => {
 
   const resetFilters = () => {
     setSearch("");
-    setActorId("");
+    setActorSelection(null);
     setTargetFilters([]);
     setChannels([]);
     setColumnFilters({});
@@ -486,96 +472,151 @@ const AuditLog = () => {
     })),
     [t],
   );
-  const eventTypeItems = useMemo<EntityOption[]>(
-    () => Array.from(new Set([
-      ...AUDIT_EVENT_FILTERS,
-      ...logs.map(entry => entry.action), ...eventTypes,
-    ])).map(action => ({ id: action, label: formatAuditAction({ action }, t) })),
-    [eventTypes, logs, t],
-  );
   const targetTypeItems = useMemo<EntityOption[]>(
     () => AUDIT_TARGET_TYPE_FILTERS.map((option) => ({ id: option.value, label: kindLabel(t, option.value) })),
     [t],
   );
-  const resultItems = useMemo<EntityOption[]>(
-    () => AUDIT_RESULT_FILTERS.map((value) => ({ id: value, label: t(`auditLog.outcomes.${eventKey(value)}`, { defaultValue: value }) })),
-    [t],
-  );
 
-  // Per-column funnel options for the three IN-filter dimensions, resolved from
-  // the same static option lists the toolbar MultiSelects use.
-  const filterOptionsByColumn: Record<string, DataTableFilterOption[]> = {
-    action: eventTypeItems.map(option => ({ value: option.id, label: option.label })),
-    target: AUDIT_TARGET_TYPE_FILTERS.map((o) => ({ value: o.value, label: kindLabel(t, o.value) })),
-    outcome: AUDIT_RESULT_FILTERS.map((value) => ({
+  // Funnel options resolve through the SAME action resolver as rows and chips.
+  const resultFilterOptions = useMemo<DataTableFilterOption[]>(
+    () => AUDIT_RESULT_FILTERS.map((value) => ({
       value,
       label: t(`auditLog.outcomes.${eventKey(value)}`, { defaultValue: value }),
     })),
-  };
+    [t],
+  );
 
-  // Sort/filter attributes for a column. Sort defaults on for labeled columns in
-  // controlled-sort mode, so every visible data column maps through tableConfig.
-  const columnMeta = (key: string): { sortable: boolean; filterOptions?: DataTableFilterOption[] } => ({
-    sortable: AUDIT_SORTABLE_COLUMN_KEYS.has(key),
-    filterOptions: key in AUDIT_FILTER_DIMENSION_BY_COLUMN ? filterOptionsByColumn[key] : undefined,
-  });
+  // Sort attributes for a column; filter props are declared per column below.
+  const sortableColumn = (key: string) => ({ sortable: AUDIT_SORTABLE_COLUMN_KEYS.has(key) });
 
   const auditLocale = i18n.resolvedLanguage ?? i18n.language;
   const columns = [
-    { key: "timestamp", label: t("auditLog.timestamp"), ...columnMeta("timestamp"), render: (r: AuditEntry) => {
-      const localTimestamp = formatAuditTimestamp(r.timestamp, auditLocale);
-      const utcTimestamp = formatAuditTimestampUtc(r.timestamp);
-      return (
-        <span
-          className="font-mono text-xs text-muted-foreground"
-          title={`${localTimestamp}\n${t("auditLog.utcTimestamp")}: ${utcTimestamp}`}
-        >
-          {localTimestamp}
-        </span>
-      );
-    } },
-    { key: "actor", label: t("auditLog.actor"), ...columnMeta("actor"), render: (r: AuditEntry) => {
-      const actor = actorLabel(r, t);
-      const identity = r.actorRef?.id || (UUID_PATTERN.test(r.actor) ? r.actor : undefined);
-      const via = r.actorRef?.secondary || (!recordedName(r.context?.display?.actor, r.actorRef?.label, r.actor) ? identity : undefined);
-      const ChannelIcon = auditChannelIcon(r.actorKind);
-      const channelLabel = actorKindLabel(t, r.actorKind);
-      return (
-        <div className="flex min-w-0 max-w-[18rem] items-start gap-1.5">
-          <span
-            className="mt-0.5 shrink-0 text-muted-foreground"
-            title={`${t("auditLog.channel")}: ${channelLabel}`}
-            aria-label={`${t("auditLog.channel")}: ${channelLabel}`}
+    {
+      key: "timestamp",
+      label: t("auditLog.timestamp"),
+      ...sortableColumn("timestamp"),
+      filterMenu: {
+        selectedCount: (from ? 1 : 0) + (to ? 1 : 0),
+        onClear: clearDateRange,
+        render: () => (
+          <AuditTimeFilterMenu
+            from={from}
+            to={to}
+            onFromChange={(value) => { setFrom(value); setPage(0); }}
+            onToChange={(value) => { setTo(value); setPage(0); }}
+            presets={AUDIT_DATE_PRESETS}
+            onPreset={applyDatePreset}
+          />
+        ),
+      },
+      render: (r: AuditEntry) => {
+        const localTimestamp = formatAuditTimestamp(r.timestamp, auditLocale);
+        const utcTimestamp = formatAuditTimestampUtc(r.timestamp);
+        return (
+          <Hint passive content={`${localTimestamp}\n${t("auditLog.utcTimestamp")}: ${utcTimestamp}`}><span
+            tabIndex={0}
+            className="font-mono text-xs text-muted-foreground"
           >
-            <ChannelIcon className="size-4" />
-          </span>
-          <span className="min-w-0">
-            <span className="block truncate font-medium text-foreground" title={actor}>{actor}</span>
-            {via && <span className="block truncate text-xs text-muted-foreground" title={via}>{via}</span>}
-          </span>
-        </div>
-      );
-    } },
-    { key: "action", label: t("auditLog.action"), ...columnMeta("action"), render: (r: AuditEntry) => (
-      <span className={`inline-flex max-w-[20rem] whitespace-normal rounded-md px-2 py-1 text-xs font-medium ${actionClassName(r)}`} title={r.action}>
-        {formatAuditAction(r, t)}
-      </span>
-    )},
-    { key: "target", label: t("auditLog.target"), ...columnMeta("target"), render: (r: AuditEntry) => {
-      const primary = r.targetRef;
-      const secondary = primary
-        ? [kindLabel(t, primary.kind), primary.secondary].filter(Boolean).join(" · ")
-        : kindLabel(t, r.resourceType);
-      return (
-        <div className="min-w-0 max-w-[18rem]">
-          <span className="block truncate text-foreground" title={primary?.id || r.resourceId}>
-            {recordedName(r.context?.display?.target, primary?.label) || (r.resourceId ? t("auditLog.targetNameMissing") : t("auditLog.noTarget"))}
-          </span>
-          {secondary && <span className="block truncate text-xs text-muted-foreground" title={r.resourceType || primary?.kind}>{secondary}</span>}
-        </div>
-      );
-    } },
-    { key: "outcome", label: t("auditLog.result"), ...columnMeta("outcome"), render: (r: AuditEntry) => <div className="text-sm">{formatAuditResult(r, t)}{r.context?.state && <div className="text-xs text-muted-foreground" title={`${r.context.state.domain} / ${r.context.state.value}`}>{t("auditLog.lifecycleState")}: {lifecycleLabel(t, r.context.state)}</div>}</div> },
+            {localTimestamp}
+          </span></Hint>
+        );
+      },
+    },
+    {
+      key: "actor",
+      label: t("auditLog.actor"),
+      ...sortableColumn("actor"),
+      filterMenu: {
+        selectedCount: actorIds.length,
+        onClear: () => selectActor(null),
+        render: ({ close }: { close: () => void }) => (
+          <AuditActorFilterMenu
+            value={actorSelection}
+            onChange={selectActor}
+            channelLabel={(kind) => actorKindLabel(t, kind)}
+            close={close}
+          />
+        ),
+      },
+      render: (r: AuditEntry) => {
+        const actor = actorLabel(r, t);
+        const identity = r.actorRef?.id || (UUID_PATTERN.test(r.actor) ? r.actor : undefined);
+        const via = r.actorRef?.secondary || (!recordedName(r.context?.display?.actor, r.actorRef?.label, r.actor) ? identity : undefined);
+        const ChannelIcon = auditChannelIcon(r.actorKind);
+        const channelLabel = actorKindLabel(t, r.actorKind);
+        return (
+          <div className="flex min-w-0 max-w-[18rem] items-start gap-1.5">
+            <Hint passive content={`${t("auditLog.channel")}: ${channelLabel}`}><span
+              tabIndex={0}
+              className="mt-0.5 shrink-0 text-muted-foreground"
+              aria-label={`${t("auditLog.channel")}: ${channelLabel}`}
+            >
+              <ChannelIcon className="size-4" />
+            </span></Hint>
+            <span className="min-w-0">
+              <TooltipText className="block font-medium text-foreground">{actor}</TooltipText>
+              {via && <TooltipText className="block text-xs text-muted-foreground">{via}</TooltipText>}
+            </span>
+          </div>
+        );
+      },
+    },
+    {
+      key: "action",
+      label: t("auditLog.action"),
+      ...sortableColumn("action"),
+      filterMenu: {
+        selectedCount: eventTypes.length,
+        onClear: () => setColumnFilter("action", []),
+        render: () => (
+          <AuditEventTypeFilterMenu
+            value={eventTypes}
+            onChange={(values) => setColumnFilter("action", values)}
+          />
+        ),
+      },
+      render: (r: AuditEntry) => (
+        <Hint passive content={r.action}><span tabIndex={0} className={`inline-flex max-w-[20rem] whitespace-normal rounded-md px-2 py-1 text-xs font-medium ${actionClassName(r)}`}>
+          {resolveAuditAction(r.action, t, (key) => i18n.exists(key)).label}
+        </span></Hint>
+      ),
+    },
+    {
+      key: "target",
+      label: t("auditLog.target"),
+      ...sortableColumn("target"),
+      filterMenu: {
+        selectedCount: targetTypes.length + targetIds.length,
+        onClear: clearTargetFilters,
+        render: () => (
+          <AuditTargetFilterMenu
+            targetTypes={targetTypes}
+            targetTypeItems={targetTypeItems}
+            onTargetTypesChange={(values) => setColumnFilter("target", values)}
+            value={targetFilters}
+            onChange={(next) => { setTargetFilters(next); setPage(0); }}
+            targetType={targetTypeForPicker}
+            kindLabel={(kind) => kindLabel(t, kind)}
+          />
+        ),
+      },
+      render: (r: AuditEntry) => {
+        const primary = r.targetRef;
+        const secondary = primary
+          ? [kindLabel(t, primary.kind), primary.secondary].filter(Boolean).join(" · ")
+          : kindLabel(t, r.resourceType);
+        const primaryLabel = recordedName(r.context?.display?.target, primary?.label) || (r.resourceId ? t("auditLog.targetNameMissing") : t("auditLog.noTarget"));
+        const primaryId = primary?.id || r.resourceId;
+        return (
+          <div className="min-w-0 max-w-[18rem]">
+            {primaryId ? <Hint passive content={`${primaryLabel} · ${primaryId}`}><span tabIndex={0} className="block truncate text-foreground">{primaryLabel}</span></Hint>
+              : <TooltipText className="block text-foreground">{primaryLabel}</TooltipText>}
+            {secondary && <Hint passive content={`${secondary} · ${r.resourceType || primary?.kind || secondary}`}><span tabIndex={0} className="block truncate text-xs text-muted-foreground">{secondary}</span></Hint>}
+          </div>
+        );
+      },
+    },
+    { key: "outcome", label: t("auditLog.result"), ...sortableColumn("outcome"), filterOptions: resultFilterOptions, render: (r: AuditEntry) => <div className="text-sm">{formatAuditResult(r, t)}{r.context?.state && <Hint passive content={`${r.context.state.domain} / ${r.context.state.value}`}><div tabIndex={0} className="text-xs text-muted-foreground">{t("auditLog.lifecycleState")}: {lifecycleLabel(t, r.context.state)}</div></Hint>}</div> },
     {
       key: "details", label: "", excludeFromSettings: true, render: (r: AuditEntry) => (
         <Button variant="ghost" size="icon-sm" aria-label={t("auditLog.detailsLabel")} onClick={event => { detailFocus.capture(event.currentTarget); setDetailEntry(r); }}>
@@ -584,6 +625,10 @@ const AuditLog = () => {
       )
     },
   ];
+
+  if (auditQuery.error instanceof ApiError && auditQuery.error.status === 403) {
+    return <AccessDenied />;
+  }
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
@@ -636,19 +681,7 @@ const AuditLog = () => {
                   triggerClassName={FILTER_CONTROL_CLASS}
                 />
               </div>
-              <div className="min-w-[11rem] flex-1 basis-[11rem] lg:max-w-[16rem]">
-                <MultiSelect
-                  items={eventTypeItems}
-                  value={eventTypes}
-                  onValueChange={(values) => setColumnFilter("action", values)}
-                  placeholder={t("auditLog.allTypes")}
-                  searchPlaceholder={t("auditLog.eventTypeSearchPlaceholder")}
-                  emptyText={t("auditLog.lookupEmpty")}
-                  aria-label={t("auditLog.action")}
-                  triggerClassName={FILTER_CONTROL_CLASS}
-                />
-              </div>
-              <Button
+              <Hint content={t("auditLog.moreFilters")}><Button
                 variant="ghost"
                 type="button"
                 className={cn(
@@ -656,7 +689,7 @@ const AuditLog = () => {
                   showAdvancedFilters && "border border-primary/40 bg-primary/15 text-primary",
                 )}
                 aria-expanded={showAdvancedFilters}
-                title={t("auditLog.moreFilters")}
+                aria-label={t("auditLog.moreFilters")}
                 onClick={() => setShowAdvancedFilters((value) => !value)}
               >
                 <SlidersHorizontal className="size-4" />
@@ -666,18 +699,17 @@ const AuditLog = () => {
                     {advancedFilterCount}
                   </span>
                 )}
-              </Button>
-              <Button
+              </Button></Hint>
+              <Hint content={t("auditLog.clearFilters")}><span className="inline-flex" tabIndex={hasActiveFilters ? -1 : 0}><Button
                 variant="ghost"
                 size="icon-sm"
                 className="shrink-0"
                 disabled={!hasActiveFilters}
                 aria-label={t("auditLog.clearFilters")}
-                title={t("auditLog.clearFilters")}
                 onClick={resetFilters}
               >
                 <RotateCcw className="size-4" />
-              </Button>
+              </Button></span></Hint>
               <Button variant="outline" aria-pressed={results.length === 2 && results.includes("failed") && results.includes("denied")} onClick={() => setColumnFilter("outcome", results.length === 2 && results.includes("failed") && results.includes("denied") ? [] : ["failed", "denied"])}>
                 {t("auditLog.errorsOnly")}
               </Button>
@@ -687,10 +719,6 @@ const AuditLog = () => {
             </div>
              {showAdvancedFilters && (
               <div className="grid w-full grid-cols-1 gap-3 rounded-md border border-border bg-card p-2 md:grid-cols-2 xl:grid-cols-4">
-                <label className="grid min-w-0 gap-1 text-xs">{t("auditLog.actorIdFilter")}
-                  <Input value={actorId} aria-invalid={!!actorId && !UUID_PATTERN.test(actorId)} onChange={e => { setActorId(e.target.value.trim()); setPage(0); }} />
-                  {!!actorId && !UUID_PATTERN.test(actorId) && <span role="alert">{t("auditLog.invalidUuid")}</span>}
-                </label>
                 <label className="grid gap-1 text-xs">{t("auditLog.stateDomain")}
                   <select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={stateDomain} onChange={e => { setStateDomain(e.target.value); setStateValue(""); setPage(0); }}>
                     <option value="">{t("auditLog.anyStateDomain")}</option>
@@ -709,119 +737,20 @@ const AuditLog = () => {
                     {correlation?.key === key && !UUID_PATTERN.test(correlation.value) && <span role="alert">{t("auditLog.invalidUuid")}</span>}
                   </label>
                 ))}
-                <div className="min-w-0 space-y-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.target")}
-                  </span>
-                  <AuditObjectMultiPicker
-                    value={targetFilters}
-                    onChange={(value) => { setTargetFilters(value); setPage(0); }}
-                    targetType={targetTypeForPicker}
-                    placeholder={t("auditLog.targetPickerPlaceholder")}
-                    searchPlaceholder={t("auditLog.targetSearchPlaceholder")}
-                    emptyText={t("auditLog.lookupEmpty")}
-                    loadingText={t("auditLog.lookupLoading")}
-                    clearText={t("auditLog.clearTargetFilter")}
-                    groupLabel={t("auditLog.lookupGroup")}
-                    kindLabel={(kind) => kindLabel(t, kind)}
-                    icon={Database}
-                  />
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.targetType")}
-                  </span>
-                  <MultiSelect
-                    items={targetTypeItems}
-                    value={targetTypes}
-                    onValueChange={(values) => setColumnFilter("target", values)}
-                    placeholder={t("auditLog.allTargetTypes")}
-                    searchPlaceholder={t("auditLog.targetTypeSearchPlaceholder")}
-                    emptyText={t("auditLog.lookupEmpty")}
-                    aria-label={t("auditLog.targetType")}
-                    triggerClassName={cn(FILTER_CONTROL_CLASS, "w-full")}
-                  />
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.result")}
-                  </span>
-                  <MultiSelect
-                    items={resultItems}
-                    value={results}
-                    onValueChange={(values) => setColumnFilter("outcome", values)}
-                    placeholder={t("auditLog.allResults")}
-                    searchPlaceholder={t("auditLog.resultSearchPlaceholder")}
-                    emptyText={t("auditLog.lookupEmpty")}
-                    aria-label={t("auditLog.result")}
-                    triggerClassName={cn(FILTER_CONTROL_CLASS, "w-full")}
-                  />
-                </div>
-                <div className="min-w-0 space-y-1 md:col-span-2 xl:col-span-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.dateRange")}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    {AUDIT_DATE_PRESETS.map((preset) => (
-                      <Button
-                        key={preset.key}
-                        type="button"
-                        variant="outline"
-                        className="px-2 font-normal"
-                        onClick={() => applyDatePreset(preset.hours)}
-                      >
-                        {t(`auditLog.presets.${preset.key}`)}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.fromPlaceholder")}
-                  </span>
-                  <div className="relative min-w-0">
-                    <CalendarDays className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      type="datetime-local"
-                      value={from}
-                      onChange={e => { setFrom(e.target.value); setPage(0); }}
-                      aria-label={t("auditLog.fromPlaceholder")}
-                      title={t("auditLog.fromPlaceholder")}
-                      className="min-w-0 pl-8"
-                    />
-                  </div>
-                </div>
-                <div className="min-w-0 space-y-1">
-                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {t("auditLog.toPlaceholder")}
-                  </span>
-                  <div className="relative min-w-0">
-                    <CalendarDays className="absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                    <Input
-                      type="datetime-local"
-                      value={to}
-                      onChange={e => { setTo(e.target.value); setPage(0); }}
-                      aria-label={t("auditLog.toPlaceholder")}
-                      title={t("auditLog.toPlaceholder")}
-                      className="min-w-0 pl-8"
-                    />
-                  </div>
-                </div>
               </div>
             )}
             {activeFilterChips.length > 0 && (
               <div className="flex w-full flex-wrap items-center gap-1.5">
                 {activeFilterChips.map((chip) => (
-                  <button
-                    key={chip.key}
+                  <Hint key={chip.key} content={chip.detail ?? chip.label}><button
                     type="button"
                     onClick={chip.onClear}
                     className="inline-flex h-6 max-w-[18rem] items-center gap-1 rounded-md border border-input/30 bg-muted px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                    title={chip.label}
+                    aria-label={chip.label}
                   >
                     <span className="truncate">{chip.label}</span>
                     <X className="size-3.5 shrink-0" />
-                  </button>
+                  </button></Hint>
                 ))}
               </div>
             )}
@@ -849,7 +778,7 @@ const AuditLog = () => {
                 <DetailRow label={t("auditLog.actor")} value={actorLabel(detailEntry, t)} />
                 <DetailRow label={t("auditLog.actorIdFilter")} value={detailEntry.actorRef?.id || (UUID_PATTERN.test(detailEntry.actor) ? detailEntry.actor : undefined)} />
                 <DetailRow label={t("auditLog.channel")} value={actorKindLabel(t, detailEntry.actorKind)} />
-                <DetailRow label={t("auditLog.action")} value={formatAuditAction(detailEntry, t)} />
+                <DetailRow label={t("auditLog.action")} value={resolveAuditAction(detailEntry.action, t, (key) => i18n.exists(key)).label} />
                 <DetailRow label={t("auditLog.rawEventType")} value={detailEntry.action} />
                 <DetailRow label={t("auditLog.target")} value={detailEntry.context?.display?.target || objectLabel(detailEntry.targetRef, detailEntry.resourceId)} />
                 <DetailRow label={t("auditLog.resourceId")} value={detailEntry.resourceId || detailEntry.targetRef?.id} />

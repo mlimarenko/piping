@@ -15,9 +15,9 @@ use crate::api::rest::envelope_extractors::Path;
 use crate::api::rest::request_context::build_request_context;
 use crate::api::sync_helpers::build_source_service;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::sync::domain::ProviderType;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
 
 /// Validate provider connection settings.
 #[utoipa::path(

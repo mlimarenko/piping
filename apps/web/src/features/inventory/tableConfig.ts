@@ -81,6 +81,9 @@ export const CUSTOM_FIELD_CONTENT_TYPE_TOKEN_BY_ENTITY = {
   "Wireless LANs": "wireless.wirelesslan",
   "Wireless Links": "wireless.wirelesslink",
   Sites: "dcim.site",
+  "Site Types": "dcim.sitetype",
+  "Device Roles": "dcim.devicerole",
+  "Device Types": "dcim.devicetype",
   Devices: "dcim.device",
   Clusters: "virtualization.cluster",
   Regions: "dcim.region",
@@ -234,19 +237,9 @@ export function inventoryTableConfigWithCustomFields(
   const dynamicFilters: InventoryFilterColumn[] = [];
 
   for (const definition of definitions) {
-    if (definition.filter_logic === "disabled") continue;
+    if (definition.filter_logic === "disabled" || definition.is_secret) continue;
 
     const colKey = customFieldColumnKey(definition.name);
-    if (definition.is_secret) {
-      dynamicFilters.push(
-        enumFilter(colKey, `${colKey}__present`, [
-          { value: "true", label: "customFields.filters.present" },
-          { value: "false", label: "customFields.filters.absent" },
-        ]),
-      );
-      continue;
-    }
-
     switch (definition.field_type) {
       case "boolean":
         dynamicFilters.push(boolFilter(colKey, colKey));
@@ -595,14 +588,15 @@ const INVENTORY_TABLE_CONFIG: Partial<Record<InventoryEntityKey, InventoryTableC
     unsortableKeys: ["coolingMethod"], unfilterableKeys: ["coolingMethod"],
   },
   Sites: cfg(
-    ["name", "status", "region", "site_group", "tenant", "facility", "time_zone", "latitude", "longitude"],
+    ["name", "status", "region", "site_group", "site_type", "tenant", "facility", "time_zone", "latitude", "longitude"],
     [
       statusFilter(),
       fkFilter("region", "region_id", "Regions"),
       fkFilter("site_group", "site_group_id", "Site Groups"),
+      fkFilter("site_type", "site_type_id", "Site Types"),
       fkFilter("tenant", "tenant_id", "Tenants"),
     ],
-    { siteGroupName: "site_group", timeZone: "time_zone" },
+    { siteGroupName: "site_group", siteTypeName: "site_type", timeZone: "time_zone" },
   ),
   Clusters: cfg(
     ["name", "status", "cluster_type", "cluster_group", "site", "tenant", "description", "comments"],
@@ -703,6 +697,7 @@ const INVENTORY_TABLE_CONFIG: Partial<Record<InventoryEntityKey, InventoryTableC
   "Site Groups": cfg(["name", "slug", "parent_id", "description"], [fkFilter("parent_id", "parent_id", "Site Groups")], {
     parentName: "parent_id",
   }),
+  "Site Types": cfg(["name", "slug", "description"], []),
   "Device Roles": cfg(
     ["external_id", "name", "slug", "color", "vm_role", "description", "tags", "piping_synced_at"],
     [boolFilter("vm_role")],
@@ -899,24 +894,31 @@ const INVENTORY_TABLE_CONFIG: Partial<Record<InventoryEntityKey, InventoryTableC
     ["name", "slug", "tenant", "description", "comments"],
     [fkFilter("tenant", "tenant_id", "Tenants")],
   ),
-  "Circuit Terminations": cfg(
-    ["term_side", "circuit_id", "xconnect_id", "pp_info", "port_speed", "upstream_speed", "mark_connected", "description"],
-    [
-      enumFilter("term_side", "term_side", circuitTerminationSideOptions),
-      fkFilter("circuit_id", "circuit_id", "Circuits"),
-      boolFilter("mark_connected"),
-    ],
-    {
-      termSide: "term_side",
-      circuitName: "circuit_id",
-      xconnectId: "xconnect_id",
-      ppInfo: "pp_info",
-      portSpeed: "port_speed",
-      upstreamSpeed: "upstream_speed",
-      markConnected: "mark_connected",
-    },
-    identity("circuit_id", "inventory.resources.fields.circuit", "circuitName"),
-  ),
+  "Circuit Terminations": {
+    ...cfg(
+      ["term_side", "circuit_id", "xconnect_id", "pp_info", "port_speed", "upstream_speed", "mark_connected", "description"],
+      [
+        enumFilter("term_side", "term_side", circuitTerminationSideOptions),
+        fkFilter("circuit_id", "circuit_id", "Circuits"),
+        boolFilter("mark_connected"),
+      ],
+      {
+        termSide: "term_side",
+        circuitName: "circuit_id",
+        xconnectId: "xconnect_id",
+        ppInfo: "pp_info",
+        portSpeed: "port_speed",
+        upstreamSpeed: "upstream_speed",
+        markConnected: "mark_connected",
+      },
+      identity("circuit_id", "inventory.resources.fields.circuit", "circuitName"),
+    ),
+    // Polymorphic composite target (termination_type + termination_id across
+    // Site/Location/Region/SiteGroup/ProviderNetwork); backend list_circuit_terminations
+    // exposes no sort key or filter parameter for it.
+    unsortableKeys: ["termination"],
+    unfilterableKeys: ["termination"],
+  },
   "Virtual Circuit Types": cfg(["name", "slug", "color", "description", "comments"]),
   "Power Panels": cfg(
     ["name", "site_id", "location_id", "description", "comments"],

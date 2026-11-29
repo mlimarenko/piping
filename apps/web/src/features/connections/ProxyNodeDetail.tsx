@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { ArrowLeft, Pencil, Radio, Trash2 } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { AccessDenied } from "@/shared/auth/permissions";
+import { ApiError } from "@/shared/api/client";
 import { useApiMutation } from "@/shared/api/hooks";
 import { Button } from "@/shared/ui-primitives/button";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -31,7 +33,10 @@ export default function ProxyNodeDetail() {
     queryFn: () => listProxyNodes({ limit: 1000, offset: 0 }),
   });
   const mutation = useApiMutation({
-    mutationFn: (nodeId: string) => deleteProxyNode(nodeId),
+    mutationFn: (nodeId: string) => {
+      if (!can("DELETE", "PROXY_NODE", "entry")) throw new Error("Permission removed");
+      return deleteProxyNode(nodeId);
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["proxy-nodes"] });
       notify("success", t("proxyNodes.nodeDeleted"));
@@ -42,6 +47,7 @@ export default function ProxyNodeDetail() {
 
   const renderState = (content: ReactNode) => <><PageChrome title={t("proxyNodes.title")} icon={Radio} actions={<Button asChild variant="ghost"><Link to={PROXY_NODES_ROUTE}><ArrowLeft className="size-4" />{t("proxyNodes.backToList")}</Link></Button>} />{content}</>;
   if (query.isPending) return renderState(<PageState kind="loading" title={t("loading")} />);
+  if (query.error instanceof ApiError && query.error.status === 403) return renderState(<AccessDenied visible={false} />);
   if (query.isError) return renderState(<PageState kind="error" title={t("proxyNodes.loadFailed")} action={<Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button>} />);
   const node = query.data.items.find(candidate => candidate.id === id);
   if (!node) return renderState(<PageState kind="empty" title={t("proxyNodes.notFound")} />);
@@ -51,9 +57,9 @@ export default function ProxyNodeDetail() {
   return <div className="flex min-w-0 flex-col gap-4">
     <PageChrome title={node.name} description={node.base_url} icon={Radio} actions={<>
       <Button asChild variant="ghost"><Link to={PROXY_NODES_ROUTE}><ArrowLeft className="size-4" />{t("proxyNodes.backToList")}</Link></Button>
-      {(can("UPDATE", "PROXY_NODE") || can("DELETE", "PROXY_NODE")) && <RowActions label={`${t("actions")}: ${node.name}`} ref={actionTrigger}>
-        {can("UPDATE", "PROXY_NODE") && <DropdownMenuItem asChild><Link to={proxyNodeEditHref(node.id)}><Pencil aria-hidden="true" />{t("edit")}</Link></DropdownMenuItem>}
-        {can("DELETE", "PROXY_NODE") && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)} disabled={mutation.isPending}><Trash2 aria-hidden="true" />{t("delete")}</DropdownMenuItem>}
+      {(can("UPDATE", "PROXY_NODE", "entry") || can("DELETE", "PROXY_NODE", "entry")) && <RowActions label={`${t("actions")}: ${node.name}`} ref={actionTrigger}>
+        {can("UPDATE", "PROXY_NODE", "entry") && <DropdownMenuItem asChild><Link to={proxyNodeEditHref(node.id)}><Pencil aria-hidden="true" />{t("edit")}</Link></DropdownMenuItem>}
+        {can("DELETE", "PROXY_NODE", "entry") && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)} disabled={mutation.isPending}><Trash2 aria-hidden="true" />{t("delete")}</DropdownMenuItem>}
       </RowActions>}
     </>} />
     {error && <p role="alert" className="text-destructive">{error}</p>}
@@ -73,7 +79,7 @@ export default function ProxyNodeDetail() {
       <AlertDialogHeader><AlertDialogTitle>{t("proxyNodes.deleteTitle")}</AlertDialogTitle><AlertDialogDescription>
         <Trans i18nKey="proxyNodes.deleteDescription" values={{ name: node.name }} components={{ 1: <strong /> }} />
       </AlertDialogDescription></AlertDialogHeader>
-      <AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => mutation.mutate(node.id)} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction></AlertDialogFooter>
+      <AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction disabled={!can("DELETE", "PROXY_NODE", "entry") || mutation.isPending} onClick={() => { if (can("DELETE", "PROXY_NODE", "entry")) mutation.mutate(node.id); }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction></AlertDialogFooter>
     </AlertDialogContent></AlertDialog>
   </div>;
 }

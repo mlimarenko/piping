@@ -1,6 +1,4 @@
-//! Monitoring metric queries routes, split out of `monitoring.rs`.
-//!
-//! Moved verbatim; behaviour and the OpenAPI annotations are unchanged.
+//! Metric definitions, scoped Zabbix item discovery and live query tests.
 
 use super::*;
 
@@ -20,11 +18,11 @@ use uuid::Uuid;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::app::AppState;
-use crate::contexts::inventory::domain::DiscoveryHostFilters;
-use crate::contexts::inventory::infrastructure::persistence::DiscoveryRepository;
-use crate::contexts::secrets::application::SecretStore;
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::DiscoveryHostFilters;
+use piping_inventory_domain::inventory::infrastructure::persistence::DiscoveryRepository;
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::secrets::application::SecretStore;
 
 use super::helpers::normalize_string;
 use crate::api::access_control_helpers::build_policy_evaluation_service;
@@ -32,21 +30,23 @@ use crate::api::connection_authz_attributes::connection_target_authz_attributes_
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::request_context::build_request_context;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::AuditEvent;
-use crate::contexts::shared::request_context::RequestContext;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::AuditEvent;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
-use crate::contexts::monitoring::application::{
+use piping_monitoring::application::{
     host_labels_cache_key, pin_monitoring_query_url, redacted_url,
 };
-use crate::contexts::monitoring::domain::{
+use piping_monitoring::domain::{
     LatestMetricSourceInfo, MonitoringMetricDescriptor, MonitoringQuerySourceConfig,
-    ResolvedMetricQuerySource, is_prometheus_compatible_source_type, is_zabbix_source_type,
-    render_host_metric_query, render_zabbix_host_selector,
+    ResolvedMetricQuerySource, ZabbixMetricItemCatalog, is_prometheus_compatible_source_type,
+    is_zabbix_source_type, render_host_metric_query, render_zabbix_host_selector,
+    source_type_matches_descriptor,
 };
-use crate::contexts::monitoring::infrastructure::persistence as monitoring_persistence;
-use crate::contexts::monitoring::infrastructure::providers::{
-    fetch_latest_prometheus_metric, fetch_latest_zabbix_metric, metric_query_http_client,
+use piping_monitoring::infrastructure::persistence as monitoring_persistence;
+use piping_monitoring::infrastructure::providers::{
+    fetch_latest_prometheus_metric, fetch_latest_zabbix_metric, list_zabbix_metric_items,
+    metric_query_http_client,
 };
 
 const MONITORING_QUERY_TYPES: [&str; 4] = [
@@ -84,6 +84,25 @@ fn metric_query_type_is_compatible(source_type: &str, query_type: &str) -> bool 
         return query_type == "promql";
     }
     false
+}
+
+fn validated_query_type(source_type: &str, query_type: Option<&str>) -> Result<String, AppError> {
+    let default = if is_zabbix_source_type(source_type) {
+        "zabbix_item_key"
+    } else {
+        "promql"
+    };
+    let query_type = validate_enum_value(
+        "query_type",
+        query_type.unwrap_or(default),
+        &MONITORING_QUERY_TYPES,
+    )?;
+    if !metric_query_type_is_compatible(source_type, &query_type) {
+        return Err(AppError::Validation(format!(
+            "query_type `{query_type}` is not compatible with source_type `{source_type}`"
+        )));
+    }
+    Ok(query_type)
 }
 
 fn trim_required_case_sensitive(field: &str, value: &str) -> Result<String, AppError> {
@@ -469,16 +488,7 @@ pub(crate) fn validate_metric_query(
         payload.source_type.as_deref().unwrap_or("prometheus"),
         &MONITORING_SOURCE_TYPES,
     )?;
-    let query_type = validate_enum_value(
-        "query_type",
-        payload.query_type.as_deref().unwrap_or("promql"),
-        &MONITORING_QUERY_TYPES,
-    )?;
-    if !metric_query_type_is_compatible(&source_type, &query_type) {
-        return Err(AppError::Validation(format!(
-            "query_type `{query_type}` is not compatible with source_type `{source_type}`"
-        )));
-    }
+    let query_type = validated_query_type(&source_type, payload.query_type.as_deref())?;
     let value_type = validate_enum_value(
         "value_type",
         payload.value_type.as_deref().unwrap_or("auto"),
@@ -959,7 +969,7 @@ async fn ensure_host_exists(state: &AppState, host_id: Uuid) -> Result<(), AppEr
     let filters = DiscoveryHostFilters {
         host_id: Some(host_id),
         fetch_limit: 1,
-        ..DiscoveryHostFilters::default()
+        ..DiscoveryHostFilters::host_only()
     };
     let hosts = state
         .repositories
@@ -977,7 +987,8 @@ async fn ensure_host_exists(state: &AppState, host_id: Uuid) -> Result<(), AppEr
 async fn invalidate_host_labels_cache(state: &AppState, host_id: Uuid) {
     let mut redis = state.redis.clone();
     let key = host_labels_cache_key(host_id);
-    if let Err(error) = crate::storage::cache::redis::cache::delete(&mut redis, &key).await {
+    if let Err(error) = piping_inventory_domain::cache::redis::cache::delete(&mut redis, &key).await
+    {
         log_error_event(
             "monitoring.host_override.cache_invalidate_failed",
             "host_override_cache_invalidate_failed",
@@ -1013,6 +1024,19 @@ pub struct MetricQueryTestRequest {
     /// `prometheus` when omitted.
     #[serde(default)]
     pub source_type: Option<String>,
+    /// Selector used by this test. Defaults to `zabbix_item_key` for Zabbix
+    /// and `promql` for Prometheus-compatible sources.
+    #[serde(default)]
+    pub query_type: Option<String>,
+    /// Value interpretation used by the metric being tested, including
+    /// explicit `text` or `log` items. Defaults to `auto`.
+    #[serde(default)]
+    pub value_type: Option<String>,
+    /// Optional identity of the configured source. It must be among the
+    /// target's effective sources (or global sources when no target is set)
+    /// and match the requested provider and URL.
+    #[serde(default)]
+    pub query_source_id: Option<Uuid>,
     /// Source URL to query. When this matches the URL of an existing
     /// `monitoring_query_source` row, the persisted credential and timeout
     /// are reused. Otherwise the request builds a one-shot SSRF-pinned
@@ -1067,6 +1091,183 @@ pub(crate) fn metric_test_allows_private_resolution(
     matched_persisted_source && target_id.is_none()
 }
 
+fn select_metric_test_source(
+    candidates: Vec<MonitoringQuerySourceConfig>,
+    source_type: &str,
+    query_url: &str,
+    query_source_id: Option<Uuid>,
+) -> Option<MonitoringQuerySourceConfig> {
+    candidates.into_iter().find(|candidate| {
+        query_source_id.is_none_or(|id| candidate.query_source_id == Some(id))
+            && source_type_matches_descriptor(&candidate.source_type, source_type)
+            && candidate
+                .query_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|url| url == query_url)
+    })
+}
+
+struct PreparedMetricQuerySource {
+    host: Option<DiscoveryHost>,
+    client: reqwest::Client,
+    source: ResolvedMetricQuerySource,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ZabbixMetricCatalogRequest {
+    pub query_source_id: Uuid,
+    pub query_url: String,
+    pub target_id: Uuid,
+    /// Search the selected host's item names and keys, up to 128 characters.
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+async fn zabbix_metric_catalog_service(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: ZabbixMetricCatalogRequest,
+) -> Result<ZabbixMetricItemCatalog, AppError> {
+    let search = payload.search.as_deref().unwrap_or("").trim();
+    if search.chars().count() > 128 {
+        return Err(AppError::Validation(
+            "Zabbix item search must not exceed 128 characters".to_owned(),
+        ));
+    }
+    let query_url = trim_required_case_sensitive("query_url", &payload.query_url)?;
+    let prepared = prepare_metric_query_source(
+        state,
+        request_context,
+        "zabbix",
+        &query_url,
+        Some(payload.query_source_id),
+        Some(payload.target_id),
+    )
+    .await?;
+    let host = prepared
+        .host
+        .ok_or_else(|| AppError::NotFound("Monitoring target was not found".to_owned()))?;
+    list_zabbix_metric_items(&prepared.client, &prepared.source, &host, search)
+        .await
+        .map_err(AppError::External)
+}
+
+async fn ensure_metric_query_live_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    target_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    if let Some(target_id) = target_id {
+        let target = connection_target_resource_id(target_id);
+        let attributes = connection_target_authz_attributes_for(state, target_id, None).await?;
+        build_policy_evaluation_service(state)
+            .ensure_access_with_attributes(
+                request_context,
+                Action::Update,
+                ResourceType::ConnectionTarget,
+                Some(target.as_str()),
+                Some(attributes),
+            )
+            .await
+    } else {
+        ensure_monitoring_config_write(state, request_context, Action::Update).await
+    }
+}
+
+async fn prepare_metric_query_source(
+    state: &AppState,
+    request_context: &RequestContext,
+    source_type: &str,
+    query_url: &str,
+    query_source_id: Option<Uuid>,
+    target_id: Option<Uuid>,
+) -> Result<PreparedMetricQuerySource, AppError> {
+    let host = if let Some(target_id) = target_id {
+        Some(fetch_host_monitoring_config(state, target_id).await?)
+    } else {
+        None
+    };
+    let mut candidates = match host.as_ref() {
+        Some(host) => host.monitoring.query_sources.clone(),
+        None => monitoring_persistence::fetch_global_query_sources(&state.db_pool).await?,
+    };
+    if candidates.is_empty() && host.is_some() {
+        candidates = monitoring_persistence::fetch_global_query_sources(&state.db_pool).await?;
+    }
+    let matching_source =
+        select_metric_test_source(candidates, source_type, query_url, query_source_id);
+    if query_source_id.is_some() && matching_source.is_none() {
+        return Err(AppError::Validation(
+            "The selected query source is not assigned to this target or does not match the provider and URL".to_string(),
+        ));
+    }
+    // Target/configuration Update permits the operation, not credential use.
+    // Check the bound secret's policy before lookup or outbound resolution.
+    ensure_query_source_credential_use(
+        state,
+        request_context,
+        matching_source
+            .as_ref()
+            .and_then(|source| source.credential_secret_id),
+    )
+    .await?;
+    let source_options = matching_source
+        .as_ref()
+        .map(|source| source.options.clone())
+        .unwrap_or_else(|| json!({}));
+    let allow_private = metric_test_allows_private_resolution(matching_source.is_some(), target_id);
+    let pinned_resolution =
+        pin_monitoring_query_url(query_url, &source_options, allow_private).await?;
+    let client = metric_query_http_client(Some(&pinned_resolution)).map_err(AppError::Internal)?;
+    let token = if let Some(secret_id) = matching_source
+        .as_ref()
+        .and_then(|source| source.credential_secret_id)
+    {
+        Some(state.services.secret_store.get_secret(secret_id).await?)
+    } else {
+        None
+    };
+    let timeout_ms = matching_source
+        .as_ref()
+        .and_then(|source| source.timeout_ms)
+        .unwrap_or(state.settings.monitoring.query_timeout_ms)
+        .clamp(100, 60_000);
+    let source = ResolvedMetricQuerySource {
+        info: LatestMetricSourceInfo {
+            name: matching_source
+                .as_ref()
+                .and_then(|source| source.name.clone()),
+            source_type: Some(source_type.to_owned()),
+            configured_from: if matching_source.is_some() {
+                "monitoring_domain".to_owned()
+            } else {
+                "test_request".to_owned()
+            },
+            query_url: redacted_url(query_url),
+            credential_ref: matching_source
+                .as_ref()
+                .and_then(|source| source.credential_secret_id)
+                .map(|id| id.to_string()),
+        },
+        source_type: source_type.to_owned(),
+        query_url: query_url.to_owned(),
+        query_source_id: matching_source
+            .as_ref()
+            .and_then(|source| source.query_source_id),
+        token,
+        timeout_ms,
+        options: source_options,
+        pinned_resolution: Some(pinned_resolution),
+    };
+    Ok(PreparedMetricQuerySource {
+        host,
+        client,
+        source,
+    })
+}
+
 async fn metric_query_test_service(
     state: &AppState,
     request_context: &RequestContext,
@@ -1083,113 +1284,26 @@ async fn metric_query_test_service(
         payload.source_type.as_deref().unwrap_or("prometheus"),
         &MONITORING_SOURCE_TYPES,
     )?;
+    let query_type = validated_query_type(&source_type, payload.query_type.as_deref())?;
+    let value_type = validate_enum_value(
+        "value_type",
+        payload.value_type.as_deref().unwrap_or("auto"),
+        &MONITORING_VALUE_TYPES,
+    )?;
     let query_url = trim_required_case_sensitive("query_url", &payload.query_url)?;
-
-    // Resolve the host context (template rendering + zabbix host id).
-    let host = if let Some(target_id) = payload.target_id {
-        Some(fetch_host_monitoring_config(state, target_id).await?)
-    } else {
-        None
-    };
-
-    // Credential resolution: ONLY reuse the credential persisted on an
-    // existing `monitoring_query_source` whose `query_url` exactly matches
-    // the request. Caller-supplied refs are forbidden — see the
-    // `MetricQueryTestRequest` doc comment. The candidate list is scoped:
-    // host's effective sources first when `target_id` is set, then global
-    // sources as a fallback so the endpoint matches `/latest`'s reach.
-    let mut candidates: Vec<MonitoringQuerySourceConfig> = match host.as_ref() {
-        Some(host) => host.monitoring.query_sources.clone(),
-        None => monitoring_persistence::fetch_global_query_sources(&state.db_pool).await?,
-    };
-    if candidates.is_empty() && host.is_some() {
-        candidates = monitoring_persistence::fetch_global_query_sources(&state.db_pool).await?;
-    }
-    let matching_source = candidates.into_iter().find(|candidate| {
-        candidate
-            .query_url
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|url| url == query_url)
-    });
-    // A matched query source turns a caller-provided metric expression into an
-    // authenticated request using its bound named secret. The route's
-    // Monitoring/ConnectionTarget Update grant permits the test operation, but
-    // it is not authority to disclose the source credential to that upstream.
-    // Check the canonical per-secret policy before either secret lookup or the
-    // outbound URL resolution so denied callers learn nothing about the bound
-    // secret and cannot trigger a request with it.
-    ensure_query_source_credential_use(
+    let PreparedMetricQuerySource {
+        host,
+        client,
+        source: resolved_source,
+    } = prepare_metric_query_source(
         state,
         request_context,
-        matching_source
-            .as_ref()
-            .and_then(|source| source.credential_secret_id),
+        &source_type,
+        &query_url,
+        payload.query_source_id,
+        payload.target_id,
     )
     .await?;
-    let source_options = matching_source
-        .as_ref()
-        .map(|source| source.options.clone())
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-
-    // Same SSRF guard as the persisted path: validate the URL shape, then
-    // pin the resolved IPs to block DNS rebinding before the client makes any
-    // request. A URL that exactly matches an admin-created source inherits that
-    // source's provenance, but only on the authority branch that owns
-    // monitoring config; the target-scoped branch keeps the strict guard. See
-    // `metric_test_allows_private_resolution`.
-    let allow_private =
-        metric_test_allows_private_resolution(matching_source.is_some(), payload.target_id);
-    let pinned_resolution =
-        pin_monitoring_query_url(&query_url, &source_options, allow_private).await?;
-    let client = metric_query_http_client(Some(&pinned_resolution)).map_err(AppError::Internal)?;
-
-    let (token, configured_from, credential_ref_display, timeout_override) =
-        if let Some(source) = matching_source.as_ref() {
-            let token = if let Some(secret_id) = source.credential_secret_id {
-                Some(state.services.secret_store.get_secret(secret_id).await?)
-            } else {
-                None
-            };
-            (
-                token,
-                "monitoring_domain".to_string(),
-                source
-                    .credential_secret_id
-                    .map(|secret_id| secret_id.to_string()),
-                source.timeout_ms,
-            )
-        } else {
-            (None, "test_request".to_string(), None, None)
-        };
-
-    // Bound the upstream timeout. The persisted-source path inherits the
-    // configured value (typically a few seconds); the unauthenticated
-    // one-shot path falls back to the global default. In either case we
-    // clamp to `[100ms, 60s]` so a misconfigured source can't pin a worker
-    // for minutes.
-    const MAX_TEST_TIMEOUT_MS: u64 = 60_000;
-    let timeout_ms = timeout_override
-        .unwrap_or(state.settings.monitoring.query_timeout_ms)
-        .clamp(100, MAX_TEST_TIMEOUT_MS);
-    let resolved_source = ResolvedMetricQuerySource {
-        info: LatestMetricSourceInfo {
-            name: matching_source.as_ref().and_then(|s| s.name.clone()),
-            source_type: Some(source_type.clone()),
-            configured_from,
-            query_url: redacted_url(&query_url),
-            credential_ref: credential_ref_display,
-        },
-        source_type: source_type.clone(),
-        query_url,
-        token,
-        timeout_ms,
-        options: matching_source
-            .as_ref()
-            .map(|s| s.options.clone())
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-        pinned_resolution: Some(pinned_resolution),
-    };
 
     if is_zabbix_source_type(&source_type) {
         let Some(host) = host.as_ref() else {
@@ -1202,11 +1316,11 @@ async fn metric_query_test_service(
             label: None,
             query: query.clone(),
             unit: None,
-            value_type: None,
+            value_type: Some(value_type),
             widget_type: None,
             description: None,
             source_type: Some(source_type.clone()),
-            query_type: Some("zabbix_item_key".to_string()),
+            query_type: Some(query_type),
             options: Value::Object(serde_json::Map::new()),
             show_in_list: false,
             list_render: "auto".to_string(),
@@ -1288,33 +1402,9 @@ pub async fn test_metric_query(
     EnvelopeJson(payload): EnvelopeJson<MetricQueryTestRequest>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    // A live test makes an outbound HTTP call, so it is treated as a Write
-    // affordance (mirrors how metric-query CRUD is gated). When a target is
-    // pinned the caller must hold Update on that connection target; otherwise
-    // they need monitoring-config Update.
-    let authz = if let Some(target_id) = payload.target_id {
-        // Attribute-aware like every other per-target ConnectionTarget site,
-        // so site/role-scoped Update policies (allow and deny) apply to the
-        // live-test affordance the same way they do to proxy assignments.
-        let target = connection_target_resource_id(target_id);
-        match connection_target_authz_attributes_for(&state, target_id, None).await {
-            Ok(attributes) => {
-                build_policy_evaluation_service(&state)
-                    .ensure_access_with_attributes(
-                        &request_context,
-                        Action::Update,
-                        ResourceType::ConnectionTarget,
-                        Some(target.as_str()),
-                        Some(attributes),
-                    )
-                    .await
-            }
-            Err(error) => Err(error),
-        }
-    } else {
-        ensure_monitoring_config_write(&state, &request_context, Action::Update).await
-    };
-    if let Err(error) = authz {
+    if let Err(error) =
+        ensure_metric_query_live_access(&state, &request_context, payload.target_id).await
+    {
         return handle_app_error(error);
     }
 
@@ -1332,13 +1422,14 @@ pub async fn test_metric_query(
     let audit_target_id = payload.target_id;
 
     let result = metric_query_test_service(&state, &request_context, payload).await;
-    record_test_metric_query_audit(
+    record_metric_query_request_audit(
         &state,
         &request_context,
         audit_target_id,
         &audit_source_type,
         &audit_query_url,
         result.is_ok(),
+        "monitoring.metric_query.test",
     )
     .await;
     match result {
@@ -1347,16 +1438,60 @@ pub async fn test_metric_query(
     }
 }
 
-/// Record an `monitoring.metric_query.test` audit event. Failures are logged
-/// at warning level only — a degraded audit pipeline must not mask the test
-/// result the operator is actively waiting on.
-async fn record_test_metric_query_audit(
+/// Catalog access has the same target, named-secret and SSRF boundaries as a live test.
+#[utoipa::path(
+    post,
+    path = "/api/v1/monitoring/metric-queries/zabbix-items",
+    tag = "monitoring",
+    request_body = ZabbixMetricCatalogRequest,
+    responses(
+        (status = 200, description = "At most 100 items from the selected Zabbix host", body = ZabbixMetricItemCatalog),
+        (status = 400, description = "Invalid source, target or search", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Target or source credential use is forbidden", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "5XX", description = "Upstream catalog unavailable", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    )
+)]
+pub async fn list_zabbix_metric_catalog(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    EnvelopeJson(payload): EnvelopeJson<ZabbixMetricCatalogRequest>,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    if let Err(error) =
+        ensure_metric_query_live_access(&state, &request_context, Some(payload.target_id)).await
+    {
+        return handle_app_error(error);
+    }
+    let target_id = payload.target_id;
+    let audit_url = redacted_url(&payload.query_url);
+    let result = zabbix_metric_catalog_service(&state, &request_context, payload).await;
+    record_metric_query_request_audit(
+        &state,
+        &request_context,
+        Some(target_id),
+        "zabbix",
+        &audit_url,
+        result.is_ok(),
+        "monitoring.metric_query.catalog",
+    )
+    .await;
+    match result {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+async fn record_metric_query_request_audit(
     state: &AppState,
     request_context: &RequestContext,
     target_id: Option<Uuid>,
     source_type: &str,
     redacted_query_url: &str,
     ok: bool,
+    event_type: &str,
 ) {
     let actor_id = request_context.user_id;
     let metadata = json!({
@@ -1371,7 +1506,7 @@ async fn record_test_metric_query_audit(
     });
     let event = AuditEvent {
         id: Uuid::now_v7(),
-        event_type: "monitoring.metric_query.test".to_string(),
+        event_type: event_type.to_owned(),
         actor_id,
         actor_kind: "user".to_string(),
         target_type: target_id.map(|_| "connection_target".to_string()),
@@ -1381,12 +1516,103 @@ async fn record_test_metric_query_audit(
     };
     if let Err(error) = state.services.audit.record_event(event).await {
         log_error_event(
-            "monitoring.metric_query.test.audit_failed",
-            "metric_query_test_audit_failed",
+            "monitoring.metric_query.audit_failed",
+            "metric_query_audit_failed",
             error.to_string(),
             EventFields::default()
-                .with_operation("metric_query_test_audit")
+                .with_operation(event_type)
                 .with_status("failed"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod query_type_tests {
+    use super::*;
+
+    #[test]
+    fn item_catalog_requires_a_target_and_cannot_accept_caller_credentials() {
+        let valid = json!({
+            "query_source_id": Uuid::from_u128(1),
+            "target_id": Uuid::from_u128(2),
+            "query_url": "https://zabbix.example/api_jsonrpc.php",
+            "search": "CPU"
+        });
+        assert!(serde_json::from_value::<ZabbixMetricCatalogRequest>(valid.clone()).is_ok());
+        let mut no_target = valid.clone();
+        no_target.as_object_mut().unwrap().remove("target_id");
+        assert!(serde_json::from_value::<ZabbixMetricCatalogRequest>(no_target).is_err());
+        let mut injected_credential = valid;
+        injected_credential["credential_ref"] = json!(Uuid::from_u128(3));
+        assert!(serde_json::from_value::<ZabbixMetricCatalogRequest>(injected_credential).is_err());
+    }
+
+    #[test]
+    fn zabbix_queries_default_to_keys_and_keep_name_and_id_selectors() {
+        assert_eq!(
+            validated_query_type("zabbix", None).unwrap(),
+            "zabbix_item_key"
+        );
+        for selector in ["zabbix_item_name", "zabbix_itemid"] {
+            let request: MetricQueryTestRequest = serde_json::from_value(json!({
+                "query": "42", "source_type": "zabbix", "query_type": selector,
+                "query_url": "https://zabbix.example/api_jsonrpc.php"
+            }))
+            .unwrap();
+            assert_eq!(
+                validated_query_type("zabbix", request.query_type.as_deref()).unwrap(),
+                selector
+            );
+        }
+    }
+
+    #[test]
+    fn query_type_validation_does_not_mix_provider_languages() {
+        assert_eq!(validated_query_type("prometheus", None).unwrap(), "promql");
+        assert_eq!(
+            validated_query_type("victoriametrics", None).unwrap(),
+            "promql"
+        );
+        assert!(validated_query_type("zabbix", Some("promql")).is_err());
+        assert!(validated_query_type("prometheus", Some("zabbix_itemid")).is_err());
+        assert!(validated_query_type("zabbix", Some("anything")).is_err());
+    }
+
+    #[test]
+    fn explicit_test_source_identity_cannot_select_another_scoped_credential() {
+        let source_id = Uuid::from_u128(1);
+        let other_id = Uuid::from_u128(2);
+        let url = "https://zabbix.example/api_jsonrpc.php";
+        let source = MonitoringQuerySourceConfig {
+            query_source_id: Some(source_id),
+            source_type: "zabbix".into(),
+            query_url: Some(url.into()),
+            ..Default::default()
+        };
+        assert!(
+            select_metric_test_source(vec![source.clone()], "zabbix", url, Some(other_id))
+                .is_none()
+        );
+        assert!(
+            select_metric_test_source(
+                vec![source.clone()],
+                "zabbix",
+                "https://another.example/api_jsonrpc.php",
+                Some(source_id)
+            )
+            .is_none()
+        );
+        assert!(
+            select_metric_test_source(vec![source.clone()], "prometheus", url, Some(source_id))
+                .is_none()
+        );
+        let mut other_source = source.clone();
+        other_source.query_source_id = Some(other_id);
+        let selected =
+            select_metric_test_source(vec![source, other_source], "zabbix", url, Some(other_id));
+        assert_eq!(
+            selected.and_then(|source| source.query_source_id),
+            Some(other_id)
         );
     }
 }

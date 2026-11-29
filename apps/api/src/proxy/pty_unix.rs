@@ -1,6 +1,6 @@
 use std::fs::File as StdFile;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 use super::unix_sys;
 

@@ -12,6 +12,7 @@ import { applyLocalSort } from "@/shared/ui-shared/dataTableLocal";
 import { sanitizeDataTableSortState } from "@/shared/ui-shared/tableState";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
@@ -27,8 +28,9 @@ import { AutomationHelpLink } from "@/shared/ui-shared/AutomationHelpLink";impor
 } from "@/shared/ui-primitives/alert-dialog";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
 import { notify } from "@/shared/lib/notifications";
 import { formatRelativeTime } from "@/shared/lib/format";
 import type { ApiError } from "@/shared/api/client";
@@ -71,6 +73,8 @@ const AutomationSecretsPage = () => {
   const canSetValue = can("SECRET", "SECRET_VARIABLE");
 
   const [search, setSearch] = useState("");
+  // Secret names only: a GlobalSearch hit seeds the local name/description filter.
+  useSearchSeed(setSearch);
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [editing, setEditing] = useState<AutomationSecret | null>(null);
@@ -195,9 +199,9 @@ const AutomationSecretsPage = () => {
       label: t("automationSecrets.fields.description"),
       render: (s: AutomationSecret) =>
         s.description ? (
-          <span className="block max-w-[36ch] truncate text-muted-foreground" title={s.description}>
+          <TooltipText className="block max-w-[36ch] text-muted-foreground">
             {s.description}
-          </span>
+          </TooltipText>
         ) : (
           <span className="text-muted-foreground/60">—</span>
         ),
@@ -227,9 +231,9 @@ const AutomationSecretsPage = () => {
       key: "created_at",
       label: t("automationSecrets.fields.created"),
       render: (s: AutomationSecret) => (
-        <span className="text-sm text-muted-foreground" title={s.created_at}>
+        <Hint passive content={s.created_at}><span tabIndex={0} className="text-sm text-muted-foreground">
           {formatRelativeTime(s.created_at)}
-        </span>
+        </span></Hint>
       ),
     },
     {
@@ -327,33 +331,29 @@ const AutomationSecretsPage = () => {
           <Button disabled={createMutation.isPending} onClick={submitCreate}>{createMutation.isPending && <Loader2 className="size-4 animate-spin" />}{t("create")}</Button>
         </>}>
           <fieldset disabled={createMutation.isPending} inert={createMutation.isPending} className="flex min-w-0 flex-col gap-4">
-            <div className="flex flex-col gap-2">
-              <FieldLabel htmlFor={keyId} required className="text-sm">
-                {t("automationSecrets.fields.key")}
-              </FieldLabel>
-              <Input
-                id={keyId}
-                className="h-9 font-mono text-sm"
-                value={keyInput}
-                autoFocus
-                placeholder="grad-api-token"
-                aria-invalid={keyError ? true : undefined}
-                onChange={(e) => {
-                  if (createMutation.isPending) return;
-                  setKeyInput(e.target.value);
-                  setKeyError("");
-                }}
-              />
-              {keyError ? (
-                <p className="text-xs text-destructive">{keyError}</p>
-              ) : (
-                <p className="text-xs text-muted-foreground">
-                  {t("automationSecrets.create.keyHint")}
-                </p>
-              )}
-            </div>
-            <div className="flex flex-col gap-2">
-              <FieldLabel htmlFor={descriptionId} className="text-sm">{t("automationSecrets.fields.description")}</FieldLabel>
+            <FormField
+              label={t("automationSecrets.fields.key")}
+              htmlFor={keyId}
+              required
+              error={keyError || undefined}
+              help={t("automationSecrets.create.keyHint")}
+            >
+              <FormFieldControl>
+                <Input
+                  id={keyId}
+                  className="h-9 font-mono text-sm"
+                  value={keyInput}
+                  autoFocus
+                  placeholder="grad-api-token"
+                  onChange={(e) => {
+                    if (createMutation.isPending) return;
+                    setKeyInput(e.target.value);
+                    setKeyError("");
+                  }}
+                />
+              </FormFieldControl>
+            </FormField>
+            <FormField label={t("automationSecrets.fields.description")} htmlFor={descriptionId}>
               <Textarea
                 id={descriptionId}
                 className="min-h-16 text-sm"
@@ -361,7 +361,7 @@ const AutomationSecretsPage = () => {
                 placeholder={t("automationSecrets.create.descPlaceholder")}
                 onChange={(e) => { if (!createMutation.isPending) setDescInput(e.target.value); }}
               />
-            </div>
+            </FormField>
           </fieldset>
       </EntityEditorHost>
 
@@ -375,13 +375,14 @@ const AutomationSecretsPage = () => {
           </Button>
         </>}>
           <fieldset disabled={updateMutation.isPending} inert={updateMutation.isPending} className="flex min-w-0 flex-col gap-2">
-            <FieldLabel htmlFor={descriptionId} className="text-sm">{t("automationSecrets.fields.description")}</FieldLabel>
-            <Textarea
-              id={descriptionId}
-              className="min-h-16 text-sm"
-              value={descInput}
-              onChange={(e) => { if (!updateMutation.isPending) setDescInput(e.target.value); }}
-            />
+            <FormField label={t("automationSecrets.fields.description")} htmlFor={descriptionId}>
+              <Textarea
+                id={descriptionId}
+                className="min-h-16 text-sm"
+                value={descInput}
+                onChange={(e) => { if (!updateMutation.isPending) setDescInput(e.target.value); }}
+              />
+            </FormField>
           </fieldset>
       </EntityEditorHost>
 

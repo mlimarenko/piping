@@ -4,7 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { parse } from "yaml";
 import { z } from "zod";
 import type * as InventoryApi from "./api";
-import { tabConfig } from "./components/inventory/inventoryTypes";
+import { CATEGORIZED_ENTITIES } from "./components/inventory/inventoryCategories";
 import { inventoryTableConfigFor } from "./tableConfig";
 
 const parameterSchema = z.object({
@@ -77,17 +77,36 @@ function queryParametersFor(routePath: string): Set<string> {
 }
 
 describe("inventory filter backend parity", () => {
-  it.each(tabConfig)("lists $key through its public collection operation", async ({ key: entity }) => {
+  it("sends site type category ordering and multi-value filtering", async () => {
+    const ordering = [{ field: "site_type", direction: "asc" as const, category_value_ids: ["type-10"] }];
+    await inventoryApi.listResourcesForTable("Sites", {
+      limit: 25, offset: 0, ordering, filters: { site_type_id: ["type-10", "type-2"] },
+    });
+    const request = transport.mock.calls.map(([request]) => request)
+      .find(request => new URL(request.url).pathname === "/api/v1/inventory/sites");
+    if (!request) throw new Error("Missing sites request");
+    const query = new URL(request.url).searchParams;
+    expect(JSON.parse(query.get("ordering") ?? "null")).toEqual(ordering);
+    expect(query.get("site_type_id")).toBe("type-10,type-2");
+    expect(query.has("sort")).toBe(false);
+    expect(query.has("order")).toBe(false);
+  });
+
+  it.each(CATEGORIZED_ENTITIES)("lists %s through its public collection operation", async (entity) => {
     const routePath = inventoryApi.inventoryTableListPathFor(entity);
     expect(routePath, `${entity} needs a public list route`).toBeDefined();
     if (!routePath) throw new Error(`Missing frontend inventory list route: ${entity}`);
     const accepted = queryParametersFor(routePath);
     const config = inventoryTableConfigFor(entity);
     const filters = Object.fromEntries(config.filterColumns.map(column => [column.param, ["first", "second"]]));
+    const sortKey = config.sortKeys[0];
+    const ordering = sortKey !== undefined && accepted.has("ordering")
+      ? [{ field: sortKey, direction: "desc" as const }]
+      : undefined;
 
     const page = await inventoryApi.listResourcesForTable(entity, {
       limit: 25, offset: 0, search: "  lookup  ",
-      ...(config.sortKeys.length > 0 ? { sort: config.sortKeys[0], order: "desc" as const } : {}),
+      ...(ordering ? { ordering } : sortKey !== undefined ? { sort: sortKey, order: "desc" as const } : {}),
       filters,
     });
 
@@ -103,7 +122,11 @@ describe("inventory filter backend parity", () => {
     expect(query.get("limit")).toBe("25");
     expect(query.get("offset")).toBe("0");
     for (const column of config.filterColumns) expect(query.get(column.param)).toBe("first,second");
-    if (config.sortKeys.length > 0) {
+    if (ordering) {
+      expect(JSON.parse(query.get("ordering") ?? "null")).toEqual(ordering);
+      expect(query.has("sort")).toBe(false);
+      expect(query.has("order")).toBe(false);
+    } else if (config.sortKeys.length > 0) {
       expect(query.get("sort")).toBe(config.sortKeys[0]);
       expect(query.get("order")).toBe("desc");
     } else {

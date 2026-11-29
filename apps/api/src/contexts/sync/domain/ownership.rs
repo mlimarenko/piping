@@ -24,11 +24,14 @@ use crate::contexts::sync::domain::inventory_target_schema::{
     ENTITIES, FieldKind, InventoryEntity,
 };
 use crate::contexts::sync::domain::{InventoryIdentity, SourceIdentity};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Digest encoding version of [`UnitDigest`]. A different digest algorithm is a
 /// new version, never a silent redefinition of a stored one.
 pub const UNIT_DIGEST_VERSION: i16 = 1;
+
+/// Selector-aware state, including selected-IP lifecycle and ordered child rows.
+pub const SELECTOR_UNIT_DIGEST_VERSION: i16 = 2;
 
 /// Stored marker for a unit without a membership member. The column is a single
 /// composite identity, so "no member" is a value rather than a NULL branch.
@@ -49,6 +52,8 @@ pub enum NativeUnitKind {
     JunctionMember,
     /// One cable attachment edge on an interface row.
     CableAttachment,
+    /// One physical selector UUID, including its selected-IP state.
+    SelectorRow,
 }
 
 impl NativeUnitKind {
@@ -59,6 +64,7 @@ impl NativeUnitKind {
             Self::TagMembership => "tag_membership",
             Self::JunctionMember => "junction_member",
             Self::CableAttachment => "cable_attachment",
+            Self::SelectorRow => "selector_row",
         }
     }
 
@@ -69,6 +75,7 @@ impl NativeUnitKind {
             "tag_membership" => Some(Self::TagMembership),
             "junction_member" => Some(Self::JunctionMember),
             "cable_attachment" => Some(Self::CableAttachment),
+            "selector_row" => Some(Self::SelectorRow),
             _ => None,
         }
     }
@@ -220,6 +227,23 @@ impl NativeUnit {
         })
     }
 
+    /// One physical row of a mapped selector field, not its endpoint identity.
+    pub fn selector_row(entity: InventoryEntity, field: &str, id: Uuid) -> Result<Self, AppError> {
+        let spec = entity
+            .field(field)
+            .ok_or_else(|| invalid("unit_selector_field"))?;
+        let FieldKind::SelectorRows { table, .. } = spec.kind() else {
+            return Err(invalid("unit_selector_field"));
+        };
+        Ok(Self {
+            kind: NativeUnitKind::SelectorRow,
+            table,
+            id,
+            member: None,
+            token: "",
+        })
+    }
+
     /// Restore a stored unit identity, re-validating the kind/member shape and
     /// the table catalogue. Stored rows are never trusted as categories.
     pub fn from_stored(
@@ -231,6 +255,9 @@ impl NativeUnit {
     ) -> Result<Self, AppError> {
         let kind = NativeUnitKind::from_wire(kind).ok_or_else(|| invalid("unit_kind"))?;
         let catalogue_table = self::catalogue_table(table).ok_or_else(|| invalid("unit_table"))?;
+        if !table_accepts_kind(catalogue_table, kind) {
+            return Err(invalid("unit_table_kind"));
+        }
         let member = if kind.carries_member() {
             if member_column == NO_UNIT_MEMBER {
                 return Err(invalid("unit_member"));
@@ -321,7 +348,9 @@ fn catalogue_table(candidate: &str) -> Option<&'static str> {
     }
     ENTITIES.iter().find_map(|meta| {
         meta.fields.iter().find_map(|spec| match spec.kind {
-            FieldKind::Junction { table, .. } | FieldKind::ContentTypeJunction { table, .. }
+            FieldKind::Junction { table, .. }
+            | FieldKind::ContentTypeJunction { table, .. }
+            | FieldKind::SelectorRows { table, .. }
                 if table == candidate =>
             {
                 Some(table)
@@ -329,6 +358,27 @@ fn catalogue_table(candidate: &str) -> Option<&'static str> {
             _ => None,
         })
     })
+}
+
+fn table_accepts_kind(table: &str, kind: NativeUnitKind) -> bool {
+    match kind {
+        NativeUnitKind::Record => ENTITIES.iter().any(|meta| meta.table == table),
+        NativeUnitKind::TagMembership => ENTITIES
+            .iter()
+            .any(|meta| meta.table == table && meta.entity.has_tags()),
+        NativeUnitKind::CableAttachment => {
+            [InventoryEntity::Interface, InventoryEntity::VmInterface]
+                .into_iter()
+                .any(|entity| entity.table() == Some(table))
+        }
+        NativeUnitKind::JunctionMember => junction_columns(table).is_some(),
+        NativeUnitKind::SelectorRow => ENTITIES.iter().any(|meta| {
+            meta.fields.iter().any(|spec| {
+                matches!(spec.kind,
+                FieldKind::SelectorRows { table: candidate, .. } if candidate == table)
+            })
+        }),
+    }
 }
 
 /// The junction's local and remote column names, in catalogue order.
@@ -363,20 +413,29 @@ pub struct UnitDigest {
 impl UnitDigest {
     /// Digest version 1: length-prefixed parts through SHA-256.
     pub fn of_v1(parts: &[&[u8]]) -> Self {
+        Self::of_version(UNIT_DIGEST_VERSION, parts)
+    }
+
+    /// State whose completeness includes selector rows and selected-IP changes.
+    pub fn of_v2(parts: &[&[u8]]) -> Self {
+        Self::of_version(SELECTOR_UNIT_DIGEST_VERSION, parts)
+    }
+
+    fn of_version(version: i16, parts: &[&[u8]]) -> Self {
         let mut hasher = Sha256::new();
         for part in parts {
             hasher.update((part.len() as u64).to_be_bytes());
             hasher.update(part);
         }
         Self {
-            version: UNIT_DIGEST_VERSION,
+            version,
             hex: hex::encode(hasher.finalize()),
         }
     }
 
     /// Restore a stored digest, refusing an unknown version or a malformed value.
     pub fn from_stored(version: i16, hex: &str) -> Result<Self, AppError> {
-        if version != UNIT_DIGEST_VERSION {
+        if !matches!(version, UNIT_DIGEST_VERSION | SELECTOR_UNIT_DIGEST_VERSION) {
             return Err(invalid("unit_digest_version"));
         }
         if hex.len() != 64
@@ -534,7 +593,7 @@ impl UnitOwnership {
             return Err(invalid("unit_applied_time"));
         }
         Ok(Self {
-            provider_id: mint.identity.source_provider_id,
+            provider_id: mint.identity.source_domain_id,
             source_entity: mint.identity.entity.to_string(),
             external_id: mint.identity.external_id.clone(),
             state: OwnershipState::Active,
@@ -552,7 +611,7 @@ impl UnitOwnership {
     pub fn source_identity(&self) -> Result<InventoryIdentity, AppError> {
         let entity = crate::contexts::sync::domain::SourceEntity::new(&self.source_entity)?;
         Ok(InventoryIdentity {
-            provider_id: self.provider_id,
+            domain_id: self.provider_id,
             entity: InventoryEntity::from_source_key(entity.as_str())
                 .ok_or_else(|| invalid("unit_source_entity"))?,
             external_id: self.external_id.clone(),
@@ -638,6 +697,42 @@ mod tests {
 
     fn record_unit() -> NativeUnit {
         NativeUnit::record(InventoryEntity::Device, Uuid::from_u128(11)).expect("unit")
+    }
+
+    #[test]
+    fn selector_units_round_trip_by_native_uuid_not_endpoint() {
+        let id = Uuid::from_u128(41);
+        let unit =
+            NativeUnit::selector_row(InventoryEntity::Dataflow, "sources", id).expect("selector");
+        assert_eq!(unit.kind(), NativeUnitKind::SelectorRow);
+        assert_eq!(unit.member_column(), NO_UNIT_MEMBER);
+        assert_eq!(
+            unit.lifecycle_anchor().expect("anchor"),
+            ("inventory_dataflow_selector", id.to_string())
+        );
+        assert_eq!(
+            unit,
+            NativeUnit::from_stored("selector_row", unit.table(), id, NO_UNIT_MEMBER, "")
+                .expect("stored")
+        );
+        assert!(NativeUnit::selector_row(InventoryEntity::Dataflow, "name", id).is_err());
+        assert!(NativeUnit::from_stored("record", unit.table(), id, NO_UNIT_MEMBER, "").is_err());
+        assert!(
+            NativeUnit::from_stored("selector_row", "dcim_device", id, NO_UNIT_MEMBER, "").is_err()
+        );
+        assert!(NativeUnit::from_stored("selector_row", unit.table(), id, id, "").is_err());
+    }
+
+    #[test]
+    fn selector_digest_epoch_does_not_upgrade_an_old_proof() {
+        let old = UnitDigest::of_v1(&[b"same native state"]);
+        let expanded = UnitDigest::of_v2(&[b"same native state"]);
+        assert_ne!(old, expanded);
+        assert_eq!(expanded.version(), 2);
+        assert_eq!(
+            expanded,
+            UnitDigest::from_stored(2, expanded.as_str()).expect("stored v2")
+        );
     }
 
     #[test]
@@ -879,7 +974,7 @@ mod tests {
         assert_eq!(first, UnitDigest::of_v1(&[b"ab", b"c"]));
         assert_eq!(first.version(), UNIT_DIGEST_VERSION);
         assert!(UnitDigest::from_stored(UNIT_DIGEST_VERSION, first.as_str()).is_ok());
-        assert!(UnitDigest::from_stored(2, first.as_str()).is_err());
+        assert!(UnitDigest::from_stored(3, first.as_str()).is_err());
         assert!(UnitDigest::from_stored(UNIT_DIGEST_VERSION, "deadbeef").is_err());
     }
 }

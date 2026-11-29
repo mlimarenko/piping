@@ -1,7 +1,7 @@
 //! Generated request schemas agree with native Tag scalar deserialization and
 //! the shared inventory membership boundary, not remote labels or read DTOs.
 use piping_backend::api::openapi::ApiDoc;
-use piping_backend::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::UpdateTag;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::UpdateTag;
 use serde_json::json;
 use utoipa::OpenApi;
 use uuid::Uuid;

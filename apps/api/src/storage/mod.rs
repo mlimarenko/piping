@@ -1,3 +1,2 @@
-//! Persistence layer: cache and database modules.
-pub mod cache;
+//! Persistence layer: database pool, migration runner and transaction helper.
 pub mod database;

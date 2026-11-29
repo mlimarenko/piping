@@ -41,23 +41,24 @@ use crate::contexts::connection_config::{
     LaunchAccount, ResolveInput, SqlxConnConfAssignmentRepository, resolve_launch_accounts,
 };
 use crate::contexts::device_management::application::resolver::{
-    DeviceResolveError, DeviceResolver, ResolvedDevice,
+    DeviceResolveError, DeviceResolver, DeviceStoredCredentialAuthority, ResolvedDevice,
 };
-use crate::contexts::device_management::domain::{DeviceFamily, Secret};
+use crate::contexts::device_management::domain::Secret;
+use piping_inventory_domain::device_family::DeviceFamily;
 use crate::contexts::device_management::infrastructure::transport::DeviceEndpoint;
-use crate::contexts::inventory::application::resolve_config_contexts_ordered;
-use crate::contexts::inventory::infrastructure::{ConfigContextRepository, SqlxConfigContextRepository};
-use crate::contexts::inventory::infrastructure::persistence::repositories::native::connection_target_repository::{
+use piping_inventory_domain::inventory::application::resolve_config_contexts_ordered;
+use piping_inventory_domain::inventory::infrastructure::{ConfigContextRepository, SqlxConfigContextRepository};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::connection_target_repository::{
     ConnectionTargetFilters, ConnectionTargetRepository,
 };
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::platform_repository::{
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::platform_repository::{
     PlatformRepository, SqlxPlatformRepository,
 };
-use crate::contexts::secrets::application::{
+use piping_inventory_domain::secrets::application::{
     CONNECTION_CONFIG_RECORD_CONSUMER_TYPE, CONNECTION_TARGET_SECRET_CONSUMER_TYPE, SecretStore,
 };
-use crate::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
-use crate::errors::AppError;
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_inventory_domain::errors::AppError;
 
 /// The dotted leaf path of the cctv profile's password field. Both the launch
 /// account's per-leaf attribution and the `connection_config:record`
@@ -96,8 +97,9 @@ pub trait PlatformDriverLookup: Send + Sync {
 #[async_trait]
 impl PlatformDriverLookup for SqlxPlatformRepository {
     async fn napalm_driver(&self, platform_id: Uuid) -> Result<Option<String>, AppError> {
+        // Internal operator metadata read: no request row predicate applies.
         Ok(self
-            .get_by_id(platform_id)
+            .get_by_id(platform_id, None)
             .await?
             .and_then(|platform| platform.napalm_driver))
     }
@@ -314,6 +316,9 @@ pub struct ConfiguredDeviceResolver {
     launch_accounts: Arc<dyn DeviceLaunchAccounts>,
     record_bindings: Arc<dyn RecordSecretBindings>,
     secret_store: Arc<dyn SecretStore>,
+    /// Request-scoped authority for stored-credential export. `None` denies:
+    /// the resolver never exports a stored credential without it.
+    stored_credential_authority: Option<Arc<dyn DeviceStoredCredentialAuthority>>,
 }
 
 /// The narrow adapters [`ConfiguredDeviceResolver`] is assembled from.
@@ -338,6 +343,9 @@ pub struct ResolverDependencies {
     pub record_bindings: Arc<dyn RecordSecretBindings>,
     /// Secret store behind both fences.
     pub secret_store: Arc<dyn SecretStore>,
+    /// Request-scoped stored-credential authority. `None` denies every stored
+    /// credential, so an unmounted request never exports one.
+    pub stored_credential_authority: Option<Arc<dyn DeviceStoredCredentialAuthority>>,
 }
 
 impl ConfiguredDeviceResolver {
@@ -355,6 +363,22 @@ impl ConfiguredDeviceResolver {
             launch_accounts: dependencies.launch_accounts,
             record_bindings: dependencies.record_bindings,
             secret_store: dependencies.secret_store,
+            stored_credential_authority: dependencies.stored_credential_authority,
+        }
+    }
+
+    /// Authorize exporting stored credentials for exactly this target.
+    ///
+    /// Called before the first secret-store read and before a literal stored
+    /// credential is returned. An unwired authority denies — there is no global
+    /// trusted bypass.
+    async fn authorize_stored_credentials(
+        &self,
+        target_id: Uuid,
+    ) -> Result<(), DeviceResolveError> {
+        match self.stored_credential_authority.as_ref() {
+            Some(authority) => authority.authorize_stored_credentials(target_id).await,
+            None => Err(DeviceResolveError::Denied(target_id)),
         }
     }
 
@@ -439,6 +463,10 @@ impl ConfiguredDeviceResolver {
             return Err(DeviceResolveError::NoCredentials(target_id));
         };
 
+        // The credential exists; the request must be allowed to export it before
+        // the store is touched at all.
+        self.authorize_stored_credentials(target_id).await?;
+
         match self.secret_store.get_secret(secret_id).await {
             Ok(password) => Ok((username, Secret::new(password))),
             // A bound-but-empty secret is a configured-yet-unusable credential,
@@ -516,6 +544,22 @@ impl ConfiguredDeviceResolver {
         // A password is required for a video device but optional for a Linux host
         // (its driver runs through the SSH proxy's launch material and uses only
         // the login name locally). The fence is unchanged for a present value.
+        //
+        // Stored-credential authority comes FIRST: a literal record password is
+        // stored material too, so it must not be returned without it either.
+        let raw_password = credentials
+            .and_then(|creds| creds.get("password"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let raw_become_password = credentials
+            .and_then(|creds| creds.get("become_password"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if raw_password.is_some() || raw_become_password.is_some() {
+            self.authorize_stored_credentials(target_id).await?;
+        }
         let password = self
             .fenced_secret(
                 target_id,
@@ -754,7 +798,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::contexts::inventory::infrastructure::persistence::repositories::native::connection_target_repository::{
+    use piping_inventory_domain::inventory::infrastructure::persistence::repositories::native::connection_target_repository::{
         ConnectionTarget, ConnectionTargetKind,
     };
 
@@ -953,7 +997,6 @@ mod tests {
             region_name: None,
             role_id: None,
             role_name: None,
-            role_custom_fields: None,
             platform_id: None,
             platform_name: None,
             platform_driver: None,
@@ -963,6 +1006,22 @@ mod tests {
             device_type_name: None,
             cluster_id: None,
             cluster_name: None,
+            search_hit: None,
+        }
+    }
+
+    /// Explicit allow stub: fence/selection fixtures exercise credential
+    /// *fences*, not request authority (which is covered by the dedicated
+    /// denial test and the native request-policy test).
+    struct AllowAllAuthority;
+
+    #[async_trait]
+    impl DeviceStoredCredentialAuthority for AllowAllAuthority {
+        async fn authorize_stored_credentials(
+            &self,
+            _target_id: Uuid,
+        ) -> Result<(), DeviceResolveError> {
+            Ok(())
         }
     }
 
@@ -992,6 +1051,7 @@ mod tests {
                 by_record: HashMap::new(),
             }),
             secret_store: store,
+            stored_credential_authority: Some(Arc::new(AllowAllAuthority)),
         })
     }
 
@@ -1030,6 +1090,7 @@ mod tests {
                 by_record: cctv.record_bindings,
             }),
             secret_store: store,
+            stored_credential_authority: Some(Arc::new(AllowAllAuthority)),
         })
     }
 
@@ -1061,6 +1122,7 @@ mod tests {
             scope_id: None,
             params,
             attribution,
+            route_record_ids: vec![record_id],
         }
     }
 
@@ -1196,6 +1258,60 @@ mod tests {
     // (b) The fence holds: a config-referenced password UUID that is NOT one of
     // the target's own secrets is never dereferenced, and the outcome is
     // NoCredentials.
+    #[tokio::test]
+    async fn denied_stored_credential_authority_never_reads_the_store() {
+        struct DenyAll;
+
+        #[async_trait]
+        impl DeviceStoredCredentialAuthority for DenyAll {
+            async fn authorize_stored_credentials(
+                &self,
+                target_id: Uuid,
+            ) -> Result<(), DeviceResolveError> {
+                Err(DeviceResolveError::Denied(target_id))
+            }
+        }
+
+        let id = Uuid::from_u128(8);
+        let secret_id = Uuid::from_u128(0xABC);
+        let store = Arc::new(RecordingStore::new(
+            [(secret_id, "s3cr3t".to_owned())],
+            [secret_id],
+        ));
+        let resolver = ConfiguredDeviceResolver::new(ResolverDependencies {
+            connection_targets: Arc::new(FakeTargets {
+                rows: vec![target(id, Some("10.0.0.5"))],
+            }),
+            scopes: Arc::new(FakeScopes {
+                platform_id: Some(Uuid::from_u128(99)),
+            }),
+            platforms: Arc::new(FakeDriver {
+                driver: Some("dvrip_sofia".to_owned()),
+            }),
+            config: Arc::new(FakeConfig {
+                config: config_with_ssh_credentials("admin", secret_id),
+            }),
+            secret_bindings: Arc::new(FakeBindings {
+                ids: [secret_id].into_iter().collect(),
+            }),
+            launch_accounts: Arc::new(FakeCctvAccounts {
+                accounts: Vec::new(),
+            }),
+            record_bindings: Arc::new(FakeRecordBindings {
+                by_record: HashMap::new(),
+            }),
+            secret_store: store.clone(),
+            stored_credential_authority: Some(Arc::new(DenyAll)),
+        });
+
+        let error = resolver.resolve(id).await.expect_err("authority denies");
+        assert!(matches!(error, DeviceResolveError::Denied(got) if got == id));
+        assert!(
+            store.reads().is_empty(),
+            "a denied export must not touch the secret store"
+        );
+    }
+
     #[tokio::test]
     async fn unbound_candidate_secret_is_not_dereferenced() {
         let id = Uuid::from_u128(7);

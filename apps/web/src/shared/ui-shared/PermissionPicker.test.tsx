@@ -27,7 +27,7 @@ describe("PermissionPicker", () => {
         emptyLabel="none"
       />,
     );
-    fireEvent.click(screen.getByText("read"));
+    fireEvent.click(screen.getByRole("checkbox", { name: "read" }));
     expect(onToggleValue).toHaveBeenCalledWith("read:inventory");
   });
 
@@ -53,7 +53,7 @@ describe("PermissionPicker", () => {
     const checkbox = screen.getByRole("checkbox", { name: "write" });
     expect(checkbox).toBeDisabled();
 
-    fireEvent.click(screen.getByText("write"));
+    fireEvent.click(checkbox);
     expect(onToggleValue).not.toHaveBeenCalled();
   });
 

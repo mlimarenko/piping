@@ -228,6 +228,8 @@ describe("IpamWorkspace", () => {
 
     const table = screen.getByRole("table");
     expect(within(table).getByText("10.0.0.0/25")).toBeInTheDocument();
+    const utilizationHeader = within(table).getByRole("columnheader", { name: /^Utilization$/i });
+    expect(within(utilizationHeader).queryByRole("button")).toBeNull();
     expect(screen.getAllByText("mark utilized").length).toBeGreaterThan(0);
     const utilizedMeters = await screen.findAllByRole("progressbar", {
       name: "Address utilization for 10.0.0.0/25",
@@ -236,6 +238,48 @@ describe("IpamWorkspace", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /2001:db8::\/64/ }));
     expect(screen.getAllByText("not calculated").length).toBeGreaterThan(0);
+    // Null occupancy (IPv6 row here) must not become a determinate 0% meter in
+    // either the tree or the inspector.
+    expect(
+      screen.queryAllByRole("progressbar", { name: "Address utilization for 2001:db8::/64" }),
+    ).toHaveLength(0);
+  });
+
+  it("does not fabricate a full bar for a scoped prefix marked utilized", async () => {
+    const scoped: PrefixTreeNode = {
+      ...nodes[2]!,
+      id: "scoped-prefix",
+      node_id: "prefix:scoped-prefix",
+      prefix: "203.0.113.0/24",
+      family: 4,
+      child_count: 0,
+      mark_utilized: true,
+      utilized_addresses: null,
+      usable_addresses: null,
+      utilization_percent: null,
+      breadcrumbs: ["203.0.113.0/24"],
+    };
+    apiMocks.listPrefixTree.mockResolvedValue({
+      nodes: [scoped],
+      total: 1,
+      limit: 300,
+      applied_filters: {
+        search: null,
+        root_id: null,
+        root_prefix: null,
+        family: null,
+        site_id: [],
+        vrf_id: [],
+        tenant_id: [],
+        status: [],
+        limit: 300,
+      },
+    });
+    renderWithClient(<IpamWorkspace />);
+
+    expect((await screen.findAllByText("mark utilized")).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("not calculated").length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole("progressbar")).toHaveLength(0);
   });
 
   it("only shows expand controls on prefixes that actually have children", async () => {

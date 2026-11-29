@@ -46,18 +46,22 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::Path;
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
 use crate::contexts::connection_config::LaunchAccount;
 use crate::contexts::connections::application::ConnectionLaunchOptions;
-use crate::contexts::connections::domain::{
-    ConnectionProtocol, USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
+use crate::contexts::connections::application::connection_service::{
+    UserCredentialSetMergePolicy, merge_launch_params_map_values, user_credential_payload_fields,
+};
+use crate::contexts::connections::domain::{ConnectionProtocol, UserCredentialSet};
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::domain::user_connection_credentials::{
+    USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
     USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
     USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
     USER_CONNECTION_CREDENTIAL_FIELD_KEY_VNC_PASSWORD,
-    USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE, UserCredentialSet,
+    USER_CONNECTION_CREDENTIAL_SET_CONSUMER_TYPE,
 };
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 /// The protocols surfaced as connect buttons. `app` is a launcher target
 /// (web URI, protocol handler, or trusted local desktop command) instead of a
@@ -120,10 +124,10 @@ pub struct ConnectionLaunchAccountResponse {
     /// Whether this is the default account for the protocol (personal accounts
     /// only; always `false` for shared accounts).
     pub is_default: bool,
-    /// Best-effort: true when the account has no resolvable stored credential
-    /// (password / private_key) and the protocol needs auth, so the UI should
-    /// prompt for credentials before launch.
+    /// True when the account needs additional input before launch.
     pub requires_input: bool,
+    /// SSH has a usable saved secret but needs a username; no secret should be submitted.
+    pub username_only: bool,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -217,27 +221,81 @@ async fn build_protocol_response(
     protocol: &ConnectionProtocol,
     options: &ConnectionLaunchOptions,
 ) -> Result<ConnectionLaunchProtocolResponse, AppError> {
+    let personal_secret_fields = personal_secret_fields_by_set_id(state, options).await?;
+    project_protocol_response(protocol, options, &personal_secret_fields)
+}
+
+fn project_protocol_response(
+    protocol: &ConnectionProtocol,
+    options: &ConnectionLaunchOptions,
+    personal_secret_fields: &HashMap<Uuid, HashSet<String>>,
+) -> Result<ConnectionLaunchProtocolResponse, AppError> {
     let proto = protocol.as_str();
     let mut accounts = Vec::new();
 
     let is_app = matches!(protocol, ConnectionProtocol::App);
-    let personal_secret_fields = personal_secret_fields_by_set_id(state, options).await?;
+    let mut defaults = options
+        .personal_credential_sets
+        .iter()
+        .filter(|set| set.is_default);
+    let default = defaults.next();
+    if matches!(protocol, ConnectionProtocol::Ssh) && defaults.next().is_some() {
+        return Err(AppError::Conflict(format!(
+            "Multiple default credential sets found for protocol '{}'",
+            protocol.as_str()
+        )));
+    }
 
     for (index, account) in options.shared_accounts.iter().enumerate() {
         accounts.push(shared_account_response(
             protocol, proto, index, account, is_app,
         ));
+        if let Some(response) = accounts
+            .last_mut()
+            .filter(|_| matches!(protocol, ConnectionProtocol::Ssh))
+        {
+            let merged = default.map_or_else(
+                || account.params.clone(),
+                |set| merge_default_params(&account.params, &set.params),
+            );
+            apply_ssh_readiness(
+                response,
+                merged,
+                default.and_then(|set| personal_secret_fields.get(&set.id)),
+            );
+        }
     }
     for (index, set) in options.personal_credential_sets.iter().enumerate() {
         let secret_fields = personal_secret_fields.get(&set.id);
-        accounts.push(personal_account_response(
-            protocol,
-            proto,
-            index,
-            set,
-            is_app,
-            secret_fields,
-        ));
+        let mut response =
+            personal_account_response(protocol, proto, index, set, is_app, secret_fields);
+        if matches!(protocol, ConnectionProtocol::Ssh) {
+            let mut effective = options
+                .shared_accounts
+                .first()
+                .and_then(|account| account.params.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(overlay) = set.params.as_object() {
+                merge_launch_params_map_values(
+                    &mut effective,
+                    overlay.clone(),
+                    UserCredentialSetMergePolicy::OverrideExisting,
+                );
+            }
+            if let Some(credentials) = effective
+                .get_mut("credentials")
+                .and_then(Value::as_object_mut)
+            {
+                for &(key, _, clear_existing) in user_credential_payload_fields(protocol) {
+                    if clear_existing {
+                        credentials.remove(key);
+                    }
+                }
+            }
+            apply_ssh_readiness(&mut response, Value::Object(effective), secret_fields);
+        }
+        accounts.push(response);
     }
 
     let render = resolve_render_hint(&options.shared_accounts);
@@ -350,6 +408,7 @@ fn shared_account_response(
         is_default: false,
         // App is a URI launch; it needs no credentials, so it never prompts.
         requires_input: !is_app && requires_input_from_params(protocol, &account.params),
+        username_only: false,
     }
 }
 
@@ -389,6 +448,7 @@ fn personal_account_response(
         is_default: set.is_default,
         requires_input: !is_app
             && requires_input_from_personal_credentials(protocol, &set.params, secret_fields),
+        username_only: false,
     }
 }
 
@@ -444,6 +504,68 @@ fn requires_input_from_params(protocol: &ConnectionProtocol, params: &Value) -> 
         }
         ConnectionProtocol::App | ConnectionProtocol::Cctv => false,
     }
+}
+
+fn apply_ssh_readiness(
+    response: &mut ConnectionLaunchAccountResponse,
+    mut effective: Value,
+    fields: Option<&HashSet<String>>,
+) {
+    response.username = display_username(&effective);
+    response.requires_input = ssh_shared_requires_input(&effective, fields);
+    if let Some(object) = effective.as_object_mut() {
+        let credentials = object
+            .entry("credentials")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if credentials.is_null() {
+            *credentials = Value::Object(Default::default());
+        }
+        if let Some(credentials) = credentials.as_object_mut() {
+            credentials.insert("username".into(), Value::String("preview".into()));
+            response.username_only =
+                response.requires_input && !ssh_shared_requires_input(&effective, fields);
+        }
+    }
+}
+
+fn merge_default_params(shared: &Value, personal: &Value) -> Value {
+    let mut merged = shared.as_object().cloned().unwrap_or_default();
+    if let Some(overlay) = personal.as_object() {
+        merge_launch_params_map_values(
+            &mut merged,
+            overlay.clone(),
+            UserCredentialSetMergePolicy::FillMissing,
+        );
+    }
+    Value::Object(merged)
+}
+
+// Proxy credential normalization drops blank and null values before FillMissing
+// applies personal secret bindings.
+fn ssh_shared_requires_input(merged: &Value, fields: Option<&HashSet<String>>) -> bool {
+    let credentials = merged.get("credentials").and_then(Value::as_object);
+    if !credentials
+        .and_then(|credentials| credentials.get("username"))
+        .and_then(Value::as_str)
+        .is_some_and(|username| !username.trim().is_empty())
+    {
+        return true;
+    }
+    let present =
+        |key: &str, field: &str| match credentials.and_then(|credentials| credentials.get(key)) {
+            Some(Value::String(value)) if !value.trim().is_empty() => true,
+            None | Some(Value::Null) | Some(Value::String(_)) => {
+                fields.is_some_and(|fields| fields.contains(field))
+            }
+            Some(_) => false,
+        };
+    !present(
+        "password",
+        USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+    ) && !present(
+        "private_key",
+        USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
+    )
 }
 
 /// Personal credential sets keep password/key material in secret-fields, not in
@@ -555,16 +677,21 @@ async fn ensure_host_read(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     use serde_json::json;
+    use uuid::Uuid;
 
     use super::{
         USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD,
-        USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY, requires_input_from_params,
-        requires_input_from_personal_credentials,
+        USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+        USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY, merge_default_params,
+        project_protocol_response, requires_input_from_params,
+        requires_input_from_personal_credentials, ssh_shared_requires_input,
     };
-    use crate::contexts::connections::domain::ConnectionProtocol;
+    use crate::contexts::connection_config::LaunchAccount;
+    use crate::contexts::connections::application::ConnectionLaunchOptions;
+    use crate::contexts::connections::domain::{ConnectionProtocol, UserCredentialSet};
 
     #[test]
     fn personal_rdp_password_secret_clears_requires_input() {
@@ -635,5 +762,135 @@ mod tests {
             &params,
             Some(&secret_fields),
         ));
+    }
+
+    #[test]
+    fn ssh_shared_readiness_uses_default_secret_presence_without_values() {
+        let shared = json!({"host": "example.invalid", "credentials": {"username": "shared"}});
+        let personal = json!({"credentials": {"username": "personal"}});
+        let merged = merge_default_params(&shared, &personal);
+        assert!(ssh_shared_requires_input(&merged, None));
+        assert!(ssh_shared_requires_input(&merged, Some(&HashSet::new())));
+        for key in [
+            USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+            USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
+        ] {
+            let fields = HashSet::from([key.to_string()]);
+            assert!(!ssh_shared_requires_input(&merged, Some(&fields)));
+        }
+        let wrong_protocol =
+            HashSet::from([USER_CONNECTION_CREDENTIAL_FIELD_KEY_RDP_PASSWORD.to_string()]);
+        assert!(ssh_shared_requires_input(&merged, Some(&wrong_protocol)));
+        // The proxy drops blank fields before the personal binding is applied.
+        let blank = json!({"credentials": {"username": "shared", "private_key": ""}});
+        let key = HashSet::from([USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY.to_string()]);
+        assert!(!ssh_shared_requires_input(
+            &merge_default_params(&blank, &personal),
+            Some(&key)
+        ));
+        assert!(ssh_shared_requires_input(
+            &json!({"credentials": {}}),
+            Some(&key)
+        ));
+    }
+
+    #[test]
+    fn ssh_projection_keeps_shared_selector_and_explicit_personal_entry() {
+        let id = Uuid::new_v4();
+        let record_id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let mut options = ConnectionLaunchOptions {
+            shared_accounts: vec![LaunchAccount {
+                record_id,
+                record_name: "endpoint".into(),
+                scope_type: None,
+                scope_id: None,
+                attribution: BTreeMap::new(),
+                params: json!({"host": "host.example", "credentials": {"username": "shared"}}),
+                route_record_ids: vec![record_id],
+            }],
+            personal_credential_sets: vec![UserCredentialSet {
+                id,
+                user_id: Uuid::new_v4(),
+                protocol: ConnectionProtocol::Ssh,
+                name: "personal".into(),
+                params: json!({"credentials": {"username": "personal"}}),
+                is_default: true,
+                created_at: now,
+                updated_at: now,
+            }],
+        };
+        for key in [
+            USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD,
+            USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PRIVATE_KEY,
+        ] {
+            let fields = HashMap::from([(id, HashSet::from([key.to_string()]))]);
+            let response =
+                project_protocol_response(&ConnectionProtocol::Ssh, &options, &fields).unwrap();
+            assert_eq!(response.accounts[0].entry_id, "config:connconf:ssh:0");
+            assert_eq!(response.accounts[0].username.as_deref(), Some("shared"));
+            assert!(!response.accounts[0].requires_input);
+            assert_eq!(
+                response.accounts[1].entry_id,
+                format!("user:connconf:ssh:0:{id}")
+            );
+            assert!(!response.accounts[1].requires_input);
+            assert_eq!(response.accounts[1].username.as_deref(), Some("personal"));
+            let serialized = serde_json::to_value(response).unwrap();
+            assert!(!serialized.to_string().contains(key));
+        }
+        let missing =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &HashMap::new()).unwrap();
+        assert!(missing.accounts[0].requires_input);
+        assert!(missing.accounts[1].requires_input);
+        options.shared_accounts[0].params = json!({"host": "host.example"});
+        options.personal_credential_sets[0].params = json!({});
+        let missing_both =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &HashMap::new()).unwrap();
+        assert!(missing_both.accounts[0].requires_input);
+        assert!(!missing_both.accounts[0].username_only);
+        let ready_secret = HashMap::from([(
+            id,
+            HashSet::from([USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD.to_string()]),
+        )]);
+        let username_only =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &ready_secret).unwrap();
+        assert!(username_only.accounts[0].requires_input);
+        assert!(username_only.accounts[0].username_only);
+        assert!(username_only.accounts[1].requires_input);
+        assert!(username_only.accounts[1].username_only);
+        options.shared_accounts[0].params = json!({"host": "host.example", "credentials": null});
+        let null_credentials =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &ready_secret).unwrap();
+        assert!(null_credentials.accounts[0].username_only);
+        assert!(!missing.accounts[0].username_only);
+        options.personal_credential_sets[0].is_default = false;
+        let fields = HashMap::from([(
+            id,
+            HashSet::from([USER_CONNECTION_CREDENTIAL_FIELD_KEY_SSH_PASSWORD.to_string()]),
+        )]);
+        let nondefault =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &fields).unwrap();
+        assert!(nondefault.accounts[0].requires_input);
+        assert!(nondefault.accounts[1].requires_input);
+        assert!(nondefault.accounts[1].username_only);
+        options.shared_accounts[0].params =
+            json!({"host": "host.example", "credentials": {"username": "inherited"}});
+        let inherited =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &fields).unwrap();
+        assert!(!inherited.accounts[1].requires_input);
+        assert_eq!(inherited.accounts[1].username.as_deref(), Some("inherited"));
+        options.shared_accounts[0].params = json!({"host": "host.example", "credentials": {"username": "shared", "private_key": "fixture-reference"}});
+        options.personal_credential_sets[0].params =
+            json!({"credentials": {"username": "personal"}});
+        let missing_personal_secret =
+            project_protocol_response(&ConnectionProtocol::Ssh, &options, &HashMap::new()).unwrap();
+        assert!(!missing_personal_secret.accounts[0].requires_input);
+        assert!(missing_personal_secret.accounts[1].requires_input);
+        assert!(!missing_personal_secret.accounts[1].username_only);
+        assert_eq!(
+            missing_personal_secret.accounts[1].username.as_deref(),
+            Some("personal")
+        );
     }
 }

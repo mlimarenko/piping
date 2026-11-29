@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::errors::AppError;
-use crate::integrations::netbox::{BulkFailure, BulkResult, NetboxRepository};
+use crate::integrations::netbox::{BulkFailure, BulkResult, NetboxPrecondition, NetboxRepository};
+use piping_inventory_domain::errors::AppError;
 
 #[expect(
     async_fn_in_trait,
@@ -98,7 +98,11 @@ impl SyncProvider for NetboxProvider {
             };
 
             match id_value_to_string(&id_value) {
-                Some(id) => match self.repository.delete(resource_key, id).await {
+                Some(id) => match self
+                    .repository
+                    .delete(resource_key, id, NetboxPrecondition::Unconditional)
+                    .await
+                {
                     Ok(()) => result.succeeded_ids.push(id_value),
                     Err(error) => result.failed.push(BulkFailure {
                         index,

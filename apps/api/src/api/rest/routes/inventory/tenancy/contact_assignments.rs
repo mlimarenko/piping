@@ -1,6 +1,22 @@
 //! ContactAssignments REST routes — full CRUD.
 //!
-//! Handlers never run SQL directly; all persistence goes through `ContactAssignmentRepository` on `AppState`.
+//! Handlers never run SQL directly; all persistence goes through
+//! `ContactAssignmentRepository` on `AppState`. `tenancy.contactassignment` is a
+//! registered coarse type, so its row predicate carries the identity and the
+//! discriminator only, and a grant matching no row is an empty page while a
+//! hidden row reads as missing.
+//!
+//! The polymorphic target is decided by its own class `Read`: the page collects
+//! every `(object_type_id, object_id)` pair and resolves labels through the
+//! canonical visible object-reference resolver, so a target the caller may not
+//! read keeps its structural `object_type`/`object_id` and reports no label. A
+//! Device or VirtualMachine target additionally carries the
+//! `Read × CONNECTION_TARGET` ceiling the host lists apply. The writers decide the
+//! object, the contact, the role and the target pair inside the write
+//! transaction, and render the stored echo label under that same current
+//! authority.
+
+use std::collections::HashMap;
 
 use axum::{
     Extension, Json,
@@ -11,27 +27,33 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::association_access::resolve_association_refs;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::ObjectRef;
-use crate::contexts::inventory::domain::content_type::CONTACT_ASSIGNMENT_OBJECT_TYPES;
-use crate::contexts::inventory::infrastructure::persistence::{
-    BulkContactAssignmentResult, CONTACT_ASSIGNMENT_COLUMNS, ContactAssignmentFilter,
-    ContactAssignmentRecord, ContactAssignmentRepository, NewContactAssignment,
-    SqlxObjectRefResolver, UpdateContactAssignment,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::domain::ObjectRef;
+use piping_inventory_domain::inventory::domain::content_type::CONTACT_ASSIGNMENT_OBJECT_TYPES;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    CONTACT_ASSIGNMENT_COLUMNS, ContactAssignmentFilter, ContactAssignmentRecord,
+    ContactAssignmentRepository, NewContactAssignment, UpdateContactAssignment,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::tenancy::contact_assignment_repository::ContactAssignmentEcho;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_uuid};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_uuid};
+
+const CONTENT_TYPE_CONTACT_ASSIGNMENT: &str = "tenancy.contactassignment";
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -106,44 +128,6 @@ pub struct BulkContactAssignmentResponse {
     pub errors: Vec<String>,
 }
 
-async fn ensure_contact_target_read(
-    state: &AppState,
-    context: &RequestContext,
-    object_id: Uuid,
-) -> Result<(), AppError> {
-    ensure_access_with_resource(
-        state,
-        context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{object_id}")),
-    )
-    .await
-}
-
-async fn validate_contact_target(
-    state: &AppState,
-    context: &RequestContext,
-    content_type: Uuid,
-    object_id: Uuid,
-) -> Result<(), AppError> {
-    // Check the concrete target ceiling before resolving identifying metadata.
-    ensure_contact_target_read(state, context, object_id).await?;
-    let object = state
-        .repositories
-        .object_ref_resolver
-        .resolve_one(content_type, object_id)
-        .await?;
-    if !CONTACT_ASSIGNMENT_OBJECT_TYPES.contains(&object.object_type.as_str())
-        || object.label.is_none()
-    {
-        return Err(AppError::Validation(
-            "Contact assignment requires an existing contactable typed target".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Split a NetBox-style `app_label.model` string (e.g. `"dcim.site"`) into its
 /// two segments, rejecting anything that is not exactly two non-empty parts or
 /// is not a canonical contactable content type (see [`CONTACT_ASSIGNMENT_OBJECT_TYPES`]).
@@ -185,18 +169,14 @@ fn map_contact_assignment(
     }
 }
 
-/// Batch-resolve a page of records into responses with one resolver round-trip
-/// (no N+1).
-async fn map_contact_assignments(
-    resolver: &SqlxObjectRefResolver,
+/// Map one page of stored rows against the visible label projection of its
+/// targets. A pair the resolver did not return keeps its structural id and
+/// reports no label.
+fn map_contact_assignments(
     records: Vec<ContactAssignmentRecord>,
-) -> Result<Vec<ContactAssignmentResponse>, AppError> {
-    let pairs: Vec<(Uuid, Uuid)> = records
-        .iter()
-        .map(|record| (record.content_type, record.object_id))
-        .collect();
-    let refs = resolver.resolve(&pairs).await?;
-    Ok(records
+    refs: &HashMap<(Uuid, Uuid), ObjectRef>,
+) -> Vec<ContactAssignmentResponse> {
+    records
         .into_iter()
         .map(|record| {
             let object = refs
@@ -209,28 +189,48 @@ async fn map_contact_assignments(
                 });
             map_contact_assignment(record, object)
         })
-        .collect())
+        .collect()
 }
 
-/// Resolve a single record into a response (get/create/update path).
-async fn map_one_contact_assignment(
-    resolver: &SqlxObjectRefResolver,
-    record: ContactAssignmentRecord,
-) -> Result<ContactAssignmentResponse, AppError> {
-    let object = resolver
-        .resolve_one(record.content_type, record.object_id)
-        .await?;
-    Ok(map_contact_assignment(record, object))
+/// The writer's stored echo: the row plus the target projection the writer's own
+/// transaction decided.
+fn map_contact_assignment_echo(echo: ContactAssignmentEcho) -> ContactAssignmentResponse {
+    let record = echo.record;
+    let object = ObjectRef {
+        object_type: echo.object_type,
+        object_id: record.object_id,
+        label: echo.label,
+    };
+    map_contact_assignment(record, object)
 }
 
-async fn map_bulk_contact_assignment_result(
-    resolver: &SqlxObjectRefResolver,
-    result: BulkContactAssignmentResult,
-) -> Result<BulkContactAssignmentResponse, AppError> {
-    Ok(BulkContactAssignmentResponse {
-        created: map_contact_assignments(resolver, result.created).await?,
-        errors: result.errors,
-    })
+/// The typed Inventory row scope of one assignment read. The class is coarse, so
+/// only the identity and the `tenancy.contactassignment` discriminator are
+/// representable. No applicable grant is refused; a grant matching no row is an
+/// empty page.
+fn contact_assignment_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    match policy_context.compile(CONTENT_TYPE_CONTACT_ASSIGNMENT, &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// Resolve the visible label projection of one page of targets. Each distinct
+/// stored type token is compiled to its own class read (with the request-level
+/// ConnectionTarget ceiling for hosts), so a target the caller may not read keeps
+/// its structural id and reports no label.
+async fn visible_target_refs(
+    state: &AppState,
+    context: &RequestContext,
+    records: &[ContactAssignmentRecord],
+) -> Result<HashMap<(Uuid, Uuid), ObjectRef>, AppError> {
+    let pairs: Vec<(Uuid, Uuid)> = records
+        .iter()
+        .map(|record| (record.content_type, record.object_id))
+        .collect();
+    resolve_association_refs(state, context, &pairs).await
 }
 
 /// List contact assignments.
@@ -252,16 +252,14 @@ pub async fn list_contact_assignments(
     Query(query): Query<ContactAssignmentListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match contact_assignment_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let role_ids = match parse_csv_uuids(query.role_id.as_deref(), "role_id") {
         Ok(v) => v,
@@ -301,10 +299,11 @@ pub async fn list_contact_assignments(
                 role_ids: &role_ids,
                 contact_ids: &contact_ids,
                 priorities: &priorities,
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 sort,
+                visibility: (!visibility.is_always()).then_some(visibility),
             },
             query.limit,
             query.offset,
@@ -312,18 +311,11 @@ pub async fn list_contact_assignments(
         .await
     {
         Ok((records, total)) => {
-            for record in &records {
-                if let Err(error) =
-                    ensure_contact_target_read(&state, &request_context, record.object_id).await
-                {
-                    return handle_app_error(error);
-                }
-            }
-            match map_contact_assignments(&state.repositories.object_ref_resolver, records).await {
-                Ok(items) => (
+            match visible_target_refs(&state, &request_context, &records).await {
+                Ok(refs) => (
                     StatusCode::OK,
                     Json(InventoryListEnvelope {
-                        items,
+                        items: map_contact_assignments(records, &refs),
                         total,
                         limit: resolved_limit,
                         offset: resolved_offset,
@@ -358,36 +350,42 @@ pub async fn get_contact_assignment(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match contact_assignment_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.contact_assignments.get_by_id(id).await {
-        Ok(Some(record)) => {
-            if let Err(error) =
-                ensure_contact_target_read(&state, &request_context, record.object_id).await
-            {
-                return handle_app_error(error);
-            }
-            match map_one_contact_assignment(&state.repositories.object_ref_resolver, record).await
-            {
+    let record = match state
+        .repositories
+        .contact_assignments
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return handle_app_error(AppError::NotFound(
+                "ContactAssignment not found".to_string(),
+            ));
+        }
+        Err(error) => return handle_app_error(error),
+    };
+    match visible_target_refs(&state, &request_context, std::slice::from_ref(&record)).await {
+        Ok(refs) => {
+            let item = map_contact_assignments(vec![record], &refs)
+                .pop()
+                .ok_or_else(|| AppError::Internal("contact assignment projection is empty".into()));
+            match item {
                 Ok(body) => (StatusCode::OK, Json(body)).into_response(),
                 Err(error) => handle_app_error(error),
             }
         }
-        Ok(None) => handle_app_error(AppError::NotFound(
-            "ContactAssignment not found".to_string(),
-        )),
         Err(error) => handle_app_error(error),
     }
 }
@@ -412,16 +410,6 @@ pub async fn create_contact_assignment(
     EnvelopeJson(payload): EnvelopeJson<ContactAssignmentCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let (app_label, model) = match split_object_type(&payload.object_type) {
         Ok(v) => v,
@@ -448,12 +436,6 @@ pub async fn create_contact_assignment(
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-
-    if let Err(error) =
-        validate_contact_target(&state, &request_context, content_type, object_id).await
-    {
-        return handle_app_error(error);
-    }
     let new_assignment = NewContactAssignment {
         id: Uuid::now_v7(),
         content_type,
@@ -463,19 +445,19 @@ pub async fn create_contact_assignment(
         priority: payload.priority,
     };
 
+    // The object and reference decisions are the canonical authorizer's on the
+    // writer connection, so an unreadable contact, role or target refuses the
+    // create before anything is stored.
     match state
         .repositories
         .contact_assignments
-        .create(&new_assignment)
+        .create(
+            &new_assignment,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(record) => {
-            match map_one_contact_assignment(&state.repositories.object_ref_resolver, record).await
-            {
-                Ok(body) => (StatusCode::CREATED, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+        Ok(echo) => (StatusCode::CREATED, Json(map_contact_assignment_echo(echo))).into_response(),
         Err(error) => handle_app_error(error),
     }
 }
@@ -505,16 +487,6 @@ pub async fn update_contact_assignment(
     EnvelopeJson(payload): EnvelopeJson<ContactAssignmentUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
@@ -549,54 +521,28 @@ pub async fn update_contact_assignment(
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-
-    let existing = match state.repositories.contact_assignments.get_by_id(id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("ContactAssignment not found".into()));
-        }
-        Err(error) => return handle_app_error(error),
-    };
-    // Omitted type and id retain their stored values independently. Validate the
-    // merged pair, not only the fields explicitly present in the request.
-    if let Err(error) =
-        ensure_contact_target_read(&state, &request_context, existing.object_id).await
-    {
-        return handle_app_error(error);
-    }
-    if let Err(error) = validate_contact_target(
-        &state,
-        &request_context,
-        content_type.unwrap_or(existing.content_type),
-        object_id.unwrap_or(existing.object_id),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let changes = UpdateContactAssignment {
-        // Persist the exact checked pair; do not let a second repository read
-        // merge an unchecked concurrent reassignment into omitted fields.
-        content_type: Some(content_type.unwrap_or(existing.content_type)),
-        object_id: Some(object_id.unwrap_or(existing.object_id)),
+        content_type,
+        object_id,
         contact_id,
         role_id,
         priority: payload.priority,
     };
 
+    // The stored preimage, the merged reference pair and every newly attached
+    // reference are decided inside the write transaction; the route reads no
+    // stored state and takes no standalone read right.
     match state
         .repositories
         .contact_assignments
-        .update(id, &changes)
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
         .await
     {
-        Ok(Some(record)) => {
-            match map_one_contact_assignment(&state.repositories.object_ref_resolver, record).await
-            {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
-        }
+        Ok(Some(echo)) => (StatusCode::OK, Json(map_contact_assignment_echo(echo))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound(
             "ContactAssignment not found".to_string(),
         )),
@@ -624,32 +570,16 @@ pub async fn delete_contact_assignment(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(v) => v,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.contact_assignments.get_by_id(id).await {
-        Ok(Some(record)) => {
-            if let Err(error) =
-                ensure_contact_target_read(&state, &request_context, record.object_id).await
-            {
-                return handle_app_error(error);
-            }
-        }
-        Ok(None) => return StatusCode::NO_CONTENT.into_response(),
-        Err(error) => return handle_app_error(error),
-    }
-    match state.repositories.contact_assignments.delete(id).await {
+    match state
+        .repositories
+        .contact_assignments
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -675,16 +605,6 @@ pub async fn bulk_create_contact_assignments(
     EnvelopeJson(payload): EnvelopeJson<ContactAssignmentBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -723,11 +643,6 @@ pub async fn bulk_create_contact_assignments(
                 return handle_app_error(AppError::Validation(format!("item {index}: {error:?}")));
             }
         };
-        if let Err(error) =
-            validate_contact_target(&state, &request_context, content_type, object_id).await
-        {
-            return handle_app_error(error);
-        }
         items.push(NewContactAssignment {
             id: Uuid::now_v7(),
             content_type,
@@ -738,39 +653,25 @@ pub async fn bulk_create_contact_assignments(
         });
     }
 
+    // Each item's references are decided inside its own savepoint of the one
+    // batch transaction, and the successful candidates are replayed before commit.
     match state
         .repositories
         .contact_assignments
-        .bulk_create(&items)
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
         .await
     {
         Ok(result) => {
-            match map_bulk_contact_assignment_result(
-                &state.repositories.object_ref_resolver,
-                result,
-            )
-            .await
-            {
-                Ok(body) => (StatusCode::OK, Json(body)).into_response(),
-                Err(error) => handle_app_error(error),
-            }
+            let response = BulkContactAssignmentResponse {
+                created: result
+                    .created
+                    .into_iter()
+                    .map(map_contact_assignment_echo)
+                    .collect(),
+                errors: result.errors,
+            };
+            (StatusCode::OK, Json(response)).into_response()
         }
         Err(error) => handle_app_error(error),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::contexts::inventory::domain::content_type::{self, CONTACT_ASSIGNMENT_OBJECT_TYPES};
-
-    /// Every contactable token must be a registered content type.
-    #[test]
-    fn contactable_tokens_are_registered() {
-        for token in CONTACT_ASSIGNMENT_OBJECT_TYPES {
-            assert!(
-                content_type::by_token(token).is_some(),
-                "contactable token {token:?} is not in the content-type registry"
-            );
-        }
     }
 }

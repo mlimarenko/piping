@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
@@ -11,7 +11,13 @@ import InventoryRelatedValues from "./components/inventory/InventoryRelatedValue
 import EntityOptionLabel from "@/shared/ui-shared/EntityOptionLabel";
 import { CONNECTION_TARGETS_QUERY_KEY } from "@/features/connections/api";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
+import { listInventoryFields } from "@/features/inventory/list-fields-api";
+import CollectedPresenceIndicator from "@/features/inventory/CollectedPresenceIndicator";
+import { inventoryOrderingContext } from "@/features/inventory/orderingContexts";
+import { normalizeInventoryOrdering, promoteInventoryOrdering, type InventoryOrdering } from "@/shared/settings/inventoryOrdering";
+import { InventoryOrderingEditor } from "@/shared/ui-shared/InventoryOrderingEditor";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { isUuid } from "@/shared/lib/ids";
@@ -63,7 +69,7 @@ import {
 } from "@/features/inventory/components/inventory/inventoryTypes";
 import {
   inventoryCategories,
-  CATEGORIZED_ENTITIES,
+  railEntityLabelKey,
   firstEntityOf,
   categoryOf,
   isConfigContextsRailKey,
@@ -83,6 +89,13 @@ import {
   inventoryResourceEditPath,
   inventoryResourceDetailHref,
 } from "@/features/inventory/resourceLinks";
+import {
+  parseInventoryListUrlState,
+  writeInventoryListUrlState,
+} from "@/features/inventory/inventoryListUrlState";
+import SavedFiltersBar from "@/features/inventory/components/inventory/SavedFiltersBar";
+import BookmarksMenu from "@/features/inventory/components/inventory/BookmarksMenu";
+import InventoryExportDialog from "@/features/inventory/components/inventory/InventoryExportDialog";
 import { inventoryResourceStatusLabel, inventoryResourceStatusTone } from "@/features/inventory/resourceStatus";
 import { useHostLabels } from "@/features/observability/useHostLabels";
 import { inventoryFilterTargetSelector, parseInventoryTargetSetSnapshot, type InventoryTargetSetSnapshot } from "./inventoryTargetSetFlow";
@@ -99,8 +112,8 @@ import {
   createResource,
   deleteResource,
   listAllResources,
-  listResources,
   listResourcesForTable,
+  prefixOccupancy,
 } from "@/features/inventory/api";
 import { inventoryResourceDisplayName, inventoryResourceOptions, inventoryResourceOptionsQuery } from "@/features/inventory/resourceOptions";
 import {
@@ -175,8 +188,6 @@ const labelForFkFilterOption = (
   }
   return withSource(inventoryResourceDisplayName(resource));
 };
-
-const clampPercent = (value: number): number => Math.max(0, Math.min(100, value));
 
 interface BulkDeleteFailure {
   resourceId: string;
@@ -291,42 +302,47 @@ const PrefixUtilizationCell = ({
   labelFree: (free: number) => string;
   labelMarked: string;
 }) => {
-  const used = resource.prefixUtilizedAddresses ?? 0;
-  const usable = resource.prefixUsableAddresses;
-  const percent =
-    typeof resource.prefixUtilizationPercent === "number"
-      ? clampPercent(resource.prefixUtilizationPercent)
-      : resource.markUtilized === "true" && typeof usable === "number" && usable > 0
-        ? 100
-        : 0;
-  const free = typeof usable === "number" ? Math.max(usable - used, 0) : undefined;
-  const percentLabel = `${Math.round(percent)}%`;
+  const occupancy = prefixOccupancy({
+    utilized: resource.prefixUtilizedAddresses,
+    usable: resource.prefixUsableAddresses,
+    percent: resource.prefixUtilizationPercent,
+  });
+  const { utilized, usable, percent, free } = occupancy;
+  const percentLabel = percent === null ? "—" : `${Math.round(percent)}%`;
   const meterTone =
-    percent >= 90
-      ? "bg-status-negative"
-      : percent >= 70
-        ? "bg-status-warning"
-        : percent > 0
-          ? "bg-primary"
-          : "bg-muted-foreground/40";
+    percent === null
+      ? ""
+      : percent >= 90
+        ? "bg-status-negative"
+        : percent >= 70
+          ? "bg-status-warning"
+          : percent > 0
+            ? "bg-primary"
+            : "bg-muted-foreground/40";
+  const usedLabel =
+    utilized !== null && usable !== null
+      ? labelUsedOfTotal(utilized, usable)
+      : utilized !== null
+        ? labelUsedOnly(utilized)
+        : "—";
 
   return (
     <div className="min-w-[11rem] max-w-[15rem] space-y-1">
       <div className="flex items-center justify-between gap-2 text-xs">
-        <span className="truncate font-medium text-foreground">
-          {typeof usable === "number" ? labelUsedOfTotal(used, usable) : labelUsedOnly(used)}
-        </span>
+        <span className="truncate font-medium text-foreground">{usedLabel}</span>
         <span className="shrink-0 tabular-nums text-muted-foreground">{percentLabel}</span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-muted">
-        <div
-          className={`h-full rounded-full ${meterTone}`}
-          style={{ width: `${percent}%` }}
-        />
-      </div>
+      {percent !== null ? (
+        <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+          <div
+            className={`h-full rounded-full ${meterTone}`}
+            style={{ width: `${percent}%` }}
+          />
+        </div>
+      ) : null}
       <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="truncate">
-          {resource.markUtilized === "true" ? labelMarked : free != null ? labelFree(free) : "—"}
+          {resource.markUtilized === "true" ? labelMarked : free !== null ? labelFree(free) : "—"}
         </span>
       </div>
     </div>
@@ -395,37 +411,83 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const activeEntity: InventoryEntityKey | null = isPseudoInventoryRailKey(activeTab)
     ? null
     : activeTab;
+  const [exportOpen, setExportOpen] = useState(false);
+  const orderingContext = inventoryOrderingContext(activeEntity);
+  const orderingMetadataQuery = useQuery({
+    queryKey: ["inventory", "list-fields", orderingContext],
+    queryFn: () => listInventoryFields(orderingContext as string),
+    enabled: Boolean(orderingContext),
+  });
+  const orderingMetadata = orderingContext && orderingMetadataQuery.isSuccess && !orderingMetadataQuery.isFetching && orderingMetadataQuery.data.context === orderingContext ? orderingMetadataQuery.data : undefined;
+  const urlOrdering = useMemo(() => {
+    const raw = searchParams.get("ordering");
+    if (raw === null || !orderingContext) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return undefined;
+      return normalizeInventoryOrdering({ contexts: { [orderingContext]: parsed } }).contexts[orderingContext];
+    } catch { return undefined; }
+  }, [orderingContext, searchParams]);
+  const orderingFields = useMemo(() => orderingMetadata?.fields.filter((field) => field.sortable && (!field.category_entity || tabConfig.some((item) => item.key === field.category_entity))) ?? [], [orderingMetadata]);
+  const ordering = useMemo(() => orderingMetadata && orderingContext ? (urlOrdering ?? normalizeInventoryOrdering({ contexts: { [orderingContext]: orderingMetadata.ordering } }).contexts[orderingContext] ?? []).filter((entry) => orderingFields.some((field) => field.field === entry.field)) : [], [orderingMetadata, orderingContext, orderingFields, urlOrdering]);
   // A read-only entity (no backend write routes) shows no create/edit/delete
   // affordances even for a caller holding the inventory write capability.
   const activeEntityIsReadOnly = activeEntity !== null && inventoryEntityIsReadOnly(activeEntity);
   const canWriteActiveEntity = activeEntity !== null && !activeEntityIsReadOnly;
   const canCreateActiveEntity = canCreate && canWriteActiveEntity;
-  const [search, setSearch] = useState(returnedInventory?.search ?? "");
+  const urlListState = useMemo(() => parseInventoryListUrlState(searchParams), [searchParams]);
+  const [search, setSearch] = useState(() => urlListState.search || (returnedInventory?.search ?? ""));
   const searchInput = useRef<HTMLInputElement>(null);
   const resetFocusPending = useRef(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
 
-  // Server-pagination state for the active tab.
-  const [page, setPage] = useState(returnedInventory?.page ?? 0);
+  // Server-pagination state for the active tab, synchronized with URL search params.
+  const [page, setPage] = useState(() => urlListState.page || (returnedInventory?.page ?? 0));
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
 
-  // Backend-driven sort + multi-value column filters for the active tab. Sort is
-  // a single allowlisted column key + direction; filters map a table column key
-  // to its selected values. Both are forwarded to the table-fetch path and reset
-  // (with the page) when the active entity changes.
-  const [sortState, setSortState] = useState<DataTableSortState | null>(returnedInventory?.sort ?? null);
-  const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>(returnedInventory?.columnFilters ?? {});
+  // Backend-driven sort + multi-value column filters for the active tab,
+  // synchronized with URL search params so reload and browser Back/Forward
+  // restore the exact query.
+  const [sortState, setSortState] = useState<DataTableSortState | null>(
+    () => urlListState.sort ?? returnedInventory?.sort ?? null,
+  );
+  const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>(() =>
+    Object.keys(urlListState.columnFilters).length > 0
+      ? urlListState.columnFilters
+      : (returnedInventory?.columnFilters ?? {}),
+  );
+
+  // Sync local list controls when URL search params change externally (e.g. browser Back/Forward).
+  const urlListSignature = `${collectionScope}|${urlListState.search}|${urlListState.page}|${urlListState.sort?.key ?? ""}:${urlListState.sort?.dir ?? ""}|${JSON.stringify(urlListState.columnFilters)}`;
+  const [lastUrlListSignature, setLastUrlListSignature] = useState(urlListSignature);
+  if (lastUrlListSignature !== urlListSignature) {
+    setLastUrlListSignature(urlListSignature);
+    setSearch(urlListState.search);
+    setPage(urlListState.page);
+    setSortState(urlListState.sort);
+    setColumnFilters(urlListState.columnFilters);
+    setSelectedKeys(new Set());
+  }
 
   // Debounced search value threaded into the server query (avoid a request per keystroke).
   const [debouncedSearch, setDebouncedSearch] = useState(search);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
-    debounceTimer.current = setTimeout(() => setDebouncedSearch(search), 250);
+    debounceTimer.current = setTimeout(() => {
+      setDebouncedSearch(search);
+      if (search !== urlListState.search) {
+        setSelectedKeys(new Set());
+        setSearchParams(
+          writeInventoryListUrlState(searchParams, { search, page: 0 }),
+          { replace: true },
+        );
+      }
+    }, 250);
     return () => {
       if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
     };
-  }, [search]);
+  }, [search, searchParams, setSearchParams, urlListState.search]);
 
   const [deleteTarget, setDeleteTarget] = useState<Resource | null>(null);
   const [deleteBlockedDetails, setDeleteBlockedDetails] = useState<DeleteBlockedDetails | null>(null);
@@ -461,17 +523,6 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     setBulkCreateRelatedEntities((prev) => (sameEntityList(prev, entities) ? prev : entities));
   }, []);
 
-  // Navigation counts use envelope totals without downloading each collection.
-  const countQueries = useQueries({
-    queries: CATEGORIZED_ENTITIES.map((entity) => ({
-      queryKey: ["inventory", "resources", entity, "count"],
-      queryFn: () => listResources(entity, { limit: 1 }),
-    })),
-  });
-  const countByTab = useMemo(() => {
-    return new Map(CATEGORIZED_ENTITIES.map((entity, idx) => [entity, countQueries[idx]]));
-  }, [countQueries]);
-
   // Deferred option lists for only the related entities visible in the active
   // form(s). This avoids opening one inventory form and fanning out a full-list
   // request for every resource type. Query keys stay under the per-entity prefix
@@ -506,22 +557,6 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     });
     return map;
   }, [optionEntities, optionQueries]);
-
-  const countLabel = (entities: readonly RailEntity[]) => {
-    const queries = entities.filter((entity) => !isPseudoInventoryRailKey(entity))
-      .map((entity) => countByTab.get(entity));
-    if (queries.length === 0) return undefined;
-    if (queries.every((query) => query?.data !== undefined)) {
-      return queries.reduce((total, query) => total + (query?.data?.total ?? 0), 0);
-    }
-    const unavailable = queries.some((query) => query?.isError);
-    return t(unavailable ? "unknownError" : "loading");
-  };
-  const countBadge = (entities: readonly RailEntity[]) => {
-    const count = countLabel(entities);
-    if (typeof count !== "string") return count;
-    return <span aria-label={count} title={count}>{count === t("unknownError") ? "—" : "…"}</span>;
-  };
 
   // Per-entity sort/filter capability (devices fully wired; others empty →
   // sort/filter UI degrades to off). Drives which columns are sortable, which
@@ -609,7 +644,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
       ),
     [activeEntity, baseTableConfig, choiceSets, contentTypes, customFieldDefinitions],
   );
-  const sortableKeySet = useMemo(() => new Set(tableConfig.sortKeys), [tableConfig.sortKeys]);
+  const sortableKeySet = useMemo(() => new Set(orderingContext ? orderingFields.map((field) => field.field) : tableConfig.sortKeys), [orderingContext, orderingFields, tableConfig.sortKeys]);
   const filterColumnByKey = useMemo(() => {
     const map = new Map<string, InventoryFilterColumn>();
     tableConfig.filterColumns.forEach((col) => map.set(col.colKey, col));
@@ -629,10 +664,11 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const fkOptionEntities = useMemo(
     () => Array.from(new Set([
       ...fkFilterColumns.flatMap((col) => fkEntitiesForColumn(col)),
+      ...orderingFields.filter((field) => ordering.some((key) => key.field === field.field)).flatMap((field) => tabConfig.find((item) => item.key === field.category_entity)?.key ?? []),
       ...(activeEntity ? (fieldsByTab[activeEntity] ?? [])
         .flatMap(field => field.type === "related" && field.relatedTab && field.idKey && inventoryFieldRendersAsDataColumn(activeEntity, field) ? [field.relatedTab] : []) : []),
     ])),
-    [activeEntity, fkFilterColumns],
+    [activeEntity, fkFilterColumns, orderingFields, ordering],
   );
 
   const fkOptionQueries = useQueries({
@@ -683,14 +719,14 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     });
     return map;
   }, [fkFilterColumns, fkRowsByEntity, t, tableConfig.filterColumns]);
-  const currentTableSortKeys = useMemo(() => tableConfig.sortKeys, [tableConfig.sortKeys]);
+  const currentTableSortKeys = useMemo(() => orderingContext ? orderingFields.map((field) => field.field) : tableConfig.sortKeys, [orderingContext, orderingFields, tableConfig.sortKeys]);
   const currentTableFilterKeys = useMemo(
     () => tableConfig.filterColumns.map((column) => column.colKey),
     [tableConfig.filterColumns],
   );
   const sanitizedSortState = useMemo(
-    () => sanitizeDataTableSortState(sortState, currentTableSortKeys),
-    [currentTableSortKeys, sortState],
+    () => orderingContext ? (ordering[0] ? { key: ordering[0].field, dir: ordering[0].direction } : null) : sanitizeDataTableSortState(sortState, currentTableSortKeys),
+    [currentTableSortKeys, sortState, orderingContext, ordering],
   );
   const sanitizedColumnFilters = useMemo(
     () => sanitizeDataTableColumnFilters(columnFilters, currentTableFilterKeys),
@@ -731,6 +767,10 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     setDebouncedSearch("");
     setColumnFilters({});
     setPage(0);
+    setSelectedKeys(new Set());
+    setSearchParams(
+      writeInventoryListUrlState(searchParams, { search: "", columnFilters: {}, page: 0 }),
+    );
   };
 
   useEffect(() => {
@@ -751,25 +791,25 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
       "inventory",
       "resources",
       activeTab,
-      { page, pageSize, search: debouncedSearch, sort: sortParam, filters: activeFilterParams },
+      { page, pageSize, search: debouncedSearch, sort: orderingContext ? undefined : sortParam, ordering: orderingContext ? ordering : undefined, filters: activeFilterParams },
     ],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       listResourcesForTable(activeEntity as InventoryEntityKey, {
         limit: pageSize,
         offset: page * pageSize,
         search: debouncedSearch || undefined,
-        sort: sanitizedSortState?.key,
-        order: sanitizedSortState?.dir,
+        ...(orderingContext ? { ordering: urlOrdering === undefined ? undefined : ordering } : { sort: sanitizedSortState?.key, order: sanitizedSortState?.dir }),
         filters: activeFilterParams,
+        signal,
       }),
     // The config-layers pseudo-entity has no `listResources` row source.
-    enabled: activeEntity !== null && contactScopeReady,
-    placeholderData: hasContactScope ? undefined : (prev) => prev,
+    enabled: activeEntity !== null && contactScopeReady && (!orderingContext || Boolean(orderingMetadata)),
+    placeholderData: undefined,
   });
 
   // FK-carrying list endpoints return fully-hydrated rows (site_name,
   // tenant_name, …) so no client-side lookup/enrichment is needed.
-  const activePageData = contactScopeReady ? activePageQuery.data : undefined;
+  const activePageData = contactScopeReady && !activePageQuery.isError ? activePageQuery.data : undefined;
   const activeData = useMemo(() => activePageData?.items ?? [], [activePageData]);
   const activeTotal = activePageData?.total ?? 0;
   const activeDataById = useMemo(
@@ -799,6 +839,89 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const currentCategory =
     inventoryCategories.find((c) => c.key === activeCategory) ?? DEFAULT_CATEGORY;
   const currentCategoryLabel = t(currentCategory.labelKey);
+
+  // Rail counts are the unfiltered size of each collection, so they describe
+  // where a rail link leads. The active page envelope answers that question
+  // only while the page shows the whole collection: a searched, column-filtered
+  // or contact-scoped total is a different number, and placeholder data still
+  // belongs to the previously shown key.
+  //
+  // Devices and Virtual Machines additionally cannot page before their ordering
+  // metadata arrives, so a persistent metadata failure leaves the page query
+  // idle: the total is unknown, not still loading.
+  const activePageOrderingMetadataFailed =
+    Boolean(orderingContext) && orderingMetadataQuery.isError;
+  const activeCollectionCount: number | "loading" | "error" | undefined =
+    activeEntity === null || hasContactScope || hasActiveQuery || activePageQuery.isPlaceholderData
+      ? undefined
+      : activePageOrderingMetadataFailed || activePageQuery.isError
+        ? "error"
+        : activePageQuery.data === undefined
+          ? "loading"
+          : activePageQuery.isFetching
+            ? "loading"
+            : activePageQuery.data.total;
+  // The active entity's own page request owns the unfiltered total: it answers
+  // on load, error and refetch alike. A limit-1 count for it would duplicate
+  // that request and could report a divergent snapshot, so only a filtered or
+  // contact-scoped page leaves its collection total to an explicit count.
+  const activePageOwnsCollectionCount =
+    activeEntity !== null && !hasContactScope && !hasActiveQuery;
+
+  // Counting the other entities of a category is an explicit demand: opening
+  // Inventory or switching category issues no count request at all. Only the
+  // last requested category is remembered; other categories stay unrequested.
+  const [countedCategory, setCountedCategory] = useState<string | null>(null);
+  const activeCategoryCountsRequested = countedCategory === activeCategory;
+  const countedEntities: InventoryEntityKey[] = !activeCategoryCountsRequested ? [] : currentCategory.entities.filter(
+    (entity): entity is InventoryEntityKey =>
+      !isPseudoInventoryRailKey(entity) &&
+      // The page envelope already carries this exact count.
+      !(entity === activeEntity && activePageOwnsCollectionCount),
+  );
+  const countQueries = useQueries({
+    queries: countedEntities.map((entity) => ({
+      // Same `["inventory", "resources", entity]` family as the page query, so
+      // every create/delete/refresh invalidation reaches a visible count.
+      queryKey: ["inventory", "resources", entity, "count"] as const,
+      queryFn: () => listResourcesForTable(entity, { limit: 1, offset: 0 }),
+    })),
+  });
+  const countStateByEntity = new Map<InventoryEntityKey, number | "loading" | "error">();
+  countedEntities.forEach((entity, idx) => {
+    const query = countQueries[idx];
+    if (!query) return;
+    // A refetch keeps its previous number in cache; showing it while the count
+    // is being recomputed would present a superseded snapshot as current.
+    if (query.isError) countStateByEntity.set(entity, "error");
+    else if (query.isFetching || !query.data) countStateByEntity.set(entity, "loading");
+    else countStateByEntity.set(entity, query.data.total);
+  });
+
+  /** One rail count. `undefined` keeps the badge hidden: an unloaded count is never a number. */
+  const railCount = (entity: InventoryEntityKey): number | "loading" | "error" | undefined => {
+    if (entity === activeEntity && activeCollectionCount !== undefined) return activeCollectionCount;
+    if (!activeCategoryCountsRequested) return undefined;
+    return countStateByEntity.get(entity);
+  };
+  const countBadge = (entities: readonly RailEntity[]): ReactNode => {
+    const members = entities.filter((entity): entity is InventoryEntityKey => !isPseudoInventoryRailKey(entity));
+    if (members.length === 0) return undefined;
+    const counts = members.map(railCount);
+    // A partial sum would understate the category, so unknown members hide the total.
+    if (counts.some((count) => count === undefined)) return undefined;
+    const resolved = counts as Array<number | "loading" | "error">;
+    const failed = resolved.includes("error");
+    const loading = resolved.includes("loading");
+    if (failed || loading) {
+      const label = failed ? t("unknownError") : t("loading");
+      return <Hint passive content={label}><span tabIndex={0} aria-label={label}>{failed ? "—" : "…"}</span></Hint>;
+    }
+    return String(resolved.reduce<number>((total, count) => total + (count as number), 0));
+  };
+  const toggleCategoryCounts = () => {
+    setCountedCategory(activeCategoryCountsRequested ? null : activeCategory);
+  };
   const currentCategoryHint = t(`inventory.resources.hints.categories.${currentCategory.key}`, {
     defaultValue: t("inventory.resources.description"),
   });
@@ -866,26 +989,43 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     setPage(newPage);
     // Clear selections on page change — cross-page bulk ops are not supported.
     setSelectedKeys(new Set());
+    setSearchParams(writeInventoryListUrlState(searchParams, { page: newPage }));
   };
 
   // Sort/filter change resets to the first page and clears selections (the
   // visible row set changes, so a kept selection could span an unseen page).
   const handleSortChange = (next: DataTableSortState | null) => {
-    setSortState(next);
+    if (orderingContext && orderingMetadata) {
+      setOrderingOverride(next ? promoteInventoryOrdering(ordering, next.key, next.dir) : []);
+    } else if (!orderingContext) {
+      setSortState(next);
+      setSearchParams(writeInventoryListUrlState(searchParams, { sort: next, page: 0 }));
+    }
+    setPage(0);
+    setSelectedKeys(new Set());
+  };
+
+  const setOrderingOverride = (next: InventoryOrdering[]) => {
+    const params = writeInventoryListUrlState(searchParams, { page: 0 });
+    params.set("ordering", JSON.stringify(next));
+    setSearchParams(params);
     setPage(0);
     setSelectedKeys(new Set());
   };
 
   const handleColumnFilterChange = (key: string, values: string[]) => {
-    setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
+    const nextFilters = updateDataTableColumnFilters(columnFilters, key, values);
+    setColumnFilters(nextFilters);
     setPage(0);
     setSelectedKeys(new Set());
+    setSearchParams(writeInventoryListUrlState(searchParams, { columnFilters: nextFilters, page: 0 }));
   };
 
   const handlePageSizeChange = (size: number) => {
     setPageSize(size);
     setPage(0);
     setSelectedKeys(new Set());
+    setSearchParams(writeInventoryListUrlState(searchParams, { page: 0 }));
   };
 
   const openCreate = () => {
@@ -1097,11 +1237,21 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   // `filterOptions` is set only when the config marks the column filterable AND
   // its options are resolved (FK lists may still be loading → empty array hides
   // the menu, which is the correct degraded state).
+  //
+  // Utilization is a server sort key only while physical occupancy is exposed:
+  // the backend rejects `sort=utilization` for callers without unrestricted
+  // Prefix AND IP reads. There is no client permission probe for that pair, so
+  // the loaded rows are the only truthful signal — every scoped row arrives
+  // with `utilized_addresses` null. Before rows prove occupancy is visible
+  // (initial load, empty page) the column stays unsortable instead of guessing.
+  const utilizationSortable =
+    activeData.length > 0 && activeData.every((row) => row.prefixUtilizedAddresses != null);
   const columnMeta = (key: string): { sortable: boolean; filterOptions?: DataTableFilterOption[] } => {
     const filterOptions = filterColumnByKey.has(key)
       ? filterOptionsByKey.get(key) ?? []
       : undefined;
-    return { sortable: sortableKeySet.has(key), filterOptions };
+    const sortable = key === "utilization" ? utilizationSortable : sortableKeySet.has(key);
+    return { sortable, filterOptions };
   };
 
   // Nameless entities (device types) render a non-`name` field in the name
@@ -1151,6 +1301,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             />
           )}
           <span className="font-medium text-foreground">{inventoryResourceDisplayName(r)}</span>
+          <CollectedPresenceIndicator presence={r.collectedPresence} />
         </div>
       ),
     },
@@ -1196,9 +1347,9 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
       width: "24rem",
       sortable: false,
       render: (r: Resource) => (
-        <span className="block max-w-[24rem] truncate font-mono text-xs" title={r.portMappings?.join(", ")}>
+        <TooltipText className="block max-w-[24rem] font-mono text-xs">
           {r.portMappings?.join(", ") || t("inventory.resources.form.notSet")}
-        </span>
+        </TooltipText>
       ),
     }] : []),
     ...visibleFields.map(({ field: f, key: colKey }) => {
@@ -1254,7 +1405,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
       const colKey = inventoryCustomFieldColumnKey(definition);
       return {
         key: colKey,
-        label: definition.label,
+        label: definition.label || definition.name,
         ...columnMeta(colKey),
         render: (r: Resource) =>
           renderCustomFieldValue(
@@ -1287,12 +1438,8 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
       sortable: false,
       render: (r: Resource) => (
         r.schemaSummary ? (
-          <span
-            className="block max-w-[24rem] truncate font-mono text-xs text-muted-foreground"
-            title={r.schemaSummary}
-            aria-label={`${t("inventory.resources.fields.schema")}: ${r.schemaSummary}`}
-          >
-            {r.schemaSummary}
+          <span aria-label={`${t("inventory.resources.fields.schema")}: ${r.schemaSummary}`}>
+            <TooltipText className="block max-w-[24rem] font-mono text-xs text-muted-foreground">{r.schemaSummary}</TooltipText>
           </span>
         ) : (
           <span className="text-muted-foreground italic text-xs">
@@ -1354,6 +1501,16 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             <Button
               variant="outline"
               size="sm"
+              aria-pressed={activeCategoryCountsRequested}
+              onClick={toggleCategoryCounts}
+            >
+              {activeCategoryCountsRequested
+                ? t("inventory.resources.counts.hide", { category: currentCategoryLabel })
+                : t("inventory.resources.counts.show", { category: currentCategoryLabel })}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               className="gap-2"
               onClick={handleRefresh}
             >
@@ -1393,12 +1550,8 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               const isIpamWorkspace = isIpamWorkspaceRailKey(entity);
               const isCablingWorkstation = isCablingWorkstationRailKey(entity);
               const isPseudo = isConfigLayers || isIpamWorkspace || isCablingWorkstation;
-              const label = isConfigLayers ? t("configContexts.title")
-                : isIpamWorkspace ? t("inventory.ipamWorkspace.navLabel")
-                : isCablingWorkstation ? t("inventory.cablingWorkstation.navLabel")
-                : t(`inventory.resources.entities.${entity}.other`, { defaultValue: entity });
-              const count = isPseudo ? undefined : countLabel([entity]);
-              return { value: entity, label, badge: count, to: { search: `?${inventoryEntityParams(entity)}` },
+              const label = t(railEntityLabelKey(entity), { defaultValue: entity });
+              return { value: entity, label, badge: isPseudo ? undefined : countBadge([entity]), to: { search: `?${inventoryEntityParams(entity)}` },
                 icon: isConfigLayers ? Layers : isIpamWorkspace ? Network : isCablingWorkstation ? Cable : undefined };
             })}
           />
@@ -1419,21 +1572,31 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
           </div>}
           <DataTable
             className="min-h-0"
-            toolbar={<SearchInput
+            toolbar={<div className="flex flex-wrap items-start gap-2"><SearchInput
               ref={searchInput}
               value={search}
-              onValueChange={(value) => { setSearch(value); setPage(0); }}
+              onValueChange={(value) => { setSearch(value); setPage(0); setSelectedKeys(new Set()); }}
               placeholder={t("inventory.resources.searchPlaceholder", { entity: t(`inventory.resources.entities.${activeTab}.other`, { defaultValue: activeTab }) })}
-            />}
+            />{orderingContext && <SavedFiltersBar
+              objectType={orderingContext}
+              urlState={urlListState}
+              onApplyUrlState={(patch) => {
+                setSearchParams(writeInventoryListUrlState(searchParams, patch));
+                setSelectedKeys(new Set());
+              }}
+            />}<BookmarksMenu /><Button type="button" size="sm" variant="outline" onClick={() => setExportOpen(true)}>{t("inventory.export.button")}</Button>{orderingContext && <details><summary>{t("inventoryOrdering.title", { defaultValue: "Ordering" })}</summary><InventoryOrderingEditor value={ordering} availableFields={orderingFields.map((field) => {
+              const entity = tabConfig.find((item) => item.key === field.category_entity)?.key;
+              return { key: field.field, label: t(field.label_key, { defaultValue: field.label || field.field }), kind: entity ? "category" as const : "scalar" as const, categoryOptions: entity ? (fkRowsByEntity.get(entity) ?? []).map((resource) => ({ id: resource.id, label: inventoryResourceDisplayName(resource) })) : [] };
+            })} disabled={!orderingMetadata} onChange={setOrderingOverride} /></details>}</div>}
             columns={columns}
             data={filtered}
             getRowKey={(r) => r.id}
             selectable
             selectedKeys={selectedKeys}
             onSelectionChange={setSelectedKeys}
-            loading={contactScopeReady ? activePageQuery.isPending : contentTypesQuery.isPending}
-            error={!contactScopeReady ? contentTypesQuery.error ?? undefined : activePageQuery.isError ? activePageQuery.error : undefined}
-            onRetry={() => contactScopeReady ? activePageQuery.refetch() : contentTypesQuery.refetch()}
+            loading={contactScopeReady ? activePageQuery.isPending && !activePageOrderingMetadataFailed : contentTypesQuery.isPending}
+            error={orderingContext && orderingMetadataQuery.isError ? orderingMetadataQuery.error : !contactScopeReady ? contentTypesQuery.error ?? undefined : activePageQuery.isError ? activePageQuery.error : undefined}
+            onRetry={() => orderingContext && orderingMetadataQuery.isError ? orderingMetadataQuery.refetch() : contactScopeReady ? activePageQuery.refetch() : contentTypesQuery.refetch()}
             sortState={sanitizedSortState}
             onSortChange={handleSortChange}
             columnFilters={sanitizedColumnFilters}
@@ -1443,13 +1606,17 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             // `actions` is non-hideable by DataTable default. `nameColKey` honors
             // the nameless-entity override (e.g. Device Types -> `model`).
             nonHideableKeys={[nameColKey, "status", "actions"]}
-            pagination={{
-              page,
-              pageSize,
-              total: activeTotal,
-              onPageChange: handlePageChange,
-              onPageSizeChange: handlePageSizeChange,
-            }}
+            pagination={
+              activePageQuery.isError || !activePageData
+                ? undefined
+                : {
+                    page,
+                    pageSize,
+                    total: activeTotal,
+                    onPageChange: handlePageChange,
+                    onPageSizeChange: handlePageSizeChange,
+                  }
+            }
             emptyState={
               !contactScopeReady ? (
                 <p className="py-8 text-center text-sm text-muted-foreground">{contentTypesQuery.isPending ? t("loading") : t("inventory.resources.contactScopeUnknown")}</p>
@@ -1661,6 +1828,45 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {activeEntity && <InventoryExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        entity={activeEntity}
+        pageRows={filtered}
+        selectedRows={filtered.filter((row) => selectedKeys.has(row.id))}
+        totalMatching={activePageQuery.data?.total ?? filtered.length}
+        columns={columns
+          .filter((col) => col.key !== "actions")
+          .map((col) => ({
+            key: col.key,
+            label: col.label,
+            accessor: (row) => (row as unknown as Record<string, unknown>)[col.key] ?? null,
+          }))}
+        fetchAllFiltered={async (cap) => {
+          const collected: Resource[] = [];
+          const pageBatch = 200;
+          let offset = 0;
+          let total = 0;
+          while (collected.length < cap) {
+            const pageResp = await listResourcesForTable(activeEntity, {
+              limit: Math.min(pageBatch, cap - collected.length),
+              offset,
+              search: debouncedSearch || undefined,
+              ...(orderingContext
+                ? { ordering: urlOrdering === undefined ? undefined : ordering }
+                : { sort: sanitizedSortState?.key, order: sanitizedSortState?.dir }),
+              filters: activeFilterParams,
+            });
+            total = pageResp.total;
+            if (pageResp.items.length === 0) break;
+            collected.push(...pageResp.items);
+            offset += pageResp.items.length;
+            if (collected.length >= total) break;
+          }
+          return { rows: collected, total };
+        }}
+      />}
     </div>
   );
 };

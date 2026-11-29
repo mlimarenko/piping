@@ -11,6 +11,12 @@
   ansible.builtin.set_fact:
     piping_payload_interfaces: []
     piping_payload_virtual_disks: []
+    piping_selected_interfaces: []
+    piping_payload_collection: {}
+
+- name: Normalize child observations at the provider boundary
+  ansible.builtin.set_fact:
+    piping_child_assessment: "{{ ansible_facts | piping_project_children(piping_inventory_windows, piping_windows_disk_info | default({})) }}"
 
 - name: Project the run identity
   ansible.builtin.set_fact:
@@ -66,22 +72,9 @@
                 ~ (('-' ~ piping_platform_major) if piping_platform_major | length > 0 else '')))
          | lower | regex_replace('[^a-z0-9]+', '-') | regex_replace('(^-+|-+$)', '') }}
 
-- name: Project the observed storage devices
-  ansible.builtin.set_fact:
-    piping_windows_disks: >-
-      {{ piping_windows_disk_info.disks | default([], true)
-         if (piping_windows_disk_info is defined and piping_windows_disk_info.disks is defined) else [] }}
-    piping_linux_devices: >-
-      {{ ansible_facts.mounts | default([], true)
-         | selectattr('device', 'defined') | selectattr('device', 'match', '^/dev/')
-         | list | unique(attribute='device') }}
-
 - name: Project the machine storage
   ansible.builtin.set_fact:
-    piping_disk_total_mb: >-
-      {{ ((piping_windows_disks | selectattr('size', 'defined') | map(attribute='size') | map('int') | sum) // 1048576)
-         if piping_inventory_windows
-         else ((piping_linux_devices | selectattr('size_total', 'defined') | map(attribute='size_total') | map('int') | sum) // 1048576) }}
+    piping_disk_total_mb: "{{ piping_child_assessment.disk_total_mb | default(0) }}"
 
 - name: Project the hardware identity and resources
   ansible.builtin.set_fact:
@@ -108,137 +101,11 @@
     piping_hardware_cpu: "{{ ansible_facts.processor_vcpus | default(0, true) | int }}"
     piping_hardware_memory: "{{ ansible_facts.memtotal_mb | default(0, true) | int }}"
 
-- name: Project the Linux network interfaces
+- name: Retain normalized child observations
   ansible.builtin.set_fact:
-    piping_payload_interfaces: >-
-      {{ piping_payload_interfaces + ([piping_interface_row] if piping_interface_observed else []) }}
-    piping_collection_gaps: >-
-      {{ piping_collection_gaps
-         + (['interface_unobserved: ' ~ item] if not piping_interface_observed else []) }}
-  vars:
-    # Ansible stores the per-interface fact under a name where '-' becomes '_'
-    # (PrefixFactNamespace), while the model keeps the reported interface name.
-    # The `device` field is the identity guard: when both spellings exist, one
-    # fact wins the sanitized key and the other must not borrow it.
-    piping_interface_facts_raw: "{{ ansible_facts[item | replace('-', '_')] | default({}, true) }}"
-    piping_interface_facts: "{{ piping_interface_facts_raw if piping_interface_facts_raw is mapping else {} }}"
-    piping_interface_observed: "{{ (piping_interface_facts.device | default('', true)) == item }}"
-    piping_interface_ipv4: "{{ piping_interface_facts.ipv4 | default({}, true) }}"
-    piping_interface_ipv4_cidr: >-
-      {{ (piping_interface_ipv4.address ~ '/' ~ piping_interface_ipv4.prefix)
-         if (piping_interface_ipv4.address is defined and piping_interface_ipv4.prefix is defined
-             and piping_interface_ipv4.address | length > 0) else '' }}
-    piping_interface_ipv6_facts: >-
-      {{ piping_interface_facts.ipv6 | default([], true) | selectattr('address', 'defined')
-         | selectattr('prefix', 'defined') | list }}
-    piping_interface_ipv6_cidrs: >-
-      {{ (piping_interface_ipv6_facts | map(attribute='address')
-          | zip(piping_interface_ipv6_facts | map(attribute='prefix'))) | map('join', '/') | list }}
-    # The Linux provider keeps only the first IPv4 address in `ipv4`; every
-    # additional address is listed in `ipv4_secondaries` with the same shape
-    # (address, broadcast, netmask, network, prefix).
-    piping_interface_ipv4_secondary_facts: >-
-      {{ piping_interface_facts.ipv4_secondaries | default([], true)
-         | selectattr('address', 'defined') | selectattr('prefix', 'defined') | list }}
-    piping_interface_ipv4_secondary_cidrs: >-
-      {{ (piping_interface_ipv4_secondary_facts | map(attribute='address')
-          | zip(piping_interface_ipv4_secondary_facts | map(attribute='prefix'))) | map('join', '/') | list }}
-    # Every observed address of both families travels in one list; the request
-    # boundary owns family, prefix and canonical-form validation.
-    piping_interface_addresses: >-
-      {{ (([piping_interface_ipv4_cidr] if piping_interface_ipv4_cidr | length > 0 else [])
-          + piping_interface_ipv4_secondary_cidrs
-          + piping_interface_ipv6_cidrs) | unique | list }}
-    piping_interface_row: >-
-      {{ {'name': item}
-         | combine({'label': piping_interface_facts.device}
-                    if (piping_interface_facts.device | default('', true) | length > 0) else {})
-         | combine({'enabled': piping_interface_facts.active | bool}
-                    if (piping_interface_facts.active is defined and piping_interface_facts.active is not none) else {})
-         | combine({'mtu': piping_interface_facts.mtu | int}
-                    if (piping_interface_facts.mtu | default(0, true) | int > 0) else {})
-         | combine({'mac': piping_interface_facts.macaddress}
-                    if (piping_interface_facts.macaddress | default('', true) | length > 0) else {})
-         | combine({'addresses': piping_interface_addresses}
-                    if piping_interface_addresses | length > 0 else {}) }}
-  loop: "{{ ansible_facts.interfaces | default([], true) | reject('equalto', 'lo') | list }}"
-  when: not piping_inventory_windows
-
-- name: Project the Windows network interfaces
-  ansible.builtin.set_fact:
-    piping_payload_interfaces: >-
-      {{ piping_payload_interfaces + ([piping_interface_row] if piping_interface_name | length > 0 else []) }}
-  vars:
-    # The Windows setup module emits a list per address family and a single
-    # address can arrive as one object; both shapes normalise to one list here.
-    piping_interface_ipv4_raw: "{{ item.ipv4 | default([], true) }}"
-    piping_interface_ipv6_raw: "{{ item.ipv6 | default([], true) }}"
-    piping_interface_ipv4_facts: >-
-      {{ ([piping_interface_ipv4_raw] if piping_interface_ipv4_raw is mapping
-          else (piping_interface_ipv4_raw | list))
-         | selectattr('address', 'defined') | selectattr('prefix', 'defined') | list }}
-    piping_interface_ipv6_facts: >-
-      {{ ([piping_interface_ipv6_raw] if piping_interface_ipv6_raw is mapping
-          else (piping_interface_ipv6_raw | list))
-         | selectattr('address', 'defined') | selectattr('prefix', 'defined') | list }}
-    piping_interface_ipv4_cidrs: >-
-      {{ (piping_interface_ipv4_facts | map(attribute='address')
-          | zip(piping_interface_ipv4_facts | map(attribute='prefix'))) | map('join', '/') | list }}
-    piping_interface_ipv6_cidrs: >-
-      {{ (piping_interface_ipv6_facts | map(attribute='address')
-          | zip(piping_interface_ipv6_facts | map(attribute='prefix'))) | map('join', '/') | list }}
-    piping_interface_addresses: >-
-      {{ (piping_interface_ipv4_cidrs + piping_interface_ipv6_cidrs) | unique | list }}
-    piping_interface_name: "{{ item.connection_name | default(item.interface_name | default('', true), true) }}"
-    piping_interface_row: >-
-      {{ {'name': piping_interface_name}
-         | combine({'label': item.interface_name}
-                    if (item.interface_name | default('', true) | length > 0) else {})
-         | combine({'mtu': item.mtu | int}
-                    if (item.mtu | default(0, true) | int > 0) else {})
-         | combine({'mac': item.macaddress}
-                    if (item.macaddress | default('', true) | length > 0) else {})
-         | combine({'addresses': piping_interface_addresses}
-                    if piping_interface_addresses | length > 0 else {}) }}
-  loop: "{{ ansible_facts.interfaces | default([], true) | list }}"
-  when: piping_inventory_windows
-
-- name: Project the virtual-machine disks from mounted block devices
-  ansible.builtin.set_fact:
-    piping_payload_virtual_disks: "{{ piping_payload_virtual_disks + [piping_virtual_disk_row] }}"
-  vars:
-    piping_virtual_disk_row: >-
-      {{ {'name': item.mount | default(item.device, true)}
-         | combine({'size_mb': ((item.size_total | int) // 1048576)})
-         | combine({'description': item.device}) }}
-  loop: "{{ piping_linux_devices }}"
-  when:
-    - not piping_inventory_windows
-    - piping_source_kind_effective == 'virtual_machine'
-    - item.size_total | default(0, true) | int > 0
-
-- name: Project the virtual-machine disks from Windows volumes
-  ansible.builtin.set_fact:
-    piping_payload_virtual_disks: "{{ piping_payload_virtual_disks + [piping_virtual_disk_row] }}"
-  vars:
-    piping_virtual_disk_name: >-
-      {{ (item.drive_letter ~ ':') if (item.drive_letter | default('', true) | length > 0)
-         else (item.path | default('', true)) }}
-    piping_virtual_disk_description: >-
-      {{ item.label if (item.label | default('', true) | length > 0)
-         else (item.type | default('', true)) }}
-    piping_virtual_disk_row: >-
-      {{ {'name': piping_virtual_disk_name}
-         | combine({'size_mb': ((item.size | int) // 1048576)})
-         | combine({'description': piping_virtual_disk_description}
-                    if piping_virtual_disk_description | length > 0 else {}) }}
-  loop: "{{ piping_windows_disks | selectattr('partitions', 'defined') | map(attribute='partitions') | flatten
-            | selectattr('volumes', 'defined') | map(attribute='volumes') | flatten
-            | selectattr('size', 'defined') | selectattr('size', 'greaterthan', 0) | list }}"
-  when:
-    - piping_inventory_windows
-    - piping_source_kind_effective == 'virtual_machine'
-    - piping_virtual_disk_name | length > 0
+    piping_payload_interfaces: "{{ piping_child_assessment.interfaces }}"
+    piping_payload_virtual_disks: >-
+      {{ piping_child_assessment.virtual_disks if piping_source_kind_effective == 'virtual_machine' else [] }}
 
 - name: Project the curated ansible facts
   ansible.builtin.set_fact:
@@ -264,26 +131,116 @@
       virtualization_type: "{{ ansible_facts.virtualization_type | default('', true) }}"
       virtualization_role: "{{ ansible_facts.virtualization_role | default('', true) }}"
 
+- name: Retain only observations from selected collection groups
+  ansible.builtin.set_fact:
+    piping_payload_platform: "{{ piping_payload_platform if piping_inventory_collect.platform else {} }}"
+    piping_payload_hardware: >-
+      {{ piping_payload_hardware | dict2items | selectattr('key', 'in', piping_hardware_keys) | items2dict }}
+    piping_payload_interfaces: >-
+      {{ piping_payload_interfaces if (piping_inventory_collect.interfaces or
+           piping_inventory_collect.ip_addresses or piping_inventory_collect.mac_addresses) else [] }}
+    piping_payload_virtual_disks: "{{ piping_payload_virtual_disks if piping_inventory_collect.virtual_disks else [] }}"
+    piping_payload_raw_facts: "{{ piping_payload_raw_facts if piping_inventory_collect.ansible_custom_fields else {} }}"
+  vars:
+    piping_hardware_keys: >-
+      {{ (['manufacturer', 'model'] if piping_inventory_collect.device_type else [])
+         + (['serial', 'product_uuid'] if piping_inventory_collect.serial else [])
+         + (['cpu_count', 'memory_mb', 'disk_mb'] if piping_inventory_collect.resources else []) }}
+
+- name: Retain only selected network observations
+  ansible.builtin.set_fact:
+    piping_selected_interfaces: >-
+      {{ piping_selected_interfaces | default([]) +
+         [item | dict2items | selectattr('key', 'in', piping_interface_keys) | items2dict] }}
+  vars:
+    piping_interface_keys: >-
+      {{ ['name'] + (['label', 'mtu', 'enabled'] if piping_inventory_collect.interfaces else [])
+         + (['addresses'] if piping_inventory_collect.ip_addresses else [])
+         + (['mac'] if piping_inventory_collect.mac_addresses else []) }}
+  loop: "{{ piping_payload_interfaces }}"
+
+- name: Set the selected network observations
+  ansible.builtin.set_fact:
+    piping_payload_interfaces: "{{ piping_selected_interfaces | default([]) }}"
+
+- name: Project independent collection outcomes
+  ansible.builtin.set_fact:
+    piping_payload_collection: >-
+      {{ piping_payload_collection | default({}) | combine({piping_group_result_key:
+           ({'status': 'skipped', 'reason': 'disabled'} if not piping_inventory_collect[item]
+             else ({'status': ('partial' if piping_group_usable[item] else 'error'), 'reason': 'provider_unavailable'}
+                   if piping_group_failed
+                   else ({'status': 'partial', 'reason': piping_child_gaps[0]} if piping_child_gaps | length > 0
+                   else ({'status': 'complete'} if piping_group_complete
+                         else {'status': 'partial', 'reason': 'incomplete_observation'}))))}) }}
+  vars:
+    piping_group_result_key: "{{ 'ansible' if item == 'ansible_custom_fields' else item }}"
+    piping_group_providers:
+      platform: [platform]
+      device_type: [hardware]
+      serial: [hardware]
+      resources: [hardware]
+      interfaces: [network]
+      ip_addresses: [network]
+      mac_addresses: [network]
+      virtual_disks: [hardware]
+      ansible_custom_fields: [metadata, hardware]
+    piping_network_gap: >-
+      {{ piping_collection_gaps | select('match', '^interface_unobserved') | list | length > 0 }}
+    piping_child_gaps: >-
+      {{ piping_child_assessment.network
+         if item == 'interfaces' else
+         (piping_child_assessment.disks if item == 'virtual_disks' else []) }}
+    piping_group_complete: >-
+      {{ (piping_group_usable[item] or (item == 'interfaces' and ansible_facts.interfaces is defined)
+           or (item == 'virtual_disks' and ((piping_inventory_windows and piping_windows_disk_info.disks is defined)
+               or (not piping_inventory_windows and ansible_facts.mounts is defined))))
+         and not (item in ['interfaces', 'ip_addresses', 'mac_addresses'] and piping_network_gap)
+         and not (item == 'ip_addresses' and
+           (piping_payload_interfaces | selectattr('addresses', 'defined') | list | length) < (piping_payload_interfaces | length))
+         and not (item == 'mac_addresses' and
+           (piping_payload_interfaces | selectattr('mac', 'defined') | list | length) < (piping_payload_interfaces | length)) }}
+    piping_group_failed: >-
+      {{ (piping_group_providers[item] | map('extract', piping_inventory_provider_failed)
+          | select('equalto', true) | list | length > 0)
+           or (piping_inventory_windows and item in ['resources', 'virtual_disks']
+              and (piping_windows_disk_info.disks is not defined or piping_windows_disk_info is failed))
+           or (item == 'interfaces' and 'provider_unavailable' in piping_child_assessment.network)
+           or (item == 'virtual_disks' and 'provider_unavailable' in piping_child_assessment.disks) }}
+    piping_group_usable:
+      platform: "{{ piping_payload_platform | length > 0 }}"
+      device_type: "{{ piping_payload_hardware.model is defined }}"
+      serial: "{{ piping_payload_hardware.serial is defined or piping_payload_hardware.product_uuid is defined }}"
+      resources: "{{ piping_payload_hardware.cpu_count is defined and piping_payload_hardware.memory_mb is defined }}"
+      interfaces: "{{ piping_payload_interfaces | length > 0 }}"
+      ip_addresses: "{{ piping_payload_interfaces | selectattr('addresses', 'defined') | list | length > 0 }}"
+      mac_addresses: "{{ piping_payload_interfaces | selectattr('mac', 'defined') | list | length > 0 }}"
+      virtual_disks: "{{ piping_payload_virtual_disks | length > 0 }}"
+      ansible_custom_fields: "{{ piping_payload_raw_facts | length > 0 }}"
+  loop: "{{ piping_inventory_group_names }}"
+
 - name: Project the selected write groups
   ansible.builtin.set_fact:
     piping_payload_write_policy:
-      write_platform: "{{ piping_inventory_write_platform | default(true) | bool }}"
-      write_device_type: "{{ piping_inventory_write_device_type | default(true) | bool }}"
-      write_serial: "{{ piping_inventory_write_serial | default(true) | bool }}"
-      write_resources: "{{ piping_inventory_write_resources | default(true) | bool }}"
-      write_interfaces: "{{ piping_inventory_write_interfaces | default(true) | bool }}"
-      write_ip_addresses: "{{ piping_inventory_write_ip_addresses | default(true) | bool }}"
-      write_mac_addresses: "{{ piping_inventory_write_mac_addresses | default(true) | bool }}"
-      write_virtual_disks: "{{ piping_inventory_write_virtual_disks | default(true) | bool }}"
-      write_ansible_custom_fields: "{{ piping_inventory_write_ansible_custom_fields | default(true) | bool }}"
+      write_platform: "{{ (piping_inventory_write_platform | default(true)) and piping_inventory_collect.platform }}"
+      write_device_type: "{{ (piping_inventory_write_device_type | default(true)) and piping_inventory_collect.device_type }}"
+      write_serial: "{{ (piping_inventory_write_serial | default(true)) and piping_inventory_collect.serial }}"
+      write_resources: "{{ (piping_inventory_write_resources | default(true)) and piping_inventory_collect.resources }}"
+      write_interfaces: "{{ (piping_inventory_write_interfaces | default(true)) and piping_inventory_collect.interfaces }}"
+      write_ip_addresses: "{{ (piping_inventory_write_ip_addresses | default(true)) and piping_inventory_collect.ip_addresses }}"
+      write_mac_addresses: "{{ (piping_inventory_write_mac_addresses | default(true)) and piping_inventory_collect.mac_addresses }}"
+      write_virtual_disks: "{{ (piping_inventory_write_virtual_disks | default(true)) and piping_inventory_collect.virtual_disks }}"
+      write_ansible_custom_fields: "{{ (piping_inventory_write_ansible_custom_fields | default(true)) and piping_inventory_collect.ansible_custom_fields }}"
 
 - name: Assemble the collected-facts payload
   ansible.builtin.set_fact:
     piping_collected_facts_payload: >-
       {{ piping_payload_identity
+         | combine({'observed_at': piping_inventory_observed_at})
          | combine({'platform': piping_payload_platform} if piping_payload_platform | length > 0 else {})
          | combine({'hardware': piping_payload_hardware} if piping_payload_hardware | length > 0 else {})
-         | combine({'interfaces': piping_payload_interfaces} if piping_payload_interfaces | length > 0 else {})
-         | combine({'virtual_disks': piping_payload_virtual_disks} if piping_payload_virtual_disks | length > 0 else {})
-         | combine({'write_policy': piping_payload_write_policy})
+         | combine({'interfaces': piping_payload_interfaces} if (piping_inventory_collect.interfaces and 'provider_unavailable' not in piping_child_assessment.network and not piping_inventory_provider_failed.network) or piping_payload_interfaces | length > 0 else {})
+         | combine({'virtual_disks': piping_payload_virtual_disks} if (piping_inventory_collect.virtual_disks and 'provider_unavailable' not in piping_child_assessment.disks and not piping_inventory_provider_failed.hardware) or piping_payload_virtual_disks | length > 0 else {})
+          | combine({'write_policy': piping_payload_write_policy})
+          | combine({'collection': piping_payload_collection})
          | combine({'raw_facts': piping_payload_raw_facts} if piping_payload_raw_facts | length > 0 else {}) }}

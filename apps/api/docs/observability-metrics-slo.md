@@ -122,6 +122,10 @@ over 20 events, and is guarded by a process-wide token bucket. The relay never
 forwards the browser to the collector: the collector stays cluster-internal and
 the backend records these families itself.
 
+A report is `{version: 1, release?, events: [...]}`. `release` is the browser
+build identity this tab claims; it is not the relay's own version and the relay
+never substitutes its own. Unknown top-level or event fields are rejected.
+
 `observability.browser_telemetry_enabled` (default `true`) is the operator switch
 for the whole relay. When it is `false` the config endpoint reports
 `enabled: false` and a report is answered `404` without touching a metric, an
@@ -130,6 +134,18 @@ OTLP point or a log record. `observability.browser_telemetry_default_enabled`
 Compose preset sets both from the single `PIPING_TELEMETRY_ENABLED` variable
 together with `otel_enabled`, so a standalone deployment keeps the previous
 behaviour: the relay is available and telemetry is opt-in.
+
+`observability.browser_telemetry_retained_releases` (default empty, at most
+eight entries) is the only addition to the accepted release set. The running
+backend release is always accepted; each listed entry keeps one older browser
+build reportable under its own label for as long as the operator retains it.
+Every entry must be a canonical `X.Y.Z` or `X.Y.Z-rc.N` version, unique, and
+malformed or oversized configuration fails startup rather than widening the
+label set. A well-formed report release outside the set, or no release at all,
+is recorded as `unknown`; a release outside the canonical grammar rejects the
+whole report with `422`. The `release` label is therefore one of: the running
+backend release, one retained browser release, or `unknown` — at most ten
+values.
 
 The families below are recorded twice from the same bounded call: into the
 Prometheus scrape registry, and through OTLP metrics with the same names and
@@ -149,29 +165,41 @@ the browser vitals without a scrape.
 Vital metrics: `lcp`, `cls`, `inp`, `fcp`, `ttfb`. Rating: `good`,
 `needs-improvement`, `poor`, computed by the relay from Core Web Vitals
 thresholds, never by the browser. Error source: `uncaught`,
-`unhandled_rejection`, `react`, `api`. Status class: `4xx`, `5xx`. Product
-events and their funnel are a three-entry code contract in
-`apps/api/src/observability/metrics/web.rs`; unknown names are ignored.
+`unhandled_rejection`, `react`, `api`. Status class: `4xx`, `5xx`, `network` —
+`network` is the contract for `status: 0`, a request that failed before any
+response arrived, including a deadline. Intentional cancellation, such as an
+aborted navigation request, does not count as a failure. Product
+events are `app_opened`, `connection_session_created` and `playbook_job_created`,
+a three-entry code contract in `apps/api/src/observability/metrics/web.rs`;
+unknown names are ignored. The event name records that the creation action
+started, and the `funnel` label (`engagement`, `activation`, `automation`) is
+stage grouping only: neither value is a success or completion claim.
 
 `route` is one segment from a closed list, for example `connections` or
 `playbooks`; anything else is `other`. The relay also accepts a full path but
-discards everything outside that segment. `release` is the backend build's own
-`PRODUCT_VERSION`, not a browser string, so a report is attributed to the
-deployed release without trusting the client.
+discards everything outside that segment.
 
-A JS error is counted and, when its stack survives sanitisation, logged once as
-`web_rum.js_error` with frames reduced to `file:line:column`. Error messages,
-function names, origins, query strings, fragments, user/session ids and form
-values never enter a metric label or a log record. Consent is enforced in the
-browser before anything is queued; the backend cannot see a browser-local
-choice, so it supplies only the default and the operator switch.
+A valid JS error increments the counter whether or not it has a stack. The
+structured `web_rum.js_error` warning uses the standard repetition budget,
+with `source`, `route`, browser `release`, `fault` (`module_load` or `exception`),
+and, when known, a boundary (`app`, `page`, or `workspace`). `module_load`
+identifies a rejected page import, not a proven 404 or network failure. A
+retained workspace is attributed to `connections` even after navigation.
+The warning carries no request or trace identity. It reaches OTLP even when
+the local console uses the Compose text format, provided log export is enabled.
 
-Source maps are a private release artifact: the `frontend:sourcemaps` CI job
-builds with hidden maps, moves every map out of `dist` into
-`sourcemaps/<release>/`, and attaches that directory to the job. The manifest
-records each bundle-to-map binding and lists the chunks Rolldown emitted without
-a map (pure re-export facades, the runtime and the public worker). The image and
-the public site contain no maps.
+The browser can project frames from its build's `/telemetry-manifest.json`,
+but the public relay cannot verify claims of build membership. It logs only
+`stack=present|absent`; it never exports frame text, including file names
+and positions. Error messages, origins, query strings, user/session IDs and
+form values are not recorded. Consent is checked before the browser queues
+anything. The backend supplies the default and the operator switch; it
+cannot see the browser-local choice.
+
+The build emits no source maps and CI produces no map artifact, so the image, the
+public site and the release bundle contain no maps. The runtime telemetry manifest
+is emitted by the same build and lists the shipped JavaScript chunks by path and
+SHA-256.
 
 ## Reading rules
 
@@ -193,6 +221,11 @@ the public site contain no maps.
   Piping.Cloud backend under its own job. Every dashboard and alert query selects
   `job="piping-app-backend"`; without the selector two products share one series
   name and the panels silently mix them.
+- Browser metrics can be both scraped and pushed. Select one ingestion path
+  and the intended deployment before summing series. For a managed Compose
+  installation, `OTEL_SERVICE_INSTANCE_ID` can pin an opaque operator-chosen
+  deployment identifier across container replacements. Do not use an account
+  name, email, customer hostname, or a credential as that identifier.
 
 ## SLIs, targets and windows
 

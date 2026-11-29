@@ -30,7 +30,6 @@ const session: LiveSession = {
   protocol: "ssh",
   status: "connected",
   websocketUrl: "/api/v1/ws/ssh/ssh-1",
-  token: "token",
 };
 
 function playbookTab(overrides: Partial<PlaybookTab> = {}): PlaybookTab {
@@ -85,7 +84,7 @@ describe("ConnectionsPanel playbook tabs", () => {
     expect(screen.getByText(/Update inventory/)).toBeInTheDocument();
   });
 
-  it("shows the playbook viewer while preserving the hidden session viewer", () => {
+  it("shows the playbook viewer while preserving the hidden session viewer", async () => {
     render(
       <ConnectionsPanel
         {...baseProps()}
@@ -96,7 +95,7 @@ describe("ConnectionsPanel playbook tabs", () => {
         onClosePlaybookTab={vi.fn()}
       />,
     );
-    expect(screen.getByTestId("playbook-viewer-group-1")).toBeInTheDocument();
+    expect(await screen.findByTestId("playbook-viewer-group-1")).toBeInTheDocument();
     expect(screen.getByTestId(`viewer-${session.id}`).closest("[data-session-pane-viewer]")).toHaveAttribute("aria-hidden", "true");
   });
 

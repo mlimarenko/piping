@@ -1,3 +1,4 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -34,7 +35,6 @@ import { useSessionTouchLayout } from "@/features/connections/hooks/useSessionVi
 
 interface LiveTerminalProps {
   websocketUrl: string;
-  token: string;
   readOnly?: boolean;
   isActive: boolean;
   focusRequest?: number;
@@ -72,8 +72,9 @@ function clampFontSize(size: number): number {
  * xterm.js-backed SSH viewer. Mounts a terminal into the first child `<div>`
  * and wires it to a reconnecting WebSocket via {@link attachSshTerminal}.
  *
- * The backend expects `wss://…/api/v1/ws/ssh/{session_id}?token=…` with
+ * The backend expects `wss://…/api/v1/ws/ssh/{session_id}` with
  * `Sec-WebSocket-Protocol: guacamole`; {@link attachSshTerminal} handles both.
+ * The socket authenticates with the session cookie.
  *
  * On a transient WS drop the backend keeps the SSH session alive and the
  * adapter reconnects in place. We reflect its state machine here:
@@ -85,7 +86,6 @@ function clampFontSize(size: number): number {
  */
 const LiveTerminal = ({
   websocketUrl,
-  token,
   readOnly = false,
   isActive,
   focusRequest = 0,
@@ -125,12 +125,12 @@ const LiveTerminal = ({
     policyRef.current = { mobile, inputMode };
   });
 
-  // Guard against degraded/stale session data (empty token or a host-only URL
-  // with no relay path). Opening a socket for those yields a bogus
-  // `wss://host/?token=` the browser can never connect, spamming the console.
+  // Guard against degraded/stale session data (a host-only URL with no relay
+  // path). Opening a socket for one yields a bogus `wss://host/` the browser can
+  // never connect, spamming the console.
   // Derived during render (not via setState-in-effect) so we both skip the
   // attach below and surface the disconnected overlay.
-  const connectable = readOnly ? Boolean(websocketUrl) : isSessionWsConnectable(websocketUrl, token);
+  const connectable = isSessionWsConnectable(websocketUrl);
   useLayoutEffect(() => { gateRef.current = { isActive, connectable, status }; }, [isActive, connectable, status]);
 
   // Callback props are invoked by the reconnecting SSH adapter for the life of
@@ -166,7 +166,6 @@ const LiveTerminal = ({
       adapter = attachSshTerminal({
         container: containerRef.current,
         url: websocketUrl,
-        token,
         readOnly,
         onOpen: () => callbacksRef.current.onOpen?.(),
         onStatus: (next) => { gateRef.current.status = next; if (next !== "live") setModifiers({}); setStatus(next); },
@@ -203,7 +202,7 @@ const LiveTerminal = ({
       }
       adapterRef.current = null;
     };
-  }, [connectable, token, websocketUrl, readOnly]);
+  }, [connectable, websocketUrl, readOnly]);
 
   // Apply input-policy changes (command ⇄ direct, desktop ⇄ mobile) to the live
   // adapter WITHOUT re-attaching: the socket, scrollback and scroll position all
@@ -272,7 +271,7 @@ const LiveTerminal = ({
     if (isVisible) adapterRef.current?.fit();
   }, [isVisible]);
 
-  // A non-connectable session (stale/degraded url+token) never attaches, so
+  // A non-connectable session (stale/degraded url) never attaches, so
   // surface the disconnected overlay for it just like a real failure.
   const effectiveFailure = connectable ? failure : { kind: "configuration" as const };
   const hasError = effectiveFailure !== null;
@@ -445,11 +444,11 @@ const LiveTerminal = ({
               onClick={() => { if (canSend()) setModifiers((current) => ({ ...current, [modifier]: !current[modifier] })); }}>
               {modifier === "ctrl" ? "Ctrl" : modifier === "alt" ? "Alt" : "Shift"}
             </Button>)}
-            <Button variant="outline" size="icon" className="size-11 shrink-0" disabled={controlsDisabled}
-              aria-label={t("connections.terminal.clearModifiers")} title={t("connections.terminal.clearModifiers")}
+            <Hint content={t("connections.terminal.clearModifiers")}><Button variant="outline" size="icon" className="size-11 shrink-0" disabled={controlsDisabled}
+              aria-label={t("connections.terminal.clearModifiers")}
               onPointerDown={(event) => event.preventDefault()} onClick={() => setModifiers({})}>
               <RotateCcw className="size-4" aria-hidden="true" />
-            </Button>
+            </Button></Hint>
             <form className="flex shrink-0 items-center gap-1" onSubmit={(event) => {
               event.preventDefault();
               if (!canSend() || composingRef.current || !/^[^\p{C}\p{M}\p{Zl}\p{Zp}]$/u.test(chord)) return;
@@ -460,9 +459,9 @@ const LiveTerminal = ({
                 value={chord} onChange={(event) => setChord(event.target.value)} disabled={inputDisabled}
                 onCompositionStart={() => { composingRef.current = true; }} onCompositionEnd={() => { composingRef.current = false; }}
                 onKeyDown={(event) => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }} />
-              <Button type="submit" variant="outline" size="icon" className="size-11 shrink-0" disabled={controlsDisabled}
-                aria-label={t("connections.terminal.sendChord")} title={t("connections.terminal.sendChord")}
-                onPointerDown={(event) => event.preventDefault()}><Send className="size-4" aria-hidden="true" /></Button>
+              <Hint content={t("connections.terminal.sendChord")}><Button type="submit" variant="outline" size="icon" className="size-11 shrink-0" disabled={controlsDisabled}
+                aria-label={t("connections.terminal.sendChord")}
+                onPointerDown={(event) => event.preventDefault()}><Send className="size-4" aria-hidden="true" /></Button></Hint>
             </form>
           </div>
           <div className="flex flex-wrap gap-1 pt-1">

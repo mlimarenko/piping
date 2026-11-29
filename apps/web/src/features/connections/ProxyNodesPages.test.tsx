@@ -4,7 +4,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
-import { PermissionsContext } from "@/shared/auth/permissionsContext";
+import { buildPermissions, PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import type { CurrentUser } from "@/features/auth/api";
+import { ApiError } from "@/shared/api/client";
 import type { ProxyNode } from "@/shared/api/types";
 import type * as ProxiesApi from "./proxies-api";
 import type * as InventoryApi from "@/features/inventory/api";
@@ -76,13 +78,13 @@ function Location() {
   );
 }
 
-function renderPages(path: string, readOnly = false) {
+function renderPages(path: string, readOnly = false, permissions?: PermissionsValue) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   render(
     <QueryClientProvider client={client}>
-      <PermissionsContext.Provider value={{ roles: [], isAdmin: !readOnly, can: action => !readOnly || action === "READ", canAny: () => !readOnly, hasRole: () => false }}>
+      <PermissionsContext.Provider value={permissions ?? { roles: [], isAdmin: !readOnly, can: action => !readOnly || action === "READ", canAny: () => !readOnly, hasRole: () => false, userId: null, scopeKey: `test:proxy-nodes:${readOnly}` }}>
         <MemoryRouter initialEntries={[path]}>
           <Routes>
             <Route path="/connections/proxies" element={<ProxyNodes />} />
@@ -105,6 +107,40 @@ afterEach(() => {
 });
 
 describe("proxy pages", () => {
+  it("does not turn any-object proxy write hints into admitted management actions", async () => {
+    const user: CurrentUser = {
+      id: "proxy-reader", username: "proxy-reader", email: "reader@example.test", roles: ["admin"],
+      capabilities: [
+        { action: "READ", resourceType: "PROXY_NODE" },
+        { action: "CREATE", resourceType: "PROXY_NODE" },
+        { action: "UPDATE", resourceType: "PROXY_NODE" },
+        { action: "DELETE", resourceType: "PROXY_NODE" },
+        { action: "SECRET", resourceType: "SECRET_VARIABLE" },
+      ],
+      uiCapabilities: [
+        { action: "READ", resourceType: "PROXY_NODE" },
+        { action: "SECRET", resourceType: "SECRET_VARIABLE" },
+      ],
+    };
+    renderPages("/connections/proxies", false, buildPermissions(user));
+    await screen.findByRole("link", { name: "edge-proxy" });
+    expect(screen.queryByRole("button", { name: /^Actions:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Add Node" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Add assignment" })).not.toBeInTheDocument();
+    expect(api.createProxyNode).not.toHaveBeenCalled();
+    expect(api.updateProxyNode).not.toHaveBeenCalled();
+  });
+
+  it.each(["/connections/proxies/p1/edit", "/connections/proxies/assignments/a1/edit"])(
+    "shows explicit denial instead of a retryable load failure for forbidden reads: %s", async path => {
+      api.listProxyNodes.mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
+      renderPages(path);
+      expect(await screen.findByText(i18n.t("accessDenied.body"))).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: i18n.t("retry") })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /^Save/ })).not.toBeInTheDocument();
+    },
+  );
+
   beforeEach(() => {
     vi.clearAllMocks();
     api.listProxyNodes.mockResolvedValue({ items: [node], total: 1, limit: 25, offset: 0 });
@@ -267,7 +303,6 @@ describe("proxy pages", () => {
   it.each([
     ["detail", "loading"], ["detail", "error"], ["detail", "missing"],
     ["edit", "loading"], ["edit", "error"], ["edit", "missing"],
-    ["create", "loading"], ["create", "error"],
   ])("keeps the node %s page heading and exit while %s", async (mode, state) => {
     let resolve!: (value: unknown) => void;
     const deferred = new Promise(value => { resolve = value; });
@@ -290,6 +325,16 @@ describe("proxy pages", () => {
     }
     await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(/^\/connections\/proxies$/));
     await act(async () => { resolve({ items: [], total: 0, limit: 25, offset: 0 }); await deferred; });
+  });
+
+  it.each(["loading", "error"])("opens a blank node form without a %s collection preload", async state => {
+    if (state === "loading") api.listProxyNodes.mockReturnValue(new Promise(() => {}));
+    else api.listProxyNodes.mockRejectedValue(new Error("fixture unavailable"));
+    renderPages("/connections/proxies/new");
+    expect(await screen.findByRole("textbox", { name: /^Name/ })).toHaveValue("");
+    expect(screen.getByRole("heading", { level: 1, name: i18n.t("proxyNodes.addNodeTitle") })).toBeInTheDocument();
+    expect(api.listProxyNodes).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: i18n.t("cancel") })).toBeEnabled();
   });
 
   it.each(["empty", "missing", "error"])("keeps an assignment page heading and exit in the %s state", async state => {

@@ -8,7 +8,7 @@ use crate::contexts::connections::domain::{
     validate_proxy_base_url,
 };
 use crate::contexts::connections::infrastructure::ConnectionRepository;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone)]
 pub struct ConnectionRoutingDecision {

@@ -11,11 +11,13 @@ import { OutputEndMarker } from "./components/run-detail/RunOutputView";
 import { PhaseGlyph } from "./components/run-detail/RunStatusBar";
 import { RunEventsPanel } from "./components/run-detail/RunEventsPanel";
 import { RunRow } from "./components/run-detail/RunRow";
+import { projectRevisionQueryKey } from "./projectFilesModel";
 import type {
   PlaybookRun,
   PlaybookRunEvent,
   PlaybookRunGroupDetail,
   PlaybookRunStatus,
+  ProjectRevision,
 } from "./api";
 
 const RUN_GROUP_DETAIL_LIMIT = 50_000;
@@ -25,6 +27,8 @@ const playbookApiMock = vi.hoisted(() => ({
   cancelPlaybookRunGroup: vi.fn(),
   getPlaybookRun: vi.fn(),
   getPlaybookRunGroup: vi.fn(),
+  getProject: vi.fn(),
+  getProjectRevision: vi.fn(),
   getRunGroupConsole: vi.fn(),
   listPlaybookRunArtifacts: vi.fn(),
   listPlaybookRunEvents: vi.fn(),
@@ -36,6 +40,8 @@ vi.mock("@/features/playbooks/api", () => ({
   cancelPlaybookRunGroup: playbookApiMock.cancelPlaybookRunGroup,
   getPlaybookRun: playbookApiMock.getPlaybookRun,
   getPlaybookRunGroup: playbookApiMock.getPlaybookRunGroup,
+  getProject: playbookApiMock.getProject,
+  getProjectRevision: playbookApiMock.getProjectRevision,
   getRunGroupConsole: playbookApiMock.getRunGroupConsole,
   listPlaybookRunArtifacts: playbookApiMock.listPlaybookRunArtifacts,
   listPlaybookRunEvents: playbookApiMock.listPlaybookRunEvents,
@@ -86,8 +92,18 @@ function run(index: number, overrides: Partial<PlaybookRun> = {}): PlaybookRun {
   };
 }
 
-function groupDetail(
-  status: PlaybookRunStatus,
+function revision(projectId = "project-1", revisionId = "revision-1"): ProjectRevision {
+  return {
+    project_id: projectId,
+    revision_id: revisionId,
+    source_commit_oid: "c".repeat(40),
+    tree_sha256: "0".repeat(64),
+    created_at: "2026-11-09T20:55:00Z",
+    entries: [],
+  };
+}
+
+function groupDetail(  status: PlaybookRunStatus,
   runs: PlaybookRun[],
   overrides: Partial<PlaybookRunGroupDetail["run_group"]> = {},
 ): PlaybookRunGroupDetail {
@@ -148,6 +164,9 @@ describe("RunDetailPanel empty grouped output", () => {
     playbookApiMock.cancelPlaybookRunGroup.mockReset();
     playbookApiMock.getPlaybookRun.mockReset();
     playbookApiMock.getPlaybookRunGroup.mockReset();
+    playbookApiMock.getProject.mockReset();
+    playbookApiMock.getProjectRevision.mockReset();
+    playbookApiMock.getProjectRevision.mockResolvedValue(revision());
     playbookApiMock.getRunGroupConsole.mockReset();
     playbookApiMock.getRunGroupConsole.mockResolvedValue({ dispatch_id: null, dispatch_attempt: 0, chunks: [], next_sequence: 0, complete: false });
     playbookApiMock.listPlaybookRunArtifacts.mockReset();
@@ -170,10 +189,142 @@ describe("RunDetailPanel empty grouped output", () => {
     vi.clearAllMocks();
   });
 
+  it("shows a persisted ingest receipt in a completed group without a live event", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [run(1, { status: "succeeded" })]));
+    playbookApiMock.listPlaybookRunGroupEvents.mockResolvedValue({ items: [{
+      id: "receipt-1", run_id: "run-1", run_group_id: "group-1", event_sequence: 1,
+      event_kind: "result", event_type: "collected_facts_ingest_verified", server_verified_ingest: true,
+      created_at: "2026-07-08T00:00:00Z", payload: {
+        connection_target_id: "11111111-1111-4111-8111-111111111111",
+        inventory_id: "22222222-2222-4222-8222-222222222222", inventory_kind: "device",
+        observed_at: "2026-07-08T00:00:00Z", collection_origin: "source_reported",
+        groups: [{ group: "serial", collection: { status: "partial", reason: "permission_denied" }, write: { status: "success", reason: null, updated: 1, skipped: 0 } }],
+      },
+    }], total: 1, limit: 1000, offset: 0 });
+    renderPanel();
+    expect(await screen.findByText("Collection · source-reported")).toBeInTheDocument();
+    expect(screen.getByText(/Partial · Permission denied/)).toBeInTheDocument();
+    expect(screen.getByText("Write · server-recorded")).toBeInTheDocument();
+  });
+
+  it("shows the run revision, commit and successful sync captured by its launch spec", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [run(1, { status: "succeeded" })], {
+      launch_spec: automationLaunchSpec({ project_id: "project-9", revision_id: "revision-9", tree_sha256: "a".repeat(64), image_digest: `sha256:${"b".repeat(64)}` }),
+    }));
+    playbookApiMock.getProjectRevision.mockResolvedValue(revision("project-9", "revision-9"));
+    renderPanel();
+    const source = await screen.findByRole("region", { name: "Git source" });
+    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledWith("project-9", "revision-9");
+    expect(playbookApiMock.getProject).not.toHaveBeenCalled();
+    expect(within(source).getByText("revision-9")).toBeInTheDocument();
+    expect(within(source).getByText("c".repeat(40))).toBeInTheDocument();
+    expect(within(source).getByText("a".repeat(64))).toBeInTheDocument();
+    expect(within(source).getByText(`sha256:${"b".repeat(64)}`)).toBeInTheDocument();
+    expect(within(source).getByText("Pin commit")).toBeInTheDocument();
+    expect(within(source).getByText("Last successful sync").parentElement?.querySelector("time"))
+      .toHaveAttribute("datetime", "2026-11-09T20:55:00Z");
+  });
+
+  it("reports an unreadable run revision neutrally without claiming a Git source or substituting one", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
+    playbookApiMock.getProjectRevision.mockRejectedValue(new Error("private upstream diagnostic"));
+    renderPanel();
+    const source = await screen.findByRole("region", { name: "Run source" });
+    expect(await within(source).findByRole("alert")).toHaveTextContent("The source revision could not be read. No other revision is substituted.");
+    expect(within(source).getByText("revision-1")).toBeInTheDocument();
+    expect(within(source).queryByText("Pin commit")).not.toBeInTheDocument();
+    expect(within(source).queryByText("0".repeat(64))).not.toBeInTheDocument();
+    expect(within(source).queryByText(`sha256:${"1".repeat(64)}`)).not.toBeInTheDocument();
+    expect(within(source).queryByText("Unavailable")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Git source" })).not.toBeInTheDocument();
+    expect(within(source).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledTimes(1);
+    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledWith("project-1", "revision-1");
+    expect(playbookApiMock.getProject).not.toHaveBeenCalled();
+    expect(screen.queryByText("private upstream diagnostic")).not.toBeInTheDocument();
+  });
+
+  it.each(["PLAYBOOK_PROJECT", "PLAYBOOK_PROJECT_REVISION"])("marks source details restricted without a request when the role lacks %s read", async (missing) => {
+    const permissions: PermissionsValue = {
+      roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false,
+      can: (action, type) => action === "READ" && type !== missing && (type === "PLAYBOOK_RUN_GROUP" || type === "PLAYBOOK_PROJECT" || type === "PLAYBOOK_PROJECT_REVISION"),
+      canAny: () => false,
+      hasRole: () => false,
+    };
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
+    render(<PermissionsContext.Provider value={permissions}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <RunDetailPanel target={{ kind: "group", groupId: "group-1" }} visible />
+    </QueryClientProvider></PermissionsContext.Provider>);
+    const source = await screen.findByRole("region", { name: "Run source" });
+    expect(within(source).getByText("Source details are not available to your role.")).toBeInTheDocument();
+    expect(within(source).getByText("revision-1")).toBeInTheDocument();
+    expect(within(source).queryByText("0".repeat(64))).not.toBeInTheDocument();
+    expect(within(source).queryByText(`sha256:${"1".repeat(64)}`)).not.toBeInTheDocument();
+    expect(within(source).queryByText("Pin commit")).not.toBeInTheDocument();
+    expect(within(source).queryByRole("alert")).not.toBeInTheDocument();
+    expect(playbookApiMock.getProjectRevision).not.toHaveBeenCalled();
+    expect(playbookApiMock.getProject).not.toHaveBeenCalled();
+  });
+
+  it("masks cached Git detail when the source read permission is revoked on the same component", async () => {
+    const allowAll: PermissionsValue = {
+      roles: ["admin"], userId: "test-allow-all", scopeKey: "test:allow-all", isAdmin: true,
+      can: () => true, canAny: () => true, hasRole: () => true,
+    };
+    const restricted: PermissionsValue = {
+      roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false,
+      can: (action, type) => action === "READ" && (type === "PLAYBOOK_RUN_GROUP" || type === "PLAYBOOK_PROJECT"),
+      canAny: () => false,
+      hasRole: () => false,
+    };
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
+    playbookApiMock.getProjectRevision.mockResolvedValue(revision());
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (permissions: PermissionsValue) => (
+      <PermissionsContext.Provider value={permissions}>
+        <QueryClientProvider client={client}>
+          <RunDetailPanel target={{ kind: "group", groupId: "group-1" }} visible />
+        </QueryClientProvider>
+      </PermissionsContext.Provider>
+    );
+    const result = render(view(allowAll));
+    expect(await screen.findByText("c".repeat(40))).toBeInTheDocument();
+    expect(screen.getByText("Last successful sync").parentElement?.querySelector("time"))
+      .toHaveAttribute("datetime", "2026-11-09T20:55:00Z");
+    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledTimes(1);
+
+    result.rerender(view(restricted));
+
+    // The cache still holds the revision; masking must come from the permission
+    // owner, not from losing the query data.
+    expect(client.getQueryData(projectRevisionQueryKey("project-1", "revision-1"))).toBeDefined();
+    const source = await screen.findByRole("region", { name: "Run source" });
+    expect(within(source).getByText("Source details are not available to your role.")).toBeInTheDocument();
+    expect(within(source).getByText("revision-1")).toBeInTheDocument();
+    expect(within(source).queryByText("c".repeat(40))).not.toBeInTheDocument();
+    expect(within(source).queryByText("0".repeat(64))).not.toBeInTheDocument();
+    expect(within(source).queryByText(`sha256:${"1".repeat(64)}`)).not.toBeInTheDocument();
+    expect(within(source).queryByText("Pin commit")).not.toBeInTheDocument();
+    expect(within(source).queryByText("Last successful sync")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Git source" })).not.toBeInTheDocument();
+    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledTimes(1);
+    expect(playbookApiMock.getProject).not.toHaveBeenCalled();
+  });
+
+  it("keeps a manual revision without a Git commit out of the Git source block", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
+    playbookApiMock.getProjectRevision.mockResolvedValue({ ...revision(), source_commit_oid: null });
+    renderPanel();
+    await waitFor(() => expect(playbookApiMock.getProjectRevision).toHaveBeenCalled());
+    expect(screen.queryByRole("region", { name: "Git source" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Run source" })).not.toBeInTheDocument();
+    expect(playbookApiMock.getProject).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["PLAYBOOK_RUN", "group"], ["PLAYBOOK_RUN_GROUP", "individual"],
   ] as const)("does not treat %s READ as authority for %s requests or output", (resource, mode) => {
-    const permissions: PermissionsValue = { roles: [], isAdmin: false, can: (action, type) => action === "READ" && type === resource, canAny: () => false, hasRole: () => false };
+    const permissions: PermissionsValue = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, type) => action === "READ" && type === resource, canAny: () => false, hasRole: () => false };
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><PermissionsContext.Provider value={permissions}>
       <RunDetailPanel target={mode === "group" ? { kind: "group", groupId: "group-1" } : { kind: "seed", runs: [run(1)] }} visible />
     </PermissionsContext.Provider></QueryClientProvider>);
@@ -216,7 +367,7 @@ describe("RunDetailPanel empty grouped output", () => {
 
   it.each([false, true])("requires run-group UPDATE for cancellation, regardless of job execution permission (%s)", async (allowed) => {
     playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("running", []));
-    const permissions: PermissionsValue = { roles: [], isAdmin: false, can: (action, resource) => action === "READ" || action === "EXECUTE" || (allowed && action === "UPDATE" && resource === "PLAYBOOK_RUN_GROUP"), canAny: () => false, hasRole: () => false };
+    const permissions: PermissionsValue = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, resource) => action === "READ" || action === "EXECUTE" || (allowed && action === "UPDATE" && resource === "PLAYBOOK_RUN_GROUP"), canAny: () => false, hasRole: () => false };
     render(<PermissionsContext.Provider value={permissions}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><RunDetailPanel target={{ kind: "group", groupId: "group-1" }} visible /></QueryClientProvider></PermissionsContext.Provider>);
     await screen.findAllByText("Running");
     if (allowed) {
@@ -240,7 +391,7 @@ describe("RunDetailPanel empty grouped output", () => {
   });
 
   it.each([false, true])("requires run UPDATE for the individual cancellation action (%s)", async (allowed) => {
-    const permissions: PermissionsValue = { roles: [], isAdmin: false, can: (action, resource) => action === "READ" || action === "EXECUTE" || (allowed && action === "UPDATE" && resource === "PLAYBOOK_RUN"), canAny: () => false, hasRole: () => false };
+    const permissions: PermissionsValue = { roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, resource) => action === "READ" || action === "EXECUTE" || (allowed && action === "UPDATE" && resource === "PLAYBOOK_RUN"), canAny: () => false, hasRole: () => false };
     render(<PermissionsContext.Provider value={permissions}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><RunRow run={run(1)} panelActive pollPerRun={false} groupId={null} groupedExecution={false} /></QueryClientProvider></PermissionsContext.Provider>);
     if (allowed) {
       fireEvent.click(screen.getByRole("button", { name: "Stop" }));
@@ -431,7 +582,7 @@ describe("RunGroupEventsPanel incremental accumulation", () => {
     message: string,
     kind: "stdout" | "status" = "stdout",
   ): PlaybookRunEvent {
-    return {
+    const event = {
       created_at: "2026-07-08T00:00:00Z",
       event_kind: kind,
       event_sequence: sequence,
@@ -439,9 +590,11 @@ describe("RunGroupEventsPanel incremental accumulation", () => {
       id: `event-${sequence}`,
       message,
       payload: null,
+      server_verified_ingest: false,
       run_group_id: "group-1",
       run_id: null,
     };
+    return event;
   }
 
   beforeEach(() => {

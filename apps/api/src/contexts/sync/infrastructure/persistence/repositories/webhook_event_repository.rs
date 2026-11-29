@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use super::repository::WebhookEventRepository;
 use crate::contexts::sync::domain::{InboundWebhookEvent, InboundWebhookEventStatus};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Clone)]
 pub struct SqlxWebhookEventRepository {
@@ -52,8 +52,6 @@ impl WebhookEventRepository for SqlxWebhookEventRepository {
     }
 
     async fn create(&self, event: &InboundWebhookEvent) -> Result<(), AppError> {
-        // NOTE: `payload` (the raw JSON body) is intentionally NOT inserted here.
-        // Only the SHA-256 hash is persisted.
         sqlx::query(
             r#"
             INSERT INTO sync_webhook_event (
@@ -90,33 +88,51 @@ impl WebhookEventRepository for SqlxWebhookEventRepository {
         Ok(())
     }
 
-    async fn update_status(
+    async fn transition_status(
         &self,
+        source_id: Uuid,
         event_id: Uuid,
-        status: &str,
+        from: &[InboundWebhookEventStatus],
+        to: InboundWebhookEventStatus,
         last_error: Option<&str>,
-    ) -> Result<(), AppError> {
-        let result = sqlx::query(
+    ) -> Result<InboundWebhookEventStatus, AppError> {
+        let from_states: Vec<&str> = from.iter().map(InboundWebhookEventStatus::as_str).collect();
+        let advanced = sqlx::query_scalar::<_, String>(
             r#"
             UPDATE sync_webhook_event
-            SET status = $2,
-                processed_at = CASE WHEN $2 = 'accepted' THEN NULL WHEN $2 IN ('applied', 'failed', 'ignored', 'deduplicated') THEN NOW() ELSE processed_at END,
-                last_error = $3,
-                updated_at = $4
-            WHERE id = $1
+            SET status = $4,
+                processed_at = CASE
+                    WHEN $4 = 'accepted' THEN NULL
+                    WHEN $4 IN ('applied', 'failed', 'ignored', 'deduplicated') THEN NOW()
+                    ELSE processed_at
+                END,
+                last_error = $5,
+                updated_at = NOW()
+            WHERE id = $1 AND source_id = $2 AND status = ANY($3)
+            RETURNING status
             "#,
         )
         .bind(event_id)
-        .bind(status)
+        .bind(source_id)
+        .bind(&from_states)
+        .bind(to.as_str())
         .bind(last_error)
-        .bind(Utc::now())
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Webhook event not found".to_string()));
+        if advanced.is_some() {
+            return Ok(to);
         }
-        Ok(())
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM sync_webhook_event WHERE id=$1 AND source_id=$2",
+        )
+        .bind(event_id)
+        .bind(source_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        stored
+            .as_deref()
+            .and_then(InboundWebhookEventStatus::parse)
+            .ok_or_else(|| AppError::NotFound("Webhook event not found".to_string()))
     }
 
     async fn prune_older_than(&self, days: i64) -> Result<u64, AppError> {
@@ -155,8 +171,7 @@ fn map_row(row: &sqlx::postgres::PgRow) -> Result<InboundWebhookEvent, AppError>
         request_id: row.try_get("request_id")?,
         status: parse_status(&status)?,
         payload_hash: row.try_get("payload_hash")?,
-        // payload is in-memory only; never round-tripped from the DB.
-        payload: serde_json::Value::Null,
+        external_id: None,
         received_at: row.try_get("received_at")?,
         processed_at: row.try_get("processed_at")?,
         last_error: row.try_get("last_error")?,

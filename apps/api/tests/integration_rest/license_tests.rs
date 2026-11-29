@@ -898,7 +898,7 @@ async fn license_state_rejects_garbage_stored_entitlement_jwt()
     let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(
         payload.get("reason_code").and_then(|value| value.as_str()),
-        Some(piping_backend::contexts::shared::domain::reason_codes::ENTITLEMENT_BINDING_INVALID)
+        Some(piping_inventory_domain::shared::domain::reason_codes::ENTITLEMENT_BINDING_INVALID)
     );
     Ok(())
 }
@@ -925,7 +925,7 @@ async fn with_license_policy_settings(
 
 async fn rebuild_state_with_settings(
     state: piping_backend::app::AppState,
-    settings: Arc<piping_backend::config::Settings>,
+    settings: Arc<piping_inventory_domain::config::Settings>,
 ) -> Result<piping_backend::app::AppState, Box<dyn std::error::Error + Send + Sync>> {
     Ok(
         piping_backend::app::AppState::build(settings, state.db_pool.clone(), state.redis.clone())

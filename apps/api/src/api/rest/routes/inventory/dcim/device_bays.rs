@@ -12,26 +12,28 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, InventoryReadPolicyContext, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::device_bay_repository::{
-    DEVICE_BAY_COLUMNS, DeviceBayFilter,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::device_bay_repository::{
+    DEVICE_BAY_COLUMNS, DEVICE_BAY_CONTENT_TYPE, DeviceBayFilter,
 };
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkDeviceBayResult, DeviceBayRecord, DeviceBayRepository, NewDeviceBay, UpdateDeviceBay,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::errors::AppError;
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string, parse_uuid,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string, parse_uuid};
 
 /// Query parameters for device bay listing.
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -55,7 +57,7 @@ pub struct DeviceBayCreatePayload {
     pub description: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::component_template::non_null_patch"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::component_template::non_null_patch"
     )]
     #[schema(nullable = false)]
     pub enabled: Option<bool>,
@@ -69,13 +71,13 @@ pub struct DeviceBayUpdatePayload {
     pub description: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::contexts::inventory::domain::dcim::component_template::non_null_patch"
+        deserialize_with = "piping_inventory_domain::inventory::domain::dcim::component_template::non_null_patch"
     )]
     #[schema(nullable = false)]
     pub enabled: Option<bool>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub installed_device_id: Option<Option<String>>,
 }
@@ -125,6 +127,21 @@ fn map_bulk_device_bay_result(result: BulkDeviceBayResult) -> BulkDeviceBayRespo
     }
 }
 
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+/// The typed Inventory row scope of one device-bay read. The class is coarse, so
+/// only the identity and the `dcim.devicebay` discriminator are representable.
+fn device_bay_read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+) -> Result<VisibilityPredicate, AppError> {
+    read_predicate(policy_context.compile(DEVICE_BAY_CONTENT_TYPE, &[])?)
+}
+
 /// List device bays.
 #[utoipa::path(
     get,
@@ -145,16 +162,14 @@ pub async fn list_device_bays(
     Query(query): Query<DeviceBayListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match device_bay_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
     let device_id = match parse_csv_uuids(query.device_id.as_deref(), "device_id") {
         Ok(v) => v,
@@ -176,8 +191,11 @@ pub async fn list_device_bays(
     let filter = DeviceBayFilter {
         device_id,
         installed_device_id,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     let resolved_limit = clamp_limit(query.limit);
@@ -228,21 +246,24 @@ pub async fn get_device_bay(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match device_bay_read_predicate(&read_context) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.device_bays.get_by_id(id).await {
+    match state
+        .repositories
+        .device_bays
+        .get_visible_by_id(id, &visibility)
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_device_bay(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Device bay not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -269,16 +290,6 @@ pub async fn create_device_bay(
     EnvelopeJson(payload): EnvelopeJson<DeviceBayCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
@@ -304,7 +315,12 @@ pub async fn create_device_bay(
         installed_device_id,
     };
 
-    match state.repositories.device_bays.create(&new_bay).await {
+    match state
+        .repositories
+        .device_bays
+        .create(&new_bay, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(record) => (StatusCode::CREATED, Json(map_device_bay(record))).into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -335,16 +351,6 @@ pub async fn update_device_bay(
     EnvelopeJson(payload): EnvelopeJson<DeviceBayUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -366,7 +372,16 @@ pub async fn update_device_bay(
         installed_device_id,
     };
 
-    match state.repositories.device_bays.update(id, &changes).await {
+    match state
+        .repositories
+        .device_bays
+        .update(
+            id,
+            &changes,
+            &mut MutationAccess::new(&state, &request_context),
+        )
+        .await
+    {
         Ok(Some(record)) => (StatusCode::OK, Json(map_device_bay(record))).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound("Device bay not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -395,21 +410,16 @@ pub async fn delete_device_bay(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let id = match parse_uuid(&id, "id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.repositories.device_bays.delete(id).await {
+    match state
+        .repositories
+        .device_bays
+        .delete(id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
@@ -435,16 +445,6 @@ pub async fn bulk_create_device_bays(
     EnvelopeJson(payload): EnvelopeJson<DeviceBayBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -480,7 +480,12 @@ pub async fn bulk_create_device_bays(
         });
     }
 
-    match state.repositories.device_bays.bulk_create(&items).await {
+    match state
+        .repositories
+        .device_bays
+        .bulk_create(&items, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(result) => (StatusCode::OK, Json(map_bulk_device_bay_result(result))).into_response(),
         Err(error) => handle_app_error(error),
     }

@@ -1,6 +1,7 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { cn } from "@/shared/lib/utils";
+import { Hint, TooltipText } from "./Hint";
 
 export interface PermissionGroupItem {
   value: string;
@@ -65,6 +66,7 @@ const PermissionGroupGrid = ({
   itemLabelClassName,
   monoItems,
 }: PermissionGroupGridProps) => {
+  const idPrefix = useId();
   if (groups.length === 0) {
     return (
       <div className="rounded-lg border border-border/35 bg-background/25 p-6 text-center text-xs text-muted-foreground">
@@ -132,14 +134,10 @@ const PermissionGroupGrid = ({
               : "border-input/30 bg-card/25 text-muted-foreground hover:border-input/60 hover:text-foreground";
             const stateClass =
               checked && !disabled ? "border-primary/45 bg-primary/10 text-primary" : inactiveClass;
-            return (
+            const reasonId = `${idPrefix}-${encodeURIComponent(group.key)}-${encodeURIComponent(item.value)}`;
+            const hint = item.description ?? item.title;
+            const control = (
               <label
-                key={item.value}
-                title={
-                  disabled
-                    ? (item.disabledReason ?? item.title ?? item.label ?? item.value)
-                    : (item.description ?? item.title ?? item.label ?? item.value)
-                }
                 className={cn(
                   "flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 transition-colors",
                   disabled && "cursor-not-allowed opacity-55",
@@ -150,6 +148,7 @@ const PermissionGroupGrid = ({
                 <Checkbox
                   checked={checked}
                   disabled={disabled}
+                  aria-describedby={disabled && item.disabledReason ? reasonId : undefined}
                   onCheckedChange={disabled ? undefined : () => onToggleValue(item.value)}
                   className="h-3.5 w-3.5 shrink-0"
                 />
@@ -160,7 +159,7 @@ const PermissionGroupGrid = ({
                     itemLabelClassName,
                   )}
                 >
-                  <span className="truncate">{item.label ?? item.value}</span>
+                  {!disabled && hint ? <span className="truncate">{item.label ?? item.value}</span> : <TooltipText>{item.label ?? item.value}</TooltipText>}
                   {item.hint !== undefined && item.hint !== (item.label ?? item.value) && (
                     <span className="shrink-0 font-mono text-xs lowercase text-muted-foreground/60">
                       {item.hint}
@@ -168,6 +167,12 @@ const PermissionGroupGrid = ({
                   )}
                 </span>
               </label>
+            );
+            return (
+              <div key={item.value} className="min-w-0">
+                {!disabled && hint ? <Hint content={`${item.label ?? item.value} — ${hint}`}>{control}</Hint> : control}
+                {disabled && item.disabledReason && <p id={reasonId} className="px-1.5 text-xs text-muted-foreground">{item.disabledReason}</p>}
+              </div>
             );
           })}
         </div>

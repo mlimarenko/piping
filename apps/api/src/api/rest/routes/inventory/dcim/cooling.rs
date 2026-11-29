@@ -1,3 +1,11 @@
+//! Cooling facilities, device ports and hardware templates.
+//!
+//! The six kinds share one route macro. Each request resolves its typed
+//! Inventory read context once: a `NoGrant` is a refusal, a `Filtered` decision
+//! selects the rows of the list, its total and the detail lookup. Writes pass the
+//! canonical `MutationAccess` decision into the repository, which owns the
+//! transaction, the row and reference locks, and the stored echo.
+
 use axum::{
     Extension, Json,
     extract::State,
@@ -7,16 +15,20 @@ use axum::{
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
-use crate::api::permission_helpers::{ensure_access_with_resource, ensure_inventory_collection_access};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::dcim::cooling::*;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::cooling_repository::{CoolingFilter, COOLING_COLUMNS};
-use crate::contexts::shared::{list_query::{SortSpec, parse_csv_uuids, parse_csv_strings, search_pattern}, pagination::{clamp_limit, clamp_offset}};
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
+use piping_inventory_domain::inventory::domain::dcim::cooling::*;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::cooling_repository::{CoolingFilter, COOLING_COLUMNS};
+use piping_inventory_domain::shared::{list_query::{SortSpec, parse_csv_uuids, parse_csv_strings, search_pattern}, pagination::{clamp_limit, clamp_offset}};
+use piping_inventory_domain::errors::AppError;
 use super::super::{InventoryListEnvelope, masked_custom_fields, validate_and_split_custom_fields};
 
 // Per-kind DTOs reject unsupported keys during extraction, even empty values.
@@ -93,6 +105,19 @@ fn parse_cooling_filters(
     Ok(filter)
 }
 
+/// The typed Inventory row predicate of one cooling read. Every cooling class is
+/// a registered coarse public type: it declares no attribute keys, so only the
+/// identity and the `object_type` discriminator are representable.
+fn read_predicate(
+    policy_context: &InventoryReadPolicyContext,
+    kind: CoolingKind,
+) -> Result<VisibilityPredicate, AppError> {
+    match policy_context.compile(kind.content_type(), &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
 pub async fn project(
     state: &AppState,
     kind: CoolingKind,
@@ -124,6 +149,7 @@ async fn save(
     id: Uuid,
     mut payload: Value,
     create: bool,
+    authorize: &mut dyn InventoryMutationAuthorizer,
 ) -> Result<Value, AppError> {
     let mut inputs = Vec::new();
     if kind.has_custom_fields() {
@@ -150,7 +176,7 @@ async fn save(
     let item = state
         .repositories
         .cooling
-        .save(kind, id, payload, create, inputs)
+        .save(kind, id, payload, create, inputs, authorize)
         .await?
         .ok_or_else(|| AppError::NotFound("Cooling record not found".into()))?;
     project(state, kind, item).await
@@ -168,8 +194,11 @@ macro_rules! cooling_routes {
             pub async fn list(State(state): State<AppState>, Extension(request_id): Extension<RequestId>, auth_context: Option<Extension<AuthContext>>, headers: HeaderMap, Query(query): Query<$query>) -> impl IntoResponse {
                 let context = build_request_context(&request_id, auth_context, &headers);
                 let result = async {
-                    ensure_inventory_collection_access(&state, &context, Action::Read).await?;
-                    let (records, total) = state.repositories.cooling.list(KIND, query.filter()?, query.limit, query.offset).await?;
+                    let read_context = resolve_inventory_read_context(&state, &context).await?;
+                    let visibility = read_predicate(&read_context, KIND)?;
+                    let mut filter = query.filter()?;
+                    filter.visibility = (!visibility.is_always()).then_some(visibility);
+                    let (records, total) = state.repositories.cooling.list(KIND, filter, query.limit, query.offset).await?;
                     let mut items = Vec::with_capacity(records.len());
                     for record in records { items.push(project(&state, KIND, record).await?); }
                     Ok::<_, AppError>(InventoryListEnvelope { items, total, limit: clamp_limit(query.limit), offset: clamp_offset(query.offset) })
@@ -181,8 +210,9 @@ macro_rules! cooling_routes {
             pub async fn get(State(state): State<AppState>, Extension(request_id): Extension<RequestId>, auth_context: Option<Extension<AuthContext>>, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
                 let context = build_request_context(&request_id, auth_context, &headers);
                 let result = async {
-                    ensure_access_with_resource(&state, &context, Action::Read, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?;
-                    let record = state.repositories.cooling.get(KIND, id).await?.ok_or_else(|| AppError::NotFound("Cooling record not found".into()))?;
+                    let read_context = resolve_inventory_read_context(&state, &context).await?;
+                    let visibility = read_predicate(&read_context, KIND)?;
+                    let record = state.repositories.cooling.get(KIND, id, &visibility).await?.ok_or_else(|| AppError::NotFound("Cooling record not found".into()))?;
                     project(&state, KIND, record).await
                 }.await;
                 match result { Ok(value) => (StatusCode::OK, Json(value)).into_response(), Err(error) => handle_app_error(error) }
@@ -192,8 +222,7 @@ macro_rules! cooling_routes {
             pub async fn create(State(state): State<AppState>, Extension(request_id): Extension<RequestId>, RequireAuthenticated(auth_context): RequireAuthenticated, headers: HeaderMap, EnvelopeJson(payload): EnvelopeJson<$create>) -> impl IntoResponse {
                 let context = build_request_context(&request_id, Some(auth_context), &headers);
                 let result = async {
-                    ensure_inventory_collection_access(&state, &context, Action::Create).await?;
-                    save(&state, KIND, Uuid::now_v7(), serde_json::to_value(payload)?, true).await
+                    save(&state, KIND, Uuid::now_v7(), serde_json::to_value(payload)?, true, &mut MutationAccess::new(&state, &context)).await
                 }.await;
                 match result { Ok(value) => (StatusCode::CREATED, Json(value)).into_response(), Err(error) => handle_app_error(error) }
             }
@@ -202,8 +231,7 @@ macro_rules! cooling_routes {
             pub async fn update(State(state): State<AppState>, Extension(request_id): Extension<RequestId>, RequireAuthenticated(auth_context): RequireAuthenticated, headers: HeaderMap, Path(id): Path<Uuid>, EnvelopeJson(payload): EnvelopeJson<$patch>) -> impl IntoResponse {
                 let context = build_request_context(&request_id, Some(auth_context), &headers);
                 let result = async {
-                    ensure_access_with_resource(&state, &context, Action::Update, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?;
-                    save(&state, KIND, id, serde_json::to_value(payload)?, false).await
+                    save(&state, KIND, id, serde_json::to_value(payload)?, false, &mut MutationAccess::new(&state, &context)).await
                 }.await;
                 match result { Ok(value) => (StatusCode::OK, Json(value)).into_response(), Err(error) => handle_app_error(error) }
             }
@@ -212,8 +240,7 @@ macro_rules! cooling_routes {
             pub async fn delete(State(state): State<AppState>, Extension(request_id): Extension<RequestId>, RequireAuthenticated(auth_context): RequireAuthenticated, headers: HeaderMap, Path(id): Path<Uuid>) -> impl IntoResponse {
                 let context = build_request_context(&request_id, Some(auth_context), &headers);
                 let result = async {
-                    ensure_access_with_resource(&state, &context, Action::Delete, ResourceType::Inventory, Some(&format!("inventory:{id}"))).await?;
-                    state.repositories.cooling.delete(KIND, id).await
+                    state.repositories.cooling.delete(KIND, id, &mut MutationAccess::new(&state, &context)).await
                 }.await;
                 match result { Ok(()) => StatusCode::NO_CONTENT.into_response(), Err(error) => handle_app_error(project_inventory_delete_error(&state, &context, error).await) }
             }

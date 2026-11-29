@@ -6,33 +6,181 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::{auth::AuthContext, error::handle_app_error, request_id::RequestId};
-use crate::api::permission_helpers::ensure_inventory_collection_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::association_access::{
+    HostVisibility, resolve_inventory_type_read_predicate,
+};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::inventory::domain::object_ref::ObjectRefInput;
-use crate::contexts::inventory::domain::vpn::l2vpn_termination::{CONTENT_TYPE, L2VpnTermination, validate_endpoint};
-use crate::contexts::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::{L2VPN_TERMINATION_COLUMNS, L2VpnTerminationChanges, L2VpnTerminationFilter, NewL2VpnTermination};
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids, search_pattern};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Facet, VisibilityPredicate};
+use piping_inventory_domain::inventory::domain::content_type;
+use piping_inventory_domain::inventory::domain::object_ref::ObjectRefInput;
+use piping_inventory_domain::inventory::domain::vpn::l2vpn_termination::{CONTENT_TYPE, L2VpnTermination, validate_endpoint};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::vpn::l2vpn_repository::{L2VPN_TERMINATION_COLUMNS, L2VPN_TERMINATION_INTERFACE_CONTENT_TYPE, L2VPN_TERMINATION_INTERFACE_HOST_CONTENT_TYPE, L2VPN_TERMINATION_PARENT_CONTENT_TYPE, L2VPN_TERMINATION_VLAN_CONTENT_TYPE, L2VPN_TERMINATION_VMINTERFACE_CONTENT_TYPE, L2VPN_TERMINATION_VMINTERFACE_HOST_CONTENT_TYPE, L2VpnTerminationChanges, L2VpnTerminationFilter, L2VpnTerminationReadScope, NewL2VpnTermination};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids, search_pattern};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
-    InventoryListEnvelope, masked_custom_fields, masked_custom_fields_page, parse_uuid,
-    validate_and_split_custom_fields,
+    InventoryListEnvelope, StoredCustomFieldMerge, masked_custom_fields, masked_custom_fields_page,
+    parse_uuid, validate_and_split_custom_fields,
 };
-use super::l2vpns::{authorize_attributes, authorize_model};
+
+/// The facets a type's declared projection exposes, derived from the canonical
+/// content-type registry. `vpn.l2vpntermination` derives a coarse public policy
+/// row and declares no attribute keys today; deriving keeps a future typed key
+/// from being silently dropped from the read predicate.
+fn declared_facets() -> Vec<Facet> {
+    content_type::inventory_type_attribute_keys(CONTENT_TYPE)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|key| Facet::from_attribute_key(key))
+        .collect()
+}
+
+/// One termination request's read scope, resolved once per request: the child row
+/// predicate plus the parent and three endpoint label scopes (and the two host
+/// ceilings). No scope is inherited from another class, and no label is decided
+/// by the child's grant.
+struct TerminationRequestScope {
+    visibility: VisibilityPredicate,
+    l2vpn: Option<VisibilityPredicate>,
+    interface: Option<VisibilityPredicate>,
+    interface_host: Option<VisibilityPredicate>,
+    vminterface: Option<VisibilityPredicate>,
+    vminterface_host: Option<VisibilityPredicate>,
+    vlan: Option<VisibilityPredicate>,
+}
+
+impl TerminationRequestScope {
+    fn borrow(&self) -> L2VpnTerminationReadScope<'_> {
+        L2VpnTerminationReadScope {
+            visibility: (!self.visibility.is_always()).then_some(&self.visibility),
+            l2vpn: self.l2vpn.as_ref(),
+            interface: self.interface.as_ref(),
+            interface_host: self.interface_host.as_ref(),
+            vminterface: self.vminterface.as_ref(),
+            vminterface_host: self.vminterface_host.as_ref(),
+            vlan: self.vlan.as_ref(),
+        }
+    }
+}
+
+/// The one typed `Read × Inventory` decision of a termination request: no
+/// applicable grant is refused, a grant matching no row is an empty page, and a
+/// hidden row reads as missing. Each label scope is that referenced class's own
+/// predicate; a Device or VirtualMachine host additionally carries the
+/// `Read × CONNECTION_TARGET` ceiling the host lists apply, through the canonical
+/// association helper.
+async fn termination_read_scope(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<TerminationRequestScope, AppError> {
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let facets = declared_facets();
+    let visibility = match policy_context.compile(CONTENT_TYPE, &facets)? {
+        InventoryReadVisibility::NoGrant => {
+            return Err(AppError::Forbidden("Access denied".to_string()));
+        }
+        InventoryReadVisibility::Filtered(predicate) => predicate,
+    };
+    let mut host_visibility = HostVisibility::default();
+    Ok(TerminationRequestScope {
+        visibility,
+        l2vpn: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_PARENT_CONTENT_TYPE,
+        )
+        .await?,
+        interface: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_INTERFACE_CONTENT_TYPE,
+        )
+        .await?,
+        interface_host: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_INTERFACE_HOST_CONTENT_TYPE,
+        )
+        .await?,
+        vminterface: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_VMINTERFACE_CONTENT_TYPE,
+        )
+        .await?,
+        vminterface_host: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_VMINTERFACE_HOST_CONTENT_TYPE,
+        )
+        .await?,
+        vlan: label_scope(
+            state,
+            context,
+            &policy_context,
+            &mut host_visibility,
+            L2VPN_TERMINATION_VLAN_CONTENT_TYPE,
+        )
+        .await?,
+    })
+}
+
+/// One label scope: the referenced class's own predicate, or `None` when it
+/// admits every row of that class. A missing grant is the constant `Never`, which
+/// withholds the label.
+async fn label_scope(
+    state: &AppState,
+    context: &RequestContext,
+    policy_context: &InventoryReadPolicyContext,
+    host_visibility: &mut HostVisibility,
+    token: &'static str,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        policy_context,
+        host_visibility,
+        token,
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
+}
+
+/// The masked custom-field view of one termination row, projected through the
+/// canonical service so a managed secret stays masked and nothing is rewritten.
+async fn mask(state: &AppState, mut item: L2VpnTermination) -> Result<L2VpnTermination, AppError> {
+    item.custom_fields =
+        masked_custom_fields(state, CONTENT_TYPE, item.id, &item.custom_fields).await?;
+    Ok(item)
+}
 
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct L2VpnTerminationCreatePayload {
     pub l2vpn_id: Uuid,
-    #[schema(schema_with=crate::contexts::inventory::domain::vpn::l2vpn_termination::endpoint_schema)]
+    #[schema(schema_with=piping_inventory_domain::inventory::domain::vpn::l2vpn_termination::endpoint_schema)]
     pub assigned_object: ObjectRefInput,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with=crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with=piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
     #[schema(nullable = false)]
@@ -46,10 +194,10 @@ pub struct L2VpnTerminationPatchPayload {
     #[schema(nullable = false)]
     pub l2vpn_id: Option<Uuid>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with=crate::contexts::inventory::domain::vpn::l2vpn_termination::endpoint_schema)]
+    #[schema(schema_with=piping_inventory_domain::inventory::domain::vpn::l2vpn_termination::endpoint_schema)]
     pub assigned_object: Option<ObjectRefInput>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
-    #[schema(schema_with=crate::contexts::inventory::domain::extras::tag::membership_schema)]
+    #[schema(schema_with=piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
     pub tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
     #[schema(nullable = false)]
@@ -70,12 +218,6 @@ pub struct L2VpnTerminationListQuery {
     pub offset: Option<u32>,
 }
 
-async fn mask(state: &AppState, mut item: L2VpnTermination) -> Result<L2VpnTermination, AppError> {
-    item.custom_fields =
-        masked_custom_fields(state, CONTENT_TYPE, item.id, &item.custom_fields).await?;
-    Ok(item)
-}
-
 #[utoipa::path(get, path="/api/v1/inventory/l2vpn-terminations", tag="inventory", params(L2VpnTerminationListQuery), responses((status=200, description="L2VPN terminations", body=InventoryListEnvelope<L2VpnTermination>), (status="4XX", description="Rejected", body=crate::api::rest::error_mapping::ApiErrorResponse), (status="5XX", description="Failed", body=crate::api::rest::error_mapping::ApiErrorResponse)))]
 pub async fn list_l2vpn_terminations(
     State(state): State<AppState>,
@@ -86,7 +228,10 @@ pub async fn list_l2vpn_terminations(
 ) -> impl IntoResponse {
     let context = build_request_context(&rid, auth, &headers);
     let result = async {
-        ensure_inventory_collection_access(&state, &context, Action::Read).await?;
+        // The typed row decision replaces the coarse collection preflight: an
+        // object-scoped grant renders exactly its own rows, a grant matching no row
+        // is an empty page, and no grant at all is refused.
+        let scope = termination_read_scope(&state, &context).await?;
         let filter = L2VpnTerminationFilter {
             search: search_pattern(query.search.as_deref()),
             l2vpn_id: parse_csv_uuids(query.l2vpn_id.as_deref(), "l2vpn_id")?,
@@ -101,10 +246,11 @@ pub async fn list_l2vpn_terminations(
                 L2VPN_TERMINATION_COLUMNS,
             )?,
         };
+        let read_scope = scope.borrow();
         let (mut items, total) = state
             .repositories
             .l2vpn_terminations
-            .list_paginated(query.limit, query.offset, filter)
+            .list_paginated(query.limit, query.offset, filter, &read_scope)
             .await?;
         let fields = masked_custom_fields_page(
             &state,
@@ -148,13 +294,14 @@ pub async fn get_l2vpn_termination(
     let context = build_request_context(&rid, auth, &headers);
     let result = async {
         let id = parse_uuid(&id, "l2vpn_termination_id")?;
+        let scope = termination_read_scope(&state, &context).await?;
+        let read_scope = scope.borrow();
         let item = state
             .repositories
             .l2vpn_terminations
-            .get_by_id(id)
+            .get_by_id(id, &read_scope)
             .await?
             .ok_or_else(|| AppError::NotFound("L2VPN termination not found".into()))?;
-        authorize_model(&state, &context, Action::Read, id, CONTENT_TYPE, &item).await?;
         mask(&state, item).await
     }
     .await;
@@ -174,7 +321,6 @@ pub async fn create_l2vpn_termination(
 ) -> impl IntoResponse {
     let context = build_request_context(&rid, Some(auth), &headers);
     let result = async {
-        ensure_inventory_collection_access(&state, &context, Action::Create).await?;
         validate_endpoint(&payload.assigned_object)?;
         let id = Uuid::now_v7();
         let outcome = validate_and_split_custom_fields(
@@ -200,12 +346,11 @@ pub async fn create_l2vpn_termination(
             tags: payload.tags.unwrap_or_default(),
             custom_fields: fields,
         };
+        let mut access = MutationAccess::new(&state, &context);
         let item = state
             .repositories
             .l2vpn_terminations
-            .create_with_secret_intents(&item, inputs, |action, id, attrs| {
-                authorize_attributes(&state, &context, action, id, attrs)
-            })
+            .create_with_secret_intents(&item, inputs, &mut access)
             .await?;
         mask(&state, item).await
     }
@@ -231,35 +376,29 @@ pub async fn patch_l2vpn_termination(
         if let Some(endpoint) = &payload.assigned_object {
             validate_endpoint(endpoint)?;
         }
-        let mut changes = L2VpnTerminationChanges {
+        let changes = L2VpnTerminationChanges {
             l2vpn_id: payload.l2vpn_id,
             assigned_object: payload.assigned_object,
             tags: payload.tags,
-            custom_fields: None,
         };
-        let outcome = validate_and_split_custom_fields(
-            &state,
-            CONTENT_TYPE,
-            payload.custom_fields.map(serde_json::Value::Object),
-            false,
-        )
-        .await?;
-        let intents = if let Some(outcome) = outcome {
-            changes.custom_fields = Some(outcome.custom_field_data);
-            outcome.secret_intents
-        } else {
-            Vec::new()
+        // The custom fields reach the writer as data only: the merge against the
+        // locked stored document happens inside the write transaction, after the
+        // `Update` decision.
+        let merge = StoredCustomFieldMerge {
+            state: &state,
+            content_type: CONTENT_TYPE,
         };
-        let inputs = state
-            .services
-            .custom_field_values
-            .prepare_secret_intents(id, intents)?;
+        let mut access = MutationAccess::new(&state, &context);
         let item = state
             .repositories
             .l2vpn_terminations
-            .update_with_secret_intents(id, &changes, inputs, |action, id, attrs| {
-                authorize_attributes(&state, &context, action, id, attrs)
-            })
+            .update_with_secret_intents(
+                id,
+                &changes,
+                payload.custom_fields.map(serde_json::Value::Object),
+                &merge,
+                &mut access,
+            )
             .await?
             .ok_or_else(|| AppError::NotFound("L2VPN termination not found".into()))?;
         mask(&state, item).await
@@ -282,12 +421,11 @@ pub async fn delete_l2vpn_termination(
     let context = build_request_context(&rid, Some(auth), &headers);
     let result = async {
         let id = parse_uuid(&id, "l2vpn_termination_id")?;
+        let mut access = MutationAccess::new(&state, &context);
         state
             .repositories
             .l2vpn_terminations
-            .delete(id, |action, id, attrs| {
-                authorize_attributes(&state, &context, action, id, attrs)
-            })
+            .delete(id, &mut access)
             .await
     }
     .await;

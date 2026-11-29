@@ -154,7 +154,7 @@ impl LinkMetricsState {
         };
 
         let elapsed_ms = now_ms - last_ms;
-        if elapsed_ms < crate::config::PROXY_METRICS_RATE_MIN_INTERVAL_MS {
+        if elapsed_ms < piping_inventory_domain::config::PROXY_METRICS_RATE_MIN_INTERVAL_MS {
             return;
         }
         if elapsed_ms <= 0 {
@@ -320,10 +320,10 @@ pub(crate) fn derive_link_quality(latency_ms: Option<i64>) -> (Option<String>, O
     if latency <= 0 {
         return (Some("good".to_string()), Some(100));
     }
-    if latency <= crate::config::PROXY_QUALITY_GOOD_LATENCY_MS {
+    if latency <= piping_inventory_domain::config::PROXY_QUALITY_GOOD_LATENCY_MS {
         return (Some("good".to_string()), Some(100));
     }
-    if latency <= crate::config::PROXY_QUALITY_WARNING_LATENCY_MS {
+    if latency <= piping_inventory_domain::config::PROXY_QUALITY_WARNING_LATENCY_MS {
         return (Some("warning".to_string()), Some(75));
     }
     (Some("poor".to_string()), Some(40))

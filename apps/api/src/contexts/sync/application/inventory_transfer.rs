@@ -21,6 +21,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use futures_util::future::BoxFuture;
 use redis::aio::ConnectionManager;
 use serde::Serialize;
@@ -28,17 +29,14 @@ use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::config::ApiTokenConfig;
-use crate::contexts::access_control::application::{
-    AccessControlService, PolicyEvaluationService, UserApiTokenService,
+use crate::contexts::sync::application::commit_authorisation::{
+    CommitPrincipal, PrincipalAuthority, PrincipalCommitAuthorisation,
 };
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::access_control::infrastructure::persistence::{
-    SqlxPolicyRepository, SqlxRoleRepository, SqlxUserApiTokenRepository, SqlxUserRepository,
-};
-use crate::contexts::shared::request_context::{ApiTokenScopeContext, RequestAuth, RequestContext};
 use crate::contexts::sync::application::inventory_preflight::preflight;
-use crate::contexts::sync::application::lock::{ProviderLease, ProviderLeaseError};
+#[cfg(test)]
+use crate::contexts::sync::application::lock::LivenessFence;
+use crate::contexts::sync::application::lock::{DomainLease, DomainLeaseError};
+
 use crate::contexts::sync::domain::inventory_export::{
     AuthorityKind, CaptureOutcome, ConsistencyStatus, SourceAttestationIdentity,
 };
@@ -53,16 +51,19 @@ use crate::contexts::sync::infrastructure::persistence::local_inventory_target::
     LocalInventoryBatch, LocalInventoryCatalog, assess_preparation_from_source,
 };
 use crate::contexts::sync::infrastructure::providers::ImmutableInventorySource;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::application::UserApiTokenService;
+use piping_inventory_domain::access_control::infrastructure::persistence::{
+    SqlxUserApiTokenRepository, SqlxUserRepository,
+};
+use piping_inventory_domain::config::ApiTokenConfig;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::{
+    ApiTokenScopeContext, RequestAuth, RequestContext,
+};
 
 /// Bound on the provider lease. The lease is liveness only; PostgreSQL owns the
 /// durable run and commit fence.
 const LEASE_TTL_SECONDS: usize = 300;
-
-type AccessControl =
-    AccessControlService<SqlxUserRepository, SqlxRoleRepository, SqlxPolicyRepository>;
-type PolicyEvaluation =
-    PolicyEvaluationService<SqlxUserRepository, SqlxRoleRepository, SqlxPolicyRepository>;
 
 /// A closed, sanitized failure. No database, HTTP, provider or operator text
 /// crosses this boundary; `code` is a static identifier.
@@ -211,6 +212,9 @@ pub struct OfflineTransfer {
     pub artifact_sha256: String,
     /// The sealed snapshot attestation, present only when the profile pinned it.
     pub authority: SourceAttestationIdentity,
+    /// Durable domain declared by the mapping document. The bundle's transport
+    /// id is operational evidence and never substitutes for it.
+    pub source_domain_id: Uuid,
     batch: LocalInventoryBatch,
 }
 
@@ -221,12 +225,14 @@ pub fn load_offline(
     bundle: &Path,
     bundle_digest: &str,
     provider_id: Uuid,
+    source_domain_id: Uuid,
     mapping_bytes: &[u8],
     profile_bytes: &[u8],
     profile_digest: &str,
 ) -> Result<OfflineTransfer, TransferError> {
-    let source = ImmutableInventorySource::open(bundle, bundle_digest, provider_id, 100)
-        .map_err(|_| blocked("inventory_transfer:bundle_unverified"))?;
+    let source =
+        ImmutableInventorySource::open(bundle, bundle_digest, provider_id, source_domain_id, 100)
+            .map_err(|_| blocked("inventory_transfer:bundle_unverified"))?;
     if source.manifest().authority.kind == AuthorityKind::OperatorEndorsedSnapshot {
         crate::contexts::sync::infrastructure::providers::netbox_snapshot_capture::verify_snapshot_provenance(&source)
             .map_err(|_| blocked("inventory_transfer:source_provenance_mismatch"))?;
@@ -262,6 +268,18 @@ pub fn load_offline(
     {
         return Err(blocked("inventory_transfer:identity_mismatch"));
     }
+    if source.manifest().source_provider_id != config.source_provider_id
+        || source.manifest().source_domain_id != config.source_domain_id
+    {
+        return Err(blocked("inventory_transfer:identity_mismatch"));
+    }
+    // The mapping is the only piece of offline evidence that can name a durable
+    // domain. A transport id in the bundle is not domain evidence, so a mapping
+    // that declares no domain cannot establish continuity at all.
+    if config.source_domain_id.is_nil() {
+        return Err(blocked("inventory_transfer:domain_continuity_unconfirmed"));
+    }
+    let source_domain_id = config.source_domain_id;
     // Authority is evidence, not a claim: only a sealed snapshot attestation
     // that the independently pinned profile matched can authorize a run.
     if report.authority.kind != AuthorityKind::OperatorEndorsedSnapshot
@@ -287,6 +305,7 @@ pub fn load_offline(
         // original payload before it discards resource bytes.
         artifact_sha256: source.artifact_digest().to_owned(),
         authority,
+        source_domain_id,
         batch,
     })
 }
@@ -315,6 +334,7 @@ pub async fn prepare_descriptor(
     pool: &PgPool,
     request: PreparationRequest,
     offline: OfflineTransfer,
+    authority: Arc<dyn PrincipalAuthority>,
 ) -> Result<PreparedTransfer, TransferError> {
     let context = authenticate_operator(pool, &request.operator_token, Utc::now())
         .await
@@ -336,7 +356,8 @@ pub async fn prepare_descriptor(
         return Err(blocked("inventory_transfer:secret_scope_unsupported"));
     }
     let scope = required_scope(&request.scope, &offline.batch);
-    ensure_scope_permissions(pool, &context, &scope)
+    authority
+        .ensure_scope_allowed(&CommitPrincipal::from(context), &scope)
         .await
         .map_err(|_| TransferError::AuthorizationLost)?;
     let target = LocalInventoryCatalog::new(pool.clone());
@@ -351,6 +372,7 @@ pub async fn prepare_descriptor(
         format_version: TRANSFER_FORMAT_VERSION,
         run_id: request.run_id,
         provider_id: report.source_provider_id,
+        source_domain_id: offline.source_domain_id,
         bundle_digest: report.bundle_digest.clone(),
         mapping_ref: report.mapping_ref,
         mapping_digest: report.mapping_digest.clone(),
@@ -395,16 +417,22 @@ pub struct TransferApplication {
     pool: PgPool,
     redis: ConnectionManager,
     target: LocalInventoryCatalog,
+    authority: Arc<dyn PrincipalAuthority>,
     lease_ttl_seconds: usize,
 }
 
 impl TransferApplication {
     #[must_use]
-    pub fn new(pool: PgPool, redis: ConnectionManager) -> Self {
+    pub fn new(
+        pool: PgPool,
+        redis: ConnectionManager,
+        authority: Arc<dyn PrincipalAuthority>,
+    ) -> Self {
         Self {
             target: LocalInventoryCatalog::new(pool.clone()),
             pool,
             redis,
+            authority,
             lease_ttl_seconds: LEASE_TTL_SECONDS,
         }
     }
@@ -431,7 +459,9 @@ impl TransferApplication {
         {
             return Err(TransferError::AuthorizationLost);
         }
-        ensure_scope_permissions(&self.pool, &context, &descriptor.scope)
+        let principal = CommitPrincipal::from(context);
+        self.authority
+            .ensure_scope_allowed(&principal, &descriptor.scope)
             .await
             .map_err(|_| TransferError::AuthorizationLost)?;
 
@@ -474,6 +504,7 @@ impl TransferApplication {
             request.bundle,
             &descriptor.bundle_digest,
             descriptor.provider_id,
+            descriptor.source_domain_id,
             request.mapping_bytes,
             request.profile_bytes,
             &descriptor.profile_digest,
@@ -486,6 +517,22 @@ impl TransferApplication {
             return Err(blocked("inventory_transfer:authority_mismatch"));
         }
         ensure_pinned_identities(&offline.report, descriptor)?;
+        // Domain continuity is a decision, not a derivation: the offline mapping
+        // must declare the domain the descriptor pins, and the pinned transport
+        // must still own that same domain. Neither the bundle's provider id nor
+        // provider-name/URL equality can stand in for it.
+        if offline.source_domain_id != descriptor.source_domain_id {
+            return Err(blocked("inventory_transfer:domain_continuity_unconfirmed"));
+        }
+        let current_domain: Option<Uuid> =
+            sqlx::query_scalar("SELECT domain_id FROM sync_provider WHERE id = $1")
+                .bind(descriptor.provider_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| TransferError::Unavailable("inventory_transfer:domain_unavailable"))?;
+        if current_domain != Some(descriptor.source_domain_id) {
+            return Err(blocked("inventory_transfer:domain_continuity_unconfirmed"));
+        }
         // Derive the requirements from the prepared rows, not from the caller's
         // booleans: a declared scope that under-states the batch cannot omit a
         // permission check.
@@ -495,7 +542,8 @@ impl TransferApplication {
             // different run, never a broader one under the same descriptor.
             return Err(blocked("inventory_transfer:scope_mismatch"));
         }
-        ensure_scope_permissions(&self.pool, &context, &required)
+        self.authority
+            .ensure_scope_allowed(&principal, &required)
             .await
             .map_err(|_| TransferError::AuthorizationLost)?;
         let (observed_target, schema_digest) = self
@@ -512,15 +560,15 @@ impl TransferApplication {
             return Err(TransferError::Stale);
         }
 
-        let lease = ProviderLease::acquire(
+        let lease = DomainLease::acquire(
             self.redis.clone(),
-            descriptor.provider_id,
+            descriptor.source_domain_id,
             self.lease_ttl_seconds,
         )
         .await
         .map_err(|error| match error {
-            ProviderLeaseError::Busy(_) => TransferError::Busy,
-            ProviderLeaseError::Unavailable(_) => {
+            DomainLeaseError::Busy(_) => TransferError::Busy,
+            DomainLeaseError::Unavailable(_) => {
                 TransferError::Unavailable("inventory_transfer:lease_unavailable")
             }
         })?;
@@ -529,22 +577,15 @@ impl TransferApplication {
         let run_id = descriptor.run_id;
         let descriptor_digest = pinned.descriptor_digest().to_owned();
         let batch = offline.batch;
-        let pool = self.pool.clone();
-        let operator_token = request.operator_token.to_owned();
-        let operator_user_id = descriptor.operator.user_id;
+        let authority = self.authority.clone();
         let attempt = lease
-            .run(|lease_authorisation| async move {
-                // The writer re-checks ownership before commit; that check must
-                // also re-validate the operator token and permissions, so the
-                // lease is wrapped instead of handed over directly.
-                let authorisation: Arc<dyn InventoryCommitAuthorisation> =
-                    Arc::new(OperatorCommitAuthorisation {
-                        lease: lease_authorisation,
-                        pool,
-                        operator_token,
-                        operator_user_id,
-                        required,
-                    });
+            .run(|lease| async move {
+                // The writer re-checks the pinned scope and every object
+                // decision from current durable authority before commit; the
+                // lease contributes liveness only.
+                let authorisation: Arc<dyn InventoryCommitAuthorisation> = Arc::new(
+                    PrincipalCommitAuthorisation::for_scope(lease, authority, principal, required),
+                );
                 target.apply_transfer(batch, &pinned, authorisation).await
             })
             .await;
@@ -564,7 +605,7 @@ impl TransferApplication {
             }
             Err(error) => {
                 let classification = classify_writer_error(&error);
-                // `ProviderLease::run` may drop the work future while the commit
+                // `DomainLease::run` may drop the work future while the commit
                 // is in flight (for example when lease renewal fails). The
                 // durable run fence, not this process, decides the outcome:
                 // recover the committed receipt when it exists and never claim a
@@ -630,78 +671,6 @@ async fn authenticate_operator(
     );
     context.api_token_id = Some(validated.token_id.to_string());
     Ok(context)
-}
-
-/// Enforce the canonical permissions required by a scope.
-///
-/// Business owners and owner groups are inventory resources: they are
-/// created/updated under the same collection grant as any other inventory row,
-/// and are never resolved as access-control users. Populated
-/// `users.users`/`users.groups` memberships stay blocked upstream because no
-/// auth-identity conversion exists; this mapping never invents one.
-async fn ensure_scope_permissions(
-    pool: &PgPool,
-    context: &RequestContext,
-    scope: &TransferScope,
-) -> Result<(), AppError> {
-    let access = AccessControl::new(
-        SqlxUserRepository::new(pool.clone()),
-        SqlxRoleRepository::new(pool.clone()),
-        SqlxPolicyRepository::new(pool.clone()),
-    );
-    let policies = PolicyEvaluation::new(access);
-    // Assigning owners may create a missing owner or owner group.
-    if (scope.creates || scope.owner_assignments)
-        && policies
-            .ensure_inventory_collection_access(context, Action::Create)
-            .await
-            .is_err()
-    {
-        return Err(AppError::Forbidden(
-            "inventory_transfer:authorization_lost".into(),
-        ));
-    }
-    // Reference resolution requires both collection access here and the
-    // persisted target's per-object access at the writer boundary.
-    if scope_requires_inventory_read(scope)
-        && policies
-            .ensure_inventory_collection_access(context, Action::Read)
-            .await
-            .is_err()
-    {
-        return Err(AppError::Forbidden(
-            "inventory_transfer:authorization_lost".into(),
-        ));
-    }
-    if policies
-        .ensure_inventory_collection_access(context, Action::Update)
-        .await
-        .is_err()
-    {
-        return Err(AppError::Forbidden(
-            "inventory_transfer:authorization_lost".into(),
-        ));
-    }
-    if scope.secret_intents
-        && policies
-            .ensure_access(context, Action::Secret, ResourceType::SecretVariable, None)
-            .await
-            .is_err()
-    {
-        return Err(AppError::Forbidden(
-            "inventory_transfer:authorization_lost".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Whether the run must read inventory rows it resolves.
-///
-/// The effective scope marks `object_references` for every reference-shaped
-/// effect, including custom-field JSON intent, so this single predicate is the
-/// gate used by the permission check.
-fn scope_requires_inventory_read(scope: &TransferScope) -> bool {
-    scope.object_references || scope.owner_assignments
 }
 
 /// Union of the declared scope and the effects actually prepared by the
@@ -789,93 +758,6 @@ fn is_owner_entity(entity: InventoryEntity) -> bool {
 
 fn is_owner_entity_key(source_key: &str) -> bool {
     source_key == "users.owners" || source_key == "users.owner-groups"
-}
-
-/// Composite commit authorisation: the provider lease plus a fresh operator
-/// token and permission check on every `ensure_owned` call, including the
-/// writer's final boundary. A token that expires or is revoked mid-run cannot
-/// commit.
-struct OperatorCommitAuthorisation {
-    lease: Arc<dyn InventoryCommitAuthorisation>,
-    pool: PgPool,
-    operator_token: String,
-    operator_user_id: Uuid,
-    required: TransferScope,
-}
-
-impl OperatorCommitAuthorisation {
-    async fn fresh_context(&self) -> Result<RequestContext, AppError> {
-        let context = authenticate_operator(&self.pool, &self.operator_token, Utc::now()).await?;
-        if context.user_id != Some(self.operator_user_id) {
-            return Err(AppError::Forbidden(
-                "inventory_transfer:authorization_lost".into(),
-            ));
-        }
-        ensure_scope_permissions(&self.pool, &context, &self.required).await?;
-        Ok(context)
-    }
-
-    async fn ensure_object_access(
-        &self,
-        action: Action,
-        id: Uuid,
-        attributes: serde_json::Value,
-    ) -> Result<(), AppError> {
-        let serde_json::Value::Object(attributes) = attributes else {
-            return Err(AppError::Forbidden(
-                "inventory_transfer:authorization_lost".into(),
-            ));
-        };
-        let context = self.fresh_context().await?;
-        let access = AccessControl::new(
-            SqlxUserRepository::new(self.pool.clone()),
-            SqlxRoleRepository::new(self.pool.clone()),
-            SqlxPolicyRepository::new(self.pool.clone()),
-        );
-        PolicyEvaluation::new(access)
-            .ensure_access_with_attributes(
-                &context,
-                action,
-                ResourceType::Inventory,
-                Some(&format!("inventory:{id}")),
-                Some(attributes.into_iter().collect()),
-            )
-            .await
-    }
-}
-
-impl InventoryCommitAuthorisation for OperatorCommitAuthorisation {
-    fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async move {
-            self.lease.ensure_owned().await?;
-            self.fresh_context().await?;
-            Ok(())
-        })
-    }
-
-    fn ensure_reference_access(
-        &self,
-        id: Uuid,
-        attributes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(self.ensure_object_access(Action::Read, id, attributes))
-    }
-
-    fn ensure_mutation_access(
-        &self,
-        action: Action,
-        id: Uuid,
-        attributes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async move {
-            if action != Action::Create && action != Action::Update {
-                return Err(AppError::Forbidden(
-                    "inventory_transfer:authorization_lost".into(),
-                ));
-            }
-            self.ensure_object_access(action, id, attributes).await
-        })
-    }
 }
 
 /// Map a failed canonical target observation onto the closed report vocabulary.
@@ -999,38 +881,47 @@ mod tests {
         MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget, SourceEntity,
     };
 
-    struct TestLease;
+    /// Liveness evidence only: the lease holds or it does not.
+    struct TestFence;
 
-    impl InventoryCommitAuthorisation for TestLease {
-        fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+    impl LivenessFence for TestFence {
+        fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
             Box::pin(async { Ok(()) })
-        }
-
-        fn ensure_reference_access(
-            &self,
-            _id: Uuid,
-            _attributes: serde_json::Value,
-        ) -> BoxFuture<'_, Result<(), AppError>> {
-            // Lease ownership is not reference authorization.
-            Box::pin(async { Err(AppError::Forbidden("lease is not a policy".into())) })
-        }
-
-        fn ensure_mutation_access(
-            &self,
-            _action: Action,
-            _id: Uuid,
-            _attributes: serde_json::Value,
-        ) -> BoxFuture<'_, Result<(), AppError>> {
-            Box::pin(async { Err(AppError::Forbidden("lease is not a policy".into())) })
         }
     }
 
+    /// The deferred boundary's view of an operator: the identity to re-resolve,
+    /// never the token value.
+    fn operator_principal(user_id: Uuid, token_id: Uuid) -> CommitPrincipal {
+        let mut request = RequestContext::new(
+            Some(user_id),
+            "api_token".to_string(),
+            None,
+            Uuid::now_v7().to_string(),
+            RequestAuth::default(),
+        );
+        request.api_token_id = Some(token_id.to_string());
+        CommitPrincipal::from(request)
+    }
+
     #[tokio::test]
-    #[ignore = "requires a migrated, disposable pwa81_transfer_ database"]
+    #[ignore = "requires a disposable pwa81_transfer_ database"]
     async fn reference_access_checks_persisted_attributes_and_fresh_token()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use crate::contexts::access_control::application::CreateUserApiTokenInput;
-        use crate::contexts::access_control::domain::UserApiTokenScope;
+        use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+        use piping_inventory_domain::access_control::domain::{
+            Action, ResourceType, UserApiTokenScope,
+        };
+        use piping_inventory_domain::access_control::infrastructure::persistence::{
+            SqlxPolicyRepository, SqlxRoleRepository,
+        };
+        use piping_inventory_domain::inventory::application::mutation_context::{
+            InternalMutationOrigin, InventoryMutationContext,
+        };
+        use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+
+        use crate::contexts::playbooks::infrastructure::persistence::SqlxPlaybookRepository;
+        use crate::contexts::sync::application::PolicyPrincipalAuthority;
 
         let url = std::env::var("PWA81_TRANSFER_TEST_DATABASE_URL")?;
         let pool = PgPool::connect(&url).await?;
@@ -1045,6 +936,7 @@ mod tests {
                 }),
             "disposable database required"
         );
+        sqlx::migrate!("./migrations").run(&pool).await?;
 
         let user = Uuid::now_v7();
         let template = Uuid::now_v7();
@@ -1058,17 +950,22 @@ mod tests {
             .bind(user)
             .execute(&pool)
             .await?;
+        let mut tx = pool.begin().await?;
+        InventoryMutationContext::internal(InternalMutationOrigin::RestoreRun(Uuid::now_v7()))?
+            .scope(write_transaction::initialize(&mut tx))
+            .await?;
         sqlx::query("INSERT INTO dcim_manufacturer(id,name,slug,description,comments,custom_field_data) VALUES ($1,$2,$2,'','','{}')")
-            .bind(manufacturer).bind(&name).execute(&pool).await?;
+            .bind(manufacturer).bind(&name).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO dcim_devicetype(id,model,slug,part_number,u_height,is_full_depth,front_image,rear_image,comments,manufacturer_id,description,console_port_template_count,console_server_port_template_count,power_port_template_count,power_outlet_template_count,interface_template_count,front_port_template_count,rear_port_template_count,device_bay_template_count,module_bay_template_count,inventory_item_template_count,exclude_from_utilization,device_count,custom_field_data) VALUES ($1,$2,$2,'',1,true,'','','',$3,'',0,0,0,0,0,0,0,0,0,0,false,0,'{}')")
-            .bind(device_type).bind(&name).bind(manufacturer).execute(&pool).await?;
+            .bind(device_type).bind(&name).bind(manufacturer).execute(&mut *tx).await?;
         for (id, template_name) in [
             (template, name.clone()),
             (other_template, format!("{name}-other")),
         ] {
             sqlx::query("INSERT INTO dcim_consoleporttemplate(id,name,label,description,device_type_id) VALUES ($1,$2,'','',$3)")
-                .bind(id).bind(template_name).bind(device_type).execute(&pool).await?;
+                .bind(id).bind(template_name).bind(device_type).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         let subjects = serde_json::json!([format!("user:{user}")]);
         sqlx::query("INSERT INTO rbac_policy(id,name,effect,actions,resource_types,subjects,resources,enabled) VALUES ($1,$2,'allow',$3,$4,$5,$6,true)")
             .bind(Uuid::now_v7()).bind(format!("{name}-allow"))
@@ -1083,6 +980,21 @@ mod tests {
             .bind(serde_json::json!({"attributes":{"object_type":"dcim.consoleporttemplate", "device_type_id":device_type}}))
             .bind(&subjects).bind(serde_json::json!([format!("inventory:{template}")]))
             .execute(&pool).await?;
+        // One composition root for admission and for the writer's commit
+        // fence, exactly as the CLI builds it.
+        let users = Arc::new(SqlxUserRepository::new(pool.clone()));
+        let authority: Arc<dyn PrincipalAuthority> = Arc::new(PolicyPrincipalAuthority::new(
+            users.clone(),
+            SqlxRoleRepository::new(pool.clone()),
+            SqlxPolicyRepository::new(pool.clone()),
+            Arc::new(UserApiTokenService::new(
+                Arc::new(SqlxUserApiTokenRepository::new(pool.clone())),
+                users,
+                ApiTokenConfig::default(),
+                None,
+            )),
+            Arc::new(SqlxPlaybookRepository::new(pool.clone())),
+        ));
         let service = UserApiTokenService::new(
             Arc::new(SqlxUserApiTokenRepository::new(pool.clone())),
             Arc::new(SqlxUserRepository::new(pool.clone())),
@@ -1102,20 +1014,20 @@ mod tests {
             expires_in_seconds: None,
         };
         let token = service.create_for_user(user, create(), Utc::now()).await?;
-        let auth = OperatorCommitAuthorisation {
-            lease: Arc::new(TestLease),
-            pool: pool.clone(),
-            operator_token: token.raw_token,
-            operator_user_id: user,
-            required: TransferScope {
-                creates: false,
-                updates: false,
-                owner_assignments: false,
-                custom_fields: false,
-                object_references: true,
-                secret_intents: false,
-            },
+        let scope = TransferScope {
+            creates: false,
+            updates: false,
+            owner_assignments: false,
+            custom_fields: false,
+            object_references: true,
+            secret_intents: false,
         };
+        let auth = PrincipalCommitAuthorisation::for_scope(
+            Arc::new(TestFence),
+            authority.clone(),
+            operator_principal(user, token.token.id),
+            scope,
+        );
         let attributes: serde_json::Value =
             sqlx::query_scalar("SELECT to_jsonb(s) || jsonb_build_object('object_type', 'dcim.consoleporttemplate') FROM dcim_consoleporttemplate s WHERE id=$1")
                 .bind(template)
@@ -1152,10 +1064,12 @@ mod tests {
         );
 
         let expiring = service.create_for_user(user, create(), Utc::now()).await?;
-        let auth = OperatorCommitAuthorisation {
-            operator_token: expiring.raw_token,
-            ..auth
-        };
+        let auth = PrincipalCommitAuthorisation::for_scope(
+            Arc::new(TestFence),
+            authority,
+            operator_principal(user, expiring.token.id),
+            scope,
+        );
         assert!(
             auth.ensure_reference_access(other_template, other_attributes.clone())
                 .await
@@ -1175,18 +1089,20 @@ mod tests {
         Ok(())
     }
 
-    fn site_mapping(provider: Uuid) -> MappingConfigDocument {
+    fn site_mapping(provider: Uuid, domain: Uuid) -> MappingConfigDocument {
         let reference = MappingRef::new(Uuid::now_v7(), 1);
         let mut config = MappingConfigDocument {
             absence_policy: Default::default(),
+            selection: None,
             reference,
             name: "authorization scope fixture".into(),
             description: None,
             source_provider_id: provider,
+            source_domain_id: domain,
             target: MappingTarget::LocalInventory,
             status: MappingConfigurationStatus::Active,
             direction: MappingDirection::Pull,
-            conflict_mode: ConflictMode::NetboxWins,
+            conflict_mode: ConflictMode::SourceWins,
             created_by: None,
             created_at: Utc::now(),
             retired_at: None,
@@ -1228,7 +1144,7 @@ mod tests {
     }
 
     fn batch(provider: Uuid, fields: serde_json::Value) -> LocalInventoryBatch {
-        let config = site_mapping(provider);
+        let config = site_mapping(provider, provider);
         let record = SourceRecord::new(
             SourceIdentity::new(
                 provider,
@@ -1267,10 +1183,6 @@ mod tests {
             !scope.secret_intents,
             "no supported write path carries a secret intent"
         );
-        assert!(
-            scope_requires_inventory_read(&scope),
-            "the permission gate must require inventory Read for CF intent"
-        );
         let declared = TransferScope {
             creates: true,
             updates: true,
@@ -1298,6 +1210,7 @@ mod tests {
         use crate::contexts::sync::infrastructure::providers::netbox_snapshot_capture::tests::transport;
 
         let provider = Uuid::from_u128(7);
+        let domain = Uuid::from_u128(8);
         let mut transport = transport(provider);
         let resources = transport["resources"].as_array_mut().expect("resources");
         let sites = resources
@@ -1307,8 +1220,14 @@ mod tests {
         sites["rows"] =
             serde_json::json!([{"id": 1, "name": "synthetic-site", "slug": "synthetic-site"}]);
         let bytes = serde_json::to_vec(&transport).expect("transport bytes");
-        let capture = capture_snapshot(&bytes, provider, Uuid::from_u128(4), &digest(&bytes))
-            .expect("endorsed snapshot");
+        let capture = capture_snapshot(
+            &bytes,
+            provider,
+            domain,
+            Uuid::from_u128(4),
+            &digest(&bytes),
+        )
+        .expect("endorsed snapshot");
         let manifest = capture.manifest;
         let payloads = capture.payloads;
         let scope = manifest.declared_scope().expect("scope");
@@ -1317,7 +1236,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("private bundle");
         let bundle = directory.path().join("bundle");
         let bundle_digest = seal_bundle(&bundle, &manifest, &payloads).expect("seal");
-        let config = site_mapping(provider);
+        let config = site_mapping(provider, domain);
         let mapping = serde_json::to_vec(&config).expect("mapping bytes");
         let profile = serde_json::to_vec(&PreflightProfile {
             format_version: 1,
@@ -1341,6 +1260,7 @@ mod tests {
             &bundle,
             &bundle_digest,
             provider,
+            domain,
             &mapping,
             &profile,
             &digest(&profile),
@@ -1349,7 +1269,29 @@ mod tests {
         assert!(offline.report.authority.attested);
         assert_eq!(offline.authority.issuer, "netbox-4.7.1/core-snapshot");
         assert_eq!(offline.artifact_sha256.len(), 64);
+        assert_eq!(offline.source_domain_id, domain);
+        assert_ne!(offline.source_domain_id, provider);
         assert!(!offline.batch.rows().is_empty());
+        let mut wrong = config.clone();
+        wrong.source_domain_id = Uuid::now_v7();
+        let wrong_mapping = serde_json::to_vec(&wrong).expect("wrong mapping bytes");
+        let wrong = match load_offline(
+            &bundle,
+            &bundle_digest,
+            provider,
+            domain,
+            &wrong_mapping,
+            &profile,
+            &digest(&profile),
+        ) {
+            Ok(_) => panic!("a mapping for another domain must refuse before mutation"),
+            Err(error) => error,
+        };
+        let refusal = format!("{wrong:?}");
+        assert!(
+            refusal.contains("identity_mismatch") || refusal.contains("preflight_blocked"),
+            "wrong-domain refusal must be typed: {refusal}"
+        );
     }
 
     #[test]
@@ -1361,8 +1303,8 @@ mod tests {
         let scope = effective_scope(&plain);
         assert!(!scope.custom_fields);
         assert!(!scope.object_references);
+        assert!(!scope.owner_assignments);
         assert!(!scope.secret_intents);
-        assert!(!scope_requires_inventory_read(&scope));
         assert!(scope.creates && scope.updates);
     }
 }

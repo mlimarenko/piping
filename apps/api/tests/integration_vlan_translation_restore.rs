@@ -6,12 +6,12 @@ mod common;
 use std::sync::Arc;
 
 use axum::{Router, http::StatusCode};
-use piping_backend::contexts::inventory::application::backup_service::FullBackupArchive;
-use piping_backend::contexts::inventory::application::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::backup_service::FullBackupArchive;
+use piping_inventory_domain::inventory::application::{
     BackupService, FullBackupImportAction, FullBackupImportRequest, FullBackupImportRules,
     FullBackupSelection,
 };
-use piping_backend::errors::AppError;
 use serde_json::{Value, json};
 use sqlx::{PgPool, migrate::Migrator};
 use uuid::Uuid;
@@ -182,7 +182,7 @@ async fn exercise_restore(url: &str, pool: PgPool) -> TestResult {
     .await?
     .run(&pool)
     .await?;
-    let mut settings = piping_backend::config::load_settings()?;
+    let mut settings = piping_inventory_domain::config::load_settings()?;
     settings.database.url = url.into();
     settings.redis.url = common::redis_url(Some(14))?;
     settings.security.allow_weak_dev_secrets = true;

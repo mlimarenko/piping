@@ -1,11 +1,12 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
+import { createMemoryRouter, RouterProvider, Route, Routes, useLocation, useNavigate } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
 import { ApiError } from "@/shared/api/client";
 import { AllPermissions } from "@/test/permissions";
+import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
 import UserSettings from "./UserSettings";
 import UserCredentialEditor from "./UserCredentialEditor";
 import UserTokenEditor from "./UserTokenEditor";
@@ -59,10 +60,7 @@ function renderPages(path: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return { client, ...render(
-    <QueryClientProvider client={client}>
-      <AllPermissions>
-        <MemoryRouter initialEntries={[path]}>
+  const router = createMemoryRouter([{ path: "*", element: <>
           <Routes>
             <Route path="/user/settings" element={<UserSettings />} />
             <Route path="/user/settings/tokens/new" element={<UserTokenEditor />} />
@@ -70,13 +68,36 @@ function renderPages(path: string) {
             <Route path="/user/settings/credentials/:id/edit" element={<UserCredentialEditor />} />
           </Routes>
           <Location />
-        </MemoryRouter>
+        </> }], { initialEntries: [path] });
+  return { client, ...render(
+    <QueryClientProvider client={client}>
+      <AllPermissions>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
       </AllPermissions>
     </QueryClientProvider>,
   ) };
 }
 
 describe("user settings routed editors", () => {
+  it("exposes data preferences and typed tree settings from the personal entry", async () => {
+    renderPages("/user/settings?section=data");
+    expect(await screen.findByRole("combobox", { name: i18n.t("settingsRegistry.tablePageSize.title") })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: i18n.t("userSettings.connectionPreferences") }));
+    expect(await screen.findByRole("button", { name: i18n.t("connections.treeSettings.modeCustom") })).toBeInTheDocument();
+  });
+
+  it("reveals the account setting named by a destination URL", async () => {
+    renderPages("/user/settings?section=data&setting=table.page_size");
+    const pageSize = await screen.findByRole("combobox", {
+      name: i18n.t("settingsRegistry.tablePageSize.title"),
+    });
+    await waitFor(() => expect(pageSize).toHaveFocus());
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/user/settings?section=data&setting=table.page_size",
+    );
+  });
   it("restores the account section and its actions from URL history", async () => {
     renderPages("/user/settings?context=fixture#account");
     await waitFor(() => expect(api.me).toHaveBeenCalled());
@@ -120,11 +141,12 @@ describe("user settings routed editors", () => {
     renderPages("/user/settings?section=profile");
 
     const navigation = await screen.findByRole("navigation", { name: i18n.t("userSettings.sections") });
-    expect(within(navigation).getAllByRole("link")).toHaveLength(5);
+    expect(within(navigation).getAllByRole("link")).toHaveLength(6);
     for (const key of [
       "userSettings.profileSection",
       "userSettings.interfaceSection",
       "userSettings.connectionPreferences",
+      "settingsCatalog.category.data",
       "userSettings.personalCredentialSets",
       "userSettings.apiTokens",
     ]) {
@@ -346,11 +368,13 @@ describe("user settings routed editors", () => {
     api.listMyCredentials.mockResolvedValue([{ id: "cred-1", name: "Operations", protocol: "SSH", username: "operator", isDefault: false }]);
     api.setDefaultMyCredential.mockResolvedValue(undefined);
     api.deleteMyCredential.mockResolvedValue(undefined);
-    renderPages("/user/settings?section=credentials");
+    const { client } = renderPages("/user/settings?section=credentials");
+    client.setQueryData(["connections", "launch-options", "host"], { hostId: "host", protocols: [] });
     const trigger = await screen.findByRole("button", { name: /actions: Operations/i });
     fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
     fireEvent.click(await screen.findByRole("menuitem", { name: /set.*default/i }));
     await waitFor(() => expect(api.setDefaultMyCredential).toHaveBeenCalledWith("cred-1"));
+    await waitFor(() => expect(client.getQueryState(["connections", "launch-options", "host"])?.isInvalidated).toBe(true));
     fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
     fireEvent.click(await screen.findByRole("menuitem", { name: /^delete$/i }));
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^remove$/i }));

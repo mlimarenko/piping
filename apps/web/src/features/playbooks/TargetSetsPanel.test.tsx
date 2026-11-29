@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
@@ -65,6 +65,10 @@ describe("target set list row", () => {
     expect(rowText("Single host")).toContain("1");
     expect(rowText("Large set")).toContain((1000).toLocaleString());
     expect(rowText("Broken set")).toContain("unknown");
+    const unknown = within(screen.getByText("Broken set").closest("tr")!).getByText("unknown");
+    expect(unknown).not.toHaveAttribute("title");
+    fireEvent.focus(unknown);
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
   });
 
   it("links usage to the existing editors and shows the owner once", () => {

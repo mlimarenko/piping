@@ -16,7 +16,7 @@ function Fixture({ initial = [], choices = records }: { initial?: ConnConfJumpHo
 
 it("adds only eligible records, reorders and removes hops", () => {
   render(<Fixture />);
-  const picker = screen.getByRole("combobox", { name: "Add SSH jump hop" });
+  const picker = screen.getByRole("combobox", { name: "Add SSH host" });
   fireEvent.click(picker);
   expect(screen.queryByRole("option", { name: "Self" })).not.toBeInTheDocument();
   expect(screen.queryByRole("option", { name: "Disabled" })).not.toBeInTheDocument();
@@ -41,7 +41,7 @@ it("disables known nested routes while permitting inherited direct and empty ove
     { ...record("direct", "Inherited direct"), params: {}, base_record_id: "base" },
   ];
   render(<Fixture choices={choices} />);
-  const picker = screen.getByRole("combobox", { name: "Add SSH jump hop" });
+  const picker = screen.getByRole("combobox", { name: "Add SSH host" });
   fireEvent.click(picker);
   const nested = screen.getByRole("option", { name: "Nested: nested jump chains are unsupported" });
   expect(nested).toHaveAttribute("aria-disabled", "true");
@@ -70,4 +70,12 @@ it("keeps unavailable hops visible and removable", () => {
   fireEvent.click(screen.getByRole("button", { name: "Remove Unavailable: gone" }));
   expect(screen.queryByText(/Unavailable: gone/)).not.toBeInTheDocument();
   expect(screen.getByText(/Unavailable: off/)).toBeInTheDocument();
+});
+
+it("repairs a malformed route only after explicit removal", () => {
+  render(<Fixture initial={["invalid"] as unknown as ConnConfJumpHop[]} />);
+  expect(screen.getByRole("alert")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Remove invalid jump route" }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: "Add SSH host" })).toBeInTheDocument();
 });

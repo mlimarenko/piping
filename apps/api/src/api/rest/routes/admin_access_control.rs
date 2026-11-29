@@ -18,34 +18,35 @@ use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::Path;
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::application::admin_service::{
+use piping_inventory_domain::access_control::application::admin_service::{
     NamedListParams, PolicyListParams, RoleAssignmentListParams, UserListParams,
 };
-use crate::contexts::access_control::application::validate_local_password;
-use crate::contexts::access_control::domain::vocabulary::{
-    ATTR_OBJECT_TYPE, ATTR_OBJECT_TYPES, EnforcementStatus, INVENTORY_ATTRIBUTE_OBJECT_TYPES,
-    allowed_constraint_attribute_keys, inventory_attribute_constraints_are_discriminated,
-    inventory_attribute_object_type_is_enforced, resource_governance,
+use piping_inventory_domain::access_control::application::validate_local_password;
+use piping_inventory_domain::access_control::domain::vocabulary::{
+    ATTR_OBJECT_TYPE, EnforcementStatus, allowed_constraint_attribute_keys,
+    inventory_attribute_constraints_are_discriminated, inventory_attribute_object_type_is_enforced,
+    inventory_attribute_object_types, inventory_type_supports_typed_action,
+    inventory_typed_attribute_is_supported, resource_governance,
 };
-use crate::contexts::access_control::domain::{
+use piping_inventory_domain::access_control::domain::{
     Action, CredentialProvisioningCommand, CredentialProvisioningMode, Group as DomainGroup,
     Policy as DomainPolicy, PolicyDecision, PolicyEffect, Principal, ResourceType,
     Role as DomainRole, RoleAssignment as DomainRoleAssignment, User as DomainUser,
     constraint_attribute_keys_used, constraint_attributes_used, resource_pattern_is_valid,
     unguarded_attribute_branches, validate_constraints,
 };
-use crate::contexts::access_control::infrastructure::persistence::{
+use piping_inventory_domain::access_control::infrastructure::persistence::{
     GROUP_COLUMNS, POLICY_COLUMNS, ROLE_ASSIGNMENT_COLUMNS, ROLE_COLUMNS, USER_COLUMNS,
 };
-use crate::contexts::audit::{
+use piping_inventory_domain::audit::{
     application::AuditRecorder,
     domain::{AuditContext, AuditEvent, AuditOutcome},
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::pagination::normalize_page;
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
-use crate::observability::{EventFields, log_error_event};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::{EventFields, log_error_event};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::pagination::normalize_page;
+use piping_inventory_domain::shared::request_context::RequestContext;
 // Shared UUID parsers, re-exported so the `admin_access_control` submodules
 // keep importing them via `super::`.
 pub(super) use crate::api::rest::routes::validation::{parse_optional_uuid, parse_uuid};
@@ -163,7 +164,7 @@ mod audit_tests {
             "session".to_string(),
             None,
             "audit-test-request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth::default(),
+            piping_inventory_domain::shared::request_context::RequestAuth::default(),
         );
         let expected = [
             ("access_control.user.created", "user"),
@@ -249,7 +250,7 @@ mod audit_tests {
             "session".to_string(),
             None,
             "audit-failure-request".to_string(),
-            crate::contexts::shared::request_context::RequestAuth::default(),
+            piping_inventory_domain::shared::request_context::RequestAuth::default(),
         );
 
         record_access_control_mutation(
@@ -759,12 +760,21 @@ fn build_policy_from_input(payload: PolicyInput, id: Uuid) -> Result<DomainPolic
                         ));
                     };
                     if !inventory_attribute_object_type_is_enforced(token) {
-                        let mut supported = INVENTORY_ATTRIBUTE_OBJECT_TYPES.to_vec();
+                        let mut supported = inventory_attribute_object_types();
                         supported.sort_unstable();
                         return Err(AppError::Validation(format!(
                             "inventory attribute `object_type` value `{token}` has no \
                              attribute-aware enforcement site (supported: {})",
                             supported.join(", ")
+                        )));
+                    }
+                    if let Some(action) = actions
+                        .iter()
+                        .find(|action| !inventory_type_supports_typed_action(token, action))
+                    {
+                        return Err(AppError::Validation(format!(
+                            "inventory object type `{token}` does not support action `{}`",
+                            action.as_str()
                         )));
                     }
                 }
@@ -788,17 +798,15 @@ fn build_policy_from_input(payload: PolicyInput, id: Uuid) -> Result<DomainPolic
                          condition needs its own supported discriminator"
                     )));
                 }
-                // The shared Inventory key vocabulary is a union. A Tag-only
-                // key must not become an inert deny on another object class.
-                let unguarded_tag_scope =
-                    unguarded_attribute_branches(constraints, &|token| token == "extras.tag");
-                if unguarded_tag_scope
-                    .iter()
-                    .any(|branch| branch.iter().any(|key| key == ATTR_OBJECT_TYPES))
-                {
-                    return Err(AppError::Validation(
-                        "inventory attribute `object_types` must be guarded by `object_type` extras.tag".to_string(),
-                    ));
+                for key in &used_keys {
+                    let unsupported = unguarded_attribute_branches(constraints, &|token| {
+                        inventory_typed_attribute_is_supported(token, key)
+                    });
+                    if unsupported.iter().any(|branch| branch.contains(key)) {
+                        return Err(AppError::Validation(format!(
+                            "inventory attribute `{key}` must be guarded by an object type that supports it"
+                        )));
+                    }
                 }
             }
         }
@@ -1048,6 +1056,18 @@ pub struct AccessVocabularyResponse {
     pub actions: Vec<Action>,
     /// Every resource type with its governance flags.
     pub resources: Vec<AccessVocabularyResource>,
+    /// Inventory row types and the policy conditions accepted by their current
+    /// enforcement sites. Coarse access is not removed by a false scoping flag.
+    pub inventory_types: Vec<InventoryTypeVocabulary>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct InventoryTypeVocabulary {
+    pub object_type: String,
+    pub actions: Vec<Action>,
+    pub typed_scoping: bool,
+    pub typed_scoping_actions: Vec<Action>,
+    pub constraint_attribute_keys: Vec<String>,
 }
 
 /// Get the permission vocabulary used by access-control policies and token scopes.
@@ -1073,7 +1093,7 @@ pub async fn get_access_vocabulary(
         .map(|resource_type| {
             let governance = resource_governance(resource_type.clone());
             let constraint_attribute_keys =
-                crate::contexts::access_control::domain::vocabulary::constraint_attribute_keys(
+                piping_inventory_domain::access_control::domain::vocabulary::constraint_attribute_keys(
                     resource_type.clone(),
                 )
                 .iter()
@@ -1095,20 +1115,150 @@ pub async fn get_access_vocabulary(
         Json(AccessVocabularyResponse {
             actions: Action::iter().collect(),
             resources,
+            inventory_types: inventory_type_vocabulary(),
         }),
     )
         .into_response()
 }
 
+fn inventory_type_vocabulary() -> Vec<InventoryTypeVocabulary> {
+    use piping_inventory_domain::inventory::domain::content_type::{
+        CONTENT_TYPES, inventory_type_policy,
+    };
+    CONTENT_TYPES
+        .iter()
+        .filter_map(|definition| {
+            let object_type = definition.token();
+            let policy = inventory_type_policy(&object_type)?;
+            let typed_scoping = !policy.typed_actions().is_empty();
+            let constraint_attribute_keys = if typed_scoping {
+                std::iter::once(ATTR_OBJECT_TYPE)
+                    .chain(policy.attribute_keys.iter().copied())
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(InventoryTypeVocabulary {
+                object_type,
+                actions: Action::iter()
+                    .filter(|action| policy.actions.contains(&action.as_str()))
+                    .collect(),
+                typed_scoping,
+                typed_scoping_actions: Action::iter()
+                    .filter(|action| policy.typed_actions().contains(&action.as_str()))
+                    .collect(),
+                constraint_attribute_keys,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BulkRequest, parse_resource_type};
-    use crate::contexts::access_control::domain::ResourceType;
+    use super::{BulkRequest, PolicyInput, build_policy_from_input, parse_resource_type};
+    use piping_inventory_domain::access_control::domain::ResourceType;
 
     #[test]
     fn parse_resource_type_accepts_canonical_format() {
         let parsed = parse_resource_type("connection_target");
         assert_eq!(parsed.ok(), Some(ResourceType::ConnectionTarget));
+    }
+
+    fn inventory_policy_input(action: &str, constraints: Option<serde_json::Value>) -> PolicyInput {
+        PolicyInput {
+            name: "Typed inventory".into(),
+            description: None,
+            effect: "allow".into(),
+            actions: vec![action.into()],
+            resource_types: vec!["inventory".into()],
+            constraints,
+            subjects: vec!["*".into()],
+            resources: vec!["*".into()],
+            enabled: Some(true),
+        }
+    }
+
+    #[test]
+    fn typed_policy_rejects_a_key_from_another_inventory_type() {
+        let constraints = serde_json::json!({
+            "attributes": {
+                "object_type": "dcim.consoleporttemplate",
+                "bridge_id": "018f0f2a-0000-7000-8000-000000000001"
+            }
+        });
+        assert!(
+            build_policy_from_input(
+                inventory_policy_input("read", Some(constraints)),
+                uuid::Uuid::now_v7()
+            )
+            .is_err()
+        );
+        let constraints = serde_json::json!({
+            "attributes": {"object_type": "dcim.interfacetemplate", "bridge_id": null}
+        });
+        assert!(
+            build_policy_from_input(
+                inventory_policy_input("read", Some(constraints)),
+                uuid::Uuid::now_v7()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn typed_action_matrix_does_not_remove_coarse_inventory_actions() {
+        let constraints = serde_json::json!({"attributes": {"object_type": "extras.tag"}});
+        assert!(
+            build_policy_from_input(
+                inventory_policy_input("secret", Some(constraints)),
+                uuid::Uuid::now_v7()
+            )
+            .is_err()
+        );
+        assert!(
+            build_policy_from_input(inventory_policy_input("secret", None), uuid::Uuid::now_v7())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn read_only_type_adoption_does_not_accept_typed_mutation_policies() {
+        for object_type in [
+            "dcim.device",
+            "virtualization.virtualmachine",
+            "dcim.site",
+            "ipam.prefix",
+            "ipam.ipaddress",
+        ] {
+            let constraints = serde_json::json!({
+                "attributes": {"object_type": object_type, "tenant_id": null}
+            });
+            assert!(
+                build_policy_from_input(
+                    inventory_policy_input("read", Some(constraints.clone())),
+                    uuid::Uuid::now_v7(),
+                )
+                .is_ok(),
+                "{object_type} read policy"
+            );
+            assert!(
+                build_policy_from_input(
+                    inventory_policy_input("update", Some(constraints)),
+                    uuid::Uuid::now_v7(),
+                )
+                .is_err(),
+                "{object_type} mutation scoping is not adopted"
+            );
+            assert!(
+                build_policy_from_input(
+                    inventory_policy_input("update", None),
+                    uuid::Uuid::now_v7(),
+                )
+                .is_ok(),
+                "coarse update remains supported"
+            );
+        }
     }
 
     #[test]

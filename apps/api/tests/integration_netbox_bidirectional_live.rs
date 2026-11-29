@@ -44,6 +44,10 @@ use piping_backend::contexts::sync::domain::{
 };
 use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
 use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::assess_live_preparation;
+use piping_inventory_domain::access_control::domain::{Action, Policy, PolicyEffect, ResourceType};
+use piping_inventory_domain::access_control::infrastructure::{
+    PolicyRepository, SqlxPolicyRepository,
+};
 
 use common::{request, unique_suffix};
 
@@ -371,8 +375,6 @@ fn not_found(label: &str) -> Response {
 // NetBox records, provider and mapping configuration
 // ---------------------------------------------------------------------------
 
-/// A complete-enough NetBox site serializer payload: required catalogue fields
-/// are present with their empty encodings, nullable relations are explicit null.
 fn site_record(id: i64, name: &str, slug: &str) -> Value {
     json!({
         "id": id,
@@ -384,6 +386,11 @@ fn site_record(id: i64, name: &str, slug: &str) -> Value {
         "physical_address": "",
         "shipping_address": "",
         "comments": "",
+        "owner": null,
+        "group": null,
+        "region": null,
+        "latitude": null,
+        "longitude": null,
         "tenant": null,
         "time_zone": null,
         "tags": []
@@ -397,6 +404,7 @@ fn tenant_record(id: i64, name: &str, slug: &str) -> Value {
         "slug": slug,
         "description": "",
         "comments": "",
+        "owner": null,
         "group": null,
         "tags": []
     })
@@ -473,10 +481,12 @@ fn mapping_document(provider_id: Uuid, conflict_mode: ConflictMode) -> MappingCo
 
     MappingConfigDocument {
         absence_policy: Default::default(),
+        selection: None,
         reference: MappingRef::new(logical_id, 1),
         name: format!("netbox-live-{}", unique_suffix()),
         description: None,
         source_provider_id: provider_id,
+        source_domain_id: provider_id,
         target: MappingTarget::LocalInventory,
         status: MappingConfigurationStatus::Active,
         direction: MappingDirection::Bidirectional,
@@ -492,6 +502,7 @@ fn mapping_document(provider_id: Uuid, conflict_mode: ConflictMode) -> MappingCo
 fn assert_no_validation_errors(document: &MappingConfigDocument) {
     let draft = MappingConfigurationDraft {
         absence_policy: Default::default(),
+        selection: None,
         name: document.name.clone(),
         description: document.description.clone(),
         source_provider_id: document.source_provider_id,
@@ -530,6 +541,7 @@ fn assert_no_validation_errors(document: &MappingConfigDocument) {
 async fn seed_mapping(state: &AppState, document: &MappingConfigDocument) -> TestResult {
     let configuration = MappingConfiguration {
         absence_policy: Default::default(),
+        selection: None,
         logical_id: document.reference.logical_id,
         version_id: document.reference.version_id,
         name: document.name.clone(),
@@ -623,8 +635,8 @@ fn webhook_payload(event: &str, model: &str, id: i64, request_id: &str) -> Value
     json!({
         "event": event,
         "timestamp": "2026-11-08T12:00:00Z",
-        "model": model,
-        "request_id": request_id,
+        "object_type": model,
+        "request": { "id": request_id },
         "data": { "id": id },
         "snapshots": {}
     })
@@ -654,17 +666,17 @@ async fn tenant_row(pool: &PgPool, name: &str) -> TestResult<Option<(Uuid, Strin
 
 async fn binding_local_id(
     pool: &PgPool,
-    provider_id: Uuid,
+    domain_id: Uuid,
     source_entity: &str,
     external_id: &str,
     target_entity: &str,
 ) -> TestResult<Option<Uuid>> {
     Ok(sqlx::query_scalar(
         "SELECT local_id FROM sync_inventory_binding \
-         WHERE source_provider_id = $1 AND source_entity = $2 \
+         WHERE domain_id = $1 AND source_entity = $2 \
            AND external_id = $3 AND target_entity = $4",
     )
-    .bind(provider_id)
+    .bind(domain_id)
     .bind(source_entity)
     .bind(external_id)
     .bind(target_entity)
@@ -673,12 +685,12 @@ async fn binding_local_id(
 }
 
 async fn binding_count(pool: &PgPool, provider_id: Uuid) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM sync_inventory_binding WHERE source_provider_id = $1",
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM sync_inventory_binding WHERE domain_id = $1")
+            .bind(provider_id)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(provider_id)
-    .fetch_one(pool)
-    .await?)
 }
 
 async fn latest_journal(pool: &PgPool, provider_id: Uuid) -> TestResult<(String, Option<String>)> {
@@ -757,7 +769,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
 
     // The mapping document must pass the mapping validator, resolve both models
     // to live entities, and prepare a live batch for the served records.
-    let document = mapping_document(provider_id, ConflictMode::NetboxWins);
+    let document = mapping_document(provider_id, ConflictMode::SourceWins);
     assert_no_validation_errors(&document);
     assert_eq!(
         live_entity_mapping(&document, "dcim.site").map(|(entity, _)| entity),
@@ -810,7 +822,13 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "site create: code={}, message={}",
+        body["code"],
+        body["message"]
+    );
     assert_applied(&body, "site created");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -837,7 +855,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "tenant created");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -900,6 +918,46 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         3
     );
 
+    let principal: Uuid =
+        sqlx::query_scalar("SELECT service_principal_id FROM sync_provider WHERE id=$1")
+            .bind(provider_id)
+            .fetch_one(&pool)
+            .await?;
+    let policies = SqlxPolicyRepository::new(pool.clone());
+    let deny = policies
+        .create_policy(Policy {
+            id: Uuid::now_v7(),
+            name: format!("deny-tenant-reference-{suffix}"),
+            description: None,
+            effect: PolicyEffect::Deny,
+            actions: vec![Action::Read],
+            resource_types: vec![ResourceType::Inventory],
+            constraints: None,
+            subjects: vec![format!("service_principal:{principal}")],
+            resources: vec![format!("inventory:{tenant_local}")],
+            enabled: true,
+        })
+        .await?;
+    let denied_name = format!("denied-tenant-{suffix}");
+    let mut denied = site_record(104, &denied_name, &denied_name);
+    denied["tenant"] = json!({"id": 202});
+    mock.replace_site(denied).await;
+    let (status, _) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("created", "dcim.site", 104, "denied-tenant"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(site_row(&pool, &denied_name).await?.is_none());
+    assert_eq!(binding_count(&pool, provider_id).await?, 3);
+    assert_eq!(
+        completed_jobs(&pool, provider_id, &document.reference).await?,
+        3
+    );
+    policies.delete_policy(deny.id).await?;
+
     let missing_name = format!("missing-tenant-{suffix}");
     let mut missing = site_record(103, &missing_name, &missing_name);
     missing["tenant"] = json!({"id": 999});
@@ -935,7 +993,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "related site deleted");
     assert!(site_row(&pool, &related_name).await?.is_none());
     assert_eq!(
@@ -956,7 +1014,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "site updated");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -996,7 +1054,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "tenant updated");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -1044,7 +1102,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "clear site tenant");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -1081,7 +1139,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
         &secret,
     )
     .await?;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_applied(&body, "site deleted");
     assert_eq!(
         completed_jobs(&pool, provider_id, &document.reference).await?,
@@ -1193,7 +1251,7 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
-async fn live_webhook_rejects_conflict_mode_other_than_netbox_wins() -> TestResult {
+async fn live_webhook_rejects_conflict_mode_other_than_source_wins() -> TestResult {
     let harness = isolated_app::harness("pip323_netbox_conflict", 8).await?;
     let state = harness.state.clone();
     let pool = state.db_pool.clone();
@@ -1210,7 +1268,7 @@ async fn live_webhook_rejects_conflict_mode_other_than_netbox_wins() -> TestResu
     .await?;
     let secret = format!("conflict-webhook-secret-{suffix}");
     for mode in [
-        ConflictMode::PipingWins,
+        ConflictMode::TargetWins,
         ConflictMode::LastWriteWins,
         ConflictMode::FieldLevel,
     ] {
@@ -1234,10 +1292,10 @@ async fn live_webhook_rejects_conflict_mode_other_than_netbox_wins() -> TestResu
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,
-            "non netbox_wins conflict mode is a validation error: {body}"
+            "non source_wins conflict mode is a validation error: {body}"
         );
         assert!(
-            body.to_string().contains("netbox_wins"),
+            body.to_string().contains("source_wins"),
             "error must name the required conflict mode: {body}"
         );
 
@@ -1247,7 +1305,7 @@ async fn live_webhook_rejects_conflict_mode_other_than_netbox_wins() -> TestResu
             journal_error
                 .as_deref()
                 .unwrap_or_default()
-                .contains("netbox_wins"),
+                .contains("source_wins"),
             "journal error must record the rejected conflict mode: {journal_error:?}"
         );
 

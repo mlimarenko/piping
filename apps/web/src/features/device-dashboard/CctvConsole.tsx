@@ -15,6 +15,7 @@ import { ApiError } from "@/shared/api/client";
 import { cn } from "@/shared/lib/utils";
 import SurfaceCard, { SurfaceCardHeader, SurfaceCardContent } from "@/shared/ui-shared/SurfaceCard";
 import StatusChip from "@/shared/ui-shared/StatusChip";
+import { TooltipText } from "@/shared/ui-shared/Hint";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
@@ -633,8 +634,8 @@ const DiskRow = ({ entry }: { entry: DiskEntry }) => {
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
   const errored = entry.is_error || entry.state === "error";
   const barColor = diskBarColor(errored, pct);
-  const stateLabels: Record<DiskState, string> = {
-    ok: t("deviceDashboard.diskOk", "OK"),
+  const stateLabels: Record<DiskState, string | null> = {
+    ok: null,
     read_only: t("deviceDashboard.diskReadOnly", "Read-only"),
     error: t("deviceDashboard.diskError", "Error"),
     unknown: t("deviceDashboard.diskUnknown", "Unknown"),
@@ -643,10 +644,10 @@ const DiskRow = ({ entry }: { entry: DiskEntry }) => {
   return (
     <li className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate font-mono text-sm font-medium text-foreground" title={entry.name}>
+        <TooltipText className="font-mono text-sm font-medium text-foreground">
           {entry.name}
-        </span>
-        <StatusChip status={diskStateStatus(entry)} label={label} />
+        </TooltipText>
+        {label && <StatusChip status={diskStateStatus(entry)} label={label} />}
       </div>
       <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
         <div className={cn("h-full rounded-full transition-all", barColor)} style={{ width: `${pct}%` }} />

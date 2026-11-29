@@ -41,7 +41,7 @@ test("one occupied pane has one control row and retains its terminal through spl
   await page.addInitScript(() => {
     (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = [{
       sessionId: "chrome-proof-1", hostId: "chrome-proof-1", hostName: "Local terminal",
-      protocol: "ssh", websocketUrl: "ws://127.0.0.1:4277/chrome-proof/1", token: "fixture",
+      protocol: "ssh", websocketUrl: "ws://127.0.0.1:4277/chrome-proof/1",
     }];
   });
   await page.setViewportSize({ width: 1000, height: 700 });

@@ -12,7 +12,7 @@ use support::{
 };
 
 use axum::http::StatusCode;
-use piping_backend::observability::metrics;
+use piping_inventory_domain::observability::metrics;
 
 #[tokio::test]
 #[ignore] // Requires PostgreSQL and Redis; run with: cargo test --test integration_activation_rejects_revoked_token -- --ignored

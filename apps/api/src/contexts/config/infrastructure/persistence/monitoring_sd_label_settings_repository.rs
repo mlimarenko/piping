@@ -2,7 +2,7 @@ use sqlx::PgPool;
 use sqlx::Row;
 
 use crate::contexts::config::domain::MonitoringSdLabelGroups;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Reads and upserts the org-wide monitoring SD label-group toggle singleton
 /// (`monitoring_sd_label_settings`, `id = true`). Mirrors the
@@ -21,6 +21,12 @@ impl SqlxMonitoringSdLabelSettingsRepository {
     /// `0033_init_monitoring_sd_label_settings.sql`, so it is expected to always
     /// exist; if it is somehow absent, the documented defaults are returned.
     pub async fn get(&self) -> Result<MonitoringSdLabelGroups, AppError> {
+        Self::get_on(&self.pool).await
+    }
+
+    pub async fn get_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    ) -> Result<MonitoringSdLabelGroups, AppError> {
         let row = sqlx::query(
             r#"
             SELECT groups
@@ -28,7 +34,7 @@ impl SqlxMonitoringSdLabelSettingsRepository {
             WHERE id = true
             "#,
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await
         .map_err(|error| {
             AppError::Database(format!(
@@ -91,6 +97,8 @@ fn decode_settings(stored: Option<serde_json::Value>) -> Result<MonitoringSdLabe
 fn normalize_settings(mut groups: MonitoringSdLabelGroups) -> MonitoringSdLabelGroups {
     groups.device_statuses = normalize_statuses(groups.device_statuses);
     groups.site_statuses = normalize_statuses(groups.site_statuses);
+    groups.custom_field_ids.sort();
+    groups.custom_field_ids.dedup();
     groups
 }
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use crate::contexts::inventory::domain::object_ref::ObjectRefInput;
+pub use piping_inventory_domain::inventory::domain::object_ref::ObjectRefInput;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -41,6 +41,11 @@ pub struct SitePayload {
     pub tenant_id: Option<String>,
     pub region_id: Option<String>,
     pub site_group_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub site_type_id: Option<Option<String>>,
     pub facility: Option<String>,
     pub time_zone: Option<String>,
     pub physical_address: Option<String>,
@@ -49,6 +54,10 @@ pub struct SitePayload {
     pub longitude: Option<f64>,
     pub description: Option<String>,
     pub comments: Option<String>,
+    /// Canonical ASN UUID links persisted in `dcim_site_asns` (`PIP-444`).
+    /// Omitted on update preserves existing links; `[]` clears them.
+    #[serde(default)]
+    pub asn_ids: Option<Vec<Uuid>>,
     // dynamic: per-object custom field name->value map (definition+value, secrets masked)
     pub custom_fields: Option<serde_json::Value>,
 }
@@ -108,14 +117,15 @@ pub struct ManufacturerPayload {
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct DeviceTypePayload {
+    pub custom_fields: Option<serde_json::Value>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub cooling_method: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub end_of_life: Option<Option<chrono::NaiveDate>>,
     pub manufacturer_id: String,
@@ -139,7 +149,7 @@ pub struct DeviceRolePayload {
 pub struct DevicePayload {
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub cooling_method: Option<Option<String>>,
     pub name: String,
@@ -174,25 +184,25 @@ pub struct VirtualMachinePayload {
     pub role_id: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub platform_id: Option<Option<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub virtual_machine_type_id: Option<Option<Uuid>>,
     pub status: Option<String>,
     pub primary_ip: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     #[schema(minimum = 0.01, maximum = 9999.99, multiple_of = 0.01)]
     pub vcpus: Option<Option<f64>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     #[schema(minimum = 0)]
     pub memory: Option<Option<i32>>,
@@ -296,6 +306,7 @@ pub struct VirtualMachineListRowResponse {
 /// Hydrated device type list row returned by `GET /api/v1/inventory/device_types`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeviceTypeListRowResponse {
+    pub custom_fields: Option<serde_json::Value>,
     pub cooling_method: Option<String>,
     pub end_of_life: Option<chrono::NaiveDate>,
     pub cooling_intake_template_count: i64,
@@ -352,6 +363,8 @@ pub struct SiteListRowResponse {
     pub region_name: Option<String>,
     pub site_group_id: Option<Uuid>,
     pub site_group_name: Option<String>,
+    pub site_type_id: Option<Uuid>,
+    pub site_type_name: Option<String>,
     pub facility: Option<String>,
     pub time_zone: Option<String>,
     pub physical_address: Option<String>,
@@ -381,6 +394,9 @@ pub struct RegionListRowResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeviceResponse {
+    pub collected_host_fields: Option<
+        Vec<piping_inventory_domain::inventory::domain::collected_presence::CollectedHostField>,
+    >,
     pub cooling_method: Option<String>,
     pub cooling_intake_count: i64,
     pub cooling_outflow_count: i64,
@@ -411,6 +427,9 @@ pub struct DeviceResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct VirtualMachineResponse {
+    pub collected_host_fields: Option<
+        Vec<piping_inventory_domain::inventory::domain::collected_presence::CollectedHostField>,
+    >,
     pub id: Uuid,
     pub name: String,
     pub site_id: Option<Uuid>,

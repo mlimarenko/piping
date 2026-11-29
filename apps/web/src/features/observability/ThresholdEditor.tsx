@@ -4,6 +4,7 @@ import { useId } from "react";
 import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
 import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormSection from "@/shared/ui-shared/FormSection";
 import { TogglePill } from "@/shared/ui-shared/TogglePill";
@@ -158,7 +159,7 @@ const ThresholdEditor = ({ value, onChange, preview, bare, disabled = false }: T
               }),
             }))}
           />
-          <div className="grid grid-cols-2 gap-3">
+          <FormGrid className="grid-cols-2 gap-3">
             <FormField
               htmlFor={`${fieldId}-warning`}
               label={
@@ -200,7 +201,7 @@ const ThresholdEditor = ({ value, onChange, preview, bare, disabled = false }: T
             {validationError ? (
               <p className="col-span-2 text-xs text-status-negative">{validationError}</p>
             ) : null}
-          </div>
+          </FormGrid>
         </>
       )}
 

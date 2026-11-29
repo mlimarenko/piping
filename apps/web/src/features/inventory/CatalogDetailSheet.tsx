@@ -5,7 +5,7 @@ import { Button } from "@/shared/ui-primitives/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/shared/ui-primitives/sheet";
 import DefinitionGrid, { type DefinitionGridField } from "@/shared/ui-shared/DefinitionGrid";
 import DataflowEndpointMembers from "./DataflowEndpointMembers";
-import { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES } from "./dataflowCatalogRoutes";
 import { INVENTORY_RESOURCES_PATH } from "./resourceLinks";
 import type { AddressGroup, Application, DataflowGroup } from "./dataflowCatalog-api";
 

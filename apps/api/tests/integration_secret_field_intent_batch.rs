@@ -4,12 +4,12 @@ mod common;
 
 use std::sync::Arc;
 
-use piping_backend::contexts::custom_fields::SecretWriteIntent;
-use piping_backend::contexts::secrets::application::{
+use piping_inventory_domain::custom_fields::SecretWriteIntent;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
 };
-use piping_backend::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
-use piping_backend::errors::AppError;
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 

@@ -9,8 +9,8 @@ use crate::api::client_ip::extract_client_ip;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::contexts::shared::request_context::{RequestAuth, RequestContext};
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
 
 pub fn build_request_context(
     request_id: &RequestId,
@@ -43,7 +43,15 @@ pub(crate) async fn native_inventory_authority(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if !request.uri().path().starts_with("/api/v1/inventory/") {
+    // Inventory REST rows and admin custom-field definition rows both feed the
+    // inventory capture journal, so both need the native request provenance.
+    // The custom-field route is matched exactly or by a slash-delimited
+    // descendant, never by a bare name prefix that could swallow a sibling route.
+    let path = request.uri().path();
+    let is_inventory = path.starts_with("/api/v1/inventory/");
+    let is_custom_fields =
+        path == "/api/v1/custom-fields" || path.starts_with("/api/v1/custom-fields/");
+    if !(is_inventory || is_custom_fields) {
         return next.run(request).await;
     }
     let request_id = request
@@ -57,7 +65,7 @@ pub(crate) async fn native_inventory_authority(
         .cloned()
         .map(Extension);
     let context = build_request_context(&request_id, auth, request.headers());
-    crate::contexts::inventory::application::tag_authorization::NativeTagAuthority::new(
+    piping_inventory_domain::inventory::application::mutation_context::InventoryMutationContext::native_request(
         state.services.policy_evaluation.clone(),
         state.services.user_api_tokens.clone(),
         context,
@@ -75,8 +83,8 @@ pub(crate) async fn project_inventory_delete_error(
     error: AppError,
 ) -> AppError {
     use crate::api::permission_helpers::ensure_access_with_resource;
-    use crate::contexts::access_control::domain::{Action, ResourceType};
-    use crate::contexts::inventory::domain::content_type::CONTENT_TYPES;
+    use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+    use piping_inventory_domain::inventory::domain::content_type::CONTENT_TYPES;
     let AppError::DeleteBlocked(details) = error else {
         return error;
     };
@@ -152,6 +160,38 @@ pub(crate) async fn project_inventory_delete_error(
             {
                 return private();
             }
+            // A Device or VirtualMachine blocker is also a connection target:
+            // its GET additionally requires a `Read × CONNECTION_TARGET` grant
+            // covering that row, so the blocker sample is projected through the
+            // same canonical row check. An unresolvable row, a failed evaluation
+            // or a hidden row withholds the identity exactly like the Inventory
+            // decision above.
+            if matches!(
+                group.table.as_str(),
+                "dcim_device" | "virtualization_virtualmachine"
+            ) {
+                let Some(facets) =
+                    crate::api::connection_authz_attributes::resolve_connection_target_facets(
+                        state, id,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                else {
+                    return private();
+                };
+                let row = crate::api::connection_target_visibility::connection_target_row_facets(
+                    id, &facets,
+                );
+                match crate::api::connection_target_visibility::connection_target_row_visible(
+                    state, context, &row,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    _ => return private(),
+                }
+            }
         }
     }
     AppError::DeleteBlocked(details)
@@ -172,7 +212,7 @@ async fn blocker_attributes(
     {
         return None;
     }
-    let definition = crate::contexts::inventory::domain::content_type::CONTENT_TYPES
+    let definition = piping_inventory_domain::inventory::domain::content_type::CONTENT_TYPES
         .iter()
         .find(|definition| definition.table == table)?;
     let object_type = definition.token();
@@ -193,7 +233,7 @@ async fn blocker_attributes(
 }
 
 fn blocker_object_type(table: &str) -> Option<String> {
-    use crate::contexts::inventory::domain::content_type::CONTENT_TYPES;
+    use piping_inventory_domain::inventory::domain::content_type::CONTENT_TYPES;
     CONTENT_TYPES
         .iter()
         .find(|definition| definition.table == table)
@@ -203,7 +243,7 @@ fn blocker_object_type(table: &str) -> Option<String> {
 /// A blocker group may be projected only when its examples are the complete
 /// counted set. Counts above the example cap, duplicate-collapsed examples, or
 /// an empty group are all incomplete projections.
-fn group_is_fully_exampled(group: &crate::errors::DeleteBlockedGroup) -> bool {
+fn group_is_fully_exampled(group: &piping_inventory_domain::errors::DeleteBlockedGroup) -> bool {
     !group.examples.is_empty() && group.count == group.examples.len() as i64
 }
 
@@ -251,13 +291,16 @@ mod tests {
     use super::{blocker_object_type, build_request_context, group_is_fully_exampled};
     use crate::api::middleware::request_id::RequestId;
 
-    fn blocker_group(count: i64, examples: usize) -> crate::errors::DeleteBlockedGroup {
-        crate::errors::DeleteBlockedGroup {
+    fn blocker_group(
+        count: i64,
+        examples: usize,
+    ) -> piping_inventory_domain::errors::DeleteBlockedGroup {
+        piping_inventory_domain::errors::DeleteBlockedGroup {
             table: "dcim_consoleporttemplate".to_string(),
             entity_key: None,
             count,
             examples: (0..examples)
-                .map(|_| crate::errors::DeleteBlockedExample {
+                .map(|_| piping_inventory_domain::errors::DeleteBlockedExample {
                     id: Some(uuid::Uuid::now_v7()),
                     label: String::new(),
                 })

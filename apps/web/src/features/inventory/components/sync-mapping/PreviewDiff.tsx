@@ -1,382 +1,170 @@
-import { useState, useEffect, useRef } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
-import { useApiMutation } from "@/shared/api/hooks";
-import { diffChars, type Change } from "diff";
-import { ClipboardList, RefreshCw, Loader2, AlertTriangle } from "lucide-react";
+import { diffChars } from "diff";
 import { Button } from "@/shared/ui-primitives/button";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { cn } from "@/shared/lib/utils";
-import type { EntityMapping, FieldMapping } from "@/shared/api/types";
-import { getSampleRecord, previewMapping } from "@/features/inventory/sync-mapping-api";
+import { ApiError } from "@/shared/api/client";
+import type { EntityMapping, FieldMapping, MappingConfiguration } from "@/shared/api/types";
+import { usePermissions } from "@/shared/auth/permissionsContext";
+import { isCanonicalNotFound } from "@/features/inventory/sync-api";
+import {
+  getSampleRecord, isSampleRecord, previewMapping, sampleMappingDraft,
+  type PreviewResponse,
+} from "@/features/inventory/sync-mapping-api";
 
 interface PreviewDiffProps {
+  config: MappingConfiguration;
   entityMapping: EntityMapping;
   fieldMapping: FieldMapping;
-  providerId: string;
 }
 
-const DEBOUNCE_MS = 300;
+type RecordValue = Record<string, unknown>;
+type SampleChoice = { kind: "source" } | { kind: "pasted"; value: RecordValue };
+type PreviewInput = {
+  draft: ReturnType<typeof sampleMappingDraft>;
+  choice: SampleChoice;
+  model: string;
+  field: FieldMapping;
+};
+type PreviewReply = { input: PreviewInput } & (
+  | { ok: true; source: unknown; data: PreviewResponse }
+  | { ok: false; stage: "sample" | "evaluation"; error: unknown }
+);
 
-// ── Character-level diff renderer ─────────────────────────────────────────────
-
-function renderCharDiff(from: string, to: string): React.ReactNode {
-  const changes: Change[] = diffChars(from, to);
-  return changes.map((change, i) => {
-    if (change.added) {
-      return (
-        <mark
-          key={i}
-          className="bg-status-positive/15 text-status-positive rounded-sm px-0.5"
-        >
-          {change.value}
-        </mark>
-      );
-    }
-    if (change.removed) {
-      return (
-        <del
-          key={i}
-          className="bg-status-negative/15 text-status-negative line-through rounded-sm px-0.5"
-        >
-          {change.value}
-        </del>
-      );
-    }
-    return (
-      <span key={i} className="text-muted-foreground">
-        {change.value}
-      </span>
-    );
-  });
+function denied(error: unknown) {
+  return error instanceof ApiError && (error.status === 401 || error.status === 403);
 }
 
-const PreviewDiff = ({ entityMapping, fieldMapping, providerId }: PreviewDiffProps) => {
+export default function PreviewDiff(props: Readonly<PreviewDiffProps>) {
   const { t } = useTranslation();
-  const [pasteMode, setPasteMode] = useState(false);
-  const [pastedJson, setPastedJson] = useState("");
-  const [pasteError, setPasteError] = useState<string | null>(null);
-  const [customSample, setCustomSample] = useState<Record<string, unknown> | null>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { scopeKey, can } = usePermissions();
+  if (!can("READ", "INVENTORY", "entry")) return <p role="status">{t("sync.mapping.previewDenied")}</p>;
+  if (!props.config.provider_id) return <p role="status">{t("sync.mapping.previewChooseProvider")}</p>;
+  const canExecute = can("EXECUTE", "INVENTORY", "entry");
+  const key = JSON.stringify([scopeKey, props.config.id, props.config.provider_id, props.config.direction,
+    props.entityMapping.id, props.entityMapping.source_entity]);
+  return <SamplePreview key={key} {...props} canExecute={canExecute} />;
+}
 
-  // ── Fetch live sample ─────────────────────────────────────
-
-  const sampleQuery = useQuery({
-    queryKey: ["sync", "sample-record", providerId, entityMapping.source_entity],
-    queryFn: () => getSampleRecord(providerId, entityMapping.source_entity),
-    enabled: !!providerId,
-    staleTime: Infinity,
-    retry: false,
-  });
-
-  const activeSample = customSample ?? sampleQuery.data ?? null;
-
-  // ── Preview mutation ──────────────────────────────────────
-
-  const previewMutation = useApiMutation({
-    mutationFn: (sample: Record<string, unknown>) =>
-      previewMapping({ entity_mapping: entityMapping, sample_record: sample }),
-  });
-  // TanStack Query keeps `mutate` referentially stable across renders, so it is
-  // the honest debounce dependency instead of the whole mutation result object.
-  const { mutate: previewMutate } = previewMutation;
+function SamplePreview({ config, entityMapping, fieldMapping, canExecute }: Readonly<PreviewDiffProps & { canExecute: boolean }>) {
+  const { t } = useTranslation();
+  const inputId = useId();
+  const [choice, setChoice] = useState<SampleChoice>({ kind: "source" });
+  const [pasting, setPasting] = useState(false);
+  const [text, setText] = useState("");
+  const [invalid, setInvalid] = useState(false);
+  const { name, target, direction, conflict_mode, provider_id } = config;
+  const input = useMemo<PreviewInput | null>(() => pasting || (choice.kind === "source" && !canExecute) ? null : ({
+    draft: sampleMappingDraft({ name, target, direction, conflict_mode, provider_id }, entityMapping),
+    choice, model: entityMapping.source_entity, field: fieldMapping,
+  }), [pasting, choice, canExecute, name, target, direction, conflict_mode, provider_id, entityMapping, fieldMapping]);
+  const [reply, setReply] = useState<PreviewReply | null>(null);
 
   useEffect(() => {
-    if (!activeSample) return;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => {
-      previewMutate(activeSample);
-    }, DEBOUNCE_MS);
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
+    if (!input) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const evaluate = async () => {
+      let stage: "sample" | "evaluation" = "sample";
+      try {
+        // An edited live rule must not reuse data read before a source grant changed.
+        const record = input.choice.kind === "pasted" ? input.choice.value
+          : await getSampleRecord(input.draft.source_provider_id, input.model, signal);
+        if (signal.aborted) return;
+        stage = "evaluation";
+        const data = await previewMapping(input.draft, record, signal);
+        if (!signal.aborted) setReply({ input, ok: true, source: sourceValue(record, input.field.source_field), data });
+      } catch (error) {
+        if (!signal.aborted) setReply({ input, ok: false, stage, error });
+      }
     };
-  }, [fieldMapping, activeSample, previewMutate]);
+    const timer = setTimeout(() => void evaluate(), 300);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [input]);
 
-  // ── Paste JSON ────────────────────────────────────────────
+  const current = input && reply?.input === input ? reply : null;
 
-  const handleUsePasted = () => {
-    try {
-      const parsed = JSON.parse(pastedJson) as Record<string, unknown>;
-      setCustomSample(parsed);
-      setPasteError(null);
-      setPasteMode(false);
-    } catch {
-      setPasteError(t("sync.mapping.invalidJson", "Invalid JSON — check syntax and try again."));
-    }
-  };
-
-  // ── Empty state ───────────────────────────────────────────
-
-  if (!sampleQuery.isLoading && !activeSample && !pasteMode) {
-    return (
-      <div className="flex w-full flex-col items-center justify-center py-12 gap-4">
-        <ClipboardList className="h-10 w-10 text-muted-foreground" />
-        <div className="text-center space-y-1">
-          <p className="text-sm font-medium text-foreground">
-            {t("sync.mapping.noSampleAvailable", "No sample record available.")}
-          </p>
-          <p className="mx-auto max-w-xs text-xs text-muted-foreground text-balance">
-            {t(
-              "sync.mapping.noSampleDescription",
-              "Paste a JSON sample or fetch one from NetBox to preview the mapping.",
-            )}
-          </p>
-        </div>
-        <div className="flex gap-2">
-          {providerId && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-9 text-sm gap-1"
-              onClick={() => sampleQuery.refetch()}
-              disabled={sampleQuery.isFetching}
-            >
-              <RefreshCw
-                className={cn("h-3 w-3", sampleQuery.isFetching && "animate-spin")}
-              />
-              {t("sync.mapping.fetchFromNetBox", "Fetch from NetBox")}
-            </Button>
-          )}
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-9 text-sm gap-1"
-            onClick={() => setPasteMode(true)}
-          >
-            <ClipboardList className="h-3 w-3" />
-            {t("sync.mapping.pasteSampleJson", "Paste JSON")}
-          </Button>
-        </div>
+  if (pasting) return (
+    <form className="space-y-2" onSubmit={event => {
+      event.preventDefault();
+      let record: unknown;
+      try { record = JSON.parse(text); } catch { setInvalid(true); return; }
+      if (!isSampleRecord(record)) { setInvalid(true); return; }
+      setChoice({ kind: "pasted", value: record });
+      setText("");
+      setPasting(false);
+    }}>
+      <label htmlFor={inputId} className="text-sm font-medium">{t("sync.mapping.pasteSampleJson")}</label>
+      <Textarea id={inputId} className="min-h-32 font-mono" placeholder='{ "name": "sw-01" }' value={text}
+        aria-invalid={invalid} aria-describedby={invalid ? inputId + "-error" : undefined}
+        onChange={event => { setText(event.target.value); setInvalid(false); }} />
+      {invalid && <p id={inputId + "-error"} role="alert" className="text-sm text-destructive">{t("sync.mapping.sampleObjectRequired")}</p>}
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" size="sm" disabled={!text.trim()}>{t("sync.mapping.useSample")}</Button>
+        <Button type="button" size="sm" variant="ghost" onClick={() => { setPasting(false); setInvalid(false); }}>{t("cancel")}</Button>
       </div>
-    );
-  }
-
-  // ── Paste mode ────────────────────────────────────────────
-
-  if (pasteMode) {
-    return (
-      <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h4 className="text-xs font-medium text-foreground">
-            {t("sync.mapping.pasteSampleJson", "Paste sample JSON")}
-          </h4>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-9 text-sm"
-            onClick={() => {
-              setPasteMode(false);
-              setPasteError(null);
-            }}
-          >
-            {t("cancel", "Cancel")}
-          </Button>
-        </div>
-        <Textarea
-          className="font-mono text-xs h-40 border-border resize-none"
-          placeholder='{ "name": "sw-01", "status": "active" }'
-          value={pastedJson}
-          onChange={(e) => setPastedJson(e.target.value)}
-        />
-        {pasteError && (
-          <p role="alert" className="text-xs text-destructive mt-0.5">
-            {pasteError}
-          </p>
-        )}
-        <Button
-          size="sm"
-          className="h-9 text-sm"
-          disabled={!pastedJson.trim()}
-          onClick={handleUsePasted}
-        >
-          {t("sync.mapping.useSample", "Use this sample")}
-        </Button>
-      </div>
-    );
-  }
-
-  // The preview endpoint returns a record-level result plus blocking errors and
-  // non-blocking warnings. There is no per-field reverse value, so the forward
-  // value is read from the evaluated result by target field and field-level
-  // errors are matched from `errors`/`warnings` by their `path`.
-  const previewData = previewMutation.data;
-  const fieldError = [...(previewData?.errors ?? []), ...(previewData?.warnings ?? [])].find(
-    (diagnostic) =>
-      diagnostic.path === fieldMapping.target_field ||
-      diagnostic.path === fieldMapping.source_field,
+    </form>
   );
-
-  const sourceRaw = activeSample?.[fieldMapping.source_field];
-  const sourceStr = sourceRaw !== undefined ? JSON.stringify(sourceRaw) : "—";
-  const forwardRaw: unknown = previewData?.result?.[fieldMapping.target_field];
-  const forwardStr = forwardRaw !== undefined ? JSON.stringify(forwardRaw) : null;
 
   return (
-    <div className="space-y-3">
-      {/* Toolbar */}
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-xs font-medium text-foreground">
-          {t("sync.mapping.previewLabel", "Preview")}
-        </span>
-        <span className="text-xs text-muted-foreground">
-          {entityMapping.source_entity} · {fieldMapping.source_field}
-        </span>
-        <div className="ml-auto flex gap-1">
-          {providerId && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-9 text-sm px-2 gap-1"
-              onClick={() => sampleQuery.refetch()}
-              disabled={sampleQuery.isFetching}
-            >
-              <RefreshCw className={cn("h-3 w-3", sampleQuery.isFetching && "animate-spin")} />
-              {t("sync.mapping.refreshSample", "Refresh sample")}
-            </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-9 text-sm px-2"
-            onClick={() => setPasteMode(true)}
-          >
-            {t("sync.mapping.pasteSampleJson", "Paste custom sample")}
-          </Button>
-        </div>
+    <div className="min-w-0 space-y-3">
+      <p className="text-sm text-muted-foreground">{t("sync.mapping.samplePreviewScope")}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        {canExecute && <Button type="button" size="sm" variant="outline" disabled={input?.choice.kind === "source" && !current}
+          onClick={() => setChoice({ kind: "source" })}>{t("sync.mapping.fetchFromNetBox")}</Button>}
+        <Button type="button" size="sm" variant="outline" onClick={() => setPasting(true)}>{t("sync.mapping.pasteSampleJson")}</Button>
       </div>
-
-      {/* Preview error banner */}
-      {previewMutation.isError && (
-        <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-destructive/10 border border-destructive/20">
-          <AlertTriangle className="h-3.5 w-3.5 text-destructive shrink-0" />
-          <span className="text-xs text-destructive">
-            {t("sync.mapping.previewError", "Preview evaluation failed.")}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-9 text-sm ml-auto"
-            onClick={() => activeSample && previewMutation.mutate(activeSample)}
-          >
-            {t("retry", "Retry")}
-          </Button>
-        </div>
-      )}
-
-      {/* Three-column diff */}
-      <div className="grid grid-cols-3 gap-2 relative">
-        {previewMutation.isPending && (
-          <div className="absolute inset-0 col-start-2 col-span-2 flex items-center justify-center bg-background rounded-lg z-10">
-            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
-          </div>
-        )}
-
-        {/* Source column */}
-        <DiffColumn
-          label={t("sync.mapping.sourceColumn", "Source")}
-          valueStr={sourceStr}
-          variant="unchanged"
-        />
-
-        {/* Forward column — character diff against source */}
-        <DiffColumn
-          label={t("sync.mapping.forwardColumn", "Forward")}
-          valueStr={forwardStr}
-          variant={fieldError ? "error" : "forward"}
-          errorMsg={fieldError?.message}
-          sourceStr={sourceStr}
-          pending={previewMutation.isPending}
-        />
-
-        {/* Reverse column — preview returns no per-field reverse value */}
-        <DiffColumn
-          label={t("sync.mapping.reverseColumn", "Reverse")}
-          valueStr={null}
-          variant={fieldMapping.reverse_transform === null ? "readonly" : "unchanged"}
-          pending={previewMutation.isPending}
-          readOnlyLabel={t("sync.mapping.readOnlyBadge", "← read-only")}
-          readOnlyTooltip={t(
-            "sync.mapping.readOnlyBadgeTooltip",
-            "This field is forward-only. Reverse not authored.",
-          )}
-        />
-      </div>
-
-      {/* aria-live region */}
-      <div aria-live="polite" className="sr-only">
-        {previewMutation.isSuccess ? t("sync.mapping.previewUpdated", "Preview updated.") : ""}
-      </div>
+      {current ? <PreviewResult reply={current} entity={entityMapping} onRetry={() => setChoice({ ...choice })} />
+        : <p role="status" className="text-sm text-muted-foreground">{t(input ? "loading" : "sync.mapping.sampleDenied")}</p>}
     </div>
   );
-};
-
-// ── DiffColumn ────────────────────────────────────────────────────────────────
-
-interface DiffColumnProps {
-  label: string;
-  valueStr: string | null;
-  variant: "unchanged" | "forward" | "reverse" | "readonly" | "error";
-  errorMsg?: string;
-  sourceStr?: string;
-  pending?: boolean;
-  readOnlyLabel?: string;
-  readOnlyTooltip?: string;
 }
 
-const DiffColumn = ({
-  label,
-  valueStr,
-  variant,
-  errorMsg,
-  sourceStr,
-  readOnlyLabel,
-  readOnlyTooltip,
-}: DiffColumnProps) => {
-  const isReadOnly = variant === "readonly";
-  const isError = variant === "error" && !!errorMsg;
+function sourceValue(record: RecordValue, path: string): unknown {
+  return path.split(".").filter(Boolean).reduce<unknown>((value, key) =>
+    isSampleRecord(value) && Object.hasOwn(value, key) ? value[key] : undefined, record);
+}
 
-  const headerBg =
-    variant === "forward"
-      ? "bg-status-positive/10"
-      : variant === "reverse"
-        ? "bg-status-positive/5"
-        : variant === "error"
-          ? "bg-status-negative/10"
-          : "bg-muted";
+function PreviewResult({ reply, entity, onRetry }: Readonly<{
+  reply: PreviewReply; entity: EntityMapping; onRetry: () => void;
+}>) {
+  const { t } = useTranslation();
+  if (!reply.ok) {
+    const forbidden = denied(reply.error);
+    if (reply.stage === "sample") {
+      const message = forbidden ? "sync.mapping.sampleDenied"
+        : isCanonicalNotFound(reply.error) ? "sync.mapping.noSampleAvailable" : "sync.mapping.sampleFailed";
+      return <p role="status" className="text-sm text-muted-foreground">{t(message)}</p>;
+    }
+    const invalid = reply.error instanceof ApiError && reply.error.status === 422;
+    return <div role="alert" className="space-y-2 text-sm">
+      <p>{t(forbidden ? "sync.mapping.previewDenied" : invalid ? "sync.mapping.previewInvalid" : "sync.mapping.previewError")}</p>
+      {!forbidden && !invalid && <Button size="sm" variant="outline" onClick={onRetry}>{t("retry")}</Button>}
+    </div>;
+  }
 
-  return (
-    <div className="rounded-lg border border-border bg-card overflow-hidden">
-      <div className={cn("px-3 py-1.5 border-b border-border", headerBg)}>
-        <span className="text-sm font-semibold text-foreground">
-          {label}
-        </span>
-      </div>
-      <div className="px-3 py-2 min-h-[3rem]">
-        {isReadOnly ? (
-          <span
-            className="text-xs font-medium bg-muted text-muted-foreground px-1.5 py-0.5 rounded"
-            title={readOnlyTooltip}
-          >
-            {readOnlyLabel}
-          </span>
-        ) : isError ? (
-          <p className="text-xs text-destructive">{errorMsg}</p>
-        ) : valueStr === null ? (
-          <span className="text-xs text-muted-foreground">—</span>
-        ) : variant === "unchanged" ? (
-          <span className="text-xs font-mono text-muted-foreground">{valueStr}</span>
-        ) : sourceStr && sourceStr !== valueStr ? (
-          // Character-level diff
-          <span className="text-xs font-mono break-all">
-            {renderCharDiff(sourceStr, valueStr)}
-          </span>
-        ) : (
-          // No diff — values match
-          <span className="text-xs font-mono text-status-positive">{valueStr}</span>
-        )}
-      </div>
+  const { field } = reply.input;
+  const raw = reply.source;
+  const values: unknown = reply.data.result[entity.target_entity];
+  const hasOutput = isSampleRecord(values) && Object.hasOwn(values, field.target_field);
+  const failed = reply.data.errors.some(diagnostic => diagnostic.path === entity.target_entity + "." + field.target_field);
+  const source = raw === undefined ? undefined : JSON.stringify(raw);
+  const output = hasOutput && !failed ? JSON.stringify(values[field.target_field]) : undefined;
+
+  return <dl className="grid min-w-0 gap-3 sm:grid-cols-2" aria-live="polite">
+    <div className="min-w-0">
+      <dt className="mb-1 text-sm font-medium">{t("sync.mapping.sourceColumn")} · {field.source_field}</dt>
+      <dd className="whitespace-pre-wrap break-all font-mono text-sm">{source ?? t("sync.mapping.sampleMissingField")}</dd>
     </div>
-  );
-};
-
-export default PreviewDiff;
+    <div className="min-w-0">
+      <dt className="mb-1 text-sm font-medium">{t("sync.mapping.forwardColumn")} · {field.target_field}</dt>
+      <dd className="whitespace-pre-wrap break-all font-mono text-sm">
+        {output === undefined ? t(failed ? "sync.mapping.sampleFieldFailed" : "sync.mapping.sampleNoResult")
+          : source !== undefined && source !== output && source.length + output.length < 2048
+            ? diffChars(source, output).filter(part => !part.removed).map((part, index) => part.added
+              ? <mark key={index} className="bg-status-positive/15 text-foreground">{part.value}</mark> : part.value)
+            : output}
+      </dd>
+    </div>
+  </dl>;
+}

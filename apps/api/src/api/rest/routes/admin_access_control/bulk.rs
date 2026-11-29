@@ -13,58 +13,243 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 use super::{
     BulkError, BulkRequest, BulkResponse, BulkUpdate, DomainGroup, DomainPolicy, DomainRole,
     DomainUser, GroupInput, GroupResponse, PolicyInput, PolicyResponse, RoleInput, RoleResponse,
-    UserInput, UserResponse, build_policy_from_input, build_user, ensure_access, parse_uuid,
+    UserInput, UserResponse, access_control_object_id, build_policy_from_input, build_user,
+    ensure_collection_access, ensure_identity_administration, ensure_object_access,
+    identity_binding_changes, parse_uuid,
 };
 
 /// Rejection message shared by the create and update phases of the user route.
 const CREDENTIAL_NOT_SUPPORTED_IN_BULK: &str =
     "Credential operations are not supported in bulk user requests";
 
-async fn ensure_bulk_permissions<T>(
+/// Authorize every object a bulk section names, before any phase runs.
+///
+/// The batch is authorized as a whole: the first denied object refuses the
+/// request instead of applying the rest and reporting a per-item error, which
+/// would leave a partially applied access-control change behind a 200. Items
+/// whose id does not parse are skipped here — they cannot reach the service,
+/// and their phase reports the parse error as an item error.
+async fn ensure_bulk_object_access(
     state: &AppState,
     request_context: &RequestContext,
-    payload: &BulkRequest<T>,
+    action: Action,
     resource_type: ResourceType,
+    ids: impl Iterator<Item = String>,
+) -> Result<(), AppError> {
+    for raw in ids {
+        let Ok(id) = parse_uuid(&raw, "id") else {
+            continue;
+        };
+        ensure_object_access(
+            state,
+            request_context,
+            action.clone(),
+            resource_type.clone(),
+            access_control_object_id(&resource_type, id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// User authority for a bulk batch, mirroring the single-user routes: object
+/// scope for `UPDATE`/`DELETE` of the named accounts, collection scope for
+/// `CREATE`, and the identity-administration pair (collection `UPDATE` on USER
+/// plus collection `MANAGE_ROLES` on ROLE) for any item that rebinds an
+/// authentication identity. Credentials are rejected per item, so a batch cannot
+/// provision one.
+async fn ensure_bulk_user_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: &BulkRequest<UserInput>,
 ) -> Result<(), AppError> {
     if payload
         .create
         .as_ref()
         .is_some_and(|items| !items.is_empty())
     {
-        ensure_access(
+        ensure_collection_access(state, request_context, Action::Create, ResourceType::User)
+            .await?;
+        let external_binding = payload.create.iter().flatten().any(|item| {
+            !item.auth_source.eq_ignore_ascii_case("local")
+                || item
+                    .external_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+        });
+        if external_binding {
+            ensure_identity_administration(state, request_context).await?;
+        }
+    }
+
+    if let Some(update) = payload.update.as_ref().filter(|items| !items.is_empty()) {
+        let service = state.services.access_control_admin.clone();
+        let mut identity_authorized = false;
+        for item in update {
+            let Ok(user_id) = parse_uuid(&item.id, "id") else {
+                continue;
+            };
+            ensure_object_access(
+                state,
+                request_context,
+                Action::Update,
+                ResourceType::User,
+                access_control_object_id(&ResourceType::User, user_id),
+            )
+            .await?;
+            let Some(existing) = service.get_user(user_id).await? else {
+                continue;
+            };
+            if identity_binding_changes(&item.data, &existing) && !identity_authorized {
+                ensure_identity_administration(state, request_context).await?;
+                identity_authorized = true;
+            }
+        }
+    }
+
+    if let Some(delete) = payload.delete.as_ref().filter(|items| !items.is_empty()) {
+        ensure_bulk_object_access(
             state,
             request_context,
-            Action::Create,
-            resource_type.clone(),
+            Action::Delete,
+            ResourceType::User,
+            delete.iter().cloned(),
         )
         .await?;
     }
+
+    Ok(())
+}
+
+/// Group authority for a bulk batch: object scope for the updates and deletes
+/// that name an existing group, collection scope for creates, and collection
+/// role administration for every create and update — group membership is
+/// resolved from `external_id` at login, so those two phases change who a
+/// privileged group admits.
+async fn ensure_bulk_group_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: &BulkRequest<GroupInput>,
+) -> Result<(), AppError> {
     if payload
-        .update
+        .create
         .as_ref()
         .is_some_and(|items| !items.is_empty())
     {
-        ensure_access(
+        ensure_collection_access(state, request_context, Action::Create, ResourceType::Group)
+            .await?;
+        ensure_collection_access(
+            state,
+            request_context,
+            Action::ManageRoles,
+            ResourceType::Role,
+        )
+        .await?;
+    }
+    if let Some(update) = payload.update.as_ref().filter(|items| !items.is_empty()) {
+        ensure_bulk_object_access(
             state,
             request_context,
             Action::Update,
+            ResourceType::Group,
+            update.iter().map(|item| item.id.clone()),
+        )
+        .await?;
+        ensure_collection_access(
+            state,
+            request_context,
+            Action::ManageRoles,
+            ResourceType::Role,
+        )
+        .await?;
+    }
+    if let Some(delete) = payload.delete.as_ref().filter(|items| !items.is_empty()) {
+        ensure_bulk_object_access(
+            state,
+            request_context,
+            Action::Delete,
+            ResourceType::Group,
+            delete.iter().cloned(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Policy authority for a bulk batch: every phase is collection-wide, because a
+/// policy write rewrites grants regardless of which policy a section names. A
+/// grant scoped to one policy would otherwise widen it through the bulk route
+/// that the single-policy route refuses.
+async fn ensure_bulk_policy_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: &BulkRequest<PolicyInput>,
+) -> Result<(), AppError> {
+    let touched = |items: usize| items > 0;
+    let creates = payload.create.as_ref().map_or(0, |items| items.len());
+    let updates = payload.update.as_ref().map_or(0, |items| items.len());
+    let deletes = payload.delete.as_ref().map_or(0, |items| items.len());
+    if touched(creates) || touched(updates) || touched(deletes) {
+        ensure_collection_access(
+            state,
+            request_context,
+            Action::ManagePolicies,
+            ResourceType::Policy,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Role authority for a bulk batch: collection scope for creates (the ids are
+/// server-generated) and object scope for the updates and deletes that name an
+/// existing role.
+async fn ensure_bulk_role_access(
+    state: &AppState,
+    request_context: &RequestContext,
+    payload: &BulkRequest<RoleInput>,
+) -> Result<(), AppError> {
+    let action = Action::ManageRoles;
+    let resource_type = ResourceType::Role;
+    if payload
+        .create
+        .as_ref()
+        .is_some_and(|items| !items.is_empty())
+    {
+        ensure_collection_access(
+            state,
+            request_context,
+            action.clone(),
             resource_type.clone(),
         )
         .await?;
     }
-    if payload
-        .delete
-        .as_ref()
-        .is_some_and(|items| !items.is_empty())
-    {
-        ensure_access(state, request_context, Action::Delete, resource_type).await?;
+    if let Some(update) = payload.update.as_ref().filter(|items| !items.is_empty()) {
+        ensure_bulk_object_access(
+            state,
+            request_context,
+            action.clone(),
+            resource_type.clone(),
+            update.iter().map(|item| item.id.clone()),
+        )
+        .await?;
+    }
+    if let Some(delete) = payload.delete.as_ref().filter(|items| !items.is_empty()) {
+        ensure_bulk_object_access(
+            state,
+            request_context,
+            action,
+            resource_type,
+            delete.iter().cloned(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -216,9 +401,7 @@ pub async fn bulk_users(
     if let Err(error) = payload.validate() {
         return handle_app_error(error);
     }
-    if let Err(error) =
-        ensure_bulk_permissions(&state, &request_context, &payload, ResourceType::User).await
-    {
+    if let Err(error) = ensure_bulk_user_access(&state, &request_context, &payload).await {
         return handle_app_error(error);
     }
 
@@ -299,9 +482,7 @@ pub async fn bulk_groups(
     if let Err(error) = payload.validate() {
         return handle_app_error(error);
     }
-    if let Err(error) =
-        ensure_bulk_permissions(&state, &request_context, &payload, ResourceType::Group).await
-    {
+    if let Err(error) = ensure_bulk_group_access(&state, &request_context, &payload).await {
         return handle_app_error(error);
     }
 
@@ -380,9 +561,7 @@ pub async fn bulk_roles(
     if let Err(error) = payload.validate() {
         return handle_app_error(error);
     }
-    if let Err(error) =
-        ensure_bulk_permissions(&state, &request_context, &payload, ResourceType::Role).await
-    {
+    if let Err(error) = ensure_bulk_role_access(&state, &request_context, &payload).await {
         return handle_app_error(error);
     }
 
@@ -461,9 +640,7 @@ pub async fn bulk_policies(
     if let Err(error) = payload.validate() {
         return handle_app_error(error);
     }
-    if let Err(error) =
-        ensure_bulk_permissions(&state, &request_context, &payload, ResourceType::Policy).await
-    {
+    if let Err(error) = ensure_bulk_policy_access(&state, &request_context, &payload).await {
         return handle_app_error(error);
     }
 

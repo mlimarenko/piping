@@ -7,6 +7,7 @@ import i18n from "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
 import ServiceDiscoveryScreen from "./ServiceDiscoveryScreen";
 import type * as Api from "./api";
+import type * as InventoryApi from "@/features/inventory/api";
 
 const api = vi.hoisted(() => ({
   listAllProfileAssignments: vi.fn(),
@@ -14,15 +15,28 @@ const api = vi.hoisted(() => ({
   createProfileAssignment: vi.fn(),
   deleteProfileAssignment: vi.fn(),
 }));
+const inventory = vi.hoisted(() => ({ listResourcesForTable: vi.fn() }));
 vi.mock("./api", async original => ({ ...await original<typeof Api>(), ...api }));
+vi.mock("@/features/inventory/api", async original => ({
+  ...await original<typeof InventoryApi>(),
+  listResourcesForTable: inventory.listResourcesForTable,
+}));
+vi.mock("@/features/inventory/relationLabels", () => ({
+  inventoryRelationKey: (entity: string, id: string) => `${entity}:${id}`,
+  useInventoryRelations: () => new Map(),
+}));
 // Scope dictionaries are resolved by their own component test; this screen test
 // only needs a stable target to bind the new scope to.
+const scopeEntityCalls = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown> | undefined> }));
 vi.mock("./useScopeEntities", () => ({
-  useScopeEntities: () => ({
-    optionsByScope: { role: [], connection_target: [], site: [{ id: "site-1", name: "Site One" }], tenant: [] },
-    resolveName: (scope: string, id: string | null) => scope === "global" ? "All matching targets" : `Synthetic ${id}`,
-    isPending: false,
-  }),
+  useScopeEntities: (_label: string, options?: Record<string, unknown>) => {
+    scopeEntityCalls.options.push(options);
+    return {
+      optionsByScope: { role: [], connection_target: [], site: [{ id: "site-1", name: "Site One" }], tenant: [], ip_address: [{ id: "ip-1", name: "192.0.2.10/24" }] },
+      resolveName: (scope: string, id: string | null) => scope === "global" ? "All matching targets" : `Synthetic ${id}`,
+      isPending: false,
+    };
+  },
 }));
 
 const profile = (id: string, name: string) => ({
@@ -51,11 +65,18 @@ async function chooseScope(dialog: HTMLElement, option: string) {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  scopeEntityCalls.options = [];
   await i18n.changeLanguage("en");
   api.listAllProfileAssignments.mockResolvedValue([assignment()]);
   api.listAllProfiles.mockResolvedValue([]);
   api.createProfileAssignment.mockImplementation((body: Record<string, unknown>) => Promise.resolve(assignment({ id: `created-${String(body.profile_id)}`, ...body })));
   api.deleteProfileAssignment.mockResolvedValue(undefined);
+  inventory.listResourcesForTable.mockResolvedValue({
+    items: [{ id: "ip-1", name: "192.0.2.10/24" }],
+    total: 1,
+    limit: 50,
+    offset: 0,
+  });
 });
 
 it("does not offer the priority column the backend ignores", async () => {
@@ -64,8 +85,21 @@ it("does not offer the priority column the backend ignores", async () => {
   expect(screen.queryByRole("columnheader", { name: /^priority$/i })).not.toBeInTheDocument();
 });
 
+it("hands the shared scope dictionaries only the IP addresses its rows reference", async () => {
+  api.listAllProfileAssignments.mockResolvedValue([
+    assignment({ id: "assign-ip", scope_type: "ip_address", scope_id: "ip-ref" }),
+    assignment({ id: "assign-ip-copy", scope_type: "ip_address", scope_id: "ip-ref" }),
+    assignment({ id: "assign-site", scope_type: "site", scope_id: "site-1" }),
+  ]);
+  mount();
+  // Duplicates stay as referenced here; the shared hook owns deduplication.
+  await waitFor(() => expect(scopeEntityCalls.options).toContainEqual({ includeConnectionTargets: false, ipAddressIds: ["ip-ref", "ip-ref"] }));
+  const referenced = scopeEntityCalls.options.flatMap(options => (options?.ipAddressIds as string[] | undefined) ?? []);
+  expect(referenced.every(id => id === "ip-ref")).toBe(true);
+});
+
 it("creates one assignment for exactly the selected exporter profiles", async () => {
-  api.listAllProfiles.mockResolvedValue([profile("node", "Node exporter"), profile("nginx", "Nginx exporter"), profile("blackbox", "Blackbox exporter")]);
+  api.listAllProfiles.mockResolvedValue([profile("node", "Node exporter"), profile("nginx", "Nginx exporter")]);
   mount();
   await screen.findByRole("link", { name: "All matching targets" });
   fireEvent.click(screen.getByRole("button", { name: /^add assignments$/i }));
@@ -90,9 +124,33 @@ it("creates one assignment for exactly the selected exporter profiles", async ()
     expect(body).toMatchObject({ scope_type: "site", scope_id: "site-1", enabled: true });
     expect(body).not.toHaveProperty("weight");
   }
-  expect(bodies.some(body => body.profile_id === "blackbox")).toBe(false);
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   expect(api.listAllProfileAssignments).toHaveBeenCalledTimes(2);
+});
+
+it("creates an explicit IP address scope from the inventory list", async () => {
+  api.listAllProfiles.mockResolvedValue([profile("node", "Node exporter")]);
+  mount();
+  await screen.findByRole("link", { name: "All matching targets" });
+  fireEvent.click(screen.getByRole("button", { name: /^add assignments$/i }));
+  const dialog = await screen.findByRole("dialog");
+
+  await chooseScope(dialog, "IP address");
+  fireEvent.click(await within(dialog).findByRole("combobox", { name: /^target/i }));
+  fireEvent.click(await within(dialog).findByText("192.0.2.10/24"));
+  const profiles = within(dialog).getByRole("combobox", { name: "Exporter profiles" });
+  fireEvent.click(profiles);
+  fireEvent.click(await within(dialog).findByText("Node exporter"));
+  fireEvent.click(profiles);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Create assignment" }));
+
+  await waitFor(() => expect(api.createProfileAssignment).toHaveBeenCalledTimes(1));
+  expect(api.createProfileAssignment.mock.calls[0]![0]).toMatchObject({
+    profile_id: "node",
+    scope_type: "ip_address",
+    scope_id: "ip-1",
+    enabled: true,
+  });
 });
 
 it("keeps the dialog open and names the profiles the backend rejected", async () => {

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 
@@ -14,6 +14,7 @@ vi.mock("@/features/inventory/custom-fields-api", async () => {
   return {
     ...actual,
     listCustomFields: vi.fn(),
+    listContentTypes: vi.fn(),
     listChoiceSets: vi.fn(),
     revealEntityCustomFields: vi.fn(),
   };
@@ -45,6 +46,7 @@ function renderSection(customFields: Record<string, unknown> | undefined,
     <QueryClientProvider client={client}>
       <EntityCustomFieldsSection
         entityKind={entityKind}
+        subject={{ content_type: "dcim.device" }}
         entityId="device-1"
         customFields={customFields}
         onRegister={onRegister}
@@ -79,6 +81,7 @@ function buildDefinition(overrides: Partial<CustomFieldDefinition> = {}): Custom
     search_weight: 0,
     filter_logic: "loose",
     object_types: ["ct-device"],
+    applicability: { site_type_ids: [], device_role_ids: [], device_type_ids: [] },
     created_at: "2026-06-16T00:00:00Z",
     updated_at: "2026-06-16T00:00:00Z",
     ...overrides,
@@ -90,6 +93,60 @@ describe("EntityCustomFieldsSection", () => {
     vi.mocked(customFieldsApi.revealEntityCustomFields).mockReset();
     listChoiceSetsMock.mockResolvedValue(paginated([]));
     listCustomFieldsMock.mockResolvedValue(paginated([]));
+    vi.mocked(customFieldsApi.listContentTypes).mockResolvedValue([{ id: "ct-device", token: "dcim.device", app_label: "dcim", model: "device", label: "device", supported_for_custom_fields: true, capabilities: { custom_fields: true, tags: true, change_dates: true } }]);
+  });
+
+  it("switches subject without showing stale fields and restores the local draft", async () => {
+    let resolveSecond!: (value: Paginated<CustomFieldDefinition>) => void;
+    listCustomFieldsMock.mockImplementation(({ subject } = {}) => {
+      const scope = JSON.parse(subject ?? "{}") as { site_id?: string };
+      if (scope.site_id === "site-b") return new Promise(resolve => { resolveSecond = resolve; });
+      return Promise.resolve(paginated([buildDefinition()]));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let handle: EntityCustomFieldsHandle | null = null;
+    const view = (site: string) => <QueryClientProvider client={client}><EntityCustomFieldsSection
+      entityKind="devices" subject={{ content_type: "dcim.device", site_id: site, device_role_id: null, device_type_id: null }}
+      customFields={{ artix_version: null }} onRegister={value => { handle = value; }}
+    /></QueryClientProvider>;
+    const rendered = render(view("site-a"));
+    fireEvent.change(await screen.findByRole("textbox"), { target: { value: "draft" } });
+    rendered.rerender(view("site-b"));
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(() => handle?.buildPayload()).toThrow();
+    await waitFor(() => expect(resolveSecond).toBeDefined());
+    resolveSecond(paginated([buildDefinition({ name: "new_required", label: "New required", required: true })]));
+    expect(await screen.findByRole("textbox", { name: "New required" })).toBeInTheDocument();
+    expect(() => handle?.buildPayload()).toThrow();
+    rendered.rerender(view("site-a"));
+    expect(await screen.findByRole("textbox")).toHaveValue("draft");
+    expect(listCustomFieldsMock).toHaveBeenCalledWith(expect.objectContaining({ subject: JSON.stringify({ content_type: "dcim.device", site_id: "site-b", device_role_id: null, device_type_id: null }) }));
+  });
+
+  it.each(["site_id", "device_role_id", "device_type_id"] as const)("ignores a late definition response after changing %s", async key => {
+    let resolveOld!: (value: Paginated<CustomFieldDefinition>) => void;
+    listCustomFieldsMock.mockImplementation(({ subject } = {}) => {
+      const scope = JSON.parse(subject ?? "{}") as Record<string, string>;
+      return scope[key] === "previous"
+        ? new Promise(resolve => { resolveOld = resolve; })
+        : Promise.resolve(paginated([buildDefinition({ name: "current", label: "Current field" })]));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (value: string) => <QueryClientProvider client={client}><EntityCustomFieldsSection
+      entityKind="devices" creating
+      subject={{ content_type: "dcim.device", [key]: value }} customFields={{}}
+      onRegister={() => {}}
+    /></QueryClientProvider>;
+    const rendered = render(view("previous"));
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    rendered.rerender(view("current"));
+    expect(await screen.findByRole("textbox", { name: "Current field" })).toBeInTheDocument();
+    await act(async () => {
+      resolveOld(paginated([buildDefinition({ name: "previous", label: "Previous field" })]));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("textbox", { name: "Previous field" })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Current field" })).toBeInTheDocument();
   });
 
   it("retains an untouched datetime instant when another custom field is edited", async () => {

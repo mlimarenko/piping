@@ -6,8 +6,8 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
 use futures_util::FutureExt;
-use piping_backend::contexts::secrets::domain::{SecretBinding, SecretVariable};
-use piping_backend::contexts::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_inventory_domain::secrets::domain::{SecretBinding, SecretVariable};
+use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
 use serde_json::Value;
 use sqlx::migrate::{MigrateDatabase, Migrator};
 use sqlx::{PgPool, Postgres};

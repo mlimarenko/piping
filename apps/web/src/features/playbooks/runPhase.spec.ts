@@ -23,6 +23,7 @@ function event(partial: Partial<PlaybookRunEvent>): PlaybookRunEvent {
     event_sequence: partial.event_sequence ?? 0,
     message: partial.message ?? null,
     payload: partial.payload ?? {},
+    server_verified_ingest: partial.server_verified_ingest ?? false,
     created_at: "2026-06-06T00:00:00Z",
   };
 }

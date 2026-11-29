@@ -14,7 +14,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::api::access_control_helpers::build_policy_evaluation_service;
@@ -26,22 +26,25 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::{parse_uuid_or_blank, require_bulk_items};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::audit::domain::{AuditEvent, AuditOutcome};
 use crate::contexts::connection_config::{
     CONNCONF_ASSIGNMENT_COLUMNS, CONNCONF_RECORD_COLUMNS, ConnConfAssignment,
     ConnConfAssignmentFilter, ConnConfAssignmentRepository, ConnConfProtocol, ConnConfRecord,
     ConnConfRecordFilter, ConnConfRecordRepository, ConnConfScope, DeviceScopeIds,
     EffectiveConnConfig, NewConnConfAssignment, NewConnConfRecord, ResolveInput,
-    UpdateConnConfAssignment, UpdateConnConfRecord, resolve_effective_config,
+    UpdateConnConfAssignment, UpdateConnConfRecord, credential_references,
+    redact_unbound_credentials, resolve_effective_config,
 };
-use crate::contexts::secrets::application::RecordCredentialField;
-use crate::contexts::secrets::application::resolve_secret_visibility;
-use crate::contexts::secrets::application::secret_resolver::secret_audit_context;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
 use chrono::Utc;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::{AuditEvent, AuditOutcome};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::secrets::application::secret_resolver::secret_audit_context;
+use piping_inventory_domain::secrets::application::{
+    RecordCredentialField, resolve_secret_visibility,
+};
+use piping_inventory_domain::secrets::domain::SecretUsageBinding;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 // ----------------------------------------------------------------------------
 // Record DTOs
@@ -56,26 +59,34 @@ pub struct ConnConfRecordResponse {
     pub base_record_id: Option<String>,
     pub enabled: bool,
     pub owner_user_id: Option<String>,
+    /// Parameter tree with bound references instead of credential values.
+    /// Credential values require the explicit credentials endpoint.
     pub params: Value,
     pub custom_field_data: Value,
     pub created_at: String,
     pub updated_at: String,
 }
 
-impl From<ConnConfRecord> for ConnConfRecordResponse {
-    fn from(r: ConnConfRecord) -> Self {
+impl ConnConfRecordResponse {
+    /// Project one record for the REST surface.
+    ///
+    /// There is deliberately no `From<ConnConfRecord>`: a record must not reach
+    /// a response without its `connection_config:record` secret bindings, or the
+    /// credential redaction would silently disappear.
+    pub fn from_record(record: ConnConfRecord, bindings: &[SecretUsageBinding]) -> Self {
+        let params = redact_unbound_credentials(&record.params, &credential_references(bindings));
         Self {
-            id: r.id.to_string(),
-            name: r.name,
-            description: r.description,
-            protocol: r.protocol.as_str().to_string(),
-            base_record_id: r.base_record_id.map(|u| u.to_string()),
-            enabled: r.enabled,
-            owner_user_id: r.owner_user_id.map(|u| u.to_string()),
-            params: r.params,
-            custom_field_data: r.custom_field_data,
-            created_at: r.created_at.to_rfc3339(),
-            updated_at: r.updated_at.to_rfc3339(),
+            id: record.id.to_string(),
+            name: record.name,
+            description: record.description,
+            protocol: record.protocol.as_str().to_string(),
+            base_record_id: record.base_record_id.map(|u| u.to_string()),
+            enabled: record.enabled,
+            owner_user_id: record.owner_user_id.map(|u| u.to_string()),
+            params,
+            custom_field_data: record.custom_field_data,
+            created_at: record.created_at.to_rfc3339(),
+            updated_at: record.updated_at.to_rfc3339(),
         }
     }
 }
@@ -252,12 +263,37 @@ pub struct EffectiveConnConfigResponse {
     pub resolution_chain: Vec<String>,
 }
 
-impl From<EffectiveConnConfig> for EffectiveConnConfigResponse {
-    fn from(e: EffectiveConnConfig) -> Self {
+impl EffectiveConnConfigResponse {
+    /// Project the resolved tree for the REST surface.
+    ///
+    /// Each credential leaf is checked against the record that contributed it:
+    /// a bound secret reference stays, anything else is removed. There is
+    /// deliberately no `From<EffectiveConnConfig>` so the attribution and the
+    /// contributing records' bindings cannot be skipped.
+    pub fn from_effective(
+        effective: EffectiveConnConfig,
+        bindings: &HashMap<Uuid, Vec<SecretUsageBinding>>,
+    ) -> Self {
+        let mut bound: Vec<(String, Uuid)> = Vec::new();
+        for (path, source) in &effective.attribution {
+            let Some(secret_id) = bindings
+                .get(&source.record_id)
+                .and_then(|record_bindings| {
+                    record_bindings
+                        .iter()
+                        .find(|binding| binding.field_key == *path)
+                })
+                .map(|binding| binding.secret_id)
+            else {
+                continue;
+            };
+            bound.push((path.clone(), secret_id));
+        }
+        let params = redact_unbound_credentials(&effective.params, &bound);
         Self {
-            protocol: e.protocol.as_str().to_string(),
-            params: e.params,
-            attribution: e
+            protocol: effective.protocol.as_str().to_string(),
+            params,
+            attribution: effective
                 .attribution
                 .into_iter()
                 .map(|(path, source)| {
@@ -272,7 +308,11 @@ impl From<EffectiveConnConfig> for EffectiveConnConfigResponse {
                     )
                 })
                 .collect(),
-            resolution_chain: e.resolution_chain.iter().map(Uuid::to_string).collect(),
+            resolution_chain: effective
+                .resolution_chain
+                .iter()
+                .map(Uuid::to_string)
+                .collect(),
         }
     }
 }
@@ -282,6 +322,26 @@ impl From<EffectiveConnConfig> for EffectiveConnConfigResponse {
 pub struct EffectiveConnConfigQuery {
     #[serde(default)]
     pub protocol: Option<String>,
+}
+
+// ----------------------------------------------------------------------------
+// SSH Options Catalog DTOs
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SshOptionMetadataResponse {
+    pub keyword: String,
+    pub category: String,
+    pub kind: String,
+    pub choices: Vec<String>,
+    pub minimum: Option<i64>,
+    pub maximum: Option<i64>,
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SshOptionCatalogResponse {
+    pub items: Vec<SshOptionMetadataResponse>,
 }
 
 // ----------------------------------------------------------------------------
@@ -426,17 +486,13 @@ fn parse_optional_base_record_id(
         .transpose()
 }
 
-/// Load the record's current protocol when the update touches the protocol or
-/// its base, and reject a protocol change that would orphan direct children.
+/// Resolve the stored protocol for partial updates and reject switches that
+/// would orphan direct children.
 async fn validate_protocol_update(
     state: &AppState,
     id: Uuid,
     protocol: Option<ConnConfProtocol>,
-    base_record_id: Option<Option<Uuid>>,
-) -> Result<Option<ConnConfProtocol>, AppError> {
-    if protocol.is_none() && !matches!(base_record_id, Some(Some(_))) {
-        return Ok(None);
-    }
+) -> Result<ConnConfProtocol, AppError> {
     let Some(record) = state.repositories.connconf_records.find(id).await? else {
         return Err(AppError::NotFound("connconf_record not found".to_string()));
     };
@@ -455,18 +511,19 @@ async fn validate_protocol_update(
         protocol,
         has_direct_children,
     )?;
-    Ok(Some(current_protocol))
+    Ok(current_protocol)
 }
 
 /// Reject a base record whose protocol does not match the effective protocol.
 async fn ensure_effective_base_record(
     state: &AppState,
     id: Uuid,
-    effective_protocol: Option<ConnConfProtocol>,
+    effective_protocol: ConnConfProtocol,
     base_record_id: Option<Option<Uuid>>,
 ) -> Result<(), AppError> {
-    if let (Some(protocol), Some(Some(base_id))) = (effective_protocol, base_record_id) {
-        ensure_base_record_matches_protocol(state, Some(id), Some(base_id), protocol).await?;
+    if let Some(Some(base_id)) = base_record_id {
+        ensure_base_record_matches_protocol(state, Some(id), Some(base_id), effective_protocol)
+            .await?;
     }
     Ok(())
 }
@@ -485,8 +542,9 @@ fn parse_scope_list(raw: Option<&str>) -> Result<Vec<ConnConfScope>, AppError> {
 
 /// Reads of connection-config records/assignments are an administrative config
 /// surface, gated like other config admin routes (`ResourceType::ConfigContext`)
-/// rather than the generic `ConnectionSession` capability.
-async fn ensure_config_read(
+/// rather than the generic `ConnectionSession` capability. The audit read reuses
+/// this same decision to scope recorded record targets.
+pub(crate) async fn ensure_config_read(
     state: &AppState,
     request_context: &RequestContext,
 ) -> Result<(), AppError> {
@@ -553,6 +611,11 @@ async fn ensure_effective_config_access(
         .await
 }
 
+// Stored credentials are written through the context's single owner,
+// `ConnConfRecordCredentialService`: the record handlers below pass it the
+// caller's tree and it materializes literals, so no route holds a copy of the
+// projection.
+
 // ----------------------------------------------------------------------------
 // Record handlers
 // ----------------------------------------------------------------------------
@@ -615,8 +678,24 @@ pub async fn list_connconf_records(
         .await
     {
         Ok(records) => {
+            let record_ids: Vec<Uuid> = records.iter().map(|record| record.id).collect();
+            let bindings = match state
+                .record_credentials()
+                .bindings_by_record(&record_ids)
+                .await
+            {
+                Ok(bindings) => bindings,
+                Err(error) => return handle_app_error(error),
+            };
             let total = records.len() as i64;
-            let items: Vec<ConnConfRecordResponse> = records.into_iter().map(Into::into).collect();
+            let items: Vec<ConnConfRecordResponse> = records
+                .into_iter()
+                .map(|record| {
+                    let record_bindings: &[SecretUsageBinding] =
+                        bindings.get(&record.id).map_or(&[], Vec::as_slice);
+                    ConnConfRecordResponse::from_record(record, record_bindings)
+                })
+                .collect();
             (
                 StatusCode::OK,
                 Json(ConnConfRecordListResponse {
@@ -663,7 +742,15 @@ pub async fn get_connconf_record(
 
     match state.repositories.connconf_records.find(id).await {
         Ok(Some(record)) => {
-            (StatusCode::OK, Json(ConnConfRecordResponse::from(record))).into_response()
+            let bindings = match state.record_credentials().bindings(record.id).await {
+                Ok(bindings) => bindings,
+                Err(error) => return handle_app_error(error),
+            };
+            (
+                StatusCode::OK,
+                Json(ConnConfRecordResponse::from_record(record, &bindings)),
+            )
+                .into_response()
         }
         Ok(None) => handle_app_error(AppError::NotFound("connconf_record not found".to_string())),
         Err(error) => handle_app_error(error),
@@ -700,6 +787,26 @@ pub async fn create_connconf_record(
         Err(e) => return handle_app_error(e),
     };
     if let Some(params) = &payload.params {
+        if protocol == ConnConfProtocol::Ssh {
+            if let Err(error) =
+                crate::contexts::connection_config::domain::record::validate_ssh_record_params(
+                    params,
+                )
+            {
+                return handle_app_error(error);
+            }
+            if let Err(error) = crate::proxy::validate_ssh_record_options(params).await {
+                return handle_app_error(error);
+            }
+        } else if params
+            .get("options")
+            .and_then(|o| o.get("openssh"))
+            .is_some()
+        {
+            return handle_app_error(AppError::Validation(
+                "OpenSSH options require SSH protocol".into(),
+            ));
+        }
         if let Err(error) =
             crate::contexts::connection_config::domain::record::native_host_key_endpoints(params)
         {
@@ -734,15 +841,20 @@ pub async fn create_connconf_record(
         owner_user_id,
         params: payload.params,
     };
+    let record = match state.record_credentials().create_record(&input).await {
+        Ok(record) => record,
+        Err(error) => return handle_app_error(error),
+    };
 
-    match state.repositories.connconf_records.create(&input).await {
-        Ok(record) => (
-            StatusCode::CREATED,
-            Json(ConnConfRecordResponse::from(record)),
-        )
-            .into_response(),
-        Err(error) => handle_app_error(error),
-    }
+    let bindings = match state.record_credentials().bindings(record.id).await {
+        Ok(bindings) => bindings,
+        Err(error) => return handle_app_error(error),
+    };
+    (
+        StatusCode::CREATED,
+        Json(ConnConfRecordResponse::from_record(record, &bindings)),
+    )
+        .into_response()
 }
 
 /// Update a connection-config record.
@@ -786,26 +898,44 @@ pub async fn update_connconf_record(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let current_record = match validate_protocol_update(&state, id, protocol, base_record_id).await
-    {
+    let current_protocol = match validate_protocol_update(&state, id, protocol).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let protocol_changed =
-        matches!((current_record, protocol), (Some(current), Some(next)) if next != current);
+    let protocol_changed = protocol.is_some_and(|next| next != current_protocol);
     let base_record_id = if protocol_changed && base_record_id.is_none() {
         Some(None)
     } else {
         base_record_id
     };
-    let effective_protocol = protocol.or(current_record);
+    let effective_protocol = protocol.unwrap_or(current_protocol);
     if let Some(params) = &payload.params {
+        if effective_protocol == ConnConfProtocol::Ssh {
+            if let Err(error) =
+                crate::contexts::connection_config::domain::record::validate_ssh_record_params(
+                    params,
+                )
+            {
+                return handle_app_error(error);
+            }
+            if let Err(error) = crate::proxy::validate_ssh_record_options(params).await {
+                return handle_app_error(error);
+            }
+        } else if params
+            .get("options")
+            .and_then(|o| o.get("openssh"))
+            .is_some()
+        {
+            return handle_app_error(AppError::Validation(
+                "OpenSSH options require SSH protocol".into(),
+            ));
+        }
         if let Err(error) =
             crate::contexts::connection_config::domain::record::native_host_key_endpoints(params)
         {
             return handle_app_error(error);
         }
-        if effective_protocol != Some(ConnConfProtocol::Ssh)
+        if effective_protocol != ConnConfProtocol::Ssh
             && params.get("native_host_key_endpoints").is_some()
         {
             return handle_app_error(AppError::Validation(
@@ -827,14 +957,23 @@ pub async fn update_connconf_record(
         enabled: payload.enabled,
         params: payload.params,
     };
-
-    match state.repositories.connconf_records.update(id, &input).await {
-        Ok(Some(record)) => {
-            (StatusCode::OK, Json(ConnConfRecordResponse::from(record))).into_response()
+    let record = match state.record_credentials().update_record(id, &input).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return handle_app_error(AppError::NotFound("connconf_record not found".into()));
         }
-        Ok(None) => handle_app_error(AppError::NotFound("connconf_record not found".to_string())),
-        Err(error) => handle_app_error(error),
-    }
+        Err(error) => return handle_app_error(error),
+    };
+
+    let bindings = match state.record_credentials().bindings(record.id).await {
+        Ok(bindings) => bindings,
+        Err(error) => return handle_app_error(error),
+    };
+    (
+        StatusCode::OK,
+        Json(ConnConfRecordResponse::from_record(record, &bindings)),
+    )
+        .into_response()
 }
 
 /// Delete a connection-config record.
@@ -1057,6 +1196,45 @@ pub async fn reveal_connconf_record_credentials(
         }),
     )
         .into_response()
+}
+
+/// Get the catalog of supported OpenSSH options.
+#[utoipa::path(
+    get,
+    path = "/api/v1/connection-config/ssh-options",
+    tag = "connection-config",
+    operation_id = "get_connconf_ssh_options_catalog",
+    responses(
+        (status = 200, description = "Supported OpenSSH options catalog", body = SshOptionCatalogResponse,
+         example = json!({"items": piping_contracts::ssh_options::ssh_options_catalog()})),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Forbidden", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn get_connconf_ssh_options_catalog(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    if let Err(error) = ensure_config_read(&state, &request_context).await {
+        return handle_app_error(error);
+    }
+    let catalog = piping_contracts::ssh_options::ssh_options_catalog();
+    let items = catalog
+        .into_iter()
+        .map(|meta| SshOptionMetadataResponse {
+            keyword: meta.keyword,
+            category: meta.category.as_str().to_string(),
+            kind: meta.kind.as_str().to_string(),
+            choices: meta.choices,
+            minimum: meta.minimum,
+            maximum: meta.maximum,
+            default_value: meta.default_value,
+        })
+        .collect();
+    (StatusCode::OK, Json(SshOptionCatalogResponse { items })).into_response()
 }
 
 // ----------------------------------------------------------------------------
@@ -1628,11 +1806,33 @@ pub(crate) async fn resolve_effective_connection_config_response(
         records: &records,
     };
     match resolve_effective_config(&input) {
-        Ok(effective) => (
-            StatusCode::OK,
-            Json(EffectiveConnConfigResponse::from(effective)),
-        )
-            .into_response(),
+        Ok(effective) => {
+            // Every credential leaf is attributed to the record that produced
+            // it, so the merged tree is redacted leaf by leaf against that
+            // record's bindings — the same authority the connect path fences on.
+            let contributor_ids: Vec<Uuid> = effective
+                .attribution
+                .values()
+                .map(|source| source.record_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let bindings = match state
+                .record_credentials()
+                .bindings_by_record(&contributor_ids)
+                .await
+            {
+                Ok(bindings) => bindings,
+                Err(error) => return handle_app_error(error),
+            };
+            (
+                StatusCode::OK,
+                Json(EffectiveConnConfigResponse::from_effective(
+                    effective, &bindings,
+                )),
+            )
+                .into_response()
+        }
         Err(error) => handle_app_error(AppError::Validation(error.to_string())),
     }
 }
@@ -1643,10 +1843,10 @@ mod tests {
         ConnConfProtocol, ConnConfScope, DeviceScopeIds, classify_bulk_target, reveal_audit_event,
         validate_protocol_change_does_not_break_children,
     };
-    use crate::contexts::audit::domain::{AuditEmitterKind, AuditOutcome};
-    use crate::contexts::secrets::application::RecordCredentialField;
-    use crate::contexts::shared::request_context::{RequestAuth, RequestContext};
-    use crate::errors::AppError;
+    use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditOutcome};
+    use piping_inventory_domain::errors::AppError;
+    use piping_inventory_domain::secrets::application::RecordCredentialField;
+    use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
     use std::collections::HashSet;
     use uuid::Uuid;
 

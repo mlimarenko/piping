@@ -14,15 +14,15 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::content_type::TUNNEL_TERMINATION_OBJECT_TYPES;
-use crate::contexts::inventory::domain::{ObjectRef, VpnTunnelTermination};
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::content_type::TUNNEL_TERMINATION_OBJECT_TYPES;
+use piping_inventory_domain::inventory::domain::{ObjectRef, VpnTunnelTermination};
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     SqlxObjectRefResolver, VPN_TUNNEL_TERMINATION_COLUMNS, VpnTunnelTerminationFilter,
     VpnTunnelTerminationRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings, parse_csv_uuids};
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, ObjectRefInput,
@@ -30,7 +30,7 @@ use super::super::{
     parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
     resolve_object_type,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -229,7 +229,9 @@ pub async fn list_tunnel_terminations(
         Err(error) => return handle_app_error(error),
     };
     let filter = VpnTunnelTerminationFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         role: parse_csv_strings(query.role.as_deref()),
         tunnel_id,
         termination_type_id,

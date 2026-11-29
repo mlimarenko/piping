@@ -1,9 +1,9 @@
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MapPin } from "lucide-react";
 import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import FormField from "@/shared/ui-shared/FormField";
 import {
   formatCoord,
   LAT_MAX,
@@ -39,6 +39,8 @@ export interface MapPickerProps {
  */
 const MapPicker = ({ lat, lng, onChange, disabled = false }: MapPickerProps) => {
   const { t } = useTranslation();
+  const latId = useId();
+  const lngId = useId();
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const latNum = parseLat(lat);
@@ -59,9 +61,9 @@ const MapPicker = ({ lat, lng, onChange, disabled = false }: MapPickerProps) => 
   return (
     <div className="space-y-2">
       <div className="grid grid-cols-2 gap-2">
-        <div className="space-y-1">
-          <FieldLabel className="text-xs font-medium">{t("inventory.map.latitude")}</FieldLabel>
+        <FormField label={t("inventory.map.latitude")} htmlFor={latId} labelClassName="text-xs font-medium">
           <Input
+            id={latId}
             type="number"
             inputMode="decimal"
             step="any"
@@ -73,12 +75,11 @@ const MapPicker = ({ lat, lng, onChange, disabled = false }: MapPickerProps) => 
             className="h-9 text-sm"
             disabled={disabled}
             aria-invalid={latInvalid}
-            aria-label={t("inventory.map.latitude")}
           />
-        </div>
-        <div className="space-y-1">
-          <FieldLabel className="text-xs font-medium">{t("inventory.map.longitude")}</FieldLabel>
+        </FormField>
+        <FormField label={t("inventory.map.longitude")} htmlFor={lngId} labelClassName="text-xs font-medium">
           <Input
+            id={lngId}
             type="number"
             inputMode="decimal"
             step="any"
@@ -90,9 +91,8 @@ const MapPicker = ({ lat, lng, onChange, disabled = false }: MapPickerProps) => 
             className="h-9 text-sm"
             disabled={disabled}
             aria-invalid={lngInvalid}
-            aria-label={t("inventory.map.longitude")}
           />
-        </div>
+        </FormField>
       </div>
 
       {(latInvalid || lngInvalid) && (

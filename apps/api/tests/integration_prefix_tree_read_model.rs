@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::HashMap;
 
-use piping_backend::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     PrefixRepository, PrefixTreeFilter, SqlxPrefixRepository,
 };
 use sqlx::PgPool;

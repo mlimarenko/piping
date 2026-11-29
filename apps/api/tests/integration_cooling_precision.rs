@@ -11,7 +11,7 @@ use common::{
     login_and_get_cookie,
 };
 use piping_backend::api::rest::routes::inventory::dcim::{rack_types::*, racks::*};
-use piping_backend::contexts::inventory::domain::dcim::cooling::*;
+use piping_inventory_domain::inventory::domain::dcim::cooling::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tower::ServiceExt;

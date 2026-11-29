@@ -5,6 +5,9 @@ use common::{
     TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME, build_test_app_state, build_test_db_pool,
     build_test_redis, login_and_get_cookie, unique_suffix,
 };
+use piping_inventory_domain::access_control::domain::{Action, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::InventoryMutationAuthorizer;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -12,6 +15,23 @@ use uuid::Uuid;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const GROUPS: &str = "/api/v1/inventory/rack-groups";
 const BUNDLES: &str = "/api/v1/inventory/cable-bundles";
+
+/// Admits every repository decision for the direct-writer data-setup case
+/// below. It is labelled data-conservation setup, not policy proof: the router
+/// cases own authorization.
+struct PermitAuthorizer;
+
+impl InventoryMutationAuthorizer for PermitAuthorizer {
+    fn authorize<'a>(
+        &'a mut self,
+        _connection: &'a mut sqlx::PgConnection,
+        _action: Action,
+        _id: Uuid,
+        _attributes: Value,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL and Redis; native HTTP scoped RBAC"]
@@ -67,30 +87,61 @@ async fn http_object_grant_does_not_authorize_other_objects_or_collections() -> 
                 StatusCode::OK,
             )
             .await?;
-            for (method, path, body) in [
-                (Method::GET, denied.clone(), None),
+            // `dcim.rackgroup` and `dcim.cablebundle` both answer typed row
+            // reads, so a resource grant that omits this object hides it (404).
+            let denied_read = StatusCode::NOT_FOUND;
+            for (method, path, body, expected) in [
+                (Method::GET, denied.clone(), None, denied_read),
                 (
                     Method::PUT,
                     denied.clone(),
                     Some(json!({"comments":"forbidden"})),
+                    StatusCode::FORBIDDEN,
                 ),
-                (Method::DELETE, denied.clone(), None),
-                (Method::POST, format!("{denied}/custom-fields/reveal"), None),
-                (Method::GET, collection.to_string(), None),
+                (Method::DELETE, denied.clone(), None, StatusCode::FORBIDDEN),
+                (
+                    Method::POST,
+                    format!("{denied}/custom-fields/reveal"),
+                    None,
+                    StatusCode::NOT_FOUND,
+                ),
                 (
                     Method::POST,
                     collection.to_string(),
                     Some(json!({"name":"forbidden"})),
-                ),
-                (
-                    Method::POST,
-                    format!("{collection}/bulk"),
-                    Some(json!({"items":[{"name":"forbidden"}]})),
+                    StatusCode::FORBIDDEN,
                 ),
             ] {
-                http.call(method, &path, body, StatusCode::FORBIDDEN)
-                    .await?;
+                http.call(method, &path, body, expected).await?;
             }
+            // A bulk without Create authority follows the migrated bulk
+            // contract: rack groups refuse the batch, cable bundles keep the
+            // per-item envelope with every item refused.
+            let bulk_expected = if collection == GROUPS {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            let bulk = http
+                .call(
+                    Method::POST,
+                    &format!("{collection}/bulk"),
+                    Some(json!({"items":[{"name":"forbidden"}]})),
+                    bulk_expected,
+                )
+                .await?;
+            if collection == BUNDLES {
+                assert_eq!(bulk["created"], json!([]));
+                assert_eq!(bulk["errors"].as_array().map(Vec::len), Some(1));
+            }
+            // An object-scoped Inventory read grant is a valid typed list grant
+            // for both collections: the page is served from the same typed row
+            // set, never rejected by a coarse collection veto.
+            let page = http
+                .call(Method::GET, collection, None, StatusCode::OK)
+                .await?;
+            assert_eq!(page["total"], json!(1));
+            assert_eq!(page["items"][0]["id"], json!(pair[0].1));
         }
         Ok(())
     }
@@ -119,7 +170,7 @@ async fn http_object_grant_does_not_authorize_other_objects_or_collections() -> 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL; native repository JSON patch contract"]
 async fn repository_custom_field_deltas_preserve_other_keys() -> TestResult {
-    use piping_backend::contexts::inventory::infrastructure::persistence::{
+    use piping_inventory_domain::inventory::infrastructure::persistence::{
         CableBundleRepository, NewCableBundle, NewRackGroup, RackGroupRepository,
         SqlxCableBundleRepository, SqlxRackGroupRepository, UpdateCableBundle, UpdateRackGroup,
     };
@@ -127,30 +178,40 @@ async fn repository_custom_field_deltas_preserve_other_keys() -> TestResult {
     piping_backend::storage::database::migrations::run_migrations(&db).await?;
     let groups = SqlxRackGroupRepository::new(db.clone());
     let bundles = SqlxCableBundleRepository::new(db);
+    let mut authorizer = PermitAuthorizer;
     let name = format!("pwa84-patch-{}", unique_suffix());
     let group = groups
-        .create(&NewRackGroup {
-            id: Uuid::now_v7(),
-            name: name.clone(),
-            slug: name.clone(),
-            description: None,
-            comments: Some("preserve".into()),
-            owner_id: None,
-            tags: vec![],
-            custom_fields: Some(json!({"a":"old","b":"old"})),
-        })
+        .create(
+            &NewRackGroup {
+                id: Uuid::now_v7(),
+                name: name.clone(),
+                slug: name.clone(),
+                description: None,
+                comments: Some("preserve".into()),
+                owner_id: None,
+                tags: vec![],
+                custom_fields: Some(json!({"a":"old","b":"old"})),
+            },
+            Vec::new(),
+            &mut authorizer,
+        )
         .await?;
     let bundle = bundles
-        .create(&NewCableBundle {
-            id: Uuid::now_v7(),
-            name,
-            description: None,
-            comments: Some("preserve".into()),
-            owner_id: None,
-            tags: vec![],
-            custom_fields: Some(json!({"a":"old","b":"old"})),
-        })
+        .create(
+            &NewCableBundle {
+                id: Uuid::now_v7(),
+                name,
+                description: None,
+                comments: Some("preserve".into()),
+                owner_id: None,
+                tags: vec![],
+                custom_fields: Some(json!({"a":"old","b":"old"})),
+            },
+            Vec::new(),
+            &mut authorizer,
+        )
         .await?;
+    let visible = VisibilityPredicate::Always;
     for (key, value) in [("a", "new-a"), ("b", "new-b")] {
         groups
             .update(
@@ -159,6 +220,8 @@ async fn repository_custom_field_deltas_preserve_other_keys() -> TestResult {
                     custom_fields: Some(json!({key:value})),
                     ..Default::default()
                 },
+                Vec::new(),
+                &mut authorizer,
             )
             .await?;
         bundles
@@ -168,25 +231,27 @@ async fn repository_custom_field_deltas_preserve_other_keys() -> TestResult {
                     custom_fields: Some(json!({key:value})),
                     ..Default::default()
                 },
+                Vec::new(),
+                &mut authorizer,
             )
             .await?;
     }
     for fields in [
         groups
-            .get_by_id(group.id)
+            .get_by_id(group.id, None)
             .await?
             .ok_or("group")?
             .custom_fields,
         bundles
-            .get_by_id(bundle.id)
+            .get_by_id(bundle.id, &visible)
             .await?
             .ok_or("bundle")?
             .custom_fields,
     ] {
         assert_eq!(fields, json!({"a":"new-a","b":"new-b"}));
     }
-    groups.delete(group.id).await?;
-    bundles.delete(bundle.id).await?;
+    groups.delete(group.id, &mut authorizer).await?;
+    bundles.delete(bundle.id, &mut authorizer).await?;
     Ok(())
 }
 

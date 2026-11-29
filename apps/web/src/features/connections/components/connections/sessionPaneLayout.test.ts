@@ -90,12 +90,12 @@ describe("session pane layout", () => {
   });
 
   it.each([
-    { ...defaultSessionPaneLayout(), token: "rejected-fixture" },
+    { ...defaultSessionPaneLayout(), stolen: "leak" },
     { ...defaultSessionPaneLayout(), root: { ...defaultSessionPaneLayout().root, websocketUrl: "ws://invalid" } },
     { ...defaultSessionPaneLayout(), focusedPaneId: "unknown" },
     { ...defaultSessionPaneLayout(), maximizedPaneId: "unknown" },
     { ...defaultSessionPaneLayout(), root: { kind: "pane", id: "bad", sessionId: null } },
-    { ...defaultSessionPaneLayout(), root: { kind: "pane", id: "pane-1", sessionId: "contains?token=secret" } },
+    { ...defaultSessionPaneLayout(), root: { kind: "pane", id: "pane-1", sessionId: "contains?query=1" } },
     { ...splitSessionPane(defaultSessionPaneLayout(), "vertical"), root: { ...splitSessionPane(defaultSessionPaneLayout(), "vertical").root, ratio: NaN } },
     { ...splitSessionPane(defaultSessionPaneLayout(), "vertical"), root: { ...splitSessionPane(defaultSessionPaneLayout(), "vertical").root, ratio: 0.99 } },
   ])("rejects tampered metadata %#", raw => {

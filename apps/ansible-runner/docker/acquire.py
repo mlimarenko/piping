@@ -102,6 +102,11 @@ def acquire(controller: pathlib.Path, checkout: pathlib.Path, remote: str, refer
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1",
     }
+    ca = os.environ.get("GIT_SSL_CAINFO")
+    if ca is not None:
+        if ca != "/job/controller/installation-ca.pem":
+            raise ValueError("invalid installation CA path")
+        env["GIT_SSL_CAINFO"] = ca
     if auth == "ssh":
         env.update({"GIT_SSH": "/job/controller/ssh", "GIT_SSH_VARIANT": "ssh"})
         alias = (controller / "ssh-alias").read_text(encoding="ascii")

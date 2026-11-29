@@ -10,6 +10,39 @@ interface SettingCacheEnvelope {
 const SETTING_CACHE_PREFIX = "piping.settings.cache.v1:";
 const LOCAL_STATE_PREFIX = "piping.localState.v1:";
 const SESSION_STATE_PREFIX = "piping.sessionState.v1:";
+const CONNECTION_WINDOW_USER = "piping.connectionWindow.user.v1";
+const CONNECTION_WINDOW_KEY = "connections.window.device";
+
+function connectionWindowKey(userId: string): string {
+  return `${CONNECTION_WINDOW_KEY}:${encodeURIComponent(window.location.origin)}:${encodeURIComponent(userId)}`;
+}
+
+export function readConnectionWindowDevice<T>(userId: string, fallback: T, normalize: Normalizer<T>): T {
+  return readBrowserLocalSetting(connectionWindowKey(userId), fallback, normalize);
+}
+
+export function hasConnectionWindowDevice(userId: string): boolean {
+  return hasBrowserLocalSetting(connectionWindowKey(userId));
+}
+
+export function writeConnectionWindowDevice<T>(userId: string, value: T, normalize: Normalizer<T>): void {
+  writeBrowserLocalSetting(connectionWindowKey(userId), value, normalize);
+  window.dispatchEvent(new Event("piping:connection-window-setting"));
+}
+
+export function clearConnectionWindowDevice(userId: string): void {
+  if (typeof window === "undefined") return;
+  removeBrowserLocalSetting(connectionWindowKey(userId));
+  window.dispatchEvent(new Event("piping:connection-window-setting"));
+}
+
+export function setConnectionWindowUser(userId: string | null): void {
+  if (typeof window === "undefined") return;
+  const previous = readStorage(local(), CONNECTION_WINDOW_USER);
+  if (previous && previous !== userId) clearConnectionWindowDevice(previous);
+  if (userId) writeStorage(local(), CONNECTION_WINDOW_USER, userId);
+  else removeStorage(local(), CONNECTION_WINDOW_USER);
+}
 
 function readStorage(storage: Storage | undefined, key: string): string | null {
   if (!storage) return null;
@@ -115,6 +148,14 @@ export function readBrowserLocalSetting<T>(
   return parsed === undefined ? defaultValue : normalize(parsed);
 }
 
+export function hasBrowserLocalSetting(key: string): boolean {
+  return readStorage(local(), `${LOCAL_STATE_PREFIX}${key}`) !== null;
+}
+
+export function hasSessionSetting(key: string): boolean {
+  return readStorage(session(), `${SESSION_STATE_PREFIX}${key}`) !== null;
+}
+
 export function writeBrowserLocalSetting<T>(
   key: string,
   value: T,
@@ -155,4 +196,3 @@ export function readRetiredSessionJson<T>(
   const parsed = parseJson(readStorage(session(), retiredKey));
   return parsed === undefined ? undefined : normalize(parsed);
 }
-

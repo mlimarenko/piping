@@ -11,8 +11,7 @@ import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { Button } from "@/shared/ui-primitives/button";
 import { listAllProfiles, type MonitoringProfile } from "./api";
 import { PROFILES_KEY } from "./keys";
-
-export const PROFILES_BASE = "/observability/profiles";
+import { PROFILES_BASE } from "./observabilityRoutes";
 
 export default function ProfilesScreen() {
   const { t } = useTranslation();
@@ -35,7 +34,7 @@ export default function ProfilesScreen() {
     <div className="flex flex-wrap items-center justify-between gap-2">
       <SearchInput aria-label={t("search")} placeholder={t("search")} value={search} onValueChange={value => { setSearch(value); setPage(0); }} containerClassName="min-w-0 flex-1" />
       <FormSelect label={t("enabled")} value={enabled} onValueChange={value => { setEnabled(value); setPage(0); }} options={[{value:"all",label:t("observability.profiles.allStates")},{value:"true",label:t("enabled")},{value:"false",label:t("disabled")}]} />
-      {can("CREATE", "MONITORING") && <Button asChild><Link to={`${PROFILES_BASE}/new`}><Plus className="size-4" />{t("observability.profiles.new")}</Link></Button>}
+      {can("CREATE", "MONITORING", "entry") && <Button asChild><Link to={`${PROFILES_BASE}/new`}><Plus className="size-4" />{t("observability.profiles.new")}</Link></Button>}
     </div>
     <DataTable tableId="observability.profile-catalog" columns={columns} data={rows.slice(page * pageSize.value, (page + 1) * pageSize.value)} getRowKey={profile => profile.id} loading={query.isPending} error={query.isError ? t("observability.entityLoadFailed") : undefined} pagination={{page,pageSize:pageSize.value,total:rows.length,onPageChange:setPage,onPageSizeChange:value=>{pageSize.setValue(value);setPage(0);}}} emptyState={<p className="p-4 text-sm text-muted-foreground">{t("observability.profiles.empty")}</p>} />
     {query.isError && <Button variant="outline" onClick={() => void query.refetch()}>{t("retry")}</Button>}

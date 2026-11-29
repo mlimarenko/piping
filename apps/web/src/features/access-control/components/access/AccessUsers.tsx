@@ -5,12 +5,15 @@ import EmptyState from "@/shared/ui-shared/EmptyState";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/shared/ui-primitives/dialog";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { KeyRound, Users } from "lucide-react";
 import { AccessEntityList } from "./AccessEntityList";
 import { useAccessData, useAccessLabels, type UserRow } from "./AccessDataContext";
+import { AccessDependencyValue } from "./AccessDependencyValue";
+import { dependentReadState } from "./accessCollectionDependency";
 import EntityRef from "@/shared/ui-shared/EntityRef";
 import { listUsers, USERS_QUERY_KEY } from "@/features/access-control/api";
 import { USERS_TABLE_CONFIG } from "@/features/access-control/tableConfig";
@@ -32,7 +35,7 @@ interface PasswordFormErrors { password?: string; confirmPassword?: string; }
 
 const AccessUsers = () => {
   const { t } = useTranslation();
-  const { users, createUser, updateUser, changeUserPassword, deleteUser, grants } = useAccessData();
+  const { users, createUser, updateUser, changeUserPassword, deleteUser, grants, collections } = useAccessData();
   const labels = useAccessLabels();
   // View-but-not-edit: hide create/edit/password-reset/delete affordances the
   // caller lacks. Password reset is a UPDATE on the user, so it tracks canUpdate.
@@ -161,8 +164,11 @@ const AccessUsers = () => {
     if (errors[key as keyof FormErrors]) setErrors(prev => ({ ...prev, [key]: undefined }));
   };
 
-  // Show user's roles from grants (from context full list)
-  const getUserRoles = (username: string) => grants.filter(g => g.subjectType === "user" && g.subject === username).map(g => g.role);
+  // Show user's roles from grants (from context full list). The list is only a
+  // trustworthy source while role assignments are actually readable: a revoked
+  // or failed read must not render as "this user has no roles".
+  const getUserRoles = (userId: string) => grants.filter(g => g.subjectType === "user" && g.subject === userId).map(g => g.role);
+  const grantsRead = dependentReadState(collections.grants);
 
   const editor = (
     <EntityEditorHost open={dialogOpen} onOpenChange={setDialogOpen}
@@ -179,7 +185,7 @@ const AccessUsers = () => {
         <FormField htmlFor="access-user-email" label={t("accessControl.users.email")} error={errors.email} required>
           <FormFieldControl><Input id="access-user-email" aria-invalid={!!errors.email} type="email" value={form.email} onChange={e => setField("email", e.target.value)} placeholder={t("accessControl.users.emailPlaceholder")} /></FormFieldControl>
         </FormField>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
           <FormSelect<FormData["status"]>
             label={t("accessControl.users.status")}
             value={form.status}
@@ -203,7 +209,7 @@ const AccessUsers = () => {
               { value: "oidc", label: t("accessControl.users.authSources.oidc") },
             ]}
           />
-        </div>
+        </FormGrid>
         {form.authSource === "oidc" && (
           <FormField htmlFor="access-user-external-id" label={t("accessControl.users.externalId")}>
             <Input id="access-user-external-id" value={form.externalId} onChange={e => setField("externalId", e.target.value)} placeholder={t("accessControl.users.externalIdPlaceholder")} />
@@ -244,10 +250,14 @@ const AccessUsers = () => {
           { key: "email", label: t("accessControl.users.email"), ...columnMeta("email") },
           { key: "status", label: t("status"), ...columnMeta("status"), render: (r: UserRow) => <StatusChip status={r.status === "active" ? "positive" as const : "neutral" as const} label={t(`statuses.${r.status}`, r.status)} /> },
           { key: "roles", label: t("accessControl.users.roles"), ...columnMeta("roles"), render: (r: UserRow) => {
-            const userRoles = getUserRoles(r.username);
-            return userRoles.length > 0
-              ? <div className="flex flex-wrap gap-1">{userRoles.map(role => <span key={role} className="surface-chip px-2 py-1 rounded text-xs"><EntityRef {...labels.role(role)} /></span>)}</div>
-              : <span className="text-xs text-muted-foreground">—</span>;
+            const userRoles = getUserRoles(r.id);
+            return (
+              <AccessDependencyValue state={grantsRead} hint={t("accessControl.users.rolesUnknown")}>
+                {userRoles.length > 0
+                  ? <div className="flex flex-wrap gap-1">{userRoles.map(role => <span key={role} className="surface-chip px-2 py-1 rounded text-xs"><EntityRef {...labels.role(role)} /></span>)}</div>
+                  : <span className="text-xs text-muted-foreground">—</span>}
+              </AccessDependencyValue>
+            );
           }},
           { key: "auth_source", label: t("accessControl.users.auth"), ...columnMeta("auth_source"), render: (r: UserRow) => <span className="surface-chip px-1.5 py-0.5 rounded text-xs">{r.authSource}</span> },
         ]}

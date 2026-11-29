@@ -8,16 +8,21 @@ import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Switch } from "@/shared/ui-primitives/switch";
 import { Label } from "@/shared/ui-primitives/label";
 import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import { ContentTypeScopeField } from "@/features/inventory/components/inventory/ContentTypeScopeField";
+import { CustomFieldApplicabilityEditor, type CustomFieldApplicability } from "./CustomFieldApplicabilityEditor";
 import {
   FIELD_TYPES,
+  FILTER_LOGIC_OPTIONS,
   UI_EDITABLE_OPTIONS,
   UI_VISIBLE_OPTIONS,
   isChoiceFieldType,
   isNumericFieldType,
   isObjectFieldType,
+  parseJsonValidationSchema,
+  parseTypedDefaultValue,
   supportsRegexValidation,
   type ChoiceSet,
   type ContentType,
@@ -35,6 +40,10 @@ interface DefinitionDraft {
   description: string;
   groupName: string;
   weight: string;
+  searchWeight: string;
+  defaultValue: string;
+  filterLogic: string;
+  isCloneable: boolean;
   required: boolean;
   enforceUnique: boolean;
   isSecret: boolean;
@@ -45,19 +54,55 @@ interface DefinitionDraft {
   validationMinimum: string;
   validationMaximum: string;
   validationRegex: string;
+  validationSchema: string;
   objectTypes: string[];
+  applicability: CustomFieldApplicability;
 }
 
 const NAME_RE = /^[a-z][a-z0-9_]{0,49}$/;
+const EMPTY_APPLICABILITY: CustomFieldApplicability = { site_type_ids: [], device_role_ids: [], device_type_ids: [] };
+
+function serializeDefaultValue(fieldType: FieldType, raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (fieldType === "json" || fieldType === "multiselect" || fieldType === "multiobject") {
+    try {
+      return typeof raw === "string" ? raw : JSON.stringify(raw, null, 2);
+    } catch {
+      return "";
+    }
+  }
+  if (typeof raw === "boolean" || typeof raw === "number") return String(raw);
+  if (typeof raw === "string") return raw;
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return "";
+  }
+}
+
+function serializeValidationSchema(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  try {
+    return JSON.stringify(raw, null, 2);
+  } catch {
+    return "";
+  }
+}
 
 function draftFromDefinition(def: CustomFieldDefinition): DefinitionDraft {
+  const fieldType = def.field_type as FieldType;
   return {
     name: def.name,
     label: def.label,
-    fieldType: def.field_type as FieldType,
+    fieldType,
     description: def.description ?? "",
     groupName: def.group_name ?? "",
     weight: String(def.weight ?? 100),
+    searchWeight: String(def.search_weight ?? 0),
+    defaultValue: serializeDefaultValue(fieldType, def.default_value),
+    filterLogic: def.filter_logic ?? "loose",
+    isCloneable: def.is_cloneable ?? true,
     required: def.required,
     enforceUnique: def.enforce_unique,
     isSecret: def.is_secret,
@@ -68,7 +113,9 @@ function draftFromDefinition(def: CustomFieldDefinition): DefinitionDraft {
     validationMinimum: def.validation_minimum != null ? String(def.validation_minimum) : "",
     validationMaximum: def.validation_maximum != null ? String(def.validation_maximum) : "",
     validationRegex: def.validation_regex ?? "",
+    validationSchema: serializeValidationSchema(def.validation_schema),
     objectTypes: [...(def.object_types ?? [])],
+    applicability: { ...EMPTY_APPLICABILITY, ...def.applicability },
   };
 }
 
@@ -79,6 +126,10 @@ const EMPTY_DRAFT: DefinitionDraft = {
   description: "",
   groupName: "",
   weight: "100",
+  searchWeight: "0",
+  defaultValue: "",
+  filterLogic: "loose",
+  isCloneable: true,
   required: false,
   enforceUnique: false,
   isSecret: false,
@@ -89,7 +140,9 @@ const EMPTY_DRAFT: DefinitionDraft = {
   validationMinimum: "",
   validationMaximum: "",
   validationRegex: "",
+  validationSchema: "",
   objectTypes: [],
+  applicability: EMPTY_APPLICABILITY,
 };
 
 function numOrNull(raw: string): number | null {
@@ -153,8 +206,18 @@ const CustomFieldDefinitionEditor = ({
   const isChoice = isChoiceFieldType(draft.fieldType);
   const isObject = isObjectFieldType(draft.fieldType);
   const isNumeric = isNumericFieldType(draft.fieldType);
+  const isJson = draft.fieldType === "json";
   const hasRegex = supportsRegexValidation(draft.fieldType);
-  const enforceUniqueAllowed = draft.fieldType !== "boolean";
+  const enforceUniqueAllowed =
+    !draft.isSecret &&
+    draft.fieldType !== "boolean" &&
+    draft.fieldType !== "json" &&
+    draft.fieldType !== "multiselect" &&
+    draft.fieldType !== "multiobject";
+  const selectedChoiceSet = useMemo(
+    () => choiceSets.find((cs) => cs.id === draft.choiceSetId),
+    [choiceSets, draft.choiceSetId],
+  );
 
   const choiceSetItems = useMemo(
     () => choiceSets.map((cs) => ({ id: cs.id, label: cs.name })),
@@ -186,6 +249,26 @@ const CustomFieldDefinitionEditor = ({
     if (isObject && !draft.relatedObjectTypeId) {
       errs.relatedObjectTypeId = t("customFields.def.errors.relatedObjectTypeRequired");
     }
+    if (!draft.isSecret) {
+      const parsedDefault = parseTypedDefaultValue(
+        draft.fieldType,
+        draft.defaultValue,
+        selectedChoiceSet,
+      );
+      if (!parsedDefault.ok) {
+        errs.defaultValue = t("customFields.def.errors.invalidDefaultValue");
+      }
+    }
+    if (isJson) {
+      const parsedSchema = parseJsonValidationSchema(draft.validationSchema);
+      if (!parsedSchema.ok) {
+        errs.validationSchema = t("customFields.def.errors.invalidValidationSchema");
+      }
+    }
+    const sw = draft.searchWeight.trim() === "" ? 0 : Number(draft.searchWeight);
+    if (!Number.isInteger(sw) || sw < 0 || sw > 5000) {
+      errs.searchWeight = t("customFields.def.errors.invalidSearchWeight");
+    }
     setErrors(errs);
     return Object.keys(errs).length === 0;
   };
@@ -193,12 +276,24 @@ const CustomFieldDefinitionEditor = ({
   const handleSubmit = () => {
     if (!validate()) return;
 
+    const parsedDefault = draft.isSecret
+      ? { ok: true as const, value: null }
+      : parseTypedDefaultValue(draft.fieldType, draft.defaultValue, selectedChoiceSet);
+    const parsedSchema = isJson
+      ? parseJsonValidationSchema(draft.validationSchema)
+      : { ok: true as const, value: null };
+    const searchWeight = draft.searchWeight.trim() === "" ? 0 : Number(draft.searchWeight);
+
     const shared = {
       label: draft.label.trim(),
       field_type: draft.fieldType,
       description: draft.description.trim(),
       group_name: draft.groupName.trim(),
       weight: Number(draft.weight) || 0,
+      search_weight: searchWeight,
+      default_value: parsedDefault.ok ? parsedDefault.value : null,
+      filter_logic: draft.isSecret ? "disabled" : draft.filterLogic,
+      is_cloneable: draft.isCloneable,
       required: draft.required,
       enforce_unique: enforceUniqueAllowed ? draft.enforceUnique : false,
       is_secret: draft.isSecret,
@@ -206,10 +301,13 @@ const CustomFieldDefinitionEditor = ({
       ui_editable: draft.uiEditable,
       choice_set_id: isChoice && draft.choiceSetId ? draft.choiceSetId : null,
       related_object_type_id: isObject && draft.relatedObjectTypeId ? draft.relatedObjectTypeId : null,
+      related_object_filter: isObject ? (editing?.related_object_filter ?? null) : null,
       validation_minimum: isNumeric ? numOrNull(draft.validationMinimum) : null,
       validation_maximum: isNumeric ? numOrNull(draft.validationMaximum) : null,
       validation_regex: hasRegex ? draft.validationRegex.trim() : "",
+      validation_schema: parsedSchema.ok ? parsedSchema.value : null,
       object_types: draft.objectTypes,
+      applicability: draft.applicability,
     };
 
     if (editing) {
@@ -240,13 +338,12 @@ const CustomFieldDefinitionEditor = ({
       <div className="flex min-w-0 flex-col gap-4">
         {/* Identity */}
         <FormSection title={t("customFields.def.sections.definition")} contentClassName="flex flex-col gap-4">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
           <FormField
             label={t("customFields.def.name")}
             required
             help={t("customFields.def.nameHint")}
             error={errors.name}
-            className="space-y-1"
           >
             <Input
               className="h-9 text-sm font-mono"
@@ -262,7 +359,6 @@ const CustomFieldDefinitionEditor = ({
             label={t("customFields.def.label")}
             required
             error={errors.label}
-            className="space-y-1"
           >
             <Input
               className="h-9 text-sm"
@@ -272,10 +368,10 @@ const CustomFieldDefinitionEditor = ({
               maxLength={100}
             />
           </FormField>
-        </div>
+        </FormGrid>
 
         {/* Type + group */}
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
           <FormSelect
             label={t("customFields.def.fieldType")}
             value={draft.fieldType}
@@ -284,9 +380,8 @@ const CustomFieldDefinitionEditor = ({
               value: ft,
               label: t(`customFields.fieldTypes.${ft}`),
             }))}
-            className="space-y-1"
           />
-          <FormField label={t("customFields.def.group")} className="space-y-1">
+          <FormField label={t("customFields.def.group")}>
             <Input
               className="h-9 text-sm"
               value={draft.groupName}
@@ -295,10 +390,10 @@ const CustomFieldDefinitionEditor = ({
               maxLength={50}
             />
           </FormField>
-        </div>
+        </FormGrid>
 
         {/* Description */}
-        <FormField label={t("description")} className="space-y-1">
+        <FormField label={t("description")}>
           <Textarea
             className="text-sm min-h-[72px] resize-y"
             value={draft.description}
@@ -314,7 +409,6 @@ const CustomFieldDefinitionEditor = ({
             label={t("customFields.def.choiceSet")}
             required
             error={errors.choiceSetId}
-            className="space-y-1"
           >
             <EntitySelect
               items={choiceSetItems}
@@ -335,7 +429,6 @@ const CustomFieldDefinitionEditor = ({
             label={t("customFields.def.relatedObjectType")}
             help={t("customFields.def.relatedObjectTypeHint")}
             error={errors.relatedObjectTypeId}
-            className="space-y-1"
           >
             <EntitySelect
               items={selectableRelatedContentTypeItems}
@@ -354,8 +447,8 @@ const CustomFieldDefinitionEditor = ({
 
         {/* Numeric validation bounds */}
         {isNumeric && (
-          <div className="grid grid-cols-2 gap-3">
-            <FormField label={t("customFields.def.validationMin")} className="space-y-1">
+          <FormGrid className="grid-cols-2 gap-3">
+            <FormField label={t("customFields.def.validationMin")}>
               <Input
                 type="number"
                 inputMode={draft.fieldType === "decimal" ? "decimal" : "numeric"}
@@ -366,7 +459,7 @@ const CustomFieldDefinitionEditor = ({
                 aria-label={t("customFields.def.validationMin")}
               />
             </FormField>
-            <FormField label={t("customFields.def.validationMax")} className="space-y-1">
+            <FormField label={t("customFields.def.validationMax")}>
               <Input
                 type="number"
                 inputMode={draft.fieldType === "decimal" ? "decimal" : "numeric"}
@@ -377,12 +470,12 @@ const CustomFieldDefinitionEditor = ({
                 aria-label={t("customFields.def.validationMax")}
               />
             </FormField>
-          </div>
+          </FormGrid>
         )}
 
         {/* Regex validation (text/url only) */}
         {hasRegex && (
-          <FormField label={t("customFields.def.validationRegex")} className="space-y-1">
+          <FormField label={t("customFields.def.validationRegex")}>
             <Input
               className="h-9 text-sm font-mono"
               value={draft.validationRegex}
@@ -393,10 +486,70 @@ const CustomFieldDefinitionEditor = ({
           </FormField>
         )}
 
+        {/* JSON validation schema (json only) */}
+        {isJson && (
+          <FormField
+            label={t("customFields.def.validationSchema")}
+            help={t("customFields.def.validationSchemaHint")}
+            error={errors.validationSchema}
+          >
+            <Textarea
+              className="text-sm font-mono min-h-[88px] resize-y"
+              value={draft.validationSchema}
+              onChange={(e) => set("validationSchema", e.target.value)}
+              placeholder='{"type": "object", "required": ["owner"]}'
+              spellCheck={false}
+              aria-label={t("customFields.def.validationSchema")}
+            />
+          </FormField>
+        )}
+
+        {/* Typed default value */}
+        <FormField
+          label={t("customFields.def.defaultValue")}
+          help={
+            draft.isSecret
+              ? t("customFields.def.defaultValueSecretDisabled")
+              : t("customFields.def.defaultValueHint")
+          }
+          error={errors.defaultValue}
+        >
+          {draft.fieldType === "boolean" ? (
+            <select
+              aria-label={t("customFields.def.defaultValue")}
+              value={draft.isSecret ? "" : draft.defaultValue}
+              onChange={(e) => set("defaultValue", e.target.value)}
+              disabled={draft.isSecret}
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground disabled:opacity-50"
+            >
+              <option value="">{t("inventory.resources.form.noneOption")}</option>
+              <option value="true">true</option>
+              <option value="false">false</option>
+            </select>
+          ) : isJson || draft.fieldType === "longtext" ? (
+            <Textarea
+              className="text-sm font-mono min-h-[72px] resize-y"
+              value={draft.isSecret ? "" : draft.defaultValue}
+              onChange={(e) => set("defaultValue", e.target.value)}
+              disabled={draft.isSecret}
+              spellCheck={false}
+              aria-label={t("customFields.def.defaultValue")}
+            />
+          ) : (
+            <Input
+              className="h-9 text-sm font-mono"
+              value={draft.isSecret ? "" : draft.defaultValue}
+              onChange={(e) => set("defaultValue", e.target.value)}
+              disabled={draft.isSecret}
+              aria-label={t("customFields.def.defaultValue")}
+            />
+          )}
+        </FormField>
+
         </FormSection>
         <FormSection title={t("customFields.def.sections.behavior")} contentClassName="flex flex-col gap-4">
         {/* UI visibility / editability + weight */}
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-3">
           <FormSelect
             label={t("customFields.def.uiVisible")}
             value={draft.uiVisible}
@@ -405,7 +558,6 @@ const CustomFieldDefinitionEditor = ({
               value: o,
               label: t(`customFields.uiVisible.${o}`),
             }))}
-            className="space-y-1"
           />
           <FormSelect
             label={t("customFields.def.uiEditable")}
@@ -415,9 +567,8 @@ const CustomFieldDefinitionEditor = ({
               value: o,
               label: t(`customFields.uiEditable.${o}`),
             }))}
-            className="space-y-1"
           />
-          <FormField label={t("customFields.def.weight")} className="space-y-1">
+          <FormField label={t("customFields.def.weight")}>
             <Input
               type="number"
               inputMode="numeric"
@@ -427,7 +578,45 @@ const CustomFieldDefinitionEditor = ({
               aria-label={t("customFields.def.weight")}
             />
           </FormField>
-        </div>
+        </FormGrid>
+
+        {/* Filter logic + search weight */}
+        <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
+          <FormField
+            label={t("customFields.def.filterLogic")}
+            help={draft.isSecret ? t("customFields.def.filterLogicSecretDisabled") : undefined}
+          >
+            <select
+              aria-label={t("customFields.def.filterLogic")}
+              value={draft.isSecret ? "disabled" : draft.filterLogic}
+              onChange={(e) => set("filterLogic", e.target.value)}
+              disabled={draft.isSecret}
+              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground disabled:opacity-50"
+            >
+              {FILTER_LOGIC_OPTIONS.map((opt) => (
+                <option key={opt} value={opt}>
+                  {t(`customFields.def.filterLogicOptions.${opt}`)}
+                </option>
+              ))}
+            </select>
+          </FormField>
+          <FormField
+            label={t("customFields.def.searchWeight")}
+            help={t("customFields.def.searchWeightHint")}
+            error={errors.searchWeight}
+          >
+            <Input
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={5000}
+              className="h-9 text-sm font-mono"
+              value={draft.searchWeight}
+              onChange={(e) => set("searchWeight", e.target.value)}
+              aria-label={t("customFields.def.searchWeight")}
+            />
+          </FormField>
+        </FormGrid>
 
         {/* Flags */}
         <div className="flex flex-col gap-4">
@@ -436,6 +625,12 @@ const CustomFieldDefinitionEditor = ({
               {t("customFields.def.required")}
             </Label>
             <Switch id="cf-required" checked={draft.required} onCheckedChange={(v) => set("required", v)} />
+          </div>
+          <div className="flex items-center justify-between">
+            <Label htmlFor="cf-cloneable" className="text-sm cursor-pointer">
+              {t("customFields.def.isCloneable")}
+            </Label>
+            <Switch id="cf-cloneable" checked={draft.isCloneable} onCheckedChange={(v) => set("isCloneable", v)} />
           </div>
           <div className="flex items-center justify-between">
             <Label htmlFor="cf-secret" className="text-sm cursor-pointer">
@@ -469,6 +664,13 @@ const CustomFieldDefinitionEditor = ({
             valueKind="id" capability="custom-fields" label={t("customFields.def.scope")}
             loading={contentTypesLoading} error={contentTypesError}
           />
+          <FormField label={t("customFields.def.applicability")}>
+            <CustomFieldApplicabilityEditor
+              value={draft.applicability}
+              onChange={value => set("applicability", value)}
+              disabled={saving}
+            />
+          </FormField>
           {draft.objectTypes.length === 0 && (
             <p className="text-xs text-status-warning pt-1">{t("customFields.def.scopeEmpty")}</p>
           )}

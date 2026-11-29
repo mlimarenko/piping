@@ -11,25 +11,77 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{
+    InventoryReadPolicyContext, InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::infrastructure::persistence::{
+use piping_inventory_domain::access_control::domain::{Facet, RowFacets, VisibilityPredicate};
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
     BulkPrefixResult, NewPrefix, PREFIX_COLUMNS, PrefixFilter, PrefixListItem,
     PrefixPlanningPreview, PrefixRecord, PrefixRepository, PrefixTreeFilter, PrefixTreeNode,
     PrefixTreeReadModel, SortSpec, UpdatePrefix, parse_csv_strings, parse_csv_uuids,
     parse_id_filter,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::errors::AppError;
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
-use super::super::{
-    InventoryListEnvelope, ensure_access, parse_optional_uuid, parse_required_string,
-};
+use super::super::{InventoryListEnvelope, parse_optional_uuid, parse_required_string};
+
+const CONTENT_TYPE_PREFIX: &str = "ipam.prefix";
+const CONTENT_TYPE_IP_ADDRESS: &str = "ipam.ipaddress";
+
+/// Row facets this projection enforces today. Prefix and IP address rows both
+/// persist tenant and status; a site/role constraint folds to "no row" until the
+/// canonical typed matrix declares those columns for this projection.
+const PREFIX_READ_FACETS: &[Facet] = &[Facet::TenantId, Facet::Status];
+const IP_ADDRESS_READ_FACETS: &[Facet] = &[Facet::TenantId, Facet::Status];
+
+fn read_predicate(decision: InventoryReadVisibility) -> Result<VisibilityPredicate, AppError> {
+    match decision {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".to_string())),
+    }
+}
+
+fn prefix_row_facets(record: &PrefixRecord) -> RowFacets {
+    RowFacets {
+        id: record.id.to_string(),
+        tenant_id: record.tenant_id.map(|value| value.to_string()),
+        status: Some(record.status.clone()),
+        object_type: Some(CONTENT_TYPE_PREFIX.to_string()),
+        ..RowFacets::default()
+    }
+}
+
+/// Physical occupancy aggregates are shown only when the caller reads BOTH the
+/// prefix and the IP address projections without a row restriction. Anything a
+/// scoped caller cannot prove unrestricted, including a compile error, withholds
+/// the aggregate instead of exposing physical capacity.
+fn occupancy_is_visible(
+    read_context: &InventoryReadPolicyContext,
+    prefix_visibility: &VisibilityPredicate,
+) -> bool {
+    prefix_visibility.is_always()
+        && matches!(
+            read_context.compile(CONTENT_TYPE_IP_ADDRESS, IP_ADDRESS_READ_FACETS),
+            Ok(InventoryReadVisibility::Filtered(predicate)) if predicate.is_always()
+        )
+}
+
+/// Availability planning is a physical-capacity read, so it requires the same
+/// unrestricted pair as the occupancy aggregates; a scoped request is refused
+/// rather than answered with an empty or fabricated candidate.
+fn availability_requires_unrestricted() -> AppError {
+    AppError::Forbidden(
+        "IPAM availability requires unrestricted read access to prefixes and IP addresses"
+            .to_string(),
+    )
+}
 
 /// Query parameters for prefix listing — pagination, optional parent-FK filters,
 /// multi-value status, and allowlisted sorting.
@@ -149,7 +201,9 @@ pub struct PrefixResponse {
     pub is_pool: bool,
     pub mark_utilized: bool,
     pub description: Option<String>,
-    pub utilized_addresses: i64,
+    /// Physical utilized-address count. The single-prefix projection does not
+    /// compute it; list and tree rows carry it only for unrestricted callers.
+    pub utilized_addresses: Option<i64>,
     pub usable_addresses: Option<i64>,
     pub utilization_percent: Option<f64>,
 }
@@ -173,7 +227,9 @@ pub struct PrefixListItemResponse {
     pub is_pool: bool,
     pub mark_utilized: bool,
     pub description: Option<String>,
-    pub utilized_addresses: i64,
+    /// Physical utilized-address count. Null when the caller is not
+    /// unrestricted on both prefix and IP address reads.
+    pub utilized_addresses: Option<i64>,
     pub usable_addresses: Option<i64>,
     pub utilization_percent: Option<f64>,
 }
@@ -217,7 +273,9 @@ pub struct PrefixTreeNodeResponse {
     pub tenant_id: Option<Uuid>,
     pub tenant_name: Option<String>,
     pub mark_utilized: bool,
-    pub utilized_addresses: i64,
+    /// Physical utilized-address count. Null when the caller is not
+    /// unrestricted on both prefix and IP address reads.
+    pub utilized_addresses: Option<i64>,
     pub usable_addresses: Option<i64>,
     pub utilization_percent: Option<f64>,
     pub breadcrumbs: Vec<String>,
@@ -246,7 +304,7 @@ pub struct PrefixPlanningPreviewResponse {
 super::super::impl_inventory_custom_fields!(PrefixResponse, "ipam.prefix");
 super::super::impl_inventory_custom_fields!(PrefixListItemResponse, "ipam.prefix");
 
-fn map_prefix_list_item(item: PrefixListItem) -> PrefixListItemResponse {
+fn map_prefix_list_item(item: PrefixListItem, occupancy_visible: bool) -> PrefixListItemResponse {
     let PrefixListItem {
         record,
         site_name,
@@ -272,9 +330,17 @@ fn map_prefix_list_item(item: PrefixListItem) -> PrefixListItemResponse {
         is_pool: record.is_pool,
         mark_utilized: record.mark_utilized,
         description: record.description,
-        utilized_addresses,
-        usable_addresses,
-        utilization_percent,
+        utilized_addresses: occupancy_visible.then_some(utilized_addresses),
+        usable_addresses: if occupancy_visible {
+            usable_addresses
+        } else {
+            None
+        },
+        utilization_percent: if occupancy_visible {
+            utilization_percent
+        } else {
+            None
+        },
     }
 }
 
@@ -292,13 +358,15 @@ fn map_prefix(record: PrefixRecord) -> PrefixResponse {
         is_pool: record.is_pool,
         mark_utilized: record.mark_utilized,
         description: record.description,
-        utilized_addresses: 0,
+        // The single-prefix projection never computed physical occupancy; null is
+        // honest where the previous constant zero claimed an empty prefix.
+        utilized_addresses: None,
         usable_addresses: None,
         utilization_percent: None,
     }
 }
 
-fn map_tree_node(node: PrefixTreeNode) -> PrefixTreeNodeResponse {
+fn map_tree_node(node: PrefixTreeNode, occupancy_visible: bool) -> PrefixTreeNodeResponse {
     PrefixTreeNodeResponse {
         id: node.id,
         node_id: node.node_id,
@@ -318,16 +386,28 @@ fn map_tree_node(node: PrefixTreeNode) -> PrefixTreeNodeResponse {
         tenant_id: node.tenant_id,
         tenant_name: node.tenant_name,
         mark_utilized: node.mark_utilized,
-        utilized_addresses: node.utilized_addresses,
-        usable_addresses: node.usable_addresses,
-        utilization_percent: node.utilization_percent,
+        utilized_addresses: occupancy_visible.then_some(node.utilized_addresses),
+        usable_addresses: if occupancy_visible {
+            node.usable_addresses
+        } else {
+            None
+        },
+        utilization_percent: if occupancy_visible {
+            node.utilization_percent
+        } else {
+            None
+        },
         breadcrumbs: node.breadcrumbs,
     }
 }
 
-fn map_tree(model: PrefixTreeReadModel) -> PrefixTreeResponse {
+fn map_tree(model: PrefixTreeReadModel, occupancy_visible: bool) -> PrefixTreeResponse {
     PrefixTreeResponse {
-        nodes: model.nodes.into_iter().map(map_tree_node).collect(),
+        nodes: model
+            .nodes
+            .into_iter()
+            .map(|node| map_tree_node(node, occupancy_visible))
+            .collect(),
         total: model.total,
         limit: model.limit,
         applied_filters: PrefixTreeAppliedFiltersResponse {
@@ -371,8 +451,9 @@ fn map_bulk_prefix_result(result: BulkPrefixResult) -> BulkPrefixResponse {
     tag = "inventory",
     params(PrefixListQuery),
     responses(
-        (status = 200, description = "Prefixes", body = InventoryListEnvelope<PrefixListItemResponse>),
+        (status = 200, description = "Prefixes; requires read access to ipam.prefix rows. Occupancy fields are null unless the caller also has unrestricted read on ipam.ipaddress", body = InventoryListEnvelope<PrefixListItemResponse>),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "No applicable Inventory read grant", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_prefixes(
@@ -383,15 +464,27 @@ pub async fn list_prefixes(
     Query(query): Query<PrefixListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_PREFIX, PREFIX_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let occupancy_visible = occupancy_is_visible(&read_context, &visibility);
+    if !occupancy_visible
+        && query
+            .sort
+            .as_deref()
+            .is_some_and(|sort| sort.trim() == "utilization")
     {
-        return handle_app_error(error);
+        return handle_app_error(availability_requires_unrestricted());
     }
 
     let ids = match parse_id_filter(query.ids.as_deref()) {
@@ -427,7 +520,9 @@ pub async fn list_prefixes(
     let resolved_offset = clamp_offset(query.offset);
     let filter = PrefixFilter {
         ids,
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         site_id,
         vrf_id,
         role_id,
@@ -436,6 +531,7 @@ pub async fn list_prefixes(
         is_pool: parse_csv_strings(query.is_pool.as_deref()),
         mark_utilized: parse_csv_strings(query.mark_utilized.as_deref()),
         sort,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
 
     match state
@@ -445,8 +541,10 @@ pub async fn list_prefixes(
         .await
     {
         Ok((records, total)) => {
-            let mut items: Vec<PrefixListItemResponse> =
-                records.into_iter().map(map_prefix_list_item).collect();
+            let mut items: Vec<PrefixListItemResponse> = records
+                .into_iter()
+                .map(|item| map_prefix_list_item(item, occupancy_visible))
+                .collect();
             if let Err(error) =
                 super::super::mask_inventory_projection_page(&state, &mut items).await
             {
@@ -474,8 +572,9 @@ pub async fn list_prefixes(
     tag = "inventory",
     params(PrefixTreeQuery),
     responses(
-        (status = 200, description = "Prefix tree", body = PrefixTreeResponse),
+        (status = 200, description = "Prefix tree; requires read access to ipam.prefix rows. Hidden ancestors are excluded and occupancy fields are null unless the caller also has unrestricted read on ipam.ipaddress", body = PrefixTreeResponse),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "No applicable Inventory read grant", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn list_prefix_tree(
@@ -486,16 +585,20 @@ pub async fn list_prefix_tree(
     Query(query): Query<PrefixTreeQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_PREFIX, PREFIX_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let occupancy_visible = occupancy_is_visible(&read_context, &visibility);
 
     let root_id = match parse_optional_uuid(query.root_id, "root_id") {
         Ok(value) => value,
@@ -534,7 +637,9 @@ pub async fn list_prefix_tree(
     }
 
     let filter = PrefixTreeFilter {
-        search: crate::contexts::shared::list_query::search_pattern(query.search.as_deref()),
+        search: piping_inventory_domain::shared::list_query::search_pattern(
+            query.search.as_deref(),
+        ),
         root_id,
         root_prefix,
         family,
@@ -542,6 +647,7 @@ pub async fn list_prefix_tree(
         vrf_id,
         tenant_id,
         status: parse_csv_strings(query.status.as_deref()),
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
     match state
         .repositories
@@ -549,7 +655,7 @@ pub async fn list_prefix_tree(
         .list_tree(filter, query.limit)
         .await
     {
-        Ok(model) => (StatusCode::OK, Json(map_tree(model))).into_response(),
+        Ok(model) => (StatusCode::OK, Json(map_tree(model, occupancy_visible))).into_response(),
         Err(error) => handle_app_error(error),
     }
 }
@@ -563,9 +669,10 @@ pub async fn list_prefix_tree(
         ("id" = String, Path, description = "Prefix ID"),
     ),
     responses(
-        (status = 200, description = "Prefix", body = PrefixResponse),
+        (status = 200, description = "Prefix; requires read access to the ipam.prefix row. A row outside the caller's predicate is reported as not found", body = PrefixResponse),
         (status = 404, description = "Prefix not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "No applicable Inventory read grant", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]
 pub async fn get_prefix(
@@ -576,22 +683,30 @@ pub async fn get_prefix(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_PREFIX, PREFIX_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
     };
     match state.repositories.prefixes.get_by_id(id).await {
         Ok(Some(record)) => {
+            if !visibility.matches(&prefix_row_facets(&record)) {
+                // A row outside the caller's predicate is indistinguishable from
+                // a missing row.
+                return handle_app_error(AppError::NotFound("Prefix not found".to_string()));
+            }
             super::super::masked_inventory_response(&state, StatusCode::OK, map_prefix(record))
                 .await
         }
@@ -610,7 +725,8 @@ pub async fn get_prefix(
         PrefixPlanningPreviewQuery,
     ),
     responses(
-        (status = 200, description = "Next available prefix preview", body = PrefixPlanningPreviewResponse),
+        (status = 200, description = "Next available prefix preview; requires unrestricted read access to ipam.prefix and ipam.ipaddress", body = PrefixPlanningPreviewResponse),
+        (status = 403, description = "The caller's prefix or IP address read is scoped; physical capacity is not disclosed", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Parent prefix not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
@@ -624,15 +740,33 @@ pub async fn preview_next_available_prefix(
     Query(query): Query<PrefixPlanningPreviewQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
+    let read_context = match resolve_inventory_read_context(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    // Availability is a physical-capacity read: unrestricted access to both the
+    // prefix and the IP address projections, resolved from one actor policy set.
+    // A scoped caller is refused instead of receiving a fabricated candidate.
+    let prefix_visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_PREFIX, PREFIX_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let ip_visibility = match read_predicate(
+        match read_context.compile(CONTENT_TYPE_IP_ADDRESS, IP_ADDRESS_READ_FACETS) {
+            Ok(decision) => decision,
+            Err(error) => return handle_app_error(error),
+        },
+    ) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    if !prefix_visibility.is_always() || !ip_visibility.is_always() {
+        return handle_app_error(availability_requires_unrestricted());
     }
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
@@ -702,23 +836,20 @@ pub async fn create_prefix(
     EnvelopeJson(payload): EnvelopeJson<PrefixCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut authorizer =
+        super::super::mutation_access::MutationAccess::new(&state, &request_context);
 
     let new_prefix = match build_new_prefix(None, payload) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
 
-    match state.repositories.prefixes.create(&new_prefix).await {
+    match state
+        .repositories
+        .prefixes
+        .create(&new_prefix, &mut authorizer)
+        .await
+    {
         Ok(record) => {
             super::super::masked_inventory_response(&state, StatusCode::CREATED, map_prefix(record))
                 .await
@@ -752,16 +883,8 @@ pub async fn update_prefix(
     EnvelopeJson(payload): EnvelopeJson<PrefixUpdatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut authorizer =
+        super::super::mutation_access::MutationAccess::new(&state, &request_context);
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
@@ -800,7 +923,12 @@ pub async fn update_prefix(
         description: payload.description,
     };
 
-    match state.repositories.prefixes.update(id, &changes).await {
+    match state
+        .repositories
+        .prefixes
+        .update(id, &changes, &mut authorizer)
+        .await
+    {
         Ok(Some(record)) => {
             super::super::masked_inventory_response(&state, StatusCode::OK, map_prefix(record))
                 .await
@@ -826,28 +954,27 @@ pub async fn update_prefix(
 pub async fn delete_prefix(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let mut authorizer =
+        super::super::mutation_access::MutationAccess::new(&state, &request_context);
     let id = match id.parse::<Uuid>() {
         Ok(v) => v,
         Err(_) => return handle_app_error(AppError::Validation("invalid id".to_string())),
     };
-    match state.repositories.prefixes.delete(id).await {
+    match state
+        .repositories
+        .prefixes
+        .delete(id, &mut authorizer)
+        .await
+    {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }
 
@@ -871,16 +998,8 @@ pub async fn bulk_create_prefixes(
     EnvelopeJson(payload): EnvelopeJson<PrefixBulkCreatePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut authorizer =
+        super::super::mutation_access::MutationAccess::new(&state, &request_context);
 
     let mut items = Vec::new();
     for (index, p) in payload.items.into_iter().enumerate() {
@@ -890,7 +1009,12 @@ pub async fn bulk_create_prefixes(
         }
     }
 
-    match state.repositories.prefixes.bulk_create(&items).await {
+    match state
+        .repositories
+        .prefixes
+        .bulk_create(&items, &mut authorizer)
+        .await
+    {
         Ok(result) => {
             let mut body = map_bulk_prefix_result(result);
             match super::super::mask_inventory_projection_page(&state, &mut body.created).await {

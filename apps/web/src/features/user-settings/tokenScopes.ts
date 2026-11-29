@@ -33,7 +33,7 @@ const RESOURCE_DOMAIN: Record<string, string> = {
   playbook_run: "playbooks",
   playbook_schedule: "playbooks",
   playbook_artifact: "playbooks",
-  playbook_service_principal: "playbooks",
+  service_principal: "playbooks",
   playbook_execution_environment: "playbooks",
   playbook_project: "playbooks",
   playbook_job_template: "playbooks",

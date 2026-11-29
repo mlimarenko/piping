@@ -4,7 +4,7 @@ use axum::http::{
 };
 use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
 
-use crate::config::Settings;
+use piping_inventory_domain::config::Settings;
 
 /// Build CORS layer using config settings.
 ///

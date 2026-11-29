@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use piping_backend::observability::{
+use piping_inventory_domain::observability::{
     EventFields, LogLevel, build_event_record_for_contract, log_error_event, metrics,
 };
 use tracing_subscriber::layer::SubscriberExt;
@@ -44,7 +44,7 @@ fn the_json_stream_carries_service_release_and_stack_of_a_failure() {
 
     assert_eq!(
         payload["service.version"],
-        env!("PIPING_PRODUCT_VERSION"),
+        piping_inventory_domain::PRODUCT_VERSION,
         "a shipped line must name the release that wrote it"
     );
     assert!(
@@ -132,7 +132,7 @@ fn every_record_names_the_service_and_the_build_that_emitted_it() {
     );
     assert_eq!(
         record.get("service.version").and_then(|v| v.as_str()),
-        Some(env!("PIPING_PRODUCT_VERSION")),
+        Some(piping_inventory_domain::PRODUCT_VERSION),
         "release identity must match the build, not a guess"
     );
 }
@@ -244,8 +244,19 @@ fn unauthorized_webhook_attempts_do_not_publish_provider_ids() {
 }
 
 fn assert_metric_labels(snapshot: &str, family: &str, label: &str, values: &[&str]) {
+    let family_prefix = format!("{family}{{");
     for value in values {
-        assert!(snapshot.contains(&format!("{family}{{{label}=\"{value}\"}}")));
+        let expected_label = format!("{label}=\"{value}\"");
+        assert!(
+            snapshot.lines().any(|line| {
+                line.strip_prefix(&family_prefix)
+                    .and_then(|sample| sample.split_once('}'))
+                    .is_some_and(|(labels, _)| {
+                        labels.split(',').any(|entry| entry == expected_label)
+                    })
+            }),
+            "missing {family} sample with {expected_label}"
+        );
     }
 }
 

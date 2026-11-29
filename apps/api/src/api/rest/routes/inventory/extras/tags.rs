@@ -5,6 +5,9 @@ use axum::{
     response::IntoResponse,
 };
 
+use crate::api::connection_target_visibility::{
+    InventoryReadVisibility, resolve_inventory_read_context,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
@@ -12,17 +15,35 @@ use crate::api::permission_helpers::ensure_inventory_collection_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::application::tag_authorization::RequestTagAuthorizer;
-use crate::contexts::inventory::domain::extras::tag::Tag;
-use crate::contexts::inventory::infrastructure::persistence::repositories::extras::tag_repository::{TAG_COLUMNS, TagFilter, NewTag, UpdateTag};
-use crate::contexts::shared::list_query::{SortSpec, search_pattern, parse_id_filter, parse_csv_strings};
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType, VisibilityPredicate};
+use piping_inventory_domain::inventory::application::tag_authorization::RequestTagAuthorizer;
+use piping_inventory_domain::inventory::domain::extras::tag::Tag;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::extras::tag_repository::{TAG_COLUMNS, TagFilter, NewTag, UpdateTag};
+use piping_inventory_domain::shared::list_query::{SortSpec, search_pattern, parse_id_filter, parse_csv_strings};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_inventory_domain::errors::AppError;
 use uuid::Uuid;
 
 use super::super::{BulkCreateResponse, InventoryListEnvelope, parse_uuid, push_bulk_error};
+
+const TAG_CONTENT_TYPE: &str = "extras.tag";
+
+/// One request-level policy resolution for every Tag READ. The compiled
+/// predicate is the whole row filter: it drives the collection count, the page
+/// and the detail lookup, so a row hidden from one is hidden from all three.
+/// A caller whose resolved policies carry no Inventory read grant is refused
+/// instead of being shown an empty page.
+async fn resolve_tag_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<VisibilityPredicate, AppError> {
+    let read_context = resolve_inventory_read_context(state, context).await?;
+    match read_context.compile(TAG_CONTENT_TYPE, &[])? {
+        InventoryReadVisibility::Filtered(predicate) => Ok(predicate),
+        InventoryReadVisibility::NoGrant => Err(AppError::Forbidden("Access denied".into())),
+    }
+}
 
 async fn authorize_tag_attributes(
     state: &AppState,
@@ -47,44 +68,18 @@ async fn authorize_tag_attributes(
         .await
 }
 
-async fn authorize_tag(
+async fn load_visible_tag(
     state: &AppState,
     context: &RequestContext,
-    action: Action,
-    tag: &Tag,
-) -> Result<(), AppError> {
-    authorize_tag_attributes(
-        state,
-        context,
-        action,
-        &format!("inventory:{}", tag.id),
-        serde_json::to_value(tag)?,
-    )
-    .await
-}
-
-async fn load_authorized_tag(
-    state: &AppState,
-    context: &RequestContext,
-    action: Action,
     id: Uuid,
 ) -> Result<Tag, AppError> {
-    let tag = state.repositories.tags.get_by_id(id).await?;
-    let Some(tag) = tag else {
-        // Preserve the resource/token gate for missing identities without
-        // manufacturing any persisted Tag attributes.
-        authorize_tag_attributes(
-            state,
-            context,
-            action,
-            &format!("inventory:{id}"),
-            serde_json::json!({}),
-        )
-        .await?;
-        return Err(AppError::NotFound("Tag not found".into()));
-    };
-    authorize_tag(state, context, action, &tag).await?;
-    Ok(tag)
+    let visibility = resolve_tag_read_visibility(state, context).await?;
+    match state.repositories.tags.get_visible(id, &visibility).await? {
+        Some(tag) => Ok(tag),
+        // A row the caller's policies exclude is reported exactly like a
+        // missing identity; existence is not disclosed.
+        None => Err(AppError::NotFound("Tag not found".into())),
+    }
 }
 
 async fn authorize_new_tag(
@@ -135,9 +130,10 @@ pub async fn list_tags(
     Query(query): Query<TagListQuery>,
 ) -> impl IntoResponse {
     let context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_inventory_collection_access(&state, &context, Action::Read).await {
-        return handle_app_error(error);
-    }
+    let visibility = match resolve_tag_read_visibility(&state, &context).await {
+        Ok(visibility) => visibility,
+        Err(error) => return handle_app_error(error),
+    };
     let sort =
         match SortSpec::parse_columns(query.sort.as_deref(), query.order.as_deref(), TAG_COLUMNS) {
             Ok(sort) => sort,
@@ -153,44 +149,30 @@ pub async fn list_tags(
         slugs: parse_csv_strings(query.slug.as_deref()),
         colors: parse_csv_strings(query.color.as_deref()),
         object_type: query.object_type,
+        visibility: (!visibility.is_always()).then_some(visibility),
     };
     match state
         .repositories
         .tags
-        .list_candidates(&filter, search_pattern(query.search.as_deref()), sort)
+        .list_page(
+            &filter,
+            search_pattern(query.search.as_deref()),
+            sort,
+            query.limit,
+            query.offset,
+        )
         .await
     {
-        Ok(candidates) => {
-            let mut visible = Vec::new();
-            for tag in candidates {
-                match authorize_tag(&state, &context, Action::Read, &tag).await {
-                    Ok(()) => visible.push(tag),
-                    Err(AppError::Forbidden(_)) => continue,
-                    Err(error) => return handle_app_error(error),
-                }
-            }
-            let total = match i64::try_from(visible.len()) {
-                Ok(total) => total,
-                Err(_) => return handle_app_error(AppError::Internal("Too many tags".into())),
-            };
-            let limit = clamp_limit(query.limit);
-            let offset = clamp_offset(query.offset);
-            let items = visible
-                .into_iter()
-                .skip(offset as usize)
-                .take(limit as usize)
-                .collect();
-            (
-                StatusCode::OK,
-                Json(InventoryListEnvelope {
-                    items,
-                    total,
-                    limit,
-                    offset,
-                }),
-            )
-                .into_response()
-        }
+        Ok((items, total)) => (
+            StatusCode::OK,
+            Json(InventoryListEnvelope {
+                items,
+                total,
+                limit: clamp_limit(query.limit),
+                offset: clamp_offset(query.offset),
+            }),
+        )
+            .into_response(),
         Err(error) => handle_app_error(error),
     }
 }
@@ -218,7 +200,7 @@ pub async fn get_tag(
         Ok(id) => id,
         Err(error) => return handle_app_error(error),
     };
-    match load_authorized_tag(&state, &context, Action::Read, id).await {
+    match load_visible_tag(&state, &context, id).await {
         Ok(tag) => (StatusCode::OK, Json(tag)).into_response(),
         Err(error) => handle_app_error(error),
     }

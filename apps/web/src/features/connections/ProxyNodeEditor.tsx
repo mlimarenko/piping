@@ -3,7 +3,7 @@ import { useNavigate, useParams } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useApiMutation } from "@/shared/api/hooks";
-import { RequireCapability } from "@/shared/auth/permissions";
+import { AccessDenied, RequireCapability } from "@/shared/auth/permissions";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageState from "@/shared/ui-shared/PageState";
 import { Button } from "@/shared/ui-primitives/button";
@@ -20,7 +20,7 @@ import {
 } from "@/features/connections/proxies-api";
 import type { ProxyNode as BackendProxyNode } from "@/shared/api/types";
 import type { components } from "@/shared/api/schema.gen";
-import type { ApiError } from "@/shared/api/client";
+import { ApiError } from "@/shared/api/client";
 import ProxyNodeBootstrapDialog from "./ProxyNodeBootstrapDialog";
 import { PROXY_NODES_ROUTE } from "./proxyRecordRoutes";
 
@@ -149,6 +149,7 @@ export default function ProxyNodeEditor() {
   const query = useQuery({
     queryKey: ["proxy-nodes", "options"],
     queryFn: () => listProxyNodes({ limit: 1000, offset: 0 }),
+    enabled: !!id,
   });
   const back = () => { void navigate(PROXY_NODES_ROUTE); };
   const renderState = (content: ReactNode) => <EntityEditorPage scope="routed"
@@ -158,11 +159,12 @@ export default function ProxyNodeEditor() {
     onCancel={back} cancelLabel={t("cancel")}>
     {content}
   </EntityEditorPage>;
-  if (query.isPending) return renderState(<PageState kind="loading" title={t("loading")} />);
-  if (query.isError) return renderState(<PageState kind="error" title={t("proxyNodes.loadFailed")} action={<Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button>} />);
-  const node = query.data.items.find(candidate => candidate.id === id);
+  if (id && query.isPending) return renderState(<PageState kind="loading" title={t("loading")} />);
+  if (id && query.error instanceof ApiError && query.error.status === 403) return renderState(<AccessDenied visible={false} />);
+  if (id && query.isError) return renderState(<PageState kind="error" title={t("proxyNodes.loadFailed")} action={<Button variant="outline" onClick={() => { void query.refetch(); }}>{t("retry")}</Button>} />);
+  const node = query.data?.items.find(candidate => candidate.id === id);
   if (id && !node) return renderState(<PageState kind="empty" title={t("proxyNodes.notFound")} />);
-  return <RequireCapability check={p => p.can(id ? "UPDATE" : "CREATE", "PROXY_NODE")}>
+  return <RequireCapability check={p => p.can(id ? "UPDATE" : "CREATE", "PROXY_NODE", "entry")}>
     <NodeEditor key={id ?? "create"} node={node} />
   </RequireCapability>;
 }

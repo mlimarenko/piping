@@ -7,19 +7,24 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::contexts::inventory::domain::DiscoveryHostFilters;
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::DiscoveryHostFilters;
 
 mod helpers;
 mod presets;
 mod repository;
 
 mod discovery;
+mod discovery_cache;
 mod discovery_report;
 
 mod exporters;
 
+mod access_profiles;
 mod profiles;
+mod static_targets;
+
+pub use access_profiles::*;
 
 mod query_sources;
 
@@ -35,33 +40,49 @@ mod host_metrics;
 
 mod history;
 
+mod host_selections;
+
 mod quick_start;
+
+mod provisioning;
+mod target_rules;
 
 pub use alert_sources::*;
 pub use coverage::*;
 pub use discovery::*;
+pub(crate) use discovery_cache::DiscoverySnapshotCache;
 pub use discovery_report::*;
 pub use exporters::*;
 pub use history::*;
 pub use host_metrics::*;
+pub use host_selections::*;
 pub use metric_queries::*;
 pub use metric_sets::*;
 pub use profiles::*;
+pub use provisioning::*;
 pub use query_sources::*;
 pub use quick_start::*;
+pub use target_rules::*;
+pub use static_targets::*;
+
+pub(crate) use presets::preset_identities;
 
 use crate::api::access_control_helpers::build_policy_evaluation_service;
 use crate::api::connection_authz_attributes::connection_target_authz_attributes_for;
-use crate::contexts::access_control::domain::{Action, ResourceType};
+use crate::api::rest::routes::inventory::association_access::ensure_association_target_access;
 use crate::contexts::config::domain::MonitoringSdLabelGroups;
-use crate::contexts::shared::request_context::RequestContext;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
-use crate::contexts::monitoring::application::{
+use piping_monitoring::application::{
     enrich_hosts_with_monitoring, fetch_discovery_hosts,
 };
-use crate::contexts::monitoring::domain::{DiscoveryHost, MonitoringMetricDescriptor};
-use crate::contexts::secrets::domain::SECRET_KIND_NAMED;
-use crate::contexts::secrets::infrastructure::SecretRepository;
+use piping_monitoring::domain::{
+    DiscoveryHost, MonitoringMetricDescriptor, descriptor_query_type, descriptor_source_type,
+    is_prometheus_compatible_source_type,
+};
+use piping_inventory_domain::secrets::domain::SECRET_KIND_NAMED;
+use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -123,6 +144,30 @@ where
         .parse::<T>()
         .map(Some)
         .map_err(|_| AppError::Validation(format!("Query parameter `{key}` has an invalid value")))
+}
+
+/// Parse a repeated UUID query parameter, preserving order and dropping
+/// duplicates. Blank values are ignored; a malformed value is a validation
+/// error rather than a silently skipped selection.
+fn parse_repeated_uuid_query_param(
+    params: &HashMap<String, Vec<String>>,
+    key: &str,
+) -> Result<Vec<Uuid>, AppError> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in query_values(params, key) {
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let id = value.parse::<Uuid>().map_err(|_| {
+            AppError::Validation(format!("Query parameter `{key}` has an invalid value"))
+        })?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,7 +242,7 @@ async fn fetch_host_monitoring_config(
     let filters = DiscoveryHostFilters {
         host_id: Some(host_id),
         fetch_limit: 1,
-        ..DiscoveryHostFilters::default()
+        ..DiscoveryHostFilters::host_only()
     };
     // Unfiltered: every caller of this per-target config lookup sits behind
     // `ensure_monitoring_read`, which already enforced `Read × CONNECTION_TARGET`
@@ -209,23 +254,87 @@ async fn fetch_host_monitoring_config(
         return Err(AppError::NotFound("Host not found".to_string()));
     };
 
-    if host.monitoring.scrapes.is_empty() && host.monitoring.metrics.is_empty() {
-        return Err(AppError::NotFound("Host not found".to_string()));
-    }
-
     Ok(host)
 }
 
+/// What a monitoring read asks the configured descriptors for.
+///
+/// Text selection exists for genuinely unpersisted descriptors and explicit
+/// API use. Persistent ids are authoritative: a request that names them is
+/// answered only by descriptors carrying that id, never by a query-text
+/// fallback.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetricDescriptorSelection<'a> {
+    pub(crate) queries: &'a [String],
+    pub(crate) metric_query_ids: &'a [Uuid],
+    /// History requires the supplied query text to name the descriptor chosen
+    /// by the persistent id. Latest permits additional, unambiguous text
+    /// selections alongside the selected ids.
+    pub(crate) require_selected_query_text: bool,
+}
+
+/// The structural fields that identify an unpersisted descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct MetricDescriptorFields {
+    source_family: String,
+    query_type: String,
+    name: String,
+    query: String,
+    value_type: String,
+}
+
+/// One canonical metric identity.
+///
+/// A stored `metric_query_id` is the persistent owner of the identity. An
+/// id-less descriptor is identified by provider family, query type, name, query
+/// and value type, so two metrics that only share query text stay distinct while
+/// the same metric projected into both the list and inspector views collapses.
+/// Prometheus-compatible providers are one expression family.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum MetricDescriptorIdentity {
+    Persistent(Uuid),
+    Structural(MetricDescriptorFields),
+}
+
+fn metric_descriptor_identity(descriptor: &MonitoringMetricDescriptor) -> MetricDescriptorIdentity {
+    if let Some(metric_query_id) = descriptor.metric_query_id {
+        return MetricDescriptorIdentity::Persistent(metric_query_id);
+    }
+    let source_type = descriptor_source_type(descriptor);
+    MetricDescriptorIdentity::Structural(MetricDescriptorFields {
+        source_family: if is_prometheus_compatible_source_type(source_type) {
+            "prometheus".to_string()
+        } else {
+            source_type.to_ascii_lowercase()
+        },
+        query_type: descriptor_query_type(descriptor).to_string(),
+        name: descriptor.name.trim().to_string(),
+        query: descriptor.query.clone(),
+        value_type: descriptor
+            .value_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "auto".to_owned()),
+    })
+}
+
+/// Text selection cannot choose between distinct metric identities.
+const METRIC_QUERY_AMBIGUOUS_MESSAGE: &str =
+    "Metric query text matches more than one configured metric; select it by `metric_query_id`";
+
 fn select_latest_metric_descriptors(
-    requested_queries: &[String],
+    selection: MetricDescriptorSelection<'_>,
     descriptors: &[MonitoringMetricDescriptor],
     max_queries: usize,
     empty_message: &str,
     rejected_query_message: &str,
 ) -> Result<LatestMetricQueries, AppError> {
+    let requested_queries = collect_metric_query_values(selection.queries);
+
     if descriptors.is_empty() {
-        let requested = collect_metric_query_values(requested_queries);
-        if requested.is_empty() {
+        if requested_queries.is_empty() && selection.metric_query_ids.is_empty() {
             return Ok(LatestMetricQueries {
                 descriptors: Vec::new(),
                 message: Some(empty_message.to_string()),
@@ -234,36 +343,71 @@ fn select_latest_metric_descriptors(
         return Err(AppError::Validation(empty_message.to_string()));
     }
 
-    let requested = collect_metric_query_values(requested_queries);
-    let selected_descriptors = if requested.is_empty() {
-        descriptors
+    // Canonical identity dedup keeps the same metric that a list and an
+    // inspector projection both carry from being queried twice, without
+    // merging two different metrics that happen to share query text.
+    let mut canonical: Vec<&MonitoringMetricDescriptor> = Vec::new();
+    let mut seen_identities = HashSet::new();
+    for descriptor in descriptors {
+        if seen_identities.insert(metric_descriptor_identity(descriptor)) {
+            canonical.push(descriptor);
+        }
+    }
+
+    let mut selected = Vec::new();
+    for metric_query_id in selection.metric_query_ids {
+        let descriptor = canonical
             .iter()
-            .take(max_queries)
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        let by_query = descriptors
-            .iter()
-            .map(|metric| (metric.query.as_str(), metric))
-            .collect::<HashMap<_, _>>();
-        if requested
-            .iter()
-            .any(|query| !by_query.contains_key(query.as_str()))
+            .copied()
+            .find(|descriptor| descriptor.metric_query_id == Some(*metric_query_id))
+            .ok_or_else(|| AppError::Validation(rejected_query_message.to_string()))?;
+        selected.push(descriptor.clone());
+    }
+    if selection.require_selected_query_text && !selection.metric_query_ids.is_empty() {
+        if requested_queries.is_empty()
+            || !requested_queries
+                .iter()
+                .all(|query| selected.iter().any(|descriptor| descriptor.query == *query))
         {
-            return Err(AppError::Validation(rejected_query_message.to_string()));
+            return Err(AppError::Validation(
+                "Metric query text does not match the selected metric query id".to_string(),
+            ));
         }
-        if requested.len() > max_queries {
-            return Err(AppError::Validation(format!(
-                "Metric query request must include at most {max_queries} queries"
-            )));
+    } else if !requested_queries.is_empty() {
+        for query in &requested_queries {
+            let mut matches = canonical
+                .iter()
+                .copied()
+                .filter(|descriptor| descriptor.query == *query);
+            let descriptor = matches
+                .next()
+                .ok_or_else(|| AppError::Validation(rejected_query_message.to_string()))?;
+            if matches.next().is_some() {
+                return Err(AppError::Validation(
+                    METRIC_QUERY_AMBIGUOUS_MESSAGE.to_string(),
+                ));
+            }
+            selected.push(descriptor.clone());
         }
-        requested
-            .into_iter()
-            .filter_map(|query| by_query.get(query.as_str()).cloned().cloned())
-            .collect::<Vec<_>>()
-    };
+    } else if selection.metric_query_ids.is_empty() {
+        selected.extend(
+            canonical
+                .iter()
+                .take(max_queries)
+                .map(|descriptor| (*descriptor).clone()),
+        );
+    }
+    let mut seen_selected = HashSet::new();
+    selected.retain(|descriptor| seen_selected.insert(metric_descriptor_identity(descriptor)));
+
+    if selected.len() > max_queries {
+        return Err(AppError::Validation(format!(
+            "Metric query request must include at most {max_queries} queries"
+        )));
+    }
+
     Ok(LatestMetricQueries {
-        descriptors: selected_descriptors,
+        descriptors: selected,
         message: None,
     })
 }
@@ -438,6 +582,9 @@ pub struct SdLabelGroupsDto {
     pub device_statuses: Vec<String>,
     #[serde(default = "default_sd_statuses")]
     pub site_statuses: Vec<String>,
+    /// Allowlisted non-secret scalar custom field definition IDs emitted as `piping_cf_<name>`.
+    #[serde(default)]
+    pub custom_field_ids: Vec<Uuid>,
 }
 
 fn default_sd_statuses() -> Vec<String> {
@@ -458,6 +605,7 @@ impl From<MonitoringSdLabelGroups> for SdLabelGroupsDto {
             identifiers: groups.identifiers,
             device_statuses: groups.device_statuses,
             site_statuses: groups.site_statuses,
+            custom_field_ids: groups.custom_field_ids,
         }
     }
 }
@@ -476,6 +624,7 @@ impl From<SdLabelGroupsDto> for MonitoringSdLabelGroups {
             identifiers: dto.identifiers,
             device_statuses: dto.device_statuses,
             site_statuses: dto.site_statuses,
+            custom_field_ids: dto.custom_field_ids,
         }
     }
 }
@@ -494,7 +643,7 @@ pub struct SdLabelSettingsPayload {
 // Inspector-side CRUD: query sources, metric queries, metric sets, assignments
 // ===========================================================================
 
-const MONITORING_SCOPE_TYPES: [&str; 8] = [
+const MONITORING_SCOPE_TYPES: [&str; 10] = [
     "global",
     "site",
     "tenant",
@@ -503,6 +652,8 @@ const MONITORING_SCOPE_TYPES: [&str; 8] = [
     "device",
     "virtual_machine",
     "vm",
+    "service",
+    "ip_address",
 ];
 const MONITORING_SOURCE_TYPES: [&str; 3] = ["prometheus", "victoriametrics", "zabbix"];
 
@@ -528,6 +679,74 @@ fn validate_monitoring_scope(scope_type: &str, scope_id: Option<Uuid>) -> Result
         )));
     }
     Ok(scope_type)
+}
+
+/// The inventory content type a monitoring scope names, when the scope is an
+/// addressable record rather than a coarse collection.
+///
+/// Only `ip_address` has an owner-gated target today: the older tokens
+/// (`site`, `tenant`, `role`, `device`, ...) keep their historical shape-only
+/// validation, so this mapping grows together with the scope owner instead of
+/// reinterpreting existing assignments. `global` names no object.
+fn monitoring_scope_object_type(scope_type: &str) -> Option<&'static str> {
+    match scope_type {
+        "ip_address" => Some("ipam.ipaddress"),
+        _ => None,
+    }
+}
+
+/// Authorize the stored target a normalized monitoring scope names.
+///
+/// `validate_monitoring_scope` stays sync and pure; this async companion adds
+/// the canonical per-target `Inventory` authority for a scope that selects an
+/// `ipam.ipaddress` record.
+///
+/// A monitoring assignment only REFERENCES the record — it never updates it — so
+/// the bar is canonical `Read`, not `Update`: a legitimate monitoring writer who
+/// may read the address but not edit it must still be able to bind it, while the
+/// monitoring mutation itself stays gated by `ensure_monitoring_config_write`.
+///
+/// The primitive answers `NotFound` for an absent target and `Forbidden` for an
+/// unreadable one; a scope reference must not tell those apart, so both collapse
+/// into one generic `NotFound` body without the id or any label. Every other
+/// variant (database, transport, internal) passes through unchanged.
+async fn validate_monitoring_scope_target(
+    state: &AppState,
+    request_context: &RequestContext,
+    scope_type: &str,
+    scope_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let Some(object_type) = monitoring_scope_object_type(scope_type) else {
+        return Ok(());
+    };
+    // A scope that names a record always carries its id (the shape check ran
+    // first); only `global` omits it and has no target.
+    let Some(id) = scope_id else {
+        return Ok(());
+    };
+    ensure_association_target_access(state, request_context, Action::Read, object_type, id)
+        .await
+        .map_err(mask_monitoring_scope_target_error)
+}
+
+/// The one body a monitoring scope answers when its target is absent or
+/// unreadable. It names nothing: no id, no label, no record field.
+const MONITORING_SCOPE_TARGET_NOT_FOUND: &str = "Monitoring scope target not found";
+
+/// Collapse the canonical association-target read answers into one outcome.
+///
+/// `ensure_association_target_access` distinguishes a missing target
+/// (`NotFound`) from an unreadable one (`Forbidden`). Binding a scope must not
+/// become an existence oracle, so both become the same `NotFound` variant with
+/// the same generic message. Only those two variants are rewritten: database,
+/// transport and internal failures keep their own variant and status.
+fn mask_monitoring_scope_target_error(error: AppError) -> AppError {
+    match error {
+        AppError::NotFound(_) | AppError::Forbidden(_) => {
+            AppError::NotFound(MONITORING_SCOPE_TARGET_NOT_FOUND.to_string())
+        }
+        other => other,
+    }
 }
 
 /// Validate that the given value is one of `allowed`, returning the normalized
@@ -592,14 +811,21 @@ pub struct MonitoringScopeListQuery {
 
 #[cfg(test)]
 mod tests {
-    use crate::contexts::inventory::domain::DiscoveryInterfaceAddress;
-    use crate::contexts::monitoring::domain::{
+    use piping_monitoring::domain::{
         HostMonitoringConfig, LatestMetricSourceInfo, MonitoringScrapeConfig,
         ResolvedMetricQuerySource,
     };
+    use piping_inventory_domain::inventory::domain::{
+        DiscoveryInterfaceAddress, DiscoveryIpAddress, DiscoveryIpAddressParent,
+        DiscoveryServiceIdentity, DiscoveryServiceParent,
+    };
 
     use super::*;
+    use piping_monitoring::application::coverage::{
+        CoverageReason, DiscoveryTargetBlock,
+    };
     use axum::http::StatusCode;
+    use piping_inventory_domain::inventory::infrastructure::persistence::IpAddressRecord;
 
     #[test]
     fn metric_test_private_resolution_is_provenance_and_authority_gated() {
@@ -640,7 +866,8 @@ mod tests {
             },
             filters: DiscoveryHostFilters {
                 host_id: None,
-                kind: None,
+                host_ids: None,
+                kinds: None,
                 site_id: None,
                 tenant_id: None,
                 role_id: None,
@@ -663,6 +890,8 @@ mod tests {
             host_name: "db-01".to_string(),
             host_address: "10.0.0.10".to_string(),
             kind: "virtual_machine".to_string(),
+            service: None,
+            ip_address: None,
             site_id: None,
             site_name: None,
             site_slug: None,
@@ -673,7 +902,9 @@ mod tests {
             role_name: None,
             role_slug: None,
             status: Some("active".to_string()),
+            platform_id: None,
             platform_name: None,
+            tags: Vec::new(),
             model: None,
             manufacturer: None,
             serial: None,
@@ -1046,8 +1277,8 @@ mod tests {
             },
         ];
         host.monitoring.scrapes = vec![MonitoringScrapeConfig {
-            name: Some("blackbox".to_string()),
-            job: Some("blackbox".to_string()),
+            name: Some("probe".to_string()),
+            job: Some("probe".to_string()),
             target_source: Some("interface_addresses".to_string()),
             ..MonitoringScrapeConfig::default()
         }];
@@ -1118,8 +1349,8 @@ mod tests {
             },
         ];
         host.monitoring.scrapes = vec![MonitoringScrapeConfig {
-            name: Some("blackbox".to_string()),
-            job: Some("blackbox".to_string()),
+            name: Some("probe".to_string()),
+            job: Some("probe".to_string()),
             target_source: Some("tunnel_addresses".to_string()),
             ..MonitoringScrapeConfig::default()
         }];
@@ -1191,14 +1422,503 @@ mod tests {
         options.target_source = TargetSource::InterfaceAddresses;
         let mut host = discovery_host();
         host.monitoring.scrapes = vec![MonitoringScrapeConfig {
-            name: Some("blackbox".to_string()),
-            job: Some("blackbox".to_string()),
+            name: Some("probe".to_string()),
+            job: Some("probe".to_string()),
             ..MonitoringScrapeConfig::default()
         }];
 
         let targets = build_discovered_targets(vec![host], &options);
 
         assert!(targets.is_empty());
+    }
+
+    /// A `service` discovery row: the service's own id, its parent id, the
+    /// resolved address and the metrics port its assignment declares.
+    fn service_host(
+        service_id: Uuid,
+        parent_id: Uuid,
+        address: &str,
+        port: Option<u16>,
+    ) -> DiscoveryHost {
+        let mut host = discovery_host();
+        host.host_id = service_id;
+        host.host_name = "postgres".to_string();
+        host.host_address = address.to_string();
+        host.kind = "service".to_string();
+        host.service = Some(DiscoveryServiceIdentity {
+            parent: DiscoveryServiceParent {
+                id: parent_id,
+                name: "db-01".to_string(),
+                kind: "virtual_machine".to_string(),
+            },
+            address_source: (!address.is_empty()).then(|| "service_ipaddress".to_string()),
+        });
+        host.monitoring.scrapes = vec![MonitoringScrapeConfig {
+            name: Some("postgres".to_string()),
+            job: Some("postgres-exporter".to_string()),
+            port,
+            ..MonitoringScrapeConfig::default()
+        }];
+        host
+    }
+
+    #[test]
+    fn service_targets_ignore_listener_global_and_query_ports() {
+        let mut options = discovery_options();
+        // The request `port` and the configured `sd_default_port` both land here.
+        options.default_port = Some(9100);
+        assert!(options.with_port);
+
+        // No declared metrics port: the service has no target, because neither
+        // the host default nor a listener port may stand in for it.
+        let service = service_host(Uuid::from_u128(1), Uuid::from_u128(2), "198.51.100.7", None);
+        assert!(build_discovered_targets(vec![service.clone()], &options).is_empty());
+
+        // The same row as a host keeps the existing fallback, so the service
+        // rule above is the only behavior that changed.
+        let mut host = service;
+        host.kind = "device".to_string();
+        host.service = None;
+        let targets = build_discovered_targets(vec![host], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "198.51.100.7:9100");
+        assert!(
+            !targets[0].labels.contains_key("piping_service_port_source"),
+            "the host default port is not an assignment-declared service endpoint"
+        );
+    }
+
+    #[test]
+    fn service_targets_keep_the_declared_metrics_port() {
+        // The declared port is `item_port` else the exporter's default.
+        let service = service_host(
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+            "198.51.100.7",
+            Some(9187),
+        );
+
+        let mut options = discovery_options();
+        options.default_port = Some(9100);
+        options.with_port = false;
+        let targets = build_discovered_targets(vec![service.clone()], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "198.51.100.7:9187");
+        // Provenance is stated as the resolved assignment chain; the listener
+        // port and the host default are never its source.
+        assert_eq!(
+            targets[0]
+                .labels
+                .get("piping_service_port_source")
+                .map(String::as_str),
+            Some("assignment")
+        );
+
+        // A differing host default never adds a second endpoint.
+        let mut options = discovery_options();
+        options.default_port = Some(9100);
+        let targets = build_discovered_targets(vec![service], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "198.51.100.7:9187");
+    }
+
+    #[test]
+    fn addressless_service_renders_no_target_for_any_source() {
+        let service = service_host(Uuid::from_u128(5), Uuid::from_u128(6), "", Some(9187));
+        assert!(build_discovered_targets(vec![service.clone()], &discovery_options()).is_empty());
+
+        // A name source is no substitute for the missing address either.
+        let mut options = discovery_options();
+        options.target_source = TargetSource::Name;
+        assert!(build_discovered_targets(vec![service], &options).is_empty());
+    }
+
+    /// The renderer and the coverage vocabulary read one decision: which
+    /// precondition refused the candidate, address/name before port.
+    #[test]
+    fn service_target_block_names_the_missing_precondition() {
+        let addressless = service_host(Uuid::from_u128(21), Uuid::from_u128(22), "", Some(9187));
+        let no_port = service_host(
+            Uuid::from_u128(23),
+            Uuid::from_u128(24),
+            "198.51.100.8",
+            None,
+        );
+        let ready = service_host(
+            Uuid::from_u128(25),
+            Uuid::from_u128(26),
+            "198.51.100.8",
+            Some(9187),
+        );
+        let scrape_of = |host: &DiscoveryHost| host.monitoring.scrapes[0].clone();
+
+        assert_eq!(
+            service_target_block(&addressless, &scrape_of(&addressless)),
+            Some(DiscoveryTargetBlock::NoAddress)
+        );
+        assert_eq!(
+            service_target_block(&no_port, &scrape_of(&no_port)),
+            Some(DiscoveryTargetBlock::NoMetricsPort)
+        );
+        assert_eq!(service_target_block(&ready, &scrape_of(&ready)), None);
+
+        // A missing address blocks every scrape of the row, so it outranks a
+        // ported scrape of the same row; a row whose scrapes are otherwise
+        // renderable is not blocked at all.
+        let ported = MonitoringScrapeConfig {
+            port: Some(9110),
+            ..scrape_of(&addressless)
+        };
+        assert_eq!(
+            scrape_target_block_for_scrapes(
+                &addressless,
+                &[scrape_of(&addressless), ported.clone()],
+                TargetSource::Address
+            ),
+            Some(DiscoveryTargetBlock::NoAddress)
+        );
+        assert_eq!(
+            scrape_target_block_for_scrapes(
+                &ready,
+                &[scrape_of(&ready), ported],
+                TargetSource::Address
+            ),
+            None
+        );
+
+        // A host row has no render precondition.
+        let mut host = discovery_host();
+        host.monitoring.scrapes = vec![MonitoringScrapeConfig::default()];
+        assert_eq!(
+            service_target_block(&host, &host.monitoring.scrapes[0]),
+            None
+        );
+        assert_eq!(
+            scrape_target_block_for_scrapes(
+                &host,
+                &host.monitoring.scrapes.clone(),
+                TargetSource::Address
+            ),
+            None
+        );
+    }
+
+    /// An address row names its own closed reason through the same decision:
+    /// a missing declared port is `no_metrics_port`, a missing own DNS name under
+    /// a name source is `no_target`, and the target precondition outranks the
+    /// port across the row's scrapes. No foreign endpoint is ever emitted.
+    #[test]
+    fn address_target_block_names_the_missing_precondition() {
+        let ip_id = Uuid::from_u128(231);
+        let no_port = ip_address_host(ip_id, "192.0.2.10", None);
+        assert_eq!(
+            scrape_target_block_for_scrapes(
+                &no_port,
+                &no_port.monitoring.scrapes.clone(),
+                TargetSource::Address
+            )
+            .map(DiscoveryTargetBlock::reason),
+            Some(CoverageReason::NoMetricsPort)
+        );
+
+        let ported = ip_address_host(ip_id, "192.0.2.10", Some(9111));
+        let named = MonitoringScrapeConfig {
+            target_source: Some("name".to_string()),
+            ..ported.monitoring.scrapes[0].clone()
+        };
+        // The row declares no `dns_name`, so a name source has no target: the
+        // address and the assigned parent's hostname are never substituted.
+        assert_eq!(
+            scrape_target_block_for_scrapes(&ported, &[named.clone()], TargetSource::Address)
+                .map(DiscoveryTargetBlock::reason),
+            Some(CoverageReason::NoTarget)
+        );
+        assert!(
+            build_discovered_targets_for_scrape_bounded(&ported, &named, &discovery_options(), 10)
+                .is_empty()
+        );
+
+        // A row whose scrapes are all blocked names the target precondition over
+        // the missing port: the renderer never reaches the port without a
+        // target. One renderable scrape would mean the row is not blocked at
+        // all, which is why coverage consults this only for an empty target set.
+        let portless = MonitoringScrapeConfig {
+            port: None,
+            ..ported.monitoring.scrapes[0].clone()
+        };
+        assert_eq!(
+            scrape_target_block_for_scrapes(&ported, &[portless, named], TargetSource::Address)
+                .map(DiscoveryTargetBlock::reason),
+            Some(CoverageReason::NoTarget)
+        );
+
+        // The row's own endpoint is renderable, so it is not blocked at all.
+        assert_eq!(
+            scrape_target_block_for_scrapes(
+                &ported,
+                &ported.monitoring.scrapes.clone(),
+                TargetSource::Address
+            ),
+            None
+        );
+
+        // An explicit assignment target naming another endpoint is refused and
+        // nothing is emitted, so no foreign override can reach the feed.
+        let foreign = MonitoringScrapeConfig {
+            target: Some("10.9.9.9:9111".to_string()),
+            ..ported.monitoring.scrapes[0].clone()
+        };
+        assert_eq!(
+            scrape_target_block(&ported, &foreign, TargetSource::Address),
+            Some(DiscoveryTargetBlock::TargetOverrideConflict)
+        );
+        assert!(
+            build_discovered_targets_for_scrape_bounded(
+                &ported,
+                &foreign,
+                &discovery_options(),
+                10
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn services_on_one_parent_stay_distinct_targets() {
+        let parent_id = Uuid::from_u128(30);
+        let postgres = service_host(Uuid::from_u128(31), parent_id, "198.51.100.7", Some(9187));
+        let mut app = service_host(Uuid::from_u128(32), parent_id, "198.51.100.7", Some(9110));
+        app.host_name = "app".to_string();
+
+        let targets =
+            build_discovered_targets(vec![postgres.clone(), app.clone()], &discovery_options());
+        assert_eq!(targets.len(), 2);
+
+        let groups = build_target_groups(
+            targets,
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(
+            groups.len(),
+            2,
+            "one group per service, never merged by parent"
+        );
+        let mut targets = groups
+            .iter()
+            .map(|group| group.targets.clone())
+            .collect::<Vec<_>>();
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec![
+                vec!["198.51.100.7:9110".to_string()],
+                vec!["198.51.100.7:9187".to_string()],
+            ]
+        );
+
+        // Distinct service identities, one shared parent identity.
+        let mut service_ids = groups
+            .iter()
+            .map(|group| group.labels["piping_service_id"].clone())
+            .collect::<Vec<_>>();
+        service_ids.sort();
+        service_ids.dedup();
+        assert_eq!(service_ids.len(), 2);
+        for group in &groups {
+            assert_eq!(
+                group.labels["piping_service_parent_id"],
+                parent_id.to_string()
+            );
+            assert_eq!(
+                group.labels["piping_target_id"],
+                group.labels["piping_service_id"]
+            );
+            assert_ne!(
+                group.labels["piping_service_id"],
+                group.labels["piping_service_parent_id"]
+            );
+        }
+
+        // Host identifiers stay host-owned even when the operator enables them:
+        // a service id never lands on `piping_host_id`.
+        let identifiers = MonitoringSdLabelGroups {
+            identifiers: true,
+            ..MonitoringSdLabelGroups::default()
+        };
+        let groups = build_target_groups(
+            build_discovered_targets(vec![postgres, app], &discovery_options()),
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &identifiers,
+        );
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .all(|group| !group.labels.contains_key("piping_host_id"))
+        );
+        assert!(groups.iter().all(|group| {
+            group.labels.get("piping_service_id").is_some()
+                && group.labels.get("piping_service_parent_id").is_some()
+        }));
+    }
+
+    #[test]
+    fn fhrp_parent_service_renders_its_bound_service_address() {
+        let mut service = service_host(
+            Uuid::from_u128(40),
+            Uuid::from_u128(41),
+            "203.0.113.9",
+            Some(9110),
+        );
+        let identity = service.service.as_mut().expect("service identity");
+        identity.parent = DiscoveryServiceParent {
+            id: Uuid::from_u128(41),
+            name: "ipv4 12".to_string(),
+            kind: "fhrpgroup".to_string(),
+        };
+        identity.address_source = Some("service_ipaddress".to_string());
+
+        let targets = build_discovered_targets(vec![service.clone()], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "203.0.113.9:9110");
+
+        let groups = build_target_groups(
+            targets,
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(groups[0].labels["piping_service_parent_kind"], "fhrpgroup");
+        assert_eq!(
+            groups[0].labels["piping_service_address_source"],
+            "service_ipaddress"
+        );
+
+        // An FHRP group owns addresses but is not a named host: a name source
+        // refuses instead of rendering its generated label as a DNS name.
+        let mut options = discovery_options();
+        options.target_source = TargetSource::Name;
+        assert!(build_discovered_targets(vec![service], &options).is_empty());
+    }
+
+    #[test]
+    fn device_and_virtual_machine_targets_are_unchanged() {
+        fn labels(entries: &[(&str, &str)]) -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+
+        let mut device = discovery_host();
+        device.host_id = Uuid::from_u128(100);
+        device.host_name = "sw-01".to_string();
+        device.host_address = "10.0.0.11".to_string();
+        device.kind = "device".to_string();
+        let vm = discovery_host();
+
+        let targets = build_discovered_targets(vec![device, vm], &discovery_options());
+        let groups = build_target_groups(
+            targets,
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(groups.len(), 4);
+
+        // Keyed by rendered target and target id: the rendered page order is a
+        // grouping detail, the target/label pair is the contract.
+        let rendered = groups
+            .into_iter()
+            .map(|group| {
+                let key = (
+                    group.targets.join(","),
+                    group.labels["piping_target_id"].clone(),
+                );
+                (key, group.labels)
+            })
+            .collect::<HashMap<_, _>>();
+        let nil_id = "00000000-0000-0000-0000-000000000000";
+        let device_id = "00000000-0000-0000-0000-000000000064";
+
+        assert_eq!(
+            rendered[&("10.0.0.10:9100".to_string(), nil_id.to_string())],
+            labels(&[
+                ("__metrics_path__", "/metrics"),
+                ("__scheme__", "http"),
+                ("job", "node-exporter"),
+                ("piping_host_address", "10.0.0.10"),
+                ("piping_host_name", "db-01"),
+                ("piping_job", "node-exporter"),
+                ("piping_scrape", "node"),
+                ("piping_status", "active"),
+                ("piping_target_address", "10.0.0.10"),
+                ("piping_target_id", nil_id),
+                ("piping_target_kind", "virtual_machine"),
+            ])
+        );
+        assert_eq!(
+            rendered[&("db.internal:9187".to_string(), nil_id.to_string())],
+            labels(&[
+                ("__metrics_path__", "/pgmetrics"),
+                ("__scheme__", "http"),
+                ("job", "postgres-exporter"),
+                ("piping_host_address", "10.0.0.10"),
+                ("piping_host_name", "db-01"),
+                ("piping_job", "postgres-exporter"),
+                ("piping_scrape", "postgres"),
+                ("piping_status", "active"),
+                ("piping_target_address", "db.internal"),
+                ("piping_target_id", nil_id),
+                ("piping_target_kind", "virtual_machine"),
+            ])
+        );
+        assert_eq!(
+            rendered[&("10.0.0.11:9100".to_string(), device_id.to_string())],
+            labels(&[
+                ("__metrics_path__", "/metrics"),
+                ("__scheme__", "http"),
+                ("job", "node-exporter"),
+                ("piping_host_address", "10.0.0.11"),
+                ("piping_host_name", "sw-01"),
+                ("piping_job", "node-exporter"),
+                ("piping_scrape", "node"),
+                ("piping_status", "active"),
+                ("piping_target_address", "10.0.0.11"),
+                ("piping_target_id", device_id),
+                ("piping_target_kind", "device"),
+            ])
+        );
+        assert_eq!(
+            rendered[&("db.internal:9187".to_string(), device_id.to_string())],
+            labels(&[
+                ("__metrics_path__", "/pgmetrics"),
+                ("__scheme__", "http"),
+                ("job", "postgres-exporter"),
+                ("piping_host_address", "10.0.0.11"),
+                ("piping_host_name", "sw-01"),
+                ("piping_job", "postgres-exporter"),
+                ("piping_scrape", "postgres"),
+                ("piping_status", "active"),
+                ("piping_target_address", "db.internal"),
+                ("piping_target_id", device_id),
+                ("piping_target_kind", "device"),
+            ])
+        );
+
+        // No service-only identity label leaks onto a host target.
+        assert!(
+            rendered
+                .values()
+                .all(|labels| { !labels.keys().any(|key| key.starts_with("piping_service_")) })
+        );
     }
 
     #[test]
@@ -1217,8 +1937,8 @@ mod tests {
             },
         ];
         host.monitoring.scrapes = vec![MonitoringScrapeConfig {
-            name: Some("blackbox".to_string()),
-            job: Some("blackbox".to_string()),
+            name: Some("probe".to_string()),
+            job: Some("probe".to_string()),
             target_source: Some("interface_addresses".to_string()),
             ..MonitoringScrapeConfig::default()
         }];
@@ -1258,16 +1978,29 @@ mod tests {
         assert_eq!(hosts[1].host_name, "web-01");
     }
 
-    #[test]
-    fn target_scoped_latest_defaults_to_configured_descriptors() {
-        let selected = select_latest_metric_descriptors(
-            &[],
-            &metric_descriptors(),
-            1,
+    fn target_scoped_selection(
+        queries: &[String],
+        metric_query_ids: &[Uuid],
+        descriptors: &[MonitoringMetricDescriptor],
+        max_queries: usize,
+    ) -> Result<LatestMetricQueries, AppError> {
+        select_latest_metric_descriptors(
+            MetricDescriptorSelection {
+                queries,
+                metric_query_ids,
+                require_selected_query_text: false,
+            },
+            descriptors,
+            max_queries,
             "Connection target has no configured metric descriptors",
             "Connection-target metric queries must match configured connection target metric descriptors",
         )
-        .expect("queries");
+    }
+
+    #[test]
+    fn target_scoped_latest_defaults_to_configured_descriptors() {
+        let selected =
+            target_scoped_selection(&[], &[], &metric_descriptors(), 1).expect("queries");
 
         assert_eq!(
             selected.descriptors[0].query,
@@ -1284,28 +2017,16 @@ mod tests {
             .map(|descriptor| descriptor.query.clone())
             .collect::<Vec<_>>();
 
-        let error = select_latest_metric_descriptors(
-            &queries,
-            &descriptors,
-            1,
-            "Connection target has no configured metric descriptors",
-            "Connection-target metric queries must match configured connection target metric descriptors",
-        )
-        .expect_err("explicit overflow should fail");
+        let error = target_scoped_selection(&queries, &[], &descriptors, 1)
+            .expect_err("explicit overflow should fail");
 
         assert!(matches!(error, AppError::Validation(_)));
     }
 
     #[test]
     fn target_scoped_latest_rejects_unconfigured_query() {
-        let error = select_latest_metric_descriptors(
-            &["up".to_string()],
-            &metric_descriptors(),
-            10,
-            "Connection target has no configured metric descriptors",
-            "Connection-target metric queries must match configured connection target metric descriptors",
-        )
-        .expect_err("unconfigured query must fail");
+        let error = target_scoped_selection(&["up".to_string()], &[], &metric_descriptors(), 10)
+            .expect_err("unconfigured query must fail");
 
         assert!(matches!(error, AppError::Validation(_)));
     }
@@ -1313,7 +2034,11 @@ mod tests {
     #[test]
     fn global_latest_rejects_unconfigured_query() {
         let error = select_latest_metric_descriptors(
-            &["up".to_string()],
+            MetricDescriptorSelection {
+                queries: &["up".to_string()],
+                metric_query_ids: &[],
+                require_selected_query_text: false,
+            },
             &metric_descriptors(),
             10,
             "No configured metric descriptors are available",
@@ -1326,17 +2051,264 @@ mod tests {
 
     #[test]
     fn target_scoped_latest_empty_descriptors_do_not_fall_back_to_global_up() {
-        let selected = select_latest_metric_descriptors(
-            &[],
-            &[],
-            10,
-            "Connection target has no configured metric descriptors",
-            "Connection-target metric queries must match configured connection target metric descriptors",
-        )
-        .expect("empty descriptors");
+        let selected = target_scoped_selection(&[], &[], &[], 10).expect("empty descriptors");
 
         assert!(selected.descriptors.is_empty());
         assert!(selected.message.is_some());
+    }
+
+    fn identity_descriptor(
+        metric_query_id: Option<Uuid>,
+        source_type: &str,
+        query_type: &str,
+        name: &str,
+        query: &str,
+        value_type: &str,
+    ) -> MonitoringMetricDescriptor {
+        MonitoringMetricDescriptor {
+            name: name.to_string(),
+            query: query.to_string(),
+            source_type: Some(source_type.to_string()),
+            query_type: Some(query_type.to_string()),
+            value_type: Some(value_type.to_string()),
+            metric_query_id,
+            ..MonitoringMetricDescriptor::default()
+        }
+    }
+
+    const SHARED_QUERY_TEXT: &str = "shared.selector";
+
+    /// Two metrics from different provider/selector identities that carry the
+    /// same query text.
+    fn same_text_descriptors() -> (Vec<MonitoringMetricDescriptor>, Uuid, Uuid) {
+        let node_id = Uuid::from_u128(11);
+        let zabbix_id = Uuid::from_u128(22);
+        let descriptors = vec![
+            identity_descriptor(
+                Some(node_id),
+                "prometheus",
+                "promql",
+                "Node load",
+                SHARED_QUERY_TEXT,
+                "number",
+            ),
+            identity_descriptor(
+                Some(zabbix_id),
+                "zabbix",
+                "zabbix_item_name",
+                "CPU load",
+                SHARED_QUERY_TEXT,
+                "number",
+            ),
+        ];
+        (descriptors, node_id, zabbix_id)
+    }
+
+    fn history_selection(
+        queries: &[String],
+        metric_query_id: Option<Uuid>,
+        descriptors: &[MonitoringMetricDescriptor],
+    ) -> Result<LatestMetricQueries, AppError> {
+        let requested_ids = metric_query_id.into_iter().collect::<Vec<_>>();
+        select_latest_metric_descriptors(
+            MetricDescriptorSelection {
+                queries,
+                metric_query_ids: &requested_ids,
+                require_selected_query_text: metric_query_id.is_some(),
+            },
+            descriptors,
+            1,
+            "No metrics configured for this host",
+            "Metric query is not configured for this host",
+        )
+    }
+
+    #[test]
+    fn latest_metric_identity_selection_keeps_same_text_metrics_apart() {
+        let (mut descriptors, node_id, zabbix_id) = same_text_descriptors();
+        // The same persisted metric in a list and an inspector projection must
+        // collapse; a different metric sharing the query text must not.
+        let mut inspector_copy = descriptors[0].clone();
+        inspector_copy.label = Some("Node load inspector".to_string());
+        descriptors.push(inspector_copy);
+
+        let selected = target_scoped_selection(&[], &[node_id, zabbix_id], &descriptors, 2)
+            .expect("both persistent identities select");
+        assert_eq!(selected.descriptors.len(), 2);
+        assert_eq!(selected.descriptors[0].metric_query_id, Some(node_id));
+        assert_eq!(selected.descriptors[1].metric_query_id, Some(zabbix_id));
+
+        let error = target_scoped_selection(&[SHARED_QUERY_TEXT.to_string()], &[], &descriptors, 2)
+            .expect_err("text-only selection across distinct identities must fail");
+        assert!(matches!(
+            error,
+            AppError::Validation(message) if message == METRIC_QUERY_AMBIGUOUS_MESSAGE
+        ));
+
+        let unknown_id = Uuid::from_u128(99);
+        let error = target_scoped_selection(&[], &[unknown_id], &descriptors, 2)
+            .expect_err("an unknown persistent id must not fall back to text");
+        assert!(matches!(error, AppError::Validation(_)));
+
+        let all = target_scoped_selection(&[], &[], &descriptors, 10).expect("all configured");
+        assert_eq!(
+            all.descriptors.len(),
+            2,
+            "the list/inspector projection collapses by canonical identity"
+        );
+    }
+
+    #[test]
+    fn latest_selection_keeps_both_persistent_and_unpersisted_requests() {
+        let (mut descriptors, node_id, _) = same_text_descriptors();
+        descriptors.push(identity_descriptor(
+            None,
+            "zabbix",
+            "zabbix_item_key",
+            "Custom metric",
+            "custom.key",
+            "number",
+        ));
+        let queries = vec!["custom.key".to_owned()];
+        let selected = target_scoped_selection(&queries, &[node_id], &descriptors, 2)
+            .expect("both selection kinds are preserved");
+        assert_eq!(selected.descriptors.len(), 2);
+        assert_eq!(selected.descriptors[0].metric_query_id, Some(node_id));
+        assert_eq!(selected.descriptors[1].query, "custom.key");
+        assert!(target_scoped_selection(&queries, &[node_id], &descriptors, 1).is_err());
+        let single = vec![descriptors[0].clone()];
+        let duplicate = target_scoped_selection(
+            &[SHARED_QUERY_TEXT.to_owned()],
+            &[node_id, node_id],
+            &single,
+            1,
+        )
+        .expect("a repeated selection does not consume extra budget");
+        assert_eq!(duplicate.descriptors.len(), 1);
+        assert!(history_selection(&[], Some(node_id), &descriptors).is_err());
+    }
+
+    #[test]
+    fn history_identity_selection_requires_the_assigned_descriptor() {
+        let (descriptors, node_id, zabbix_id) = same_text_descriptors();
+
+        let selected = history_selection(
+            &[SHARED_QUERY_TEXT.to_string()],
+            Some(node_id),
+            &descriptors,
+        )
+        .expect("the persistent id selects its own descriptor");
+        assert_eq!(selected.descriptors.len(), 1);
+        assert_eq!(selected.descriptors[0].metric_query_id, Some(node_id));
+        assert_eq!(
+            selected.descriptors[0].source_type.as_deref(),
+            Some("prometheus")
+        );
+
+        let selected = history_selection(
+            &[SHARED_QUERY_TEXT.to_string()],
+            Some(zabbix_id),
+            &descriptors,
+        )
+        .expect("the other persistent id selects the other descriptor");
+        assert_eq!(selected.descriptors[0].metric_query_id, Some(zabbix_id));
+        assert_eq!(
+            selected.descriptors[0].query_type.as_deref(),
+            Some("zabbix_item_name")
+        );
+
+        let unknown_id = Uuid::from_u128(99);
+        let error = history_selection(
+            &[SHARED_QUERY_TEXT.to_string()],
+            Some(unknown_id),
+            &descriptors,
+        )
+        .expect_err("an unknown id must fail instead of using the text");
+        assert!(matches!(
+            error,
+            AppError::Validation(message)
+                if message == "Metric query is not configured for this host"
+        ));
+
+        let error = history_selection(
+            &["another.selector".to_string()],
+            Some(node_id),
+            &descriptors,
+        )
+        .expect_err("text that does not name the selected id must fail");
+        assert!(matches!(
+            error,
+            AppError::Validation(message)
+                if message == "Metric query text does not match the selected metric query id"
+        ));
+
+        let error = history_selection(&[SHARED_QUERY_TEXT.to_string()], None, &descriptors)
+            .expect_err("text-only history selection must not pick one of two identities");
+        assert!(matches!(
+            error,
+            AppError::Validation(message) if message == METRIC_QUERY_AMBIGUOUS_MESSAGE
+        ));
+    }
+
+    #[test]
+    fn metric_identity_families_separate_providers_and_selectors() {
+        let prometheus = identity_descriptor(None, "prometheus", "promql", "Load", "up", "number");
+        let victoriametrics =
+            identity_descriptor(None, "victoriametrics", "promql", "Load", "up", "number");
+        assert_eq!(
+            metric_descriptor_identity(&prometheus),
+            metric_descriptor_identity(&victoriametrics),
+            "Prometheus-compatible providers are one expression family"
+        );
+
+        let by_name =
+            identity_descriptor(None, "zabbix", "zabbix_item_name", "Load", "up", "number");
+        let by_key = identity_descriptor(None, "zabbix", "zabbix_item_key", "Load", "up", "number");
+        assert_ne!(
+            metric_descriptor_identity(&by_name),
+            metric_descriptor_identity(&by_key),
+            "Zabbix selector types are distinct metric identities"
+        );
+
+        let persistent = identity_descriptor(
+            Some(Uuid::from_u128(7)),
+            "prometheus",
+            "promql",
+            "Load",
+            "up",
+            "number",
+        );
+        let mut renamed = persistent.clone();
+        renamed.name = "Renamed".to_string();
+        assert_eq!(
+            metric_descriptor_identity(&persistent),
+            metric_descriptor_identity(&renamed),
+            "the persistent metric id owns the identity"
+        );
+    }
+
+    #[test]
+    fn latest_and_history_query_params_carry_metric_query_id() {
+        let node_id = Uuid::from_u128(11);
+        let zabbix_id = Uuid::from_u128(22);
+        let latest = discovery::parse_latest_metrics_query(Some(format!(
+            "query=up&metric_query_id={node_id}&metric_query_id={zabbix_id}&metric_query_id={node_id}"
+        )))
+        .expect("latest query parses");
+        assert_eq!(latest.query, vec!["up".to_string()]);
+        assert_eq!(latest.metric_query_id, vec![node_id, zabbix_id]);
+
+        let history = history::parse_metric_history_query(Some(format!(
+            "target_id={}&query=up&metric_query_id={node_id}&start=1&end=2",
+            Uuid::from_u128(33)
+        )))
+        .expect("history query parses");
+        assert_eq!(history.metric_query_id, Some(node_id));
+
+        let error =
+            discovery::parse_latest_metrics_query(Some("metric_query_id=not-a-uuid".to_string()))
+                .expect_err("a malformed persistent id must fail closed");
+        assert!(matches!(error, AppError::Validation(_)));
     }
 
     fn metric_query_payload(
@@ -1729,6 +2701,7 @@ mod tests {
         let source = ResolvedMetricQuerySource {
             source_type: "prometheus".to_string(),
             query_url: "https://monitoring.example/api/v1/query".to_string(),
+            query_source_id: None,
             token: None,
             info: LatestMetricSourceInfo {
                 name: Some("Prometheus".to_string()),
@@ -2040,7 +3013,7 @@ mod tests {
 
     #[test]
     fn preset_lookup_recognises_built_in_exporter_slugs() {
-        for slug in ["node", "docker", "blackbox", "postgres"] {
+        for slug in ["node", "docker", "postgres"] {
             let preset = presets::find_preset_by_exporter_slug(slug)
                 .expect("built-in preset exists for known exporter slugs");
             assert_eq!(preset.exporter_slug, slug);
@@ -2317,5 +3290,725 @@ mod tests {
         });
         let input = validate_host_override(host_override_payload(Some(ok))).unwrap();
         assert!(input.options_override.is_some());
+    }
+
+    #[test]
+    fn monitoring_scope_accepts_service_and_keeps_the_global_rule() {
+        let service_id = Uuid::from_u128(41);
+        assert_eq!(
+            validate_monitoring_scope(" Service ", Some(service_id)).unwrap(),
+            "service"
+        );
+        assert!(validate_monitoring_scope("service", None).is_err());
+        assert!(validate_monitoring_scope("global", Some(service_id)).is_err());
+        assert!(validate_monitoring_scope("host", Some(service_id)).is_err());
+    }
+
+    #[test]
+    fn monitoring_scope_accepts_explicit_ip_address_identity() {
+        let address_id = Uuid::from_u128(42);
+        assert_eq!(
+            validate_monitoring_scope(" IP_Address ", Some(address_id)).unwrap(),
+            "ip_address"
+        );
+        assert!(validate_monitoring_scope("ip_address", None).is_err());
+    }
+
+    /// An `ip_address` discovery row: its own id, its own stored address, its
+    /// own DNS name, family, VRF and assigned parent, plus the metrics port the
+    /// assignment declares. The row's name stays empty, as the inventory read
+    /// model publishes it when `dns_name` is empty, unless a test sets one.
+    fn ip_address_host(ip_id: Uuid, address: &str, port: Option<u16>) -> DiscoveryHost {
+        let mut host = discovery_host();
+        host.host_id = ip_id;
+        host.host_name = String::new();
+        host.host_address = address.to_string();
+        host.kind = "ip_address".to_string();
+        host.service = None;
+        host.ip_address = Some(DiscoveryIpAddress {
+            cidr: format!("{address}/{}", if address.contains(':') { 64 } else { 24 }),
+            family: if address.contains(':') { 6 } else { 4 },
+            dns_name: String::new(),
+            vrf_id: None,
+            vrf_name: None,
+            assigned_parent: Some(DiscoveryIpAddressParent {
+                id: Uuid::from_u128(900),
+                kind: "device".to_string(),
+                name: "db-01".to_string(),
+            }),
+        });
+        host.monitoring.scrapes = vec![MonitoringScrapeConfig {
+            name: Some("node".to_string()),
+            job: Some("node-exporter".to_string()),
+            port,
+            ..MonitoringScrapeConfig::default()
+        }];
+        host
+    }
+
+    fn ip_identifier_labels() -> MonitoringSdLabelGroups {
+        MonitoringSdLabelGroups {
+            identifiers: true,
+            ..MonitoringSdLabelGroups::default()
+        }
+    }
+
+    /// The rendered target is the selected record only: its own bare address,
+    /// the declared port, its own VRF/family/CIDR facts, and no invented host or
+    /// service identity.
+    #[test]
+    fn ip_address_target_is_the_selected_record_only() {
+        let ip_id = Uuid::from_u128(201);
+        let vrf_id = Uuid::from_u128(202);
+        let tenant_id = Uuid::from_u128(203);
+        let mut host = ip_address_host(ip_id, "192.0.2.10", Some(9111));
+        host.tenant_id = Some(tenant_id);
+        {
+            let ip = host.ip_address.as_mut().expect("ip facts");
+            ip.vrf_id = Some(vrf_id);
+            ip.vrf_name = Some("blue".to_string());
+        }
+        // A stored CIDR still renders as the bare address a scrape can dial.
+        host.host_address = "192.0.2.10/24".to_string();
+
+        let targets = build_discovered_targets(vec![host.clone()], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+
+        let groups = build_target_groups(
+            targets,
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &ip_identifier_labels(),
+        );
+        assert_eq!(groups.len(), 1);
+        let labels = &groups[0].labels;
+        assert_eq!(labels["piping_target_id"], ip_id.to_string());
+        assert_eq!(labels["piping_target_kind"], "ip_address");
+        assert_eq!(labels["piping_target_address"], "192.0.2.10");
+        assert_eq!(labels["piping_ip_address_id"], ip_id.to_string());
+        assert_eq!(labels["piping_ip_family"], "ipv4");
+        assert_eq!(labels["piping_ip_cidr"], "192.0.2.10/24");
+        assert_eq!(labels["piping_ip_vrf_id"], vrf_id.to_string());
+        assert_eq!(labels["piping_ip_vrf"], "blue");
+        assert_eq!(labels["piping_ip_port_source"], "assignment");
+        // The record's own tenant is a fact; its own id is never a host id.
+        assert_eq!(labels["piping_tenant_id"], tenant_id.to_string());
+        assert!(
+            !labels.contains_key("piping_host_id"),
+            "an address id must not be published as a host id"
+        );
+        assert_eq!(
+            labels["piping_host_name"], "",
+            "an empty dns_name is no name"
+        );
+        assert!(
+            !labels.keys().any(|key| key.starts_with("piping_service_")),
+            "an address row has no service identity"
+        );
+        assert!(
+            !labels.values().any(|value| value == "db-01"),
+            "the assigned parent never becomes the address target"
+        );
+
+        // The explicit id source keeps its existing meaning and yields the
+        // address's own id, never the assigned parent's.
+        let mut by_id = discovery_options();
+        by_id.target_source = TargetSource::Id;
+        let targets = build_discovered_targets(vec![host], &by_id);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, format!("{ip_id}:9111"));
+        assert!(!targets[0].target.contains("db-01"));
+    }
+
+    #[test]
+    fn ipv6_address_target_is_bracketed_with_the_declared_port() {
+        let host = ip_address_host(Uuid::from_u128(211), "2001:db8::5", Some(9111));
+        let targets = build_discovered_targets(vec![host], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "[2001:db8::5]:9111");
+        assert_eq!(targets[0].labels["piping_ip_family"], "ipv6");
+        assert_eq!(targets[0].labels["piping_ip_cidr"], "2001:db8::5/64");
+    }
+
+    /// The declared metrics port is the only endpoint source; the request,
+    /// configured and listener ports neither add nor replace nor remove it, and
+    /// a host row keeps its existing default.
+    #[test]
+    fn ip_address_port_comes_only_from_the_declared_scrape() {
+        let host = ip_address_host(Uuid::from_u128(221), "192.0.2.10", Some(9111));
+
+        let mut options = discovery_options();
+        options.default_port = Some(9100);
+        options.with_port = true;
+        let targets = build_discovered_targets(vec![host.clone()], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+
+        // A later `with_port = false` and a different listener/query port are
+        // not a source for the address endpoint.
+        options.with_port = false;
+        options.default_port = Some(9200);
+        let targets = build_discovered_targets(vec![host], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+
+        // Without a declared port the row has no endpoint, even though a
+        // permissive host default would supply one to a device.
+        let undeclared = ip_address_host(Uuid::from_u128(222), "192.0.2.10", None);
+        let mut permissive = discovery_options();
+        permissive.default_port = Some(9100);
+        assert!(build_discovered_targets(vec![undeclared.clone()], &permissive).is_empty());
+        assert_eq!(
+            scrape_target_block(
+                &undeclared,
+                &undeclared.monitoring.scrapes[0],
+                TargetSource::Address
+            ),
+            Some(DiscoveryTargetBlock::NoMetricsPort)
+        );
+
+        let mut device = discovery_host();
+        device.monitoring.scrapes = vec![MonitoringScrapeConfig {
+            name: Some("node".to_string()),
+            job: Some("node-exporter".to_string()),
+            ..MonitoringScrapeConfig::default()
+        }];
+        let targets = build_discovered_targets(vec![device], &permissive);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "10.0.0.10:9100");
+    }
+
+    /// The name source reads the record's own `dns_name`; an empty name renders
+    /// nothing rather than the address or the assigned parent's hostname.
+    #[test]
+    fn ip_address_name_is_its_own_dns_name_and_never_a_fallback() {
+        let mut options = discovery_options();
+        options.target_source = TargetSource::Name;
+
+        // The row's `host_name` has drifted; the typed record still decides.
+        let mut named = ip_address_host(Uuid::from_u128(231), "192.0.2.10", Some(9111));
+        named.host_name = "db-01".to_string();
+        named.ip_address.as_mut().expect("ip facts").dns_name = "api.example".to_string();
+        let targets = build_discovered_targets(vec![named], &options);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "api.example:9111");
+
+        let anonymous = ip_address_host(Uuid::from_u128(232), "192.0.2.10", Some(9111));
+        assert!(build_discovered_targets(vec![anonymous.clone()], &options).is_empty());
+        assert_eq!(
+            ip_address_target_block(
+                &anonymous,
+                &anonymous.monitoring.scrapes[0],
+                TargetSource::Name
+            ),
+            Some(DiscoveryTargetBlock::NoTargetName)
+        );
+        // The address source still renders the same row.
+        let targets = build_discovered_targets(vec![anonymous], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+    }
+
+    /// The selected source outranks the declared port: an unnamed name source is
+    /// an unknown target, and only a source that yields a target can report the
+    /// missing port.
+    #[test]
+    fn ip_address_unknown_source_wins_over_a_missing_port() {
+        let unnamed = ip_address_host(Uuid::from_u128(261), "192.0.2.10", None);
+        let scrape = &unnamed.monitoring.scrapes[0];
+        assert_eq!(
+            ip_address_target_block(&unnamed, scrape, TargetSource::Name),
+            Some(DiscoveryTargetBlock::NoTargetName),
+            "no dns_name and no declared port: the target itself is unknown"
+        );
+        assert_eq!(
+            scrape_target_block(&unnamed, scrape, TargetSource::Name)
+                .map(DiscoveryTargetBlock::reason),
+            Some(CoverageReason::NoTarget),
+            "coverage names the unknown target, not a missing port"
+        );
+
+        let unnamed_with_port = ip_address_host(Uuid::from_u128(262), "192.0.2.10", Some(9111));
+        assert_eq!(
+            ip_address_target_block(
+                &unnamed_with_port,
+                &unnamed_with_port.monitoring.scrapes[0],
+                TargetSource::Name
+            ),
+            Some(DiscoveryTargetBlock::NoTargetName)
+        );
+
+        let mut named = ip_address_host(Uuid::from_u128(263), "192.0.2.10", None);
+        named.ip_address.as_mut().expect("ip facts").dns_name = "api.example".to_string();
+        assert_eq!(
+            ip_address_target_block(&named, &named.monitoring.scrapes[0], TargetSource::Name),
+            Some(DiscoveryTargetBlock::NoMetricsPort),
+            "a resolved name without a declared port is portless"
+        );
+        let mut by_name = discovery_options();
+        by_name.target_source = TargetSource::Name;
+        assert!(build_discovered_targets(vec![named], &by_name).is_empty());
+    }
+
+    /// A record whose stored address, family and CIDR disagree with each other
+    /// is not published under the selected identity.
+    #[test]
+    fn ip_address_record_conflicts_fail_closed() {
+        let mut wrong_family = ip_address_host(Uuid::from_u128(241), "192.0.2.10", Some(9111));
+        wrong_family.ip_address.as_mut().expect("ip facts").family = 6;
+        assert!(
+            build_discovered_targets(vec![wrong_family.clone()], &discovery_options()).is_empty()
+        );
+        assert_eq!(
+            ip_address_target_block(
+                &wrong_family,
+                &wrong_family.monitoring.scrapes[0],
+                TargetSource::Address
+            ),
+            Some(DiscoveryTargetBlock::InvalidAddress)
+        );
+
+        let mut mismatched = ip_address_host(Uuid::from_u128(242), "192.0.2.10", Some(9111));
+        mismatched.host_address = "192.0.2.11".to_string();
+        assert!(
+            build_discovered_targets(vec![mismatched], &discovery_options()).is_empty(),
+            "an address that disagrees with the record's CIDR is not rendered"
+        );
+
+        let mut unparseable = ip_address_host(Uuid::from_u128(243), "192.0.2.10", Some(9111));
+        unparseable.host_address = "db.example".to_string();
+        assert!(
+            build_discovered_targets(vec![unparseable], &discovery_options()).is_empty(),
+            "an address row never degrades into a hostname target"
+        );
+    }
+
+    /// An explicit per-scrape `target` must restate this record's own endpoint;
+    /// anything else would silently replace the selected inventory identity.
+    #[test]
+    fn ip_address_explicit_target_must_name_the_selected_record() {
+        let mut host = ip_address_host(Uuid::from_u128(251), "192.0.2.10", Some(9111));
+
+        let mut conflicting = host.clone();
+        conflicting.monitoring.scrapes[0].target = Some("198.51.100.9:9111".to_string());
+        assert!(
+            build_discovered_targets(vec![conflicting.clone()], &discovery_options()).is_empty()
+        );
+        assert_eq!(
+            scrape_target_block(
+                &conflicting,
+                &conflicting.monitoring.scrapes[0],
+                TargetSource::Address
+            ),
+            Some(DiscoveryTargetBlock::TargetOverrideConflict)
+        );
+
+        // A port the query/global settings cannot declare is refused the same way.
+        let mut ported = host.clone();
+        ported.monitoring.scrapes[0].target = Some("192.0.2.10:9200".to_string());
+        assert!(build_discovered_targets(vec![ported], &discovery_options()).is_empty());
+
+        // An override that restates the record's own endpoint is harmless, with
+        // or without the declared port.
+        host.monitoring.scrapes[0].target = Some("192.0.2.10:9111".to_string());
+        let targets = build_discovered_targets(vec![host.clone()], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+
+        host.monitoring.scrapes[0].target = Some("192.0.2.10".to_string());
+        let targets = build_discovered_targets(vec![host], &discovery_options());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target, "192.0.2.10:9111");
+    }
+
+    /// The scope-target mapping is the guard's whole vocabulary: only the new
+    /// address scope names an inventory record, so every older token keeps its
+    /// historical shape-only validation.
+    #[test]
+    fn monitoring_scope_target_covers_only_the_address_scope() {
+        assert_eq!(
+            monitoring_scope_object_type("ip_address"),
+            Some("ipam.ipaddress")
+        );
+        for shape_only in [
+            "global",
+            "site",
+            "tenant",
+            "role",
+            "connection_target",
+            "device",
+            "virtual_machine",
+            "vm",
+            "service",
+        ] {
+            assert_eq!(
+                monitoring_scope_object_type(shape_only),
+                None,
+                "`{shape_only}` keeps its shape-only scope validation"
+            );
+        }
+    }
+
+    /// A scope reference never tells an absent target from an unreadable one,
+    /// and never rewrites a real failure.
+    #[test]
+    fn monitoring_scope_target_masks_absence_and_forbidden() {
+        let missing = mask_monitoring_scope_target_error(AppError::NotFound(
+            "Association target not found".to_string(),
+        ));
+        let forbidden = mask_monitoring_scope_target_error(AppError::Forbidden(
+            "Access denied for inventory:10.0.0.5 / api.example".to_string(),
+        ));
+        let AppError::NotFound(missing_message) = &missing else {
+            panic!("a missing target must answer not found");
+        };
+        let AppError::NotFound(forbidden_message) = &forbidden else {
+            panic!("an unreadable target must not be distinguishable from a missing one");
+        };
+        assert_eq!(missing_message.as_str(), MONITORING_SCOPE_TARGET_NOT_FOUND);
+        assert_eq!(
+            forbidden_message.as_str(),
+            MONITORING_SCOPE_TARGET_NOT_FOUND
+        );
+        for leak in ["10.0.0.5", "api.example", "inventory:"] {
+            assert!(
+                !forbidden_message.contains(leak),
+                "the masked body must not carry `{leak}`"
+            );
+        }
+
+        // Real failures keep their own variant and therefore their own status.
+        assert!(matches!(
+            mask_monitoring_scope_target_error(AppError::DatabaseUnavailable("pool".to_string())),
+            AppError::DatabaseUnavailable(_)
+        ));
+        assert!(matches!(
+            mask_monitoring_scope_target_error(AppError::Internal("boom".to_string())),
+            AppError::Internal(_)
+        ));
+        assert!(matches!(
+            mask_monitoring_scope_target_error(AppError::Validation("shape".to_string())),
+            AppError::Validation(_)
+        ));
+    }
+
+    /// The write-side projection is the stored record's own facts: the address,
+    /// its family, its DNS name and its VRF, and never the assigned parent.
+    #[test]
+    fn ip_assignment_host_projects_only_the_stored_record() {
+        let ip_id = Uuid::from_u128(290);
+        let parent_id = Uuid::from_u128(291);
+        let tenant_id = Uuid::from_u128(292);
+        let vrf_id = Uuid::from_u128(293);
+        let record = IpAddressRecord {
+            id: ip_id,
+            address: "2001:db8::5/64".to_string(),
+            status: "active".to_string(),
+            role: None,
+            dns_name: "api.example".to_string(),
+            description: String::new(),
+            assigned_object_id: Some(parent_id),
+            assigned_object_type_id: Some(Uuid::from_u128(294)),
+            tenant_id: Some(tenant_id),
+            vrf_id: Some(vrf_id),
+            interface_name: Some("eth0".to_string()),
+            tenant_name: Some("Blue".to_string()),
+            vrf_name: Some("blue".to_string()),
+        };
+
+        let host = profiles::ip_assignment_host(&record);
+        assert_eq!(host.host_id, ip_id);
+        assert_eq!(host.kind, "ip_address");
+        assert_eq!(host.host_address, "2001:db8::5/64");
+        assert_eq!(host.host_name, "api.example");
+        assert_eq!(host.tenant_id, Some(tenant_id));
+        let facts = host.ip_address.expect("address facts");
+        assert_eq!(facts.cidr, "2001:db8::5/64");
+        assert_eq!(facts.family, 6);
+        assert_eq!(facts.dns_name, "api.example");
+        assert_eq!(facts.vrf_id, Some(vrf_id));
+        assert_eq!(
+            facts.assigned_parent, None,
+            "a write never expands to the assigned parent"
+        );
+    }
+
+    /// An address assignment whose typed read finds no record answers the same
+    /// generic scope `NotFound` the access guard uses, so the write never binds
+    /// an endpoint to a target that is not there; a stored record passes.
+    #[test]
+    fn ip_assignment_missing_record_is_the_generic_scope_not_found() {
+        let missing = profiles::require_ip_assignment_record(None)
+            .expect_err("an absent record must refuse the assignment");
+        let AppError::NotFound(message) = missing else {
+            panic!("a missing record must answer not found, not a write error");
+        };
+        assert_eq!(message.as_str(), MONITORING_SCOPE_TARGET_NOT_FOUND);
+
+        let record = IpAddressRecord {
+            id: Uuid::from_u128(296),
+            address: "192.0.2.10/24".to_string(),
+            status: "active".to_string(),
+            role: None,
+            dns_name: "api.example".to_string(),
+            description: String::new(),
+            assigned_object_id: None,
+            assigned_object_type_id: None,
+            tenant_id: None,
+            vrf_id: None,
+            interface_name: None,
+            tenant_name: None,
+            vrf_name: None,
+        };
+        let present = profiles::require_ip_assignment_record(Some(record))
+            .expect("a stored record is validated");
+        assert_eq!(present.id, Uuid::from_u128(296));
+    }
+
+    /// The write-side endpoint policy accepts every canonical restatement of the
+    /// selected record (bare address, own DNS name, own id, each with the
+    /// declared port) and refuses a foreign endpoint, so no shadow endpoint is
+    /// stored behind an address identity.
+    #[test]
+    fn ip_assignment_target_policy_refuses_only_foreign_endpoints() {
+        let ip_id = Uuid::from_u128(295);
+        let mut host = ip_address_host(ip_id, "192.0.2.10", Some(9111));
+        host.ip_address.as_mut().expect("ip facts").dns_name = "api.example".to_string();
+
+        let scrape_with = |target: Option<&str>, port: Option<u16>| MonitoringScrapeConfig {
+            target: target.map(str::to_string),
+            port,
+            ..MonitoringScrapeConfig::default()
+        };
+
+        // No explicit target never conflicts, whatever the record holds.
+        assert!(!profiles::ip_assignment_target_is_foreign(
+            &host,
+            &scrape_with(None, Some(9111))
+        ));
+        for accepted in [
+            "192.0.2.10".to_string(),
+            "192.0.2.10:9111".to_string(),
+            "api.example".to_string(),
+            "api.example:9111".to_string(),
+            ip_id.to_string(),
+        ] {
+            assert!(
+                !profiles::ip_assignment_target_is_foreign(
+                    &host,
+                    &scrape_with(Some(&accepted), Some(9111))
+                ),
+                "`{accepted}` restates the selected record"
+            );
+        }
+        for foreign in [
+            "198.51.100.9",
+            "198.51.100.9:9111",
+            "192.0.2.10:9200",
+            "other.example",
+        ] {
+            assert!(
+                profiles::ip_assignment_target_is_foreign(
+                    &host,
+                    &scrape_with(Some(foreign), Some(9111))
+                ),
+                "`{foreign}` is a foreign endpoint"
+            );
+        }
+
+        // A profile item without a declared port stays a coverage outcome
+        // (`no_metrics_port`), not a write error: the profile may permit an
+        // incomplete assignment.
+        assert!(!profiles::ip_assignment_target_is_foreign(
+            &host,
+            &scrape_with(Some("198.51.100.9"), None)
+        ));
+
+        // A record that cannot be rendered publishes nothing, so a foreign
+        // override cannot shadow it either: coverage explains the row.
+        let mut unrenderable = ip_address_host(Uuid::from_u128(296), "192.0.2.10", Some(9111));
+        let broken = unrenderable.ip_address.as_mut().expect("ip facts");
+        broken.family = 6;
+        assert!(!profiles::ip_assignment_target_is_foreign(
+            &unrenderable,
+            &scrape_with(Some("198.51.100.9"), Some(9111))
+        ));
+    }
+
+    /// An address row never expands into other records: interface and tunnel
+    /// sources, whose addresses belong to different objects and VRFs, render
+    /// nothing under the selected address identity.
+    #[test]
+    fn ip_address_row_never_expands_to_interface_or_tunnel_records() {
+        let mut host = ip_address_host(Uuid::from_u128(261), "192.0.2.10", Some(9111));
+        host.interface_addresses = vec![DiscoveryInterfaceAddress {
+            name: "eth0".to_string(),
+            address: "203.0.113.7".to_string(),
+            channel_address: None,
+        }];
+        host.tunnel_addresses = vec![DiscoveryInterfaceAddress {
+            name: "tun0".to_string(),
+            address: "198.51.100.7".to_string(),
+            channel_address: None,
+        }];
+
+        for source in [
+            TargetSource::InterfaceAddresses,
+            TargetSource::TunnelAddresses,
+        ] {
+            let mut options = discovery_options();
+            options.target_source = source;
+            assert!(build_discovered_targets(vec![host.clone()], &options).is_empty());
+            assert_eq!(
+                ip_address_target_block(&host, &host.monitoring.scrapes[0], source),
+                Some(DiscoveryTargetBlock::UnsupportedTargetSource)
+            );
+        }
+    }
+
+    /// The same address in two VRFs is two identities: it is never deduplicated,
+    /// and the one grouping that would erase those labels is refused instead.
+    #[test]
+    fn same_address_in_two_vrfs_stays_two_identities() {
+        let address = "192.0.2.10";
+        let blue_vrf = Uuid::from_u128(281);
+        let red_vrf = Uuid::from_u128(282);
+        let mut blue = ip_address_host(Uuid::from_u128(271), address, Some(9111));
+        {
+            let ip = blue.ip_address.as_mut().expect("ip facts");
+            ip.vrf_id = Some(blue_vrf);
+            ip.vrf_name = Some("blue".to_string());
+        }
+        let mut red = ip_address_host(Uuid::from_u128(272), address, Some(9111));
+        {
+            let ip = red.ip_address.as_mut().expect("ip facts");
+            ip.vrf_id = Some(red_vrf);
+            ip.vrf_name = Some("red".to_string());
+        }
+        let hosts = vec![blue.clone(), red.clone()];
+
+        let targets = build_discovered_targets(hosts.clone(), &discovery_options());
+        assert_eq!(targets.len(), 2);
+        assert!(
+            targets
+                .iter()
+                .all(|target| target.target == "192.0.2.10:9111"),
+            "the two records render the same dial string"
+        );
+
+        let groups = build_target_groups(
+            targets,
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(groups.len(), 2, "equal addresses never merge two records");
+        let mut vrf_ids = groups
+            .iter()
+            .map(|group| group.labels["piping_ip_vrf_id"].clone())
+            .collect::<Vec<_>>();
+        vrf_ids.sort();
+        assert_eq!(
+            vrf_ids,
+            vec![blue_vrf.to_string(), red_vrf.to_string()],
+            "each group keeps its own VRF identity"
+        );
+        let mut ip_ids = groups
+            .iter()
+            .map(|group| group.labels["piping_ip_address_id"].clone())
+            .collect::<Vec<_>>();
+        ip_ids.sort();
+        ip_ids.dedup();
+        assert_eq!(ip_ids.len(), 2);
+
+        // Field grouping keeps the two records apart through the identity labels.
+        let groups = build_target_groups(
+            build_discovered_targets(hosts.clone(), &discovery_options()),
+            GroupingMode::ByFields,
+            &[GroupByField::Kind],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(groups.len(), 2);
+
+        // The grouping that strips per-target identity is refused, not merged.
+        assert!(
+            ensure_grouping_preserves_address_identity(GroupingMode::SingleGroup, &hosts).is_err()
+        );
+        assert!(
+            ensure_grouping_preserves_address_identity(GroupingMode::PerTarget, &hosts).is_ok()
+        );
+        // Host-only fleets keep their existing SingleGroup behavior.
+        assert!(
+            ensure_grouping_preserves_address_identity(
+                GroupingMode::SingleGroup,
+                &[discovery_host()]
+            )
+            .is_ok()
+        );
+
+        // The same record twice is still one target.
+        let groups = build_target_groups(
+            build_discovered_targets(vec![blue.clone(), blue], &discovery_options()),
+            GroupingMode::PerTarget,
+            &[],
+            true,
+            &MonitoringSdLabelGroups::default(),
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].targets.len(), 1);
+    }
+
+    /// The public `kind` vocabulary is canonical, and the default targetable set
+    /// now publishes explicitly assigned addresses. The host-bound pin keeps
+    /// exactly its two kinds, so poller/report/metric consumers are unchanged.
+    #[test]
+    fn canonical_kind_and_default_selection() {
+        assert_eq!(
+            super::helpers::parse_kind_filter(Some("ip_address")).expect("kind"),
+            Some("ip_address"),
+            "the public parser names the canonical address kind"
+        );
+        assert_eq!(
+            super::helpers::parse_kind_filter(Some("all")).expect("kind"),
+            None,
+            "`all` is the every-targetable-object default"
+        );
+        for alias in ["ip", "ips", "addresses", "ipam.ipaddress"] {
+            assert!(
+                super::helpers::parse_kind_filter(Some(alias)).is_err(),
+                "`{alias}` must not select addresses"
+            );
+        }
+
+        let all_kinds = DiscoveryHostFilters::all_kinds();
+        assert!(
+            all_kinds.iter().any(|kind| kind == "ip_address"),
+            "the public default includes the address kind"
+        );
+        assert_eq!(
+            all_kinds,
+            vec![
+                "device".to_string(),
+                "virtual_machine".to_string(),
+                "service".to_string(),
+                "ip_address".to_string(),
+            ]
+        );
+
+        let host_kinds = DiscoveryHostFilters::host_kinds();
+        assert_eq!(
+            host_kinds,
+            vec!["device".to_string(), "virtual_machine".to_string()],
+            "the host-only pin keeps exactly devices and virtual machines"
+        );
+        assert!(
+            !host_kinds.iter().any(|kind| kind == "ip_address"),
+            "a host-bound consumer never receives an address row"
+        );
+        assert_eq!(DiscoveryHostFilters::host_only().kinds, Some(host_kinds));
     }
 }

@@ -3,11 +3,22 @@
  *
  * The RUM implementation is a lazy chunk so it never grows the initial bundle.
  * This module is the only import call sites need; it loads and starts collection
- * only when deployment policy and the browser choice allow it.
+ * only when deployment policy and the browser choice allow it, and it projects
+ * every report to the closed contract before buffering it.
  */
-import { isTelemetryAllowed, loadTelemetryPolicy, subscribeTelemetryConsent } from "./consent";
-import { routeSegment } from "./events";
-import type { ProductEvent, TelemetryEvent } from "./events";
+import {
+  isTelemetryAllowed,
+  loadTelemetryPolicy,
+  subscribeTelemetryConsent,
+} from "./consent";
+import { projectApiFailure, projectClientError } from "./events";
+import type {
+  ClientErrorAttribution,
+  ClientErrorSource,
+  ProductEvent,
+  TelemetryEvent,
+} from "./events";
+import { trustedAssets } from "./manifest";
 import type * as RumModule from "./rum";
 
 let rum: typeof RumModule | null = null;
@@ -56,28 +67,36 @@ export function startTelemetryIfAllowed(): void {
     });
 }
 
-function buffer(event: TelemetryEvent): void {
+/** Queue one already-projected report, or hand it to the loaded chunk. */
+function emit(event: TelemetryEvent): void {
+  if (!isTelemetryAllowed()) return;
+  if (rum !== null && rum.submitEvents([event])) return;
   if (pending.length < MAX_PENDING) pending.push(event);
 }
 
 /** Record one allow-listed product event when collection is enabled. */
 export function trackProductEvent(event: ProductEvent): void {
-  if (!isTelemetryAllowed()) return;
-  if (rum) {
-    rum.trackProductEvent(event);
-    return;
-  }
-  buffer({ type: "product_event", event });
+  emit({ type: "product_event", event });
 }
 
-/** Count a browser-observed 5xx when collection is enabled. */
+/** Count a browser-observed server failure or a network rejection (`0`). */
 export function trackApiFailure(path: string, status: number): void {
-  if (!isTelemetryAllowed() || status < 500) return;
-  if (rum) {
-    rum.trackApiFailure(path, status);
-    return;
-  }
-  // Normalise before buffering: a raw path must never wait in memory or reach
-  // the relay even though the backend would bound it again.
-  buffer({ type: "api_failure", route: routeSegment(path), status });
+  const event = projectApiFailure(path, status);
+  if (event !== null) emit(event);
+}
+
+/**
+ * Report an error from application code. The thrown value is read here, not by
+ * the call site's consumer: only its classification, the owning route, the
+ * closed boundary attribution and manifest-trusted frames become an event.
+ * Messages and context never leave; nothing is projected or queued before the
+ * visitor has allowed collection.
+ */
+export function captureClientError(
+  source: ClientErrorSource,
+  error: unknown,
+  attribution?: ClientErrorAttribution,
+): void {
+  if (!isTelemetryAllowed()) return;
+  emit(projectClientError(source, error, trustedAssets(), attribution));
 }

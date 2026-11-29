@@ -27,7 +27,7 @@ import { useSessionTouchLayout } from "@/features/connections/hooks/useSessionVi
  * Bootstrap order matches the single-detached page: the injected window
  * payload (`__PIPING_DETACHED_GROUP_HANDOFF__`, written by the parent right
  * after `window.open`) wins because it is the only source guaranteed to carry
- * fresh proxy URLs and tokens; a hard reload of THIS window falls back to the
+ * fresh proxy URLs; a hard reload of THIS window falls back to the
  * per-session `localStorage` handoffs each individual session writes (those
  * may be slightly stale and the user can hit reconnect).
  */
@@ -41,7 +41,6 @@ function handoffToLiveSession(h: DetachedHandoff): LiveSession {
     // flip them out of "connecting" — they are ready as soon as they render.
     status: h.protocol === "cctv" ? "connected" : "connecting",
     websocketUrl: h.websocketUrl,
-    token: h.token,
     ...(h.username ? { username: h.username } : {}),
   };
 }
@@ -150,8 +149,8 @@ export default function DetachedGroup() {
     accept: (response, oldId, username) => {
       const previous = sessions.find(item => item.id === oldId);
       if (!previous) return false;
-      const next: LiveSession = { ...previous, id: response.session.id, status: "connecting", websocketUrl: response.proxy.websocketUrl, token: response.proxy.token, username };
-      writeDetachedHandoff(next.id, { sessionId: next.id, hostId: next.hostId, hostName: next.hostName, protocol: next.protocol, websocketUrl: next.websocketUrl, token: next.token, ...(username ? { username } : {}) });
+      const next: LiveSession = { ...previous, id: response.session.id, status: "connecting", websocketUrl: response.proxy.websocketUrl, username };
+      writeDetachedHandoff(next.id, { sessionId: next.id, hostId: next.hostId, hostName: next.hostName, protocol: next.protocol, websocketUrl: next.websocketUrl, ...(username ? { username } : {}) });
       clearDetachedHandoff(oldId);
       setSessions(current => current.map(item => item.id === oldId ? next : item));
       setActiveSessionId(current => current === oldId ? next.id : current);
@@ -207,7 +206,6 @@ export default function DetachedGroup() {
         hostId: session.hostId,
         protocol: session.protocol,
         websocketUrl: session.websocketUrl,
-        token: session.token,
         ...(session.username ? { username: session.username } : {}),
       };
       writeDetachedHandoff(session.id, handoff);

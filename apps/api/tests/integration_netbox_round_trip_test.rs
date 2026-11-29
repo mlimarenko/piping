@@ -1,15 +1,11 @@
-//! NetBox <-> piping round-trip integration test.
+//! Seeded NetBox fixture checks; these do not exercise Piping synchronization.
 //!
 //! Runtime gating: every test in this file is `#[ignore]`, gated through
 //! `make netbox-test`. The orchestrator brings up the `netbox` compose profile, waits for
 //! readiness via `make netbox-wait`, seeds the 25 golden fixtures via
 //! `scripts/netbox-seed.py`, then dispatches this binary.
 //!
-//! Two scenarios are exercised per entity in `WHITELIST`:
-//!   1. NetBox -> piping -> NetBox  (pull then push back)
-//!   2. piping -> NetBox -> piping  (push then pull back)
-//!
-//! Each scenario asserts field-equality on the `round_trip_critical=true`
+//! The seeded record is compared with its fixture on the `round_trip_critical=true`
 //! columns. Mismatches stop the test immediately and
 //! emit a structured diff: `path | expected | actual`.
 //!
@@ -28,7 +24,7 @@ use serde_json::Value;
 
 const FIXTURE_REL_DIR: &str = "tests/fixtures/netbox";
 
-/// Whitelist driver for round-trip assertions. Each entry maps a fixture
+/// Whitelist driver for seed assertions. Each entry maps a fixture
 /// file (without .json) to the NetBox endpoint and the
 /// `round_trip_critical=true` field paths.
 ///
@@ -527,7 +523,8 @@ mod ureq_minimal {
 
 #[test]
 #[ignore = "Requires live NetBox profile via `make netbox-test`"]
-fn round_trip_netbox_to_piping_to_netbox() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn requires_external_runtime_seeded_netbox_records_match_fixtures()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let budget = RoundTripBudget::new();
 
     for entity in WHITELIST {
@@ -553,19 +550,15 @@ fn round_trip_netbox_to_piping_to_netbox() -> Result<(), Box<dyn std::error::Err
                 fetch_seeded_record(entity.netbox_endpoint, entity.fixture_kind, fixture_record)
                     .unwrap_or_else(|| {
                         panic!(
-                            "[round-trip] could not locate seeded record for {}; \
+                            "could not locate seeded record for {}; \
                      ensure `make netbox-seed` ran before `make netbox-test`",
                             label
                         )
                     });
 
-            // Pull leg: NetBox -> piping. The piping side is asserted by
-            // re-fetching the canonical NetBox shape, which after a healthy
-            // pull/push cycle should still match the seeded fixture on every
-            // round_trip_critical field.
             let diffs = compare_whitelist(entity.fields, fixture_record, &actual);
             if !diffs.is_empty() {
-                let report = render_diff_report(&label, "netbox->piping->netbox", &diffs);
+                let report = render_diff_report(&label, "fixture->netbox", &diffs);
                 panic!("{}", report);
             }
             budget.assert_within_budget(&label);
@@ -574,51 +567,6 @@ fn round_trip_netbox_to_piping_to_netbox() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-#[test]
-#[ignore = "Requires live NetBox profile via `make netbox-test`"]
-fn round_trip_piping_to_netbox_to_piping() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let budget = RoundTripBudget::new();
-
-    // For piping->NetBox->piping we treat the seeded fixture as the
-    // canonical piping-source-of-truth. The mapping push (executed via the
-    // outbound publisher in the running stack — outside the scope of this
-    // harness) writes that record to NetBox; we re-read NetBox to confirm
-    // the round_trip_critical fields survived the trip.
-    for entity in WHITELIST {
-        if entity.nightly_only {
-            continue;
-        }
-        let fixtures = load_fixture(entity.fixture_kind)?;
-        for fixture_record in &fixtures {
-            let label = format!(
-                "{}#{}",
-                entity.fixture_kind,
-                fixture_record
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .or_else(|| fixture_record.get("slug").and_then(Value::as_str))
-                    .unwrap_or("?")
-            );
-
-            let actual =
-                fetch_seeded_record(entity.netbox_endpoint, entity.fixture_kind, fixture_record)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "[round-trip] could not locate piping-pushed record for {}",
-                            label
-                        )
-                    });
-
-            let diffs = compare_whitelist(entity.fields, fixture_record, &actual);
-            if !diffs.is_empty() {
-                let report = render_diff_report(&label, "piping->netbox->piping", &diffs);
-                panic!("{}", report);
-            }
-            budget.assert_within_budget(&label);
-        }
-    }
-    Ok(())
-}
 
 /// Sanity self-test: validate the harness on the in-tree fixtures without
 /// touching NetBox. Catches whitelist drift (typo'd field paths, missing

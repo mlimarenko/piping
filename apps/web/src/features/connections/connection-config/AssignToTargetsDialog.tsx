@@ -16,7 +16,6 @@ import {
   CONNECTION_TARGETS_QUERY_KEY,
   listConnectionTargets,
 } from "@/features/connections/api";
-import { ApiError } from "@/shared/api/client";
 import type { ConnectionTarget } from "@/shared/api/types";
 import type { Uuid } from "@/shared/lib/ids";
 import { useApiMutation } from "@/shared/api/hooks";
@@ -32,6 +31,7 @@ import {
 } from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
+import EntityRef from "@/shared/ui-shared/EntityRef";
 import {
   bulkAssignRecord,
   listAssignments,
@@ -351,9 +351,7 @@ export default function AssignToTargetsDialog({
 
           {mutation.error ? (
             <p role="alert" className="text-xs text-destructive">
-              {mutation.error instanceof ApiError
-                ? mutation.error.message
-                : t("connectionConfig.bulkAssign.failed")}
+              {t("connectionConfig.bulkAssign.failed")}
             </p>
           ) : null}
 
@@ -372,7 +370,7 @@ export default function AssignToTargetsDialog({
               </div>
               <ul className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-border/40 p-1.5">
                 {result.items.map((item) => {
-                  const targetName = targetById.get(item.target_id)?.name ?? item.target_id;
+                  const targetName = targetById.get(item.target_id)?.name;
                   const isAssigned = item.status === "assigned";
                   const isAlreadyAssigned = item.status === "already_assigned";
                   return (
@@ -385,15 +383,10 @@ export default function AssignToTargetsDialog({
                         <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden />
                       )}
                       <span className="min-w-0 flex-1">
-                        <span className="font-medium text-foreground">{targetName}</span>
+                        <span className="font-medium text-foreground">{targetName ?? <EntityRef id={item.target_id} />}</span>
                         <span className="ml-2 text-muted-foreground">
                           {t(`connectionConfig.bulkAssign.status.${isAssigned ? "assigned" : isAlreadyAssigned ? "alreadyAssigned" : "failed"}`)}
                         </span>
-                        {item.error ? (
-                          <span className="mt-0.5 block break-words text-xs text-destructive">
-                            {item.error}
-                          </span>
-                        ) : null}
                       </span>
                     </li>
                   );

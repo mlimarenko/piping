@@ -20,6 +20,18 @@ export type AutomationDocSlug =
   | "playbook-api"
   | "secrets";
 
-export function automationDocUrl(slug: AutomationDocSlug, hash?: string): string {
-  return `${AUTOMATION_DOCS_BASE}/${slug}${hash ? `#${hash}` : ""}`;
+const russianAnchors = {
+  results: "результат",
+  "execution-environments": "среды-выполнения",
+  "launch-checks": "проверки-перед-запуском",
+  assignments: "назначения",
+} as const;
+
+export type AutomationDocHash = keyof typeof russianAnchors;
+
+export function automationDocUrl(language: string | undefined, slug: AutomationDocSlug, hash?: AutomationDocHash): string {
+  const russian = language === "ru";
+  const base = russian ? AUTOMATION_DOCS_BASE : "https://piping.space/en/docs";
+  const anchor = hash && (russian ? russianAnchors[hash] : hash);
+  return `${base}/${slug}${anchor ? `#${anchor}` : ""}`;
 }

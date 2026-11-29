@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
@@ -7,6 +7,7 @@ import { Radio, RefreshCw } from "lucide-react";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
+import { tablePageSizeOptions } from "@/shared/ui-shared/tableState";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
@@ -68,48 +69,69 @@ function TotalsTile({
  *
  * The backend computes it from the same discovery read model as
  * `/api/v1/monitoring/sd/preview`, so every target shown here also appears in
- * the discovery output with the same job and labels. State filtering happens in
- * the browser because the coverage states are derived from the resolved fleet,
- * not stored per host.
+ * the discovery output with the same job and labels. The host page, the state
+ * filter and the total all come from the server: `totals` describes the whole
+ * visible fleet, while `total` counts the hosts matching the active state.
  */
 export default function CoverageScreen() {
   const { t } = useTranslation();
   const pageSize = useTablePageSize();
   const [term, setTerm] = useState("");
   const [state, setState] = useState<CoverageState | null>(null);
-  const [page, setPage] = useState(0);
+  // Offset in hosts, not pages, so the request matches the server contract.
+  const [offset, setOffset] = useState(0);
+  const limit = pageSize.value;
 
   const query = useQuery({
-    queryKey: [...COVERAGE_KEY, "fleet", term],
-    queryFn: () => getMonitoringCoverage(term ? { search: term } : {}),
-    placeholderData: (previous) => previous,
+    queryKey: [...COVERAGE_KEY, "fleet", { search: term, state, limit, offset }],
+    queryFn: () =>
+      getMonitoringCoverage({
+        search: term || undefined,
+        state: state ?? undefined,
+        limit,
+        offset,
+      }),
   });
 
   const data: CoverageResponse | undefined = query.data;
   const totals = data?.totals;
-  const hosts = useMemo(() => {
-    const rows = data?.hosts ?? [];
-    return state ? rows.filter((host) => host.state === state) : rows;
-  }, [data, state]);
+  const hosts = data?.hosts ?? [];
+  // The server clamps `limit`; navigate by the size it actually applied.
+  const stride = data && data.limit > 0 ? data.limit : limit;
+  const page = stride > 0 ? Math.floor(offset / stride) : 0;
 
-  const currentPage = Math.min(page, Math.max(0, Math.ceil(hosts.length / pageSize.value) - 1));
+  const selectState = (next: CoverageState | null) => {
+    setState(next);
+    setOffset(0);
+  };
 
   const columns: Column<CoverageHost>[] = [
     {
       key: "host",
       label: t("observability.coverage.host", { defaultValue: "Host" }),
-      render: (host) => (
-        <Link
-          to={coverageHostHref(host)}
-          className="flex min-w-0 flex-col underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <span className="break-all text-sm font-medium text-foreground">{host.host_name}</span>
-          <span className="text-xs text-muted-foreground">
-            {t(`observability.coverage.kind.${host.kind}`, { defaultValue: host.kind })}
-            {host.status ? ` · ${host.status}` : ""}
-          </span>
-        </Link>
-      ),
+      render: (host) => {
+        const href = coverageHostHref(host);
+        const content = (
+          <>
+            <span className="break-all text-sm font-medium text-foreground">{host.host_name}</span>
+            <span className="text-xs text-muted-foreground">
+              {t(`observability.coverage.kind.${host.kind}`, { defaultValue: host.kind })}
+              {host.status ? ` · ${host.status}` : ""}
+            </span>
+          </>
+        );
+        // A row without a navigable inventory entity stays plain text.
+        return href ? (
+          <Link
+            to={href}
+            className="flex min-w-0 flex-col underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {content}
+          </Link>
+        ) : (
+          <span className="flex min-w-0 flex-col">{content}</span>
+        );
+      },
     },
     {
       key: "state",
@@ -163,10 +185,7 @@ export default function CoverageScreen() {
           label={t("observability.coverage.hostsTotal", { defaultValue: "Active hosts" })}
           value={totals?.hosts_total ?? 0}
           active={state === null}
-          onClick={() => {
-            setState(null);
-            setPage(0);
-          }}
+          onClick={() => selectState(null)}
         />
         {STATE_FILTERS.map((value) => (
           <TotalsTile
@@ -174,10 +193,7 @@ export default function CoverageScreen() {
             label={t(`observability.monitoring.state.${value}`, { defaultValue: value })}
             value={totals ? filterCount(totals, value) : 0}
             active={state === value}
-            onClick={() => {
-              setState(state === value ? null : value);
-              setPage(0);
-            }}
+            onClick={() => selectState(state === value ? null : value)}
           />
         ))}
       </div>
@@ -185,7 +201,7 @@ export default function CoverageScreen() {
       <DataTable
         tableId="observability.coverage"
         columns={columns}
-        data={hosts.slice(currentPage * pageSize.value, (currentPage + 1) * pageSize.value)}
+        data={hosts}
         getRowKey={(host) => host.host_id}
         loading={query.isPending}
         error={
@@ -213,7 +229,7 @@ export default function CoverageScreen() {
               value={term}
               onValueChange={(value) => {
                 setTerm(value);
-                setPage(0);
+                setOffset(0);
               }}
             />
             <Button
@@ -228,15 +244,16 @@ export default function CoverageScreen() {
           </>
         }
         pagination={
-          data
+          data && !query.isError
             ? {
-                page: currentPage,
-                pageSize: pageSize.value,
-                total: hosts.length,
-                onPageChange: (next) => setPage(next),
+                page,
+                pageSize: stride,
+                pageSizeOptions: tablePageSizeOptions(stride),
+                total: data.total,
+                onPageChange: (next) => setOffset(next * stride),
                 onPageSizeChange: (next) => {
                   pageSize.setValue(next);
-                  setPage(0);
+                  setOffset(0);
                 },
               }
             : undefined

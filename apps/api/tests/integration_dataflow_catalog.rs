@@ -9,10 +9,8 @@ mod isolated_app;
 
 use axum::http::StatusCode;
 use isolated_app::{Harness, harness, shutdown};
-use piping_backend::{
-    app::AppState,
-    contexts::access_control::domain::{Action, ResourceType},
-};
+use piping_backend::app::AppState;
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -2104,6 +2102,141 @@ async fn bulk_actions(harness: &Harness) -> TestResult {
         StatusCode::NOT_FOUND,
     )
     .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Supplied tag memberships go through the canonical tag READ owner
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18 and Redis"]
+async fn supplied_tag_memberships_require_tag_read_authority() -> TestResult {
+    let harness = harness("pip211tag1", 6).await?;
+    let result = tag_membership_authorization(&harness).await;
+    let cleanup = shutdown(harness).await;
+    result?;
+    cleanup?;
+    Ok(())
+}
+
+/// A dataflow write carries tag memberships, so the canonical native transaction
+/// owner re-authorizes every supplied tag for READ. Inventory write permission
+/// alone must not let a tag through, a refused request must write nothing and
+/// keep the stored membership, and an omitted `tags` field keeps it too.
+async fn tag_membership_authorization(harness: &Harness) -> TestResult {
+    let app = &harness.app;
+    let cookie = harness.cookie.as_str();
+    let state = &harness.state;
+
+    let tag = create_tag(app, cookie, "tag-auth-tag", &["inventory.dataflow"]).await?;
+    let tag_json = json!([tag.to_string()]);
+    let payload = |name: &str, tags: Option<Value>| {
+        let mut payload = json!({
+            "name": name,
+            "status": "draft",
+            "sources": [{"object_type": "all"}],
+            "destinations": [{"object_type": "internet"}],
+        });
+        if let Some(tags) = tags {
+            payload["tags"] = tags;
+        }
+        payload
+    };
+
+    // Real Inventory Create without any Inventory READ: the flow mutation is
+    // permitted, so a refusal can only come from the supplied tag.
+    let writer = limited_cookie(state, app, &[Action::Create]).await?;
+    let untagged = created(app, BASE, payload("tag-auth-untagged", None), &writer).await?;
+    assert_eq!(untagged["tags"], json!([]));
+
+    let (status, body) = call(
+        app,
+        "POST",
+        BASE,
+        Some(payload("tag-auth-refused-create", Some(tag_json.clone()))),
+        Some(writer.as_str()),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a supplied tag without Inventory READ must be refused: {body}"
+    );
+    let absent = detail(
+        app,
+        &format!("{BASE}?search=tag-auth-refused-create&limit=100"),
+        cookie,
+    )
+    .await?;
+    assert_eq!(absent["total"], 0, "a refused supplied tag creates no flow");
+
+    // The same create with Inventory READ accepts and persists the tag.
+    let reader = limited_cookie(state, app, &[Action::Read, Action::Create]).await?;
+    let tagged = created(
+        app,
+        BASE,
+        payload("tag-auth-tagged", Some(tag_json.clone())),
+        &reader,
+    )
+    .await?;
+    let tagged_id = id_of(&tagged)?;
+    assert_eq!(tagged["tags"], tag_json);
+    let persisted = detail(app, &format!("{BASE}/{tagged_id}"), cookie).await?;
+    assert_eq!(persisted["tags"], tag_json);
+
+    // Update with the tag is accepted under Inventory READ plus Update.
+    let reader_updater = limited_cookie(state, app, &[Action::Read, Action::Update]).await?;
+    let retagged = expect_status(
+        app,
+        "PUT",
+        &format!("{BASE}/{tagged_id}"),
+        Some(json!({"description": "tagged update", "tags": tag_json.clone()})),
+        &reader_updater,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(retagged["tags"], tag_json);
+
+    // The same update without Inventory READ is refused and writes nothing.
+    let updater = limited_cookie(state, app, &[Action::Update]).await?;
+    let before = detail(app, &format!("{BASE}/{tagged_id}"), cookie).await?;
+    let (status, body) = call(
+        app,
+        "PUT",
+        &format!("{BASE}/{tagged_id}"),
+        Some(json!({"description": "refused", "tags": tag_json.clone()})),
+        Some(updater.as_str()),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a supplied tag without Inventory READ must be refused: {body}"
+    );
+    let unchanged = detail(app, &format!("{BASE}/{tagged_id}"), cookie).await?;
+    assert_eq!(unchanged["description"], before["description"]);
+    assert_eq!(
+        unchanged["tags"], tag_json,
+        "a refused update keeps the stored membership"
+    );
+
+    // Omitting `tags` needs no tag read and retains the stored membership.
+    let omitted = expect_status(
+        app,
+        "PUT",
+        &format!("{BASE}/{tagged_id}"),
+        Some(json!({"description": "omitted tags keep the membership"})),
+        &updater,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(omitted["description"], "omitted tags keep the membership");
+    let retained = detail(app, &format!("{BASE}/{tagged_id}"), cookie).await?;
+    assert_eq!(
+        retained["tags"], tag_json,
+        "omitting tags retains the stored membership"
+    );
     Ok(())
 }
 

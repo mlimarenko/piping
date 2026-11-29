@@ -8,25 +8,28 @@ use axum::{
 };
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::{InventoryReadVisibility, resolve_typed_inventory_read_decision};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
-use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::request_context::{build_request_context, project_inventory_delete_error};
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::SiteGroup;
-use crate::contexts::inventory::infrastructure::persistence::repositories::dcim::site_group_repository::SITE_GROUP_COLUMNS;
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::errors::AppError;
+use piping_inventory_domain::inventory::domain::SiteGroup;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::site_group_repository::SITE_GROUP_COLUMNS;
+use piping_inventory_domain::inventory::infrastructure::persistence::{SiteGroupFilter, SiteGroupRepository};
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::errors::AppError;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, SiteGroupPayload,
-    bump_host_config_cache_generation, ensure_access, ensure_create_inventory_access,
-    normalize_optional_string, parse_optional_uuid, parse_required_string, parse_uuid,
-    push_bulk_error, require_bulk_items,
+    bump_host_config_cache_generation, normalize_optional_string, parse_optional_uuid,
+    parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
+
+const SITE_GROUP_OBJECT_TYPE: &str = "dcim.sitegroup";
 
 async fn validate_site_group_parent(
     state: &AppState,
@@ -104,16 +107,20 @@ pub async fn list_site_groups(
     Query(query): Query<SiteGroupListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        SITE_GROUP_OBJECT_TYPE,
+        &[],
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let resolved_limit = clamp_limit(query.limit);
     let resolved_offset = clamp_offset(query.offset);
     let search = query
@@ -134,17 +141,16 @@ pub async fn list_site_groups(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let service = state.services.inventory_admin.clone();
-    match service
-        .list_site_groups(
-            crate::contexts::inventory::application::InventoryListQuery::new(
-                query.limit,
-                query.offset,
-                search,
-            )
-            .with_parent_id(parent_id)
-            .with_sort(sort),
-        )
+    let filter = SiteGroupFilter {
+        visibility: Some(visibility),
+        parent_id,
+        search,
+        sort,
+    };
+    match state
+        .repositories
+        .site_groups
+        .list_paginated(filter, query.limit, query.offset)
         .await
     {
         Ok((items, total)) => (
@@ -184,23 +190,37 @@ pub async fn get_site_group(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
+    let visibility = match resolve_typed_inventory_read_decision(
         &state,
         &request_context,
-        Action::Read,
-        ResourceType::Inventory,
+        SITE_GROUP_OBJECT_TYPE,
+        &[],
     )
     .await
     {
-        return handle_app_error(error);
-    }
+        Ok(InventoryReadVisibility::Filtered(visibility)) => visibility,
+        Ok(InventoryReadVisibility::NoGrant) => {
+            return handle_app_error(AppError::Forbidden("Access denied".to_owned()));
+        }
+        Err(error) => return handle_app_error(error),
+    };
     let group_id = match parse_uuid(&id, "site_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
     let service = state.services.inventory_admin.clone();
     match service.get_site_group(group_id).await {
-        Ok(Some(group)) => (StatusCode::OK, Json(group)).into_response(),
+        Ok(Some(group)) => {
+            let facets = piping_inventory_domain::access_control::domain::RowFacets {
+                id: group.id.to_string(),
+                object_type: Some(SITE_GROUP_OBJECT_TYPE.to_owned()),
+                ..Default::default()
+            };
+            if !visibility.matches(&facets) {
+                return handle_app_error(AppError::NotFound("Site group not found".to_string()));
+            }
+            (StatusCode::OK, Json(group)).into_response()
+        }
         Ok(None) => handle_app_error(AppError::NotFound("Site group not found".to_string())),
         Err(error) => handle_app_error(error),
     }
@@ -226,16 +246,6 @@ pub async fn create_site_group(
     EnvelopeJson(payload): EnvelopeJson<SiteGroupPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Create,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let name = match parse_required_string(&payload.name, "name") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -263,8 +273,12 @@ pub async fn create_site_group(
         piping_synced_at: None,
         ..Default::default()
     };
-    let service = state.services.inventory_admin.clone();
-    match service.create_site_group(group.clone()).await {
+    match state
+        .repositories
+        .site_groups
+        .create(&group, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::CREATED, Json(group)).into_response()
@@ -293,16 +307,13 @@ pub async fn bulk_create_site_groups(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<SiteGroupPayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_create_inventory_access(&state, &request_context).await {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
     };
 
-    let service = state.services.inventory_admin.clone();
+    let mut authorize = MutationAccess::new(&state, &request_context);
     let mut created = Vec::new();
     let mut errors = Vec::new();
 
@@ -345,7 +356,12 @@ pub async fn bulk_create_site_groups(
             ..Default::default()
         };
 
-        match service.create_site_group(group.clone()).await {
+        match state
+            .repositories
+            .site_groups
+            .create(&group, &mut authorize)
+            .await
+        {
             Ok(()) => created.push(group),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
@@ -383,16 +399,6 @@ pub async fn update_site_group(
     EnvelopeJson(payload): EnvelopeJson<SiteGroupPayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let group_id = match parse_uuid(&id, "site_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -414,15 +420,6 @@ pub async fn update_site_group(
     }
     let description = normalize_optional_string(payload.description);
 
-    let service = state.services.inventory_admin.clone();
-    match service.get_site_group(group_id).await {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound("Site group not found".to_string()));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-
     let group = SiteGroup {
         id: group_id,
         external_id: None,
@@ -434,10 +431,15 @@ pub async fn update_site_group(
         ..Default::default()
     };
 
-    match service.update_site_group(group.clone()).await {
-        Ok(()) => {
+    match state
+        .repositories
+        .site_groups
+        .update(&group, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
+        Ok(stored) => {
             bump_host_config_cache_generation(&state).await;
-            (StatusCode::OK, Json(group)).into_response()
+            (StatusCode::OK, Json(stored)).into_response()
         }
         Err(error) => handle_app_error(error),
     }
@@ -461,21 +463,11 @@ pub async fn update_site_group(
 pub async fn delete_site_group(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
-    auth_context: Option<Extension<AuthContext>>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) = ensure_access(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
     let group_id = match parse_uuid(&id, "site_group_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -488,11 +480,16 @@ pub async fn delete_site_group(
         Ok(Some(_)) => (),
         Err(error) => return handle_app_error(error),
     };
-    match service.delete_site_group(group_id).await {
+    match service
+        .delete_site_group(group_id, &mut MutationAccess::new(&state, &request_context))
+        .await
+    {
         Ok(()) => {
             bump_host_config_cache_generation(&state).await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(error) => handle_app_error(error),
+        Err(error) => {
+            handle_app_error(project_inventory_delete_error(&state, &request_context, error).await)
+        }
     }
 }

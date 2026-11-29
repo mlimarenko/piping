@@ -13,11 +13,11 @@ use piping_backend::api::{
         routes::playbooks::{cancel_run_group, launch_job_template},
     },
 };
-use piping_backend::contexts::access_control::domain::{Action, ResourceType};
-use piping_backend::contexts::audit::domain::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::audit::domain::{
     AuditContext, AuditDecision, AuditEmitterKind, AuditOutcome,
 };
-use piping_backend::contexts::shared::request_context::ApiTokenScopeContext;
+use piping_inventory_domain::shared::request_context::ApiTokenScopeContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -51,7 +51,7 @@ async fn denied_launch_is_audited_before_response_for_user_and_pat()
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let rows: Vec<(Option<Uuid>, String, Option<String>, Value)> = sqlx::query_as(
-            "SELECT actor_id, actor_kind, target_type, metadata FROM audit_event WHERE event_type = 'playbook.job_template.launch_denied' AND target_id = $1",
+            "SELECT actor_user_id, actor_kind, target_type, metadata FROM audit_event WHERE event_type = 'playbook.job_template.launch_denied' AND target_id = $1",
         ).bind(template_id).fetch_all(&db).await?;
         assert_eq!(rows.len(), 1);
         let (actor, kind, target_type, metadata) = &rows[0];
@@ -142,7 +142,7 @@ async fn pat_group_cancellation_audit_keeps_user_identity_and_token_channel()
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let events: Vec<(Option<Uuid>, String, Value)> = sqlx::query_as(
-        "SELECT actor_id, actor_kind, metadata FROM audit_event WHERE event_type = 'playbook.run_group.cancel_requested' AND target_id = $1",
+        "SELECT actor_user_id, actor_kind, metadata FROM audit_event WHERE event_type = 'playbook.run_group.cancel_requested' AND target_id = $1",
     ).bind(group_id).fetch_all(&db).await?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, Some(user_id));

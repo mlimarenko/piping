@@ -1,3 +1,4 @@
+import { Hint } from "@/shared/ui-shared/Hint";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { InputHTMLAttributes } from "react";
 import { useTranslation } from "react-i18next";
@@ -982,27 +983,25 @@ const SshFileBrowserPanel = ({
       aria-label={t("connections.toolsMenu.fileBrowserTitle")}
     >
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 px-2 py-1.5">
-        <Button
+        <Hint content={t("connections.toolsMenu.home")}><Button
           variant="ghost"
           size="icon-sm"
           className="h-8 w-8"
           onClick={() => void loadPath(".")}
-          title={t("connections.toolsMenu.home")}
           aria-label={t("connections.toolsMenu.home")}
         >
           <Home className="h-4 w-4" />
-        </Button>
-        <Button
+        </Button></Hint>
+        <Hint content={t("connections.toolsMenu.up")}><Button
           variant="ghost"
           size="icon-sm"
           className="h-8 w-8"
           onClick={() => listing?.parent && void loadPath(listing.parent)}
           disabled={!listing?.parent}
-          title={t("connections.toolsMenu.up")}
           aria-label={t("connections.toolsMenu.up")}
         >
           <ArrowUp className="h-4 w-4" />
-        </Button>
+        </Button></Hint>
         <div className="min-w-[11rem] flex-[2_1_18rem]">
           <Input
             value={pathDraft}
@@ -1014,26 +1013,24 @@ const SshFileBrowserPanel = ({
             className="h-8 font-mono text-sm"
           />
         </div>
-        <Button
+        <Hint content={t("connections.toolsMenu.go")}><Button
           variant="outline"
           size="icon-sm"
           className="h-8 w-8"
           onClick={goToDraftPath}
-          title={t("connections.toolsMenu.go")}
           aria-label={t("connections.toolsMenu.go")}
         >
           <CornerDownRight className="h-3.5 w-3.5" />
-        </Button>
-        <Button
+        </Button></Hint>
+        <Hint content={t("connections.toolsMenu.refresh")}><Button
           variant="ghost"
           size="icon-sm"
           className="h-8 w-8"
           onClick={() => void loadPath(currentPath)}
-          title={t("connections.toolsMenu.refresh")}
           aria-label={t("connections.toolsMenu.refresh")}
         >
           <RefreshCcw className={cn("h-4 w-4", loading && "animate-spin")} />
-        </Button>
+        </Button></Hint>
         <SearchInput
           value={searchDraft}
           onValueChange={setSearchDraft}
@@ -1041,27 +1038,29 @@ const SshFileBrowserPanel = ({
           placeholder={t("connections.toolsMenu.searchFiles")}
           className="border-input bg-background"
         />
-        <Button
+        <Hint content={t("connections.toolsMenu.uploadFiles")}><Button
           variant="default"
           size="icon-sm"
           className="h-8 w-8 shrink-0"
           onClick={() => fileInputRef.current?.click()}
-          title={t("connections.toolsMenu.uploadFiles")}
           aria-label={t("connections.toolsMenu.uploadFiles")}
         >
           <FileUp className="h-3.5 w-3.5" />
-        </Button>
-        <Button
+        </Button></Hint>
+        <Hint content={t("connections.toolsMenu.uploadFolder")}><Button
           variant="outline"
           size="icon-sm"
           className="h-8 w-8 shrink-0"
           onClick={() => void uploadDirectoryFromPicker()}
-          title={t("connections.toolsMenu.uploadFolder")}
           aria-label={t("connections.toolsMenu.uploadFolder")}
         >
           <FolderUp className="h-3.5 w-3.5" />
-        </Button>
-        <Button
+        </Button></Hint>
+        <Hint content={
+            selectionMode
+              ? t("connections.toolsMenu.exitSelection")
+              : t("connections.toolsMenu.enableSelection")
+          }><Button
           variant={selectionMode ? "secondary" : "outline"}
           size="icon-sm"
           className="h-8 w-8 shrink-0"
@@ -1072,11 +1071,6 @@ const SshFileBrowserPanel = ({
               setSelectionMode(true);
             }
           }}
-          title={
-            selectionMode
-              ? t("connections.toolsMenu.exitSelection")
-              : t("connections.toolsMenu.enableSelection")
-          }
           aria-label={
             selectionMode
               ? t("connections.toolsMenu.exitSelection")
@@ -1084,55 +1078,51 @@ const SshFileBrowserPanel = ({
           }
         >
           <ListChecks className="h-3.5 w-3.5" />
-        </Button>
+        </Button></Hint>
         {selectionMode ? (
           <div className="flex min-w-0 shrink-0 items-center gap-1 rounded-md border border-border/60 bg-muted px-1 py-0.5">
             <span className="px-1 text-xs font-medium text-muted-foreground">
               {t("connections.toolsMenu.selectedCount", { count: selectedEntries.length })}
             </span>
-            <Button
+            <Hint content={t("connections.toolsMenu.downloadSelected")}><Button
               variant="ghost"
               size="icon-sm"
               className="h-8 w-8"
               onClick={() => void downloadSelectedEntries()}
               disabled={selectedEntries.length === 0}
-              title={t("connections.toolsMenu.downloadSelected")}
               aria-label={t("connections.toolsMenu.downloadSelected")}
             >
               <Download className="h-3.5 w-3.5" />
-            </Button>
-            <Button
+            </Button></Hint>
+            <Hint content={t("connections.toolsMenu.moveSelected")}><Button
               variant="ghost"
               size="icon-sm"
               className="h-8 w-8"
               onClick={openMoveSelectionDialog}
               disabled={selectedEntries.length === 0}
-              title={t("connections.toolsMenu.moveSelected")}
               aria-label={t("connections.toolsMenu.moveSelected")}
             >
               <MoveRight className="h-3.5 w-3.5" />
-            </Button>
-            <Button
+            </Button></Hint>
+            <Hint content={t("connections.toolsMenu.deleteSelected")}><Button
               variant="ghost"
               size="icon-sm"
               className="h-8 w-8 text-status-negative hover:text-status-negative"
               onClick={() => setDeleteDialogOpen(true)}
               disabled={selectedEntries.length === 0}
-              title={t("connections.toolsMenu.deleteSelected")}
               aria-label={t("connections.toolsMenu.deleteSelected")}
             >
               <Trash2 className="h-3.5 w-3.5" />
-            </Button>
-            <Button
+            </Button></Hint>
+            <Hint content={
+                selectedEntries.length > 0
+                  ? t("connections.toolsMenu.clearSelection")
+                  : t("connections.toolsMenu.exitSelection")
+              }><Button
               variant="ghost"
               size="icon-sm"
               className="h-8 w-8"
               onClick={selectedEntries.length > 0 ? clearSelection : exitSelectionMode}
-              title={
-                selectedEntries.length > 0
-                  ? t("connections.toolsMenu.clearSelection")
-                  : t("connections.toolsMenu.exitSelection")
-              }
               aria-label={
                 selectedEntries.length > 0
                   ? t("connections.toolsMenu.clearSelection")
@@ -1140,44 +1130,41 @@ const SshFileBrowserPanel = ({
               }
             >
               <Undo2 className="h-3.5 w-3.5" />
-            </Button>
+            </Button></Hint>
           </div>
         ) : null}
         {onChangePlacement ? (
           <div className="ml-auto flex shrink-0 items-center rounded-md border border-border/60 bg-muted p-0.5">
-            <Button
+            <Hint content={t("connections.toolsMenu.placeRight")}><Button
               variant={placement === "right" ? "secondary" : "ghost"}
               size="icon-sm"
               className="h-8 w-8"
               onClick={() => onChangePlacement("right")}
-              title={t("connections.toolsMenu.placeRight")}
               aria-label={t("connections.toolsMenu.placeRight")}
             >
               <PanelRight className="h-3.5 w-3.5" />
-            </Button>
-            <Button
+            </Button></Hint>
+            <Hint content={t("connections.toolsMenu.placeBottom")}><Button
               variant={placement === "bottom" ? "secondary" : "ghost"}
               size="icon-sm"
               className="h-8 w-8"
               onClick={() => onChangePlacement("bottom")}
-              title={t("connections.toolsMenu.placeBottom")}
               aria-label={t("connections.toolsMenu.placeBottom")}
             >
               <PanelBottom className="h-3.5 w-3.5" />
-            </Button>
+            </Button></Hint>
           </div>
         ) : null}
         {onClose ? (
-          <Button
+          <Hint content={t("close")}><Button
             variant="ghost"
             size="icon-sm"
             className="h-8 w-8"
             onClick={onClose}
-            title={t("close")}
             aria-label={t("close")}
           >
             <X className="h-4 w-4" />
-          </Button>
+          </Button></Hint>
         ) : null}
         <input
           ref={fileInputRef}
@@ -1332,7 +1319,7 @@ const SshFileBrowserPanel = ({
                       </span>
                       <span className="flex justify-end gap-0.5">
                         {isDirectory ? (
-                          <Button
+                          <Hint content={t("connections.toolsMenu.openFolder")}><Button
                             variant="ghost"
                             size="icon-sm"
                             className="h-8 w-8"
@@ -1340,13 +1327,16 @@ const SshFileBrowserPanel = ({
                               event.stopPropagation();
                               void loadPath(entry.path);
                             }}
-                            title={t("connections.toolsMenu.openFolder")}
                             aria-label={t("connections.toolsMenu.openFolder")}
                           >
                             <FolderOpen className="h-4 w-4" />
-                          </Button>
+                          </Button></Hint>
                         ) : null}
-                        <Button
+                        <Hint content={
+                            isDirectory
+                              ? t("connections.toolsMenu.downloadFolder")
+                              : t("connections.toolsMenu.download")
+                          }><Button
                           variant="ghost"
                           size="icon-sm"
                           className="h-8 w-8"
@@ -1354,11 +1344,6 @@ const SshFileBrowserPanel = ({
                             event.stopPropagation();
                             void downloadEntry(entry);
                           }}
-                          title={
-                            isDirectory
-                              ? t("connections.toolsMenu.downloadFolder")
-                              : t("connections.toolsMenu.download")
-                          }
                           aria-label={
                             isDirectory
                               ? t("connections.toolsMenu.downloadFolder")
@@ -1366,7 +1351,7 @@ const SshFileBrowserPanel = ({
                           }
                         >
                           <Download className="h-4 w-4" />
-                        </Button>
+                        </Button></Hint>
                       </span>
                     </div>
                   );
@@ -1433,16 +1418,15 @@ const SshFileBrowserPanel = ({
                           {job.path}
                         </span>
                         {job.abort ? (
-                          <Button
+                          <Hint content={t("connections.toolsMenu.cancelTransfer")}><Button
                             variant="ghost"
                             size="icon-sm"
                             className="h-6 w-6"
                             onClick={job.abort}
-                            title={t("connections.toolsMenu.cancelTransfer")}
                             aria-label={t("connections.toolsMenu.cancelTransfer")}
                           >
                             <X className="h-3.5 w-3.5" />
-                          </Button>
+                          </Button></Hint>
                         ) : (
                           <span className="h-6 w-6" />
                         )}
@@ -1476,16 +1460,15 @@ const SshFileBrowserPanel = ({
             <div className="mb-2 flex items-center gap-2">
               <Info className="h-4 w-4 shrink-0 text-primary" />
               <div className="min-w-0 flex-1 truncate font-medium">{selectedEntry.name}</div>
-              <Button
+              <Hint content={t("close")}><Button
                 variant="ghost"
                 size="icon-sm"
                 className="h-8 w-8"
                 onClick={() => setSelectedPath(null)}
-                title={t("close")}
                 aria-label={t("close")}
               >
                 <X className="h-3.5 w-3.5" />
-              </Button>
+              </Button></Hint>
             </div>
             <div className="grid gap-1.5">
               <DetailRow label={t("connections.toolsMenu.type")} value={selectedEntry.kind} />

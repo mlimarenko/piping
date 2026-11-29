@@ -7,7 +7,7 @@ use super::validation::{
     ENDPOINT_REASON_UNRESOLVED, ENDPOINT_REASON_UNSUPPORTED_PLACEHOLDER, endpoint_validation_error,
 };
 use crate::contexts::config::application::variable_substitution::resolve_field;
-use crate::contexts::connections::application::connection_params_schema::{
+use piping_inventory_domain::connection_params_schema::{
     AppLauncherKind, classify_app_launcher_template, is_endpoint_variable_path,
     is_known_target_variable_path,
 };

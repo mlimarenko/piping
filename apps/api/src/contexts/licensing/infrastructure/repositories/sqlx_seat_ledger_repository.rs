@@ -4,7 +4,7 @@ use sqlx::{Postgres, Transaction};
 use crate::contexts::licensing::infrastructure::repositories::repository::{
     SeatLedgerEvent, SeatLedgerRepository,
 };
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SqlxSeatLedgerRepository;

@@ -13,6 +13,9 @@
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use piping_contracts::execution_image::{
+    ResolveImageRequest, ResolveImageResponse, parse_image_reference,
+};
 use piping_contracts::playbook_runner::{
     AcquireAuth, AcquireAuthKind, AcquireFailure, AcquireFailureCode, AcquireProjectRequest,
     AcquireProjectResponse, snapshot_tree_sha256,
@@ -24,10 +27,10 @@ pub use piping_contracts::playbook_runner::{
 };
 use uuid::Uuid;
 
-use crate::config::Settings;
-use crate::errors::AppError;
-use crate::observability::inject_trace_context;
-use crate::observability::metrics::{self, ExternalTarget};
+use piping_inventory_domain::config::Settings;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::observability::inject_trace_context;
+use piping_inventory_domain::observability::metrics::{self, ExternalTarget};
 
 /// Reqwest-backed client for the `ansible-runner` sidecar.
 #[derive(Clone)]
@@ -100,6 +103,42 @@ impl AnsibleRunnerClient {
 
     fn endpoint(&self, suffix: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), suffix)
+    }
+
+    /// Resolve an EE reference through its owning runner.
+    /// The caller must authorize the selected EE before this operation performs I/O.
+    pub async fn resolve_image(
+        &self,
+        request: &ResolveImageRequest,
+    ) -> Result<ResolveImageResponse, AppError> {
+        if request.protocol_version != RUNNER_CONTRACT_VERSION {
+            return Err(AppError::Validation(
+                "Execution image resolution requires the current runner protocol".into(),
+            ));
+        }
+        parse_image_reference(&request.image)
+            .map_err(|error| AppError::Validation(error.into()))?;
+        let mut call = metrics::start_external_call(ExternalTarget::AnsibleRunner, "resolve_image");
+        let response = inject_trace_context(self.http_client.post(self.endpoint("images/resolve")))
+            .bearer_auth(&self.shared_secret)
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| AppError::External("Execution image resolver is unavailable".into()))?;
+        if !response.status().is_success() {
+            return Err(AppError::External(format!(
+                "Execution image resolution failed (status {})",
+                response.status()
+            )));
+        }
+        let resolved = response.json::<ResolveImageResponse>().await.map_err(|_| {
+            AppError::External("Execution image resolver returned an invalid response".into())
+        })?;
+        resolved
+            .validate_for(request)
+            .map_err(|error| AppError::External(error.into()))?;
+        call.succeeded();
+        Ok(resolved)
     }
 
     /// Acquire one project revision into the runner's isolated workspace.

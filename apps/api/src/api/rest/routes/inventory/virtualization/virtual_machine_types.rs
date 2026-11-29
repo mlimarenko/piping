@@ -9,21 +9,19 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
-use crate::api::permission_helpers::{
-    ensure_access_with_resource, ensure_inventory_collection_access,
-};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
-use crate::contexts::access_control::domain::{Action, ResourceType};
-use crate::contexts::inventory::domain::VirtualMachineType;
-use crate::contexts::inventory::infrastructure::persistence::{
-    OwnerRepository, PlatformRepository, VIRTUAL_MACHINE_TYPE_COLUMNS, VirtualMachineTypeChanges,
-    VirtualMachineTypeFilter, VirtualMachineTypeRepository,
+use piping_inventory_domain::access_control::domain::VisibilityPredicate;
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::domain::VirtualMachineType;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    VIRTUAL_MACHINE_TYPE_COLUMNS, VirtualMachineTypeChanges, VirtualMachineTypeFilter,
+    VirtualMachineTypeRepository,
 };
-use crate::contexts::shared::list_query::{SortSpec, parse_csv_uuids};
-use crate::contexts::shared::request_context::RequestContext;
-use crate::errors::AppError;
+use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
+use piping_inventory_domain::shared::request_context::RequestContext;
 
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope,
@@ -31,7 +29,7 @@ use super::super::{
     parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, require_bulk_items,
     validate_and_split_custom_fields,
 };
-use crate::contexts::shared::pagination::{clamp_limit, clamp_offset};
+use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 
 use crate::api::rest::routes::custom_fields::CONTENT_TYPE_VIRTUAL_MACHINE_TYPE as CONTENT_TYPE;
 
@@ -67,24 +65,24 @@ pub struct VirtualMachineTypePatchPayload {
     pub slug: Option<String>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub default_platform_id: Option<Option<Uuid>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     #[schema(minimum = 0.01, maximum = 9999.99, multiple_of = 0.01)]
     pub default_vcpus: Option<Option<f64>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     #[schema(minimum = 0)]
     pub default_memory: Option<Option<i32>>,
     #[serde(
         default,
-        deserialize_with = "crate::api::rest::routes::validation::deserialize_nullable_patch"
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
     )]
     pub owner_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "super::super::native::owners::present")]
@@ -141,50 +139,19 @@ struct ParsedVirtualMachineType {
     default_memory: Option<i32>,
 }
 
-/// Validate the virtual machine type payload, including the upstream range
-/// guards (`default_vcpus >= 0.01`, `default_memory >= 0`) and the
-/// `default_platform_id` reference. An unknown platform is a client error, not
-/// a database failure.
-async fn parse_virtual_machine_type_payload(
-    state: &AppState,
+/// Validate the create payload: required text, compute defaults, the optional
+/// description limit and the `default_platform_id` identity. The platform and
+/// owner references themselves are resolved and authorised on the writer's
+/// transaction, not by a stale pre-read.
+fn parse_virtual_machine_type_payload(
     payload: &VirtualMachineTypePayload,
 ) -> Result<ParsedVirtualMachineType, AppError> {
     let name = parse_required_string(&payload.name, "name")?;
     let slug = parse_required_string(&payload.slug, "slug")?;
     validate_type_scalars(&name, &slug, payload.default_vcpus, payload.default_memory)?;
-    if payload
-        .description
-        .as_ref()
-        .is_some_and(|value| value.chars().count() > 200)
-    {
-        return Err(AppError::Validation(
-            "description must be at most 200 characters".into(),
-        ));
-    }
+    validate_description(payload.description.as_deref())?;
     let default_platform_id =
         parse_optional_uuid(payload.default_platform_id.clone(), "default_platform_id")?;
-    if let Some(platform_id) = default_platform_id
-        && state
-            .repositories
-            .platforms
-            .get_by_id(platform_id)
-            .await?
-            .is_none()
-    {
-        return Err(AppError::Validation(format!(
-            "default_platform_id {platform_id} does not exist"
-        )));
-    }
-    if let Some(owner_id) = payload.owner_id
-        && state
-            .repositories
-            .owners
-            .get_by_id(owner_id)
-            .await?
-            .is_none()
-    {
-        return Err(AppError::Validation("owner_id does not exist".into()));
-    }
     Ok(ParsedVirtualMachineType {
         name,
         slug,
@@ -192,6 +159,39 @@ async fn parse_virtual_machine_type_payload(
         default_vcpus: payload.default_vcpus,
         default_memory: payload.default_memory,
     })
+}
+
+fn validate_description(description: Option<&str>) -> Result<(), AppError> {
+    if description.is_some_and(|value| value.chars().count() > 200) {
+        return Err(AppError::Validation(
+            "description must be at most 200 characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and normalise only the fields this request supplies. An omitted
+/// field keeps the stored value (and its earlier validation); an explicitly null
+/// nullable default clears it.
+fn normalize_type_changes(
+    mut changes: VirtualMachineTypeChanges,
+) -> Result<VirtualMachineTypeChanges, AppError> {
+    if let Some(name) = changes.name.take() {
+        let name = parse_required_string(&name, "name")?;
+        validate_type_scalars(&name, "", None, None)?;
+        changes.name = Some(name);
+    }
+    if let Some(slug) = changes.slug.take() {
+        let slug = parse_required_string(&slug, "slug")?;
+        validate_type_scalars("", &slug, None, None)?;
+        changes.slug = Some(slug);
+    }
+    validate_compute_defaults(
+        changes.default_vcpus.flatten(),
+        changes.default_memory.flatten(),
+    )?;
+    validate_description(changes.description.as_deref())?;
+    Ok(changes)
 }
 
 fn validate_type_scalars(
@@ -256,11 +256,11 @@ fn build_virtual_machine_type(
 
 async fn create_type_record(
     state: &AppState,
-    ctx: &RequestContext,
     payload: VirtualMachineTypePayload,
+    virtual_machine_visibility: Option<VisibilityPredicate>,
+    authorize: &mut MutationAccess<'_>,
 ) -> Result<VirtualMachineType, AppError> {
-    let parsed = parse_virtual_machine_type_payload(state, &payload).await?;
-    authorize_type_references(state, ctx, parsed.default_platform_id, payload.owner_id).await?;
+    let parsed = parse_virtual_machine_type_payload(&payload)?;
     let outcome =
         validate_and_split_custom_fields(state, CONTENT_TYPE, payload.custom_fields.clone(), true)
             .await?;
@@ -275,31 +275,12 @@ async fn create_type_record(
         .services
         .custom_field_values
         .prepare_secret_intents(item.id, intents)?;
-    state
+    let stored = state
         .repositories
         .virtual_machine_types
-        .create_with_secret_intents(&item, inputs)
+        .create(&item, inputs, virtual_machine_visibility, authorize)
         .await?;
-    mask_type_record(state, item).await
-}
-
-async fn authorize_type_references(
-    state: &AppState,
-    ctx: &RequestContext,
-    platform_id: Option<Uuid>,
-    owner_id: Option<Uuid>,
-) -> Result<(), AppError> {
-    for id in [platform_id, owner_id].into_iter().flatten() {
-        ensure_access_with_resource(
-            state,
-            ctx,
-            Action::Read,
-            ResourceType::Inventory,
-            Some(&format!("inventory:{id}")),
-        )
-        .await?;
-    }
-    Ok(())
+    mask_type_record(state, stored).await
 }
 
 async fn mask_type_record(
@@ -319,6 +300,53 @@ async fn mask_type_record(
         .await?,
     );
     Ok(item)
+}
+
+/// The typed Inventory row scope of one VM-type read. The type projection is the
+/// closed `object_type` only (the registry declares no extra keys).
+async fn vm_type_read_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    match crate::api::connection_target_visibility::resolve_typed_inventory_read_decision(
+        state,
+        context,
+        "virtualization.virtualmachinetype",
+        &[],
+    )
+    .await?
+    {
+        crate::api::connection_target_visibility::InventoryReadVisibility::NoGrant => {
+            Err(AppError::Forbidden("Access denied".to_string()))
+        }
+        crate::api::connection_target_visibility::InventoryReadVisibility::Filtered(predicate) => {
+            Ok((!predicate.is_always()).then_some(predicate))
+        }
+    }
+}
+
+/// Scope of the ATTACHED virtual machines the derived count may include. Uses the
+/// shared Inventory + connection-target VM compiler; a caller with no VM read
+/// grant counts zero children, while an unrestricted scope counts all.
+async fn vm_type_child_visibility(
+    state: &AppState,
+    context: &RequestContext,
+) -> Result<Option<VisibilityPredicate>, AppError> {
+    use crate::api::connection_target_visibility::resolve_inventory_read_context;
+    use crate::api::rest::routes::inventory::association_access::{
+        HostVisibility, resolve_inventory_type_read_predicate,
+    };
+    let policy_context = resolve_inventory_read_context(state, context).await?;
+    let mut host = HostVisibility::default();
+    let predicate = resolve_inventory_type_read_predicate(
+        state,
+        context,
+        &policy_context,
+        &mut host,
+        "virtualization.virtualmachine",
+    )
+    .await?;
+    Ok((!predicate.is_always()).then_some(predicate))
 }
 
 /// List virtual machine types.
@@ -341,11 +369,6 @@ pub async fn list_virtual_machine_types(
     Query(query): Query<VirtualMachineTypeListQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Read).await
-    {
-        return handle_app_error(error);
-    }
     let sort = match SortSpec::parse_columns(
         query.sort.as_deref(),
         query.order.as_deref(),
@@ -365,6 +388,15 @@ pub async fn list_virtual_machine_types(
         Err(error) => return handle_app_error(error),
     };
     let resolved_offset = clamp_offset(query.offset);
+    let visibility = match vm_type_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &request_context).await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     match state
         .repositories
         .virtual_machine_types
@@ -372,12 +404,14 @@ pub async fn list_virtual_machine_types(
             query.limit,
             query.offset,
             VirtualMachineTypeFilter {
-                search: crate::contexts::shared::list_query::search_pattern(
+                search: piping_inventory_domain::shared::list_query::search_pattern(
                     query.search.as_deref(),
                 ),
                 sort,
                 default_platform_id,
                 owner_id,
+                visibility,
+                virtual_machine_visibility,
             },
         )
         .await
@@ -442,21 +476,19 @@ pub async fn get_virtual_machine_type(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Read,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{entity_id}")),
-    )
-    .await
+    let visibility = match vm_type_read_visibility(&state, &request_context).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &request_context).await
     {
-        return handle_app_error(error);
-    }
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     match state
         .repositories
         .virtual_machine_types
-        .get_by_id(entity_id)
+        .get_by_id(entity_id, visibility, virtual_machine_visibility)
         .await
     {
         Ok(Some(item)) => match mask_type_record(&state, item).await {
@@ -491,12 +523,13 @@ pub async fn create_virtual_machine_type(
     EnvelopeJson(payload): EnvelopeJson<VirtualMachineTypePayload>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &request_context).await
     {
-        return handle_app_error(error);
-    }
-    match create_type_record(&state, &request_context, payload).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let mut access = MutationAccess::new(&state, &request_context);
+    match create_type_record(&state, payload, virtual_machine_visibility, &mut access).await {
         Ok(item) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::CREATED, Json(item)).into_response()
@@ -526,22 +559,30 @@ pub async fn bulk_create_virtual_machine_types(
     EnvelopeJson(request): EnvelopeJson<BulkCreateRequest<VirtualMachineTypePayload>>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) =
-        ensure_inventory_collection_access(&state, &request_context, Action::Create).await
-    {
-        return handle_app_error(error);
-    }
 
     let items = match require_bulk_items(request.items) {
         Ok(items) => items,
         Err(error) => return handle_app_error(error),
     };
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &request_context).await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
 
+    let mut access = MutationAccess::new(&state, &request_context);
     let mut created = Vec::new();
     let mut errors = Vec::new();
 
     for (index, payload) in items.into_iter().enumerate() {
-        match create_type_record(&state, &request_context, payload).await {
+        match create_type_record(
+            &state,
+            payload,
+            virtual_machine_visibility.clone(),
+            &mut access,
+        )
+        .await
+        {
             Ok(item) => created.push(item),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
@@ -584,17 +625,6 @@ pub async fn update_virtual_machine_type(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{entity_id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
     let default_platform_id =
         match parse_optional_uuid(payload.default_platform_id, "default_platform_id") {
             Ok(value) => value,
@@ -611,7 +641,25 @@ pub async fn update_virtual_machine_type(
         comments: Some(payload.comments.unwrap_or_default()),
         custom_fields: payload.custom_fields,
     };
-    match patch_type_record(&state, &request_context, entity_id, changes).await {
+    let changes = match normalize_type_changes(changes) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &request_context).await
+    {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let mut access = MutationAccess::new(&state, &request_context);
+    match patch_type_record(
+        &state,
+        entity_id,
+        changes,
+        virtual_machine_visibility,
+        &mut access,
+    )
+    .await
+    {
         Ok(item) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::OK, Json(item)).into_response()
@@ -641,18 +689,17 @@ pub async fn patch_virtual_machine_type(
     EnvelopeJson(payload): EnvelopeJson<VirtualMachineTypePatchPayload>,
 ) -> impl IntoResponse {
     let ctx = build_request_context(&request_id, Some(auth_context), &headers);
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &ctx,
-        Action::Update,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    match patch_type_record(&state, &ctx, id, payload.into()).await {
+    let changes: VirtualMachineTypeChanges = payload.into();
+    let changes = match normalize_type_changes(changes) {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let virtual_machine_visibility = match vm_type_child_visibility(&state, &ctx).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    let mut access = MutationAccess::new(&state, &ctx);
+    match patch_type_record(&state, id, changes, virtual_machine_visibility, &mut access).await {
         Ok(item) => {
             bump_host_config_cache_generation(&state).await;
             (StatusCode::OK, Json(item)).into_response()
@@ -661,49 +708,21 @@ pub async fn patch_virtual_machine_type(
     }
 }
 
+/// Persist one partial type update. The writer locks the stored row, applies the
+/// supplied changes to it and authorizes the stored original and the effective
+/// row on the write transaction; the returned row is what was persisted, with its
+/// derived child count scoped by the same VM visibility a read would apply.
 async fn patch_type_record(
     state: &AppState,
-    ctx: &RequestContext,
     id: Uuid,
-    mut changes: VirtualMachineTypeChanges,
+    changes: VirtualMachineTypeChanges,
+    virtual_machine_visibility: Option<VisibilityPredicate>,
+    authorize: &mut MutationAccess<'_>,
 ) -> Result<VirtualMachineType, AppError> {
-    authorize_type_references(
-        state,
-        ctx,
-        changes.default_platform_id.flatten(),
-        changes.owner_id.flatten(),
-    )
-    .await?;
-    let existing = state
-        .repositories
-        .virtual_machine_types
-        .get_by_id(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Virtual machine type not found".into()))?;
-    let candidate = VirtualMachineTypePayload {
-        name: changes.name.clone().unwrap_or(existing.name),
-        slug: changes.slug.clone().unwrap_or(existing.slug),
-        default_platform_id: changes
-            .default_platform_id
-            .unwrap_or(existing.default_platform_id)
-            .map(|id| id.to_string()),
-        default_vcpus: changes.default_vcpus.unwrap_or(existing.default_vcpus),
-        default_memory: changes.default_memory.unwrap_or(existing.default_memory),
-        owner_id: changes.owner_id.unwrap_or(existing.owner_id),
-        description: Some(changes.description.clone().unwrap_or(existing.description)),
-        comments: changes.comments.clone(),
-        custom_fields: changes.custom_fields.clone(),
-    };
-    let parsed = parse_virtual_machine_type_payload(state, &candidate).await?;
-    if changes.name.is_some() {
-        changes.name = Some(parsed.name);
-    }
-    if changes.slug.is_some() {
-        changes.slug = Some(parsed.slug);
-    }
     let outcome =
         validate_and_split_custom_fields(state, CONTENT_TYPE, changes.custom_fields.clone(), false)
             .await?;
+    let mut changes = changes;
     let intents = if let Some(outcome) = outcome {
         changes.custom_fields = Some(outcome.custom_field_data);
         outcome.secret_intents
@@ -714,21 +733,12 @@ async fn patch_type_record(
         .services
         .custom_field_values
         .prepare_secret_intents(id, intents)?;
-    if !state
+    let stored = state
         .repositories
         .virtual_machine_types
-        .update_with_secret_intents(id, &changes, inputs)
-        .await?
-    {
-        return Err(AppError::NotFound("Virtual machine type not found".into()));
-    }
-    let item = state
-        .repositories
-        .virtual_machine_types
-        .get_by_id(id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Virtual machine type not found".into()))?;
-    mask_type_record(state, item).await
+        .update(id, &changes, inputs, virtual_machine_visibility, authorize)
+        .await?;
+    mask_type_record(state, stored).await
 }
 
 /// Delete a virtual machine type.
@@ -758,35 +768,11 @@ pub async fn delete_virtual_machine_type(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = ensure_access_with_resource(
-        &state,
-        &request_context,
-        Action::Delete,
-        ResourceType::Inventory,
-        Some(&format!("inventory:{entity_id}")),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
+    let mut access = MutationAccess::new(&state, &request_context);
     match state
         .repositories
         .virtual_machine_types
-        .get_by_id(entity_id)
-        .await
-    {
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound(
-                "Virtual machine type not found".to_string(),
-            ));
-        }
-        Ok(Some(_)) => (),
-        Err(error) => return handle_app_error(error),
-    };
-    match state
-        .repositories
-        .virtual_machine_types
-        .delete(entity_id)
+        .delete(entity_id, &mut access)
         .await
     {
         Ok(()) => {

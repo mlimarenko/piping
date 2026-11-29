@@ -46,6 +46,9 @@ export function loadTelemetryPolicy(): Promise<void> {
       const response = await fetch("/api/v1/rum/config", {
         credentials: "omit",
         cache: "no-store",
+        // A page URL can carry a private query; the policy probe must not send
+        // it as a Referer regardless of the deployment's default policy.
+        referrerPolicy: "no-referrer",
         signal: AbortSignal.timeout(15_000),
       });
       if (!response.ok) throw new Error("Telemetry policy unavailable");
@@ -67,6 +70,23 @@ export function loadTelemetryPolicy(): Promise<void> {
 
 function notify(next: TelemetryConsent): void {
   for (const listener of listeners) listener(next);
+}
+
+/**
+ * Another tab's explicit choice is authoritative here too: a revocation must
+ * stop collection in this tab immediately, without waiting for a reload.
+ */
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key !== CONSENT_KEY) return;
+    const next: TelemetryConsent =
+      event.newValue === "granted" || event.newValue === "denied"
+        ? event.newValue
+        : "unset";
+    if (next === cached) return;
+    cached = next;
+    notify(next);
+  });
 }
 
 /** Record an explicit choice and notify mounted controls. */

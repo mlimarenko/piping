@@ -141,7 +141,7 @@ describe("attachRdpViewer clipboard", () => {
   it("observation exposes no input, clipboard, filesystem or remote resize and closes only the tunnel", () => {
     const onClipboardControllerChange = vi.fn();
     const onFilesystem = vi.fn();
-    const adapter = attachRdpViewer({ container: document.createElement("div"), url: "/api/v1/ws/observe/session-1", token: "", readOnly: true, width: 800, height: 600, onClipboardControllerChange, onFilesystem });
+    const adapter = attachRdpViewer({ container: document.createElement("div"), url: "/api/v1/ws/observe/session-1", readOnly: true, width: 800, height: 600, onClipboardControllerChange, onFilesystem });
     const client = guacMocks.MockClient.instances[0]!;
     const tunnel = guacMocks.MockWebSocketTunnel.instances[0]!;
     // The client still owns the handshake; the adapter only subscribes.
@@ -178,7 +178,6 @@ describe("attachRdpViewer clipboard", () => {
     const adapter = attachRdpViewer({
       container: document.createElement("div"),
       url: "/api/v1/ws/observe/session-1",
-      token: "",
       readOnly: true,
       onWireClose,
     });
@@ -204,7 +203,6 @@ describe("attachRdpViewer clipboard", () => {
     const adapter = attachRdpViewer({
       container: document.createElement("div"),
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
       onClipboardControllerChange,
     });
 
@@ -236,7 +234,6 @@ describe("attachRdpViewer clipboard", () => {
     const adapter = attachRdpViewer({
       container,
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
     });
 
     try {
@@ -275,7 +272,6 @@ describe("attachRdpViewer clipboard", () => {
     attachRdpViewer({
       container,
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
     });
 
     const displayEl = container.firstElementChild as HTMLElement | null;
@@ -290,7 +286,6 @@ describe("attachRdpViewer clipboard", () => {
     const adapter = attachRdpViewer({
       container: document.createElement("div"),
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
     });
 
     adapter.resize(1366, 768);
@@ -304,7 +299,6 @@ describe("attachRdpViewer clipboard", () => {
     attachRdpViewer({
       container: document.createElement("div"),
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
       onRemoteClipboardText,
     });
 
@@ -322,7 +316,6 @@ describe("attachRdpViewer clipboard", () => {
     attachRdpViewer({
       container: document.createElement("div"),
       url: "/api/v1/ws/rdp/session-1",
-      token: "token",
     });
 
     const client = guacMocks.MockClient.instances[0];
@@ -354,7 +347,7 @@ describe("attachRdpViewer cursor fallback", () => {
 
   it("shows a local marker until the VNC session provides its own cursor", () => {
     const container = document.createElement("div");
-    attachRdpViewer({ container, url: "/api/v1/ws/vnc/session-1", token: "", width: 800, height: 600, fallbackCursor: true });
+    attachRdpViewer({ container, url: "/api/v1/ws/vnc/session-1", width: 800, height: 600, fallbackCursor: true });
     const el = container.firstElementChild as HTMLElement;
     expect(el.style.cursor).toContain("data:image/svg+xml");
     const display = guacMocks.MockClient.instances[0]!.display;
@@ -367,11 +360,11 @@ describe("attachRdpViewer cursor fallback", () => {
 
   it("keeps the VNC pointer visible when a reconnected server sends a transparent cursor image", () => {
     const container = document.createElement("div");
-    const old = attachRdpViewer({ container, url: "/api/v1/ws/vnc/first", token: "", width: 1280, height: 800, fallbackCursor: true });
+    const old = attachRdpViewer({ container, url: "/api/v1/ws/vnc/first", width: 1280, height: 800, fallbackCursor: true });
     const oldDisplay = guacMocks.MockClient.instances[0]!.display;
     oldDisplay.oncursor?.(cursorCanvas(24, 24, true), 4, 6);
     old.dispose();
-    attachRdpViewer({ container, url: "/api/v1/ws/vnc/reconnected", token: "", width: 800, height: 600, fallbackCursor: true });
+    attachRdpViewer({ container, url: "/api/v1/ws/vnc/reconnected", width: 800, height: 600, fallbackCursor: true });
     const display = guacMocks.MockClient.instances[1]!.display;
     const element = container.firstElementChild as HTMLElement;
     display.oncursor?.(cursorCanvas(24, 24), 0, 0);
@@ -381,7 +374,7 @@ describe("attachRdpViewer cursor fallback", () => {
   });
 
   it("releases the old VNC cursor callback when the connection is disposed", () => {
-    const adapter = attachRdpViewer({ container: document.createElement("div"), url: "/api/v1/ws/vnc/first", token: "", fallbackCursor: true });
+    const adapter = attachRdpViewer({ container: document.createElement("div"), url: "/api/v1/ws/vnc/first", fallbackCursor: true });
     const display = guacMocks.MockClient.instances[0]!.display;
     expect(display.oncursor).not.toBeNull();
     adapter.dispose();
@@ -390,7 +383,7 @@ describe("attachRdpViewer cursor fallback", () => {
 
   it("retains the VNC marker when cursor pixels cannot be read", () => {
     const container = document.createElement("div");
-    attachRdpViewer({ container, url: "/api/v1/ws/vnc/first", token: "", fallbackCursor: true });
+    attachRdpViewer({ container, url: "/api/v1/ws/vnc/first", fallbackCursor: true });
     const canvas = cursorCanvas(24, 24, true);
     vi.spyOn(canvas, "getContext").mockImplementation(() => { throw new DOMException("Unreadable cursor", "SecurityError"); });
     guacMocks.MockClient.instances[0]!.display.oncursor?.(canvas, 0, 0);
@@ -399,7 +392,7 @@ describe("attachRdpViewer cursor fallback", () => {
 
   it("keeps the local cursor hidden when the protocol always provides one", () => {
     const container = document.createElement("div");
-    attachRdpViewer({ container, url: "/api/v1/ws/rdp/session-1", token: "", width: 800, height: 600 });
+    attachRdpViewer({ container, url: "/api/v1/ws/rdp/session-1", width: 800, height: 600 });
     const el = container.firstElementChild as HTMLElement;
     expect(el.style.cursor).toBe("none");
     expect(guacMocks.MockClient.instances[0]!.display.oncursor).toBeNull();

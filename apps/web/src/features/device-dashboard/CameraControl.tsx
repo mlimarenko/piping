@@ -395,7 +395,7 @@ function ChannelSelector({
           ? `${channel.index} · ${channel.name.trim()}`
           : `${t("deviceDashboard.channelShort", "Ch")} ${channel.index}`;
         return (
-          <span key={channel.index} title={channel.name?.trim() || label} className="shrink-0">
+          <span key={channel.index} className="shrink-0">
             <TogglePill active={isActive} onClick={() => onSelect(channel.index)} shape="md">
               {label}
             </TogglePill>

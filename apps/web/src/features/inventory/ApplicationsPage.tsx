@@ -23,7 +23,8 @@ import FormField from "@/shared/ui-shared/FormField";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
-import DataflowCatalogNav, { DATAFLOW_CATALOG_ROUTES } from "./DataflowCatalogNav";
+import DataflowCatalogNav from "./DataflowCatalogNav";
+import { DATAFLOW_CATALOG_ROUTES, dataflowCatalogEditPath } from "./dataflowCatalogRoutes";
 import CatalogDetailSheet, { type CatalogDetailNames, type CatalogSelection } from "./CatalogDetailSheet";
 import { inventoryErrorMessage } from "./inventoryErrors";
 import { inventoryResourceOptions, inventoryResourceOptionsQuery } from "./resourceOptions";
@@ -38,7 +39,6 @@ import {
 import type { Application, ApplicationRole } from "./dataflowCatalog-api";
 
 const APPLICATIONS_NEW_PATH = `${DATAFLOW_CATALOG_ROUTES.applications}/new`;
-const applicationEditPath = (id: string) => `${DATAFLOW_CATALOG_ROUTES.applications}/${id}/edit`;
 
 type RoleFormState = {
   id?: string;
@@ -206,7 +206,7 @@ export default function ApplicationsPage() {
   };
 
   const renderActions = (app: Application) => canUpdate || canDelete ? <RowActions label={`${t("actions")}: ${app.name}`} {...triggerProps(app.id)}>
-    {canUpdate && <DropdownMenuItem asChild><Link to={applicationEditPath(app.id)}>{t("edit")}</Link></DropdownMenuItem>}
+    {canUpdate && <DropdownMenuItem asChild><Link to={dataflowCatalogEditPath("applications", app.id)}>{t("edit")}</Link></DropdownMenuItem>}
     {canDelete && <>
       {canUpdate && <DropdownMenuSeparator />}
       <DropdownMenuItem variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTarget(app); }}>{t("delete")}</DropdownMenuItem>
@@ -291,7 +291,7 @@ export default function ApplicationsPage() {
     <CatalogDetailSheet
       selection={selection}
       names={detailNames}
-      editPath={selected ? applicationEditPath(selected.id) : null}
+      editPath={selected ? dataflowCatalogEditPath("applications", selected.id) : null}
       canEdit={canUpdate}
       canDelete={canDelete}
       deletePending={remove.isPending}

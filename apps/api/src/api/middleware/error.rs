@@ -1,7 +1,9 @@
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use tracing::{error, info};
 
-use crate::errors::{AppError, http_error::map_app_error_to_http};
+use piping_inventory_domain::errors::AppError;
+
+use crate::api::rest::error_mapping::map_app_error_to_http;
 
 /// Middleware to map AppError into HTTP responses
 pub async fn error_middleware(request: Request, next: Next) -> Response {
@@ -14,18 +16,20 @@ pub async fn error_middleware(request: Request, next: Next) -> Response {
 pub fn handle_app_error(error: AppError) -> Response {
     let error_display = error.to_string();
     let response = map_app_error_to_http(error);
-    let status = response.status();
-
-    // One tracing macro per function: the expanded `tracing` callsite carries
-    // enough control flow that two of them in one body push clippy's
-    // `cognitive_complexity` over the threshold.
-    if status.is_server_error() {
-        log_server_app_error(status, &error_display);
-    } else {
-        log_client_app_error(status, &error_display);
-    }
-
+    log_app_error(response.status(), &error_display);
     response
+}
+
+/// Log one failed request at the level its status implies.
+///
+/// Shared with the single-flight discovery cache: every request answered from
+/// one failed render logs its own line.
+pub(crate) fn log_app_error(status: StatusCode, error_display: &str) {
+    if status.is_server_error() {
+        log_server_app_error(status, error_display);
+    } else {
+        log_client_app_error(status, error_display);
+    }
 }
 
 fn log_server_app_error(status: StatusCode, error_display: &str) {

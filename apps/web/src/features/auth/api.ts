@@ -40,6 +40,8 @@ export interface CurrentUser {
   roles: string[];
   /** Type-level capability grid the SPA gates UI on. */
   capabilities: Capability[];
+  /** Server decisions for collection and instance entry points, not object grants. */
+  uiCapabilities?: Capability[];
   /** "local" | "oidc" | … */
   authSource?: string;
 }
@@ -66,6 +68,10 @@ function toCurrentUser(raw: BackendAuthSessionResponse): CurrentUser {
     expiresAt: raw.expires_at,
     roles: raw.roles ?? [],
     capabilities: (raw.capabilities ?? []).map((c) => ({
+      action: c.action,
+      resourceType: c.resource_type,
+    })),
+    uiCapabilities: (raw.ui_capabilities ?? []).map((c) => ({
       action: c.action,
       resourceType: c.resource_type,
     })),
@@ -119,8 +125,8 @@ export function buildSsoStartUrl(redirectTo?: string, rememberDevice = false): s
 }
 
 export function safeLoginReturnTo(value: string | null): string {
-  if (!value || !value.startsWith("/") || value.startsWith("//") || value.includes("\\") || [...value].some((char) => (char.codePointAt(0) ?? 0) <= 32)) return "/connections";
+  if (!value || !value.startsWith("/") || value.startsWith("//") || value.includes("\\") || [...value].some((char) => (char.codePointAt(0) ?? 0) <= 32)) return "/";
   const url = new URL(value, window.location.origin);
-  if (url.origin !== window.location.origin || url.pathname.startsWith("//") || url.pathname.startsWith("/auth/")) return "/connections";
+  if (url.origin !== window.location.origin || url.pathname.startsWith("//") || url.pathname.startsWith("/auth/")) return "/";
   return url.pathname + url.search + url.hash;
 }

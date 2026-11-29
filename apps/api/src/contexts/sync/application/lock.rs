@@ -1,11 +1,16 @@
-use crate::contexts::access_control::domain::Action;
-use crate::contexts::sync::domain::InventoryCommitAuthorisation;
 use futures_util::future::BoxFuture;
 use redis::aio::ConnectionManager;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use uuid::Uuid;
 
-use crate::errors::AppError;
+use piping_inventory_domain::errors::AppError;
 
 /// Redis-based lock for sync jobs.
 ///
@@ -36,62 +41,75 @@ pub struct SyncLockGuard {
     token: String,
 }
 
-/// Renewable provider lease shared by pull, inbound and outbound work.
-pub struct ProviderLease {
+/// Renewable domain lease shared by pull, inbound and outbound work.
+///
+/// The lease names the durable inventory domain, not a transport. Callers
+/// resolve that identity (`provider.domain_id` or
+/// `MappingConfigDocument.source_domain_id`) before acquiring; there is no
+/// fallback to a provider UUID, because two transports of one domain must
+/// contend for the same writer lock.
+pub struct DomainLease {
     lock: SyncLock,
     guard: Arc<SyncLockGuard>,
     redis: ConnectionManager,
+    release_on_drop: AtomicBool,
+}
+
+/// A liveness fence does not grant access to inventory objects.
+pub trait LivenessFence: Send + Sync {
+    fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>>;
 }
 
 /// Admission failures are distinct from errors reported by a running lease.
 #[derive(Debug, thiserror::Error)]
-pub enum ProviderLeaseError {
-    #[error("Sync already running for provider {0}")]
+pub enum DomainLeaseError {
+    #[error("Sync already running for domain {0}")]
     Busy(Uuid),
     #[error(transparent)]
     Unavailable(#[from] AppError),
 }
 
-impl From<ProviderLeaseError> for AppError {
-    fn from(error: ProviderLeaseError) -> Self {
+impl From<DomainLeaseError> for AppError {
+    fn from(error: DomainLeaseError) -> Self {
         match error {
-            ProviderLeaseError::Busy(provider) => {
-                Self::Conflict(format!("Sync already running for provider {provider}"))
+            DomainLeaseError::Busy(domain) => {
+                Self::Conflict(format!("Sync already running for domain {domain}"))
             }
-            ProviderLeaseError::Unavailable(error) => error,
+            DomainLeaseError::Unavailable(error) => error,
         }
     }
 }
 
-impl ProviderLease {
+impl DomainLease {
     pub async fn acquire(
         redis: ConnectionManager,
-        provider: Uuid,
+        domain_id: Uuid,
         ttl: usize,
-    ) -> Result<Self, ProviderLeaseError> {
-        let lock = SyncLock::new(format!("sync:provider:{provider}"), ttl.max(1));
+    ) -> Result<Self, DomainLeaseError> {
+        let lock = SyncLock::new(format!("sync:domain:{domain_id}"), ttl.max(1));
         let guard = lock
             .acquire(&mut redis.clone())
             .await?
-            .ok_or(ProviderLeaseError::Busy(provider))?;
+            .ok_or(DomainLeaseError::Busy(domain_id))?;
         Ok(Self {
             lock,
             guard: Arc::new(guard),
             redis,
+            release_on_drop: AtomicBool::new(true),
         })
     }
 
     pub async fn run<T, F, Work>(self, work: F) -> Result<T, AppError>
     where
-        F: FnOnce(Arc<dyn InventoryCommitAuthorisation>) -> Work,
+        F: FnOnce(Arc<Self>) -> Work,
         Work: Future<Output = Result<T, AppError>>,
     {
-        let authorisation = Arc::new(self);
+        let lease = Arc::new(self);
         let result = {
-            let work = work(authorisation.clone());
+            let work = work(lease.clone());
             tokio::pin!(work);
             let period = Duration::from_millis(
-                ((authorisation.lock.ttl_seconds as u64).saturating_mul(1000) / 3).max(1),
+                ((lease.lock.ttl_seconds as u64).saturating_mul(1000) / 3).max(1),
             );
             let mut renewals = tokio::time::interval(period);
             renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -99,25 +117,47 @@ impl ProviderLease {
                 tokio::select! {
                     result = &mut work => break result,
                     _ = renewals.tick() => {
-                        if let Err(error) = authorisation.ensure_owned().await { break Err(error); }
+                        if let Err(error) = lease.ensure_live().await { break Err(error); }
                     }
                 }
             }
         };
         // A release failure cannot undo committed work; the owner-checked TTL bounds it.
-        if let Err(error) = authorisation
+        if let Err(error) = lease
             .lock
-            .release(&mut authorisation.redis.clone(), &authorisation.guard)
+            .release(&mut lease.redis.clone(), &lease.guard)
             .await
         {
-            tracing::warn!(%error, "Failed to release provider lease");
+            tracing::warn!(%error, "Failed to release domain lease");
         }
+        lease.release_on_drop.store(false, Ordering::Release);
         result
     }
 }
 
-impl InventoryCommitAuthorisation for ProviderLease {
-    fn ensure_owned(&self) -> BoxFuture<'_, Result<(), AppError>> {
+impl Drop for DomainLease {
+    fn drop(&mut self) {
+        if !self.release_on_drop.load(Ordering::Acquire) {
+            return;
+        }
+        // Cancellation skips run's awaited release. The same token-checked
+        // operation is safe even if expiry already admitted a successor.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let lock = self.lock.clone();
+        let guard = self.guard.clone();
+        let mut redis = self.redis.clone();
+        runtime.spawn(async move {
+            if let Err(error) = lock.release(&mut redis, &guard).await {
+                tracing::warn!(%error, "Failed to release cancelled domain lease");
+            }
+        });
+    }
+}
+
+impl LivenessFence for DomainLease {
+    fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
             match self.lock.renew(&mut self.redis.clone(), &self.guard).await {
                 Ok(true) => Ok(()),
@@ -126,35 +166,6 @@ impl InventoryCommitAuthorisation for ProviderLease {
                     "Sync lease ownership cannot be verified".into(),
                 )),
             }
-        })
-    }
-
-    /// A lease proves that no other run owns this provider; it says nothing about
-    /// who is asking, so it can never authorise reading a persisted object.
-    fn ensure_reference_access(
-        &self,
-        _id: Uuid,
-        _attributes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async {
-            Err(AppError::Forbidden(
-                "Provider lease is not a request authorisation".into(),
-            ))
-        })
-    }
-
-    /// The same rule for writes: lease ownership is liveness, not a per-object
-    /// CREATE/UPDATE grant.
-    fn ensure_mutation_access(
-        &self,
-        _action: Action,
-        _id: Uuid,
-        _attributes: serde_json::Value,
-    ) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async {
-            Err(AppError::Forbidden(
-                "Provider lease is not a request authorisation".into(),
-            ))
         })
     }
 }
@@ -242,5 +253,97 @@ impl SyncLock {
             .invoke_async(conn)
             .await?;
         Ok(removed == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable Redis"]
+    async fn cancelled_domain_work_releases_only_its_own_lease()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let url = std::env::var("PIPING_REDIS__URL")?;
+        let redis = redis::Client::open(url)?.get_connection_manager().await?;
+        let domain = Uuid::now_v7();
+        let key = format!("sync:domain:{domain}");
+        let lease = DomainLease::acquire(redis.clone(), domain, 3600).await?;
+        let cleanup_guard = lease.guard.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(lease.run(move |_| async move {
+            let _ = started.send(());
+            std::future::pending::<Result<(), AppError>>().await
+        }));
+        ready.await?;
+        task.abort();
+        assert!(task.await.expect_err("work was aborted").is_cancelled());
+        let released = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let exists: bool = redis::cmd("EXISTS")
+                    .arg(&key)
+                    .query_async(&mut redis.clone())
+                    .await?;
+                if !exists {
+                    return Ok::<(), AppError>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        SyncLock::new(key, 3600)
+            .release(&mut redis.clone(), &cleanup_guard)
+            .await?;
+        released??;
+        let successor = DomainLease::acquire(redis.clone(), domain, 3600).await?;
+        successor.run(|_| async { Ok(()) }).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable Redis"]
+    async fn cancelled_domain_drop_preserves_a_successor_lease()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let redis = redis::Client::open(std::env::var("PIPING_REDIS__URL")?)?
+            .get_connection_manager()
+            .await?;
+        let domain = Uuid::now_v7();
+        let key = format!("sync:domain:{domain}");
+        let lease = DomainLease::acquire(redis.clone(), domain, 3600).await?;
+        let old_guard = lease.guard.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(lease.run(move |_| async move {
+            let _ = started.send(());
+            std::future::pending::<Result<(), AppError>>().await
+        }));
+        ready.await?;
+        // Simulate expiry through the native owner-checked release, not DEL.
+        assert!(
+            SyncLock::new(key.clone(), 3600)
+                .release(&mut redis.clone(), &old_guard)
+                .await?
+        );
+        let successor = DomainLease::acquire(redis.clone(), domain, 3600).await?;
+        task.abort();
+        assert!(task.await.expect_err("old work aborted").is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&old_guard) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        successor.ensure_live().await?;
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut redis.clone())
+            .await?;
+        assert!(exists, "cancelled owner cannot remove its successor");
+        successor.run(|_| async { Ok(()) }).await?;
+        let exists: bool = redis::cmd("EXISTS")
+            .arg(&key)
+            .query_async(&mut redis.clone())
+            .await?;
+        assert!(!exists, "normal completion releases synchronously");
+        Ok(())
     }
 }
