@@ -32,7 +32,7 @@ without a backend or credentials. Changes reset on reload.
 On Linux amd64 with Bash, Docker Compose v2, OpenSSL and Python 3.12+:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/piping/1.0.1/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/piping/1.0.2/install.sh | bash
 ```
 
 Open **https://localhost**. The installer creates the stack in `~/piping` and prints
